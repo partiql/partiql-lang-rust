@@ -109,6 +109,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- pqlite (EXPERIMENTAL): `CREATE PROPERTY GRAPH` and `DROP PROPERTY GRAPH` run, and `MATCH` reads the graph by name, built from its tables' rows for each statement. The first one stamps schema version 5.
+- partiql-logical, partiql-logical-planner (EXPERIMENTAL): `LogicalStatement::CreatePropertyGraph` and `DropPropertyGraph` plan the two statements, and `PropertyGraphDef` holds the checked definition.
+- partiql-graph (EXPERIMENTAL): `materialize` builds the graph of a `PropertyGraphDef` from rows, with errors 22004, 22G0L and 22000 for rows that make no graph.
+- partiql-catalog: `ReadOnlyCatalog::is_property_graph` tells the planner which names are property graphs. It defaults to none.
 - partiql-graph (EXPERIMENTAL): `kernel` and `seed` hold the node WHERE kernels and seed indexes both engines use, over any graph that implements `kernel::NodePayloads`. partiql-value's `Derived` keeps them with a graph value.
 - pqlite (EXPERIMENTAL): `read()` and friends read `$json` Ion as a value of type JSON, text output prints it in a form that reads back, and tables store it. The first one stored stamps schema version 4 ([#951](https://github.com/partiql/partiql-lang-rust/pull/951)).
 - partiql-extension-ion (EXPERIMENTAL): new `is_json` and `decode_json` read one `$json` value from any Ion reader ([#951](https://github.com/partiql/partiql-lang-rust/pull/951)).
@@ -221,6 +225,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
+- partiql-ast: pretty-printing `SELECT DISTINCT` and `SELECT ALL` no longer panics.
 - partiql-vm: a clone of a compiled plan reads its own string constants, not those of the plan it was cloned from, which could be freed first ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
 - partiql-json (EXPERIMENTAL): an SQL/JSON path at the nesting limit compiles and runs in about 40% less stack, so a debug build no longer overflows a 512 KB thread stack ([#942](https://github.com/partiql/partiql-lang-rust/pull/942)).
 - partiql-graph: a selective path pattern with a group WHERE or a restrictive path mode now charges the work of building its search keys ([#933](https://github.com/partiql/partiql-lang-rust/pull/933)).

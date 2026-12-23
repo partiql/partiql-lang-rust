@@ -1,0 +1,676 @@
+//! Property graphs over tables (SQL/PGQ §9.5, §11.19): how `_property_graphs` stores a
+//! definition, and how a statement builds the graphs it reads.
+//!
+//! A definition is stored as the text of its `CREATE PROPERTY GRAPH`. Every statement that names
+//! the graph parses the text and checks it again, with the parser and the rules that a user's
+//! text goes through, so a row that a file's author crafted, or a table that is gone, fails that
+//! graph only.
+//!
+//! A graph is built from its tables for each statement that names it, before the statement runs.
+//! The definitions and the rows are copied in one read transaction, so all the property graphs of
+//! a statement see one state of the tables. The other tables of the statement are read as it
+//! runs.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use partiql_ast::ast;
+use partiql_catalog::catalog::{FunctionEntry, ReadOnlyCatalog, SharedCatalog, TypeEntry};
+use partiql_common::catalog::{CatalogId, EntryId, ObjectId};
+use partiql_common::pretty::ToPretty;
+use partiql_common::quote::quoted_name;
+use partiql_graph::materialize::{MaterializeError, Materializer};
+use partiql_logical::{ElementTableDef, LogicalStatement, PropertyGraphDef};
+use partiql_value::BindingsName;
+use partiql_vm::value::VmGraph;
+use partiql_vm::{
+    CompilationContext, CompiledPlan, EngineError, EvaluationMode, ExecutionCatalog,
+    ExecutionContext, ExecutionResult, PartiQLVM, PlanCompiler,
+};
+
+use crate::catalog::{
+    canonical_name, hash_to_entry_id, table_type, PropertyGraphs, RowBlock, SnapshotCatalog,
+};
+use crate::common;
+use crate::row_codec::{
+    serialize_name_row, take_array, take_byte, take_str, DeserializeError, GraphRead,
+    MAX_CONTAINER_ELEMENTS, MAX_STRING_LEN, TAG_INTEGER, TAG_LIST, TAG_STRING, TAG_TUPLE,
+};
+use crate::session::value::row_to_columns;
+use crate::storage::{is_system_table, HeedDB, StorageError, PROPERTY_GRAPHS_DB};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// The width that stored definitions are printed at.
+const DEFINITION_WIDTH: usize = 80;
+
+/// The table bytes that cost one unit of graph work to read.
+const TABLE_BYTES_PER_UNIT: usize = 4096;
+
+/// The name both the planner's and the VM's catalog have.
+const CATALOG_NAME: &str = "default";
+
+/// A row of `_property_graphs`: the tuple
+/// `{'name': ..., 'format': 1, 'definition': ..., 'tables': [...]}`, in that order.
+#[derive(Debug, PartialEq, Eq)]
+struct StoredGraph {
+    name: String,
+    /// The text of the `CREATE PROPERTY GRAPH`.
+    definition: String,
+    /// The canonical names of the tables it reads, sorted.
+    tables: Vec<String>,
+}
+
+/// The version of the layout of [`StoredGraph`].
+const FORMAT: i64 = 1;
+
+/// The attributes of [`StoredGraph`]'s tuple.
+const FIELDS: [&str; 4] = ["name", "format", "definition", "tables"];
+
+fn put_text(row: &mut Vec<u8>, text: &str) -> std::result::Result<(), StorageError> {
+    match u32::try_from(text.len()) {
+        Ok(len) if len <= MAX_STRING_LEN => {
+            row.extend_from_slice(&len.to_le_bytes());
+            row.extend_from_slice(text.as_bytes());
+            Ok(())
+        }
+        _ => Err(StorageError::Codec(format!(
+            "a property graph's definition is {} bytes of text, more than {MAX_STRING_LEN}",
+            text.len()
+        ))),
+    }
+}
+
+fn take_text(row: &[u8], at: &mut usize) -> std::result::Result<String, DeserializeError> {
+    let len = u32::from_le_bytes(take_array(row, at)?);
+    if len > MAX_STRING_LEN {
+        return Err(DeserializeError::StringTooLong(len));
+    }
+    Ok(take_str(row, at, len)?.to_string())
+}
+
+impl StoredGraph {
+    fn encode(&self) -> std::result::Result<Vec<u8>, StorageError> {
+        let [name, format, definition, tables] = FIELDS;
+        let mut row = vec![TAG_TUPLE];
+        row.extend_from_slice(&(FIELDS.len() as u32).to_le_bytes());
+        put_text(&mut row, name)?;
+        row.push(TAG_STRING);
+        put_text(&mut row, &self.name)?;
+        put_text(&mut row, format)?;
+        row.push(TAG_INTEGER);
+        row.extend_from_slice(&FORMAT.to_le_bytes());
+        put_text(&mut row, definition)?;
+        row.push(TAG_STRING);
+        put_text(&mut row, &self.definition)?;
+        put_text(&mut row, tables)?;
+        row.push(TAG_LIST);
+        let count = u32::try_from(self.tables.len()).ok();
+        let count = count.filter(|n| *n <= MAX_CONTAINER_ELEMENTS);
+        let count = count.ok_or_else(|| {
+            StorageError::Codec("a property graph reads too many tables".to_string())
+        })?;
+        row.extend_from_slice(&count.to_le_bytes());
+        for table in &self.tables {
+            row.push(TAG_STRING);
+            put_text(&mut row, table)?;
+        }
+        Ok(row)
+    }
+
+    /// Reads exactly what [`StoredGraph::encode`] writes.
+    fn decode(row: &[u8]) -> std::result::Result<StoredGraph, DeserializeError> {
+        let wrong = || DeserializeError::Unsupported("not a row of _property_graphs".to_string());
+        let at = &mut 0;
+        let tag = |at: &mut usize, tag: u8| match take_byte(row, at)? == tag {
+            true => Ok(()),
+            false => Err(wrong()),
+        };
+        let field = |at: &mut usize, name: &str| match take_text(row, at)? == name {
+            true => Ok(()),
+            false => Err(wrong()),
+        };
+        let count = |at: &mut usize| take_array(row, at).map(u32::from_le_bytes);
+
+        tag(at, TAG_TUPLE)?;
+        if count(at)? as usize != FIELDS.len() {
+            return Err(wrong());
+        }
+        field(at, FIELDS[0])?;
+        tag(at, TAG_STRING)?;
+        let name = take_text(row, at)?;
+        field(at, FIELDS[1])?;
+        tag(at, TAG_INTEGER)?;
+        let format = i64::from_le_bytes(take_array(row, at)?);
+        if format != FORMAT {
+            return Err(DeserializeError::Unsupported(format!(
+                "a property graph definition of format {format}; upgrade pqlite"
+            )));
+        }
+        field(at, FIELDS[2])?;
+        tag(at, TAG_STRING)?;
+        let definition = take_text(row, at)?;
+        field(at, FIELDS[3])?;
+        tag(at, TAG_LIST)?;
+        let tables = (0..count(at)?)
+            .map(|_| {
+                tag(at, TAG_STRING)?;
+                take_text(row, at)
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        match *at == row.len() {
+            true => Ok(StoredGraph {
+                name,
+                definition,
+                tables,
+            }),
+            false => Err(wrong()),
+        }
+    }
+}
+
+/// The names of a database's tables and property graphs, as one read transaction saw them. A
+/// stored definition is planned against it. It has no functions, so a definition that calls a
+/// table function has no plan.
+#[derive(Debug)]
+struct Names {
+    tables: HashSet<String>,
+    graphs: HashSet<String>,
+}
+
+impl Names {
+    fn read(db: &HeedDB, rtxn: &heed::RoTxn<'_>) -> std::result::Result<Names, StorageError> {
+        Ok(Names {
+            tables: db.list_table_names(rtxn)?.into_iter().collect(),
+            graphs: db.list_property_graph_names(rtxn)?.into_iter().collect(),
+        })
+    }
+}
+
+impl ReadOnlyCatalog for Names {
+    fn name(&self) -> &str {
+        CATALOG_NAME
+    }
+
+    fn get_function(&self, _name: &str) -> Option<FunctionEntry<'_>> {
+        None
+    }
+
+    fn get_function_by_id(&self, _id: ObjectId) -> Option<FunctionEntry<'_>> {
+        None
+    }
+
+    fn resolve_type(&self, name: &str) -> Option<TypeEntry> {
+        self.resolve_binding_type(&BindingsName::CaseInsensitive(name.into()))
+    }
+
+    fn resolve_binding_type(&self, name: &BindingsName<'_>) -> Option<TypeEntry> {
+        let canonical = canonical_name(name)?;
+        let id = ObjectId::new(CatalogId::from(1), hash_to_entry_id(&canonical));
+        self.tables.contains(&canonical).then(|| table_type(id))
+    }
+
+    fn is_property_graph(&self, name: &BindingsName<'_>) -> bool {
+        canonical_name(name).is_some_and(|name| self.graphs.contains(&name))
+    }
+}
+
+impl SharedCatalog for Names {}
+
+/// The canonical names of the tables `def` reads, sorted. A system table is refused.
+fn tables_of(def: &PropertyGraphDef) -> Result<Vec<String>> {
+    let mut tables: Vec<String> = def.tables.iter().filter_map(canonical_name).collect();
+    tables.sort();
+    tables.dedup();
+    match tables.iter().find(|t| is_system_table(t)) {
+        Some(table) => Err(format!("it reads the system table {table}").into()),
+        None => Ok(tables),
+    }
+}
+
+/// Plans the `CREATE PROPERTY GRAPH` that `text` is.
+fn plan_definition(text: &str, names: &Names) -> Result<PropertyGraphDef> {
+    let parsed = common::parse(text).map_err(|_| "its text does not parse")?;
+    let [statement] = parsed.statements.as_slice() else {
+        return Err("it is not one statement".into());
+    };
+    match common::lower_statement(names, statement) {
+        Ok(LogicalStatement::CreatePropertyGraph(def)) => Ok(*def),
+        Ok(_) => Err("it is not a CREATE PROPERTY GRAPH".into()),
+        Err(e) => {
+            let errors: Vec<_> = e.errors.iter().map(ToString::to_string).collect();
+            Err(errors.join("; ").into())
+        }
+    }
+}
+
+/// Stores the property graph `def`, which `create` defines. It reads no rows: §9.5 checks the
+/// data each time the graph is built, and rows can change after CREATE.
+pub(super) fn create(
+    db: &Arc<HeedDB>,
+    create: &ast::CreatePropertyGraph,
+    def: &PropertyGraphDef,
+) -> Result<()> {
+    let graph = |e: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
+        format!("property graph {}: {e}", quoted_name(&create.name.value)).into()
+    };
+    let tables = tables_of(def).map_err(graph)?;
+    let name = canonical_name(&def.name).ok_or("a property graph without a name")?;
+    let definition = create.to_pretty_string(DEFINITION_WIDTH)?;
+    let row = StoredGraph {
+        name: name.clone(),
+        definition,
+        tables: tables.clone(),
+    };
+    let encoded = row.encode()?;
+
+    // The stored text must mean what the statement did
+    let names = Names::read(db, &db.read_txn()?)?;
+    let reads_back = plan_definition(&row.definition, &names).map_err(graph)?;
+    if reads_back != *def {
+        return Err(graph(
+            "its text does not read back as the same graph".into(),
+        ));
+    }
+    // A plan the VM does not have is an error now, not in every statement that names the graph
+    let empty = tables.iter().map(|t| (t.clone(), Arc::default()));
+    let catalog = SnapshotCatalog::new(db, &Arc::new(GraphRead::new(0)), empty)?;
+    for table in def.vertex_tables.iter().chain(&def.edge_tables) {
+        compile(table, &catalog).map_err(|e| {
+            let table = quoted_name(&table.alias);
+            graph(format!("element table {table} cannot be read: {e}").into())
+        })?;
+    }
+
+    let mut system_row = Vec::new();
+    serialize_name_row(&[PROPERTY_GRAPHS_DB], &mut system_row)?;
+    Ok(db.create_property_graph(&name, &encoded, &tables, &system_row)?)
+}
+
+/// Compiles the row query of an element table, to run in the context that comes with it. That
+/// context has the tables of `catalog` and nothing else.
+fn compile(
+    table: &ElementTableDef,
+    catalog: &SnapshotCatalog,
+) -> std::result::Result<(CompiledPlan, ExecutionContext), EngineError> {
+    let mut context = CompilationContext::new();
+    let id = context.add_catalog(CATALOG_NAME, Arc::new(catalog.clone()));
+    // As queries run. An expression that fails gives MISSING, so its property is absent.
+    let compiled = PlanCompiler::new(&context, EvaluationMode::Permissive).compile(&table.rows)?;
+    let mut catalog = catalog.clone();
+    catalog.prepare(&compiled.scans_for_catalog(id));
+    let mut execution = ExecutionContext::new();
+    execution.add_catalog(id, Box::new(catalog));
+    Ok((compiled, execution))
+}
+
+/// Builds the property graphs among `entries`, the catalog objects a statement reads. Every
+/// other entry is a table, and is left to the statement's own scans.
+///
+/// Reading and building charge `graphs`, the statement's budget for stored graphs: one unit for
+/// each started 4 KiB of table rows, besides what [`Materializer`] charges.
+pub(super) fn build(
+    db: &Arc<HeedDB>,
+    entries: &HashSet<EntryId>,
+    graphs: &Arc<GraphRead>,
+) -> Result<PropertyGraphs> {
+    let (rtxn, txn) = db.read_txn_at()?;
+    let mut stored: Vec<(EntryId, String)> = db
+        .list_property_graph_names(&rtxn)?
+        .into_iter()
+        .map(|name| (hash_to_entry_id(&name), name))
+        .filter(|(id, _)| entries.contains(id))
+        .collect();
+    if stored.is_empty() {
+        return Ok(PropertyGraphs::new());
+    }
+    stored.sort_by(|a, b| a.1.cmp(&b.1));
+    let names = Names::read(db, &rtxn)?;
+    let mut all: HashMap<EntryId, &String> = HashMap::new();
+    for name in names.tables.iter().chain(&names.graphs) {
+        if let Some(existing) = all.insert(hash_to_entry_id(name), name) {
+            return Err(StorageError::HashCollision {
+                existing: existing.clone(),
+                new: name.clone(),
+            }
+            .into());
+        }
+    }
+
+    let mut blocks: HashMap<String, Arc<RowBlock>> = HashMap::new();
+    let mut defs = Vec::with_capacity(stored.len());
+    for (id, name) in stored {
+        let row = db
+            .property_graph_row(&rtxn, &name)?
+            .ok_or_else(|| StorageError::PropertyGraphMissing(name.clone()))?;
+        let def = load(row, &name, &names)
+            .map_err(|e| in_graph(&name, &format!("its stored definition is not valid: {e}")))?;
+        for table in tables_of(&def)? {
+            if blocks.contains_key(&table) {
+                continue;
+            }
+            let mut bytes = 0;
+            let block = RowBlock::copy_table(db, &rtxn, txn, &table, |row| {
+                let before = usize::div_ceil(bytes, TABLE_BYTES_PER_UNIT);
+                bytes += row;
+                let units = usize::div_ceil(bytes, TABLE_BYTES_PER_UNIT) - before;
+                match graphs.charge_hit(units) {
+                    true => Ok(()),
+                    false => Err(over_budget(&name, graphs)),
+                }
+            })?;
+            blocks.insert(table, Arc::new(block));
+        }
+        defs.push((id, name, def));
+    }
+    drop(rtxn);
+
+    let catalog = SnapshotCatalog::new(db, graphs, blocks)?;
+    defs.into_iter()
+        .map(|(id, name, def)| Ok((id, build_one(&name, &def, &catalog, graphs)?)))
+        .collect()
+}
+
+fn in_graph(name: &str, what: &str) -> Box<dyn std::error::Error> {
+    format!("property graph {}: {what}", quoted_name(name)).into()
+}
+
+fn over_budget(name: &str, graphs: &GraphRead) -> Box<dyn std::error::Error> {
+    let limit = graphs.budget();
+    in_graph(
+        name,
+        &format!(
+            "building it passed the statement's limit of {limit} units of graph work \
+             (--max-graph-bindings)"
+        ),
+    )
+}
+
+/// The definition in `row`, stored under `name`.
+fn load(row: &[u8], name: &str, names: &Names) -> Result<PropertyGraphDef> {
+    let stored = StoredGraph::decode(row)?;
+    let def = plan_definition(&stored.definition, names)?;
+    if stored.name != name || canonical_name(&def.name).as_deref() != Some(name) {
+        return Err("it is stored under another name".into());
+    }
+    if names.tables.contains(name) {
+        return Err("a table has the same name".into());
+    }
+    if tables_of(&def)? != stored.tables {
+        return Err("its list of tables is not the list of tables it reads".into());
+    }
+    Ok(def)
+}
+
+fn build_one(
+    name: &str,
+    def: &PropertyGraphDef,
+    catalog: &SnapshotCatalog,
+    graphs: &GraphRead,
+) -> Result<Arc<VmGraph>> {
+    let charge = |units| graphs.charge_hit(units);
+    let mut materializer = Materializer::new(def, &charge);
+    let failed = |e: MaterializeError| match e {
+        MaterializeError::LimitExceeded => over_budget(name, graphs),
+        // these texts name the graph
+        e @ MaterializeError::Data { .. } => e.to_string().into(),
+        e => in_graph(name, &e.to_string()),
+    };
+    while let Some(table) = materializer.current() {
+        // The engine's texts can quote a row's values, so only the scan's own texts, which name
+        // positions and limits, are kept
+        let unreadable = |e: EngineError| {
+            let why = match e {
+                EngineError::ReaderError(why) => why,
+                _ => "its query failed".to_string(),
+            };
+            let table = quoted_name(&table.alias);
+            in_graph(
+                name,
+                &format!("element table {table} cannot be read: {why}"),
+            )
+        };
+        let (compiled, context) = compile(table, catalog).map_err(unreadable)?;
+        let mut vm = PartiQLVM::new(compiled, &context).map_err(unreadable)?;
+        let shape = vm.shape().clone();
+        let columns = Materializer::columns(table);
+        let ExecutionResult::Query(rows) = vm.execute().map_err(unreadable)?;
+        for row in rows {
+            let row = row_to_columns(&row.map_err(unreadable)?, &shape, columns)
+                .map_err(|_| unreadable(EngineError::NotImplemented))?;
+            materializer.row(row).map_err(failed)?;
+        }
+        materializer.end_table().map_err(failed)?;
+    }
+    let graph = materializer.finish().map_err(failed)?;
+    // This error names an element's position and a type, never its data
+    VmGraph::try_from_simple(&graph).map_err(|e| in_graph(name, &e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{Commands, DebugFlags, GraphSettings, PqliteSession, RunOutcome};
+    use crate::storage::PROPERTY_GRAPH_SCHEMA_VERSION;
+
+    /// Data that no message may repeat.
+    const SECRET: &str = "sentinel-7f3a";
+
+    const CREATE_G: &str = "CREATE PROPERTY GRAPH g VERTEX TABLES (t KEY (id))";
+    const MATCH_G: &str = "SELECT VALUE COUNT(*) FROM (g MATCH (a)) AS m";
+
+    fn open() -> (tempfile::TempDir, PqliteSession) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("g.pqlite");
+        let session = PqliteSession::open(&path, DebugFlags::default()).unwrap();
+        (dir, session)
+    }
+
+    /// Runs `query` to its end and returns the number of rows of a query.
+    fn run(session: &PqliteSession, query: &str) -> std::result::Result<usize, String> {
+        let query = query.to_string();
+        let mut count = 0;
+        match session.run(&Commands::Exec { query }).0 {
+            Ok(RunOutcome::Statement(_)) => {}
+            Ok(RunOutcome::Query(handle)) => {
+                let drained = handle.drain(|rows, _| {
+                    for row in rows {
+                        row.map_err(|e| std::io::Error::other(e.to_string()))?;
+                        count += 1;
+                    }
+                    Ok(())
+                });
+                drained.map_err(|e| e.to_string())?;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+        Ok(count)
+    }
+
+    fn db(session: &PqliteSession) -> &Arc<HeedDB> {
+        session.db.as_ref().unwrap()
+    }
+
+    fn stored(name: &str, definition: &str, tables: &[&str]) -> StoredGraph {
+        StoredGraph {
+            name: name.to_string(),
+            definition: definition.to_string(),
+            tables: tables.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    #[test]
+    fn stored_graph_round_trips() {
+        let graph = stored("g", CREATE_G, &["a", "t"]);
+        let row = graph.encode().unwrap();
+        assert_eq!(StoredGraph::decode(&row).unwrap(), graph);
+        for len in 0..row.len() {
+            assert!(StoredGraph::decode(&row[..len]).is_err(), "{len} bytes");
+        }
+        let mut longer = row.clone();
+        longer.push(0);
+        assert!(StoredGraph::decode(&longer).is_err());
+
+        let at = row.windows(8).position(|w| w == FORMAT.to_le_bytes());
+        let mut newer = row;
+        newer[at.unwrap()] = 2;
+        let error = StoredGraph::decode(&newer).unwrap_err().to_string();
+        assert!(error.contains("format 2; upgrade pqlite"), "{error}");
+    }
+
+    #[test]
+    fn first_create_that_succeeds_stamps_the_version() {
+        let (_dir, session) = open();
+        let version = || db(&session).read_schema_version().unwrap();
+        run(&session, "CREATE TABLE t").unwrap();
+        let before = version();
+        assert!(before < PROPERTY_GRAPH_SCHEMA_VERSION);
+        for fails in [
+            "CREATE PROPERTY GRAPH g VERTEX TABLES (missing KEY (id))",
+            "CREATE PROPERTY GRAPH t",
+            "DROP PROPERTY GRAPH g RESTRICT",
+        ] {
+            run(&session, fails).unwrap_err();
+            assert_eq!(version(), before, "{fails}");
+        }
+        let names = db(&session)
+            .list_table_names(&db(&session).read_txn().unwrap())
+            .unwrap();
+        assert_eq!(names, ["_tables", "t"]);
+        run(&session, CREATE_G).unwrap();
+        assert_eq!(version(), PROPERTY_GRAPH_SCHEMA_VERSION);
+        assert_eq!(run(&session, "SELECT * FROM _property_graphs").unwrap(), 1);
+    }
+
+    #[test]
+    fn a_user_table_with_the_system_name_blocks_property_graphs() {
+        let (_dir, session) = open();
+        run(&session, "CREATE TABLE t").unwrap();
+        // As a binary without property graphs could make it
+        db(&session).inject_table_for_tests(PROPERTY_GRAPHS_DB);
+        let error = run(&session, CREATE_G).unwrap_err();
+        assert!(
+            error.contains("has a table named _property_graphs"),
+            "{error}"
+        );
+        assert_eq!(run(&session, "SELECT * FROM _property_graphs").unwrap(), 0);
+        let version = db(&session).read_schema_version().unwrap();
+        assert!(version < PROPERTY_GRAPH_SCHEMA_VERSION);
+    }
+
+    /// A row that a file's author crafted fails its own graph, and no other.
+    #[test]
+    fn crafted_rows_fail_their_graph_only() {
+        let (dir, session) = open();
+        run(&session, "CREATE TABLE t").unwrap();
+        run(&session, CREATE_G).unwrap();
+        run(&session, "CREATE PROPERTY GRAPH bad").unwrap();
+
+        let touched = dir.path().join("touched");
+        let exec = format!(
+            "CREATE PROPERTY GRAPH bad VERTEX TABLES \
+             ((SELECT * FROM exec('touch {}') AS x) AS v KEY (id))",
+            touched.display()
+        );
+        let long = format!("CREATE PROPERTY GRAPH bad {}", " ".repeat(2 << 20));
+        let vertices = |table: &str| format!("CREATE PROPERTY GRAPH bad VERTEX TABLES ({table})");
+        let encoded = |name: &str, text: &str, tables: &[&str]| {
+            let mut row = Vec::new();
+            // `encode` without its length checks
+            let graph = stored(name, "", tables).encode().unwrap();
+            let at = graph.windows(10).position(|w| w == b"definition").unwrap() + 11;
+            row.extend_from_slice(&graph[..at]);
+            row.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            row.extend_from_slice(text.as_bytes());
+            row.extend_from_slice(&graph[at + 4..]);
+            row
+        };
+        for (row, expected) in [
+            (encoded("bad", &exec, &[]), "exec"),
+            (encoded("bad", &long, &[]), "string"),
+            (
+                encoded("bad", &vertices("gone KEY (id)"), &["gone"]),
+                "gone",
+            ),
+            (encoded("bad", "not a statement", &[]), "does not parse"),
+            (encoded("bad", "SELECT 1 FROM t", &[]), "not a CREATE"),
+            (
+                encoded("bad", &format!("{CREATE_G}; {CREATE_G}"), &[]),
+                "does not parse",
+            ),
+            (encoded("bad", CREATE_G, &["t"]), "another name"),
+            (
+                encoded("g", &vertices("t KEY (id)"), &["t"]),
+                "another name",
+            ),
+            (
+                encoded("bad", &vertices("t KEY (id)"), &[]),
+                "list of tables",
+            ),
+            (
+                encoded("bad", &vertices("_tables KEY (name)"), &["_tables"]),
+                "system table",
+            ),
+            (vec![TAG_TUPLE], "not valid"),
+        ] {
+            db(&session).inject_property_graph_for_tests("bad", &row);
+            let error = run(&session, "SELECT * FROM (bad MATCH (a)) AS m").unwrap_err();
+            assert!(error.contains(expected), "{expected}: {error}");
+            assert_eq!(run(&session, MATCH_G), Ok(1), "{expected}");
+        }
+        assert!(!touched.exists());
+        run(&session, "DROP PROPERTY GRAPH bad RESTRICT").unwrap();
+    }
+
+    #[test]
+    fn building_charges_the_statement_budget() {
+        let (_dir, session) = open();
+        let rows: Vec<String> = (0..10).map(|i| format!("{{'id': {i}}}")).collect();
+        let rows = rows.join(", ");
+        run(
+            &session,
+            &format!("CREATE TABLE t AS (SELECT * FROM << {rows} >>)"),
+        )
+        .unwrap();
+        run(&session, CREATE_G).unwrap();
+        assert_eq!(run(&session, MATCH_G), Ok(1));
+        // one unit to read the table, then a vertex, its payload and one value for each row
+        let with = |budget| {
+            let mut settings = GraphSettings::default();
+            settings.set_max_graph_bindings(budget).unwrap();
+            let session = PqliteSession {
+                db: session.db.clone(),
+                debug: DebugFlags::default(),
+                graphs: settings,
+            };
+            run(&session, MATCH_G)
+        };
+        let error = with(30).unwrap_err();
+        assert!(error.contains("limit of 30 units of graph work"), "{error}");
+        assert!(with(5).is_err());
+        assert_eq!(with(1000), Ok(1));
+    }
+
+    #[test]
+    fn messages_hold_no_data() {
+        let (_dir, session) = open();
+        let rows = format!("<< {{'id': '{SECRET}', 'x': '{SECRET}'}} >>");
+        run(
+            &session,
+            &format!("CREATE TABLE t AS (SELECT * FROM {rows})"),
+        )
+        .unwrap();
+        run(
+            &session,
+            "CREATE PROPERTY GRAPH g VERTEX TABLES (t KEY (id)) EDGE TABLES \
+             (t AS e KEY (id) SOURCE KEY (id) REFERENCES t (id) \
+             DESTINATION KEY (y) REFERENCES t (id) PROPERTIES (CAST(x AS INT) AS n))",
+        )
+        .unwrap();
+        let error = run(&session, MATCH_G).unwrap_err();
+        assert!(
+            error.contains("22G0L") && !error.contains(SECRET),
+            "{error}"
+        );
+    }
+}

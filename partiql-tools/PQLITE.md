@@ -245,7 +245,7 @@ and 65,536 edges, but no byte cap, so one over 128 MiB of small values needs a r
 A budget may be lowered, or raised up to the cap. pqlite refuses to start with
 `--max-graph-bindings` above `--max-query-budget`. In the REPL, `.budget` shows the budget and
 `.budget N` sets it for the statements that follow, up to the cap. `--max-graph-bindings` and
-`.budget` bound only the decode of stored graphs, not graph matching, which keeps the default of
+`.budget` bound the decode of stored graphs and the building of property graphs, not graph matching, which keeps the default of
 1,000,000.
 
 The first graph written stamps the file with schema version 2, and the first with more than
@@ -270,6 +270,69 @@ the budget and the point a query fails at are the same with or without it.
 `--format ion` writes a graph back in the `$graph::` shape, which reads back equal. Text output
 prints a graph in its debug form, as `Simple(SimpleGraph { ... })`, so use `--format ion` to
 read one.
+
+**Property graphs over tables.** `CREATE PROPERTY GRAPH` (SQL/PGQ §11.19) names a graph whose
+vertices and edges are the rows of tables:
+
+```
+CREATE PROPERTY GRAPH social
+  VERTEX TABLES (person KEY (id) LABEL Person PROPERTIES (name, age))
+  EDGE TABLES (
+    knows KEY (id)
+      SOURCE KEY (src) REFERENCES person (id)
+      DESTINATION KEY (dst) REFERENCES person (id)
+      LABEL Knows PROPERTIES ALL COLUMNS EXCEPT (src, dst)
+  );
+
+SELECT * FROM GRAPH_TABLE (social MATCH (a:Person)-[:Knows]->(b)
+  COLUMNS (a.name AS a, b.name AS b));
+
+DROP PROPERTY GRAPH social RESTRICT;
+```
+
+Tables have no declared keys, so each element table needs `KEY (...)`, and each edge end needs
+`KEY (...) REFERENCES <vertex table> (...)` with all the `KEY` columns of that vertex table. An
+element table can also be a query, `(SELECT ...) AS v KEY (id)`. A definition reads tables only.
+It cannot call `read()`, `exec()`, `curl()`, `stdin()` or `mem()`, match a graph or name a system
+table. A table and a property graph cannot share a name.
+
+pqlite stores the definition, not the graph. Each statement that names the graph builds it from
+the rows its tables have then, before the statement runs. The property graphs of one statement
+all see one snapshot of the tables. A table that the statement also reads directly is read later,
+so it can have rows that another process added in between.
+
+The rows must make a graph, and an error names the graph, the table and the row, not its data:
+
+| SQLSTATE | The row |
+|---|---|
+| `22004` | has a NULL or MISSING `KEY` column |
+| `22G0L` | is an edge whose source or destination key matches no vertex, or is NULL or MISSING |
+| `22000` | has the `KEY` of an earlier row of its table, a key of a type other than a number, string, boolean, blob or datetime, or a key that makes an id over 4,096 bytes |
+
+Keys compare as `=` does: `1`, `1.0` and `1e0` are one key, and datetimes compare by their
+instant, with UTC for a value without a time zone. A property is MISSING when its column is
+MISSING or its expression fails, and NULL when it is NULL. `ELEMENT_ID` gives an element table's
+alias and the key as Ion text, such as `["person",1]`.
+
+After a `22G0L`, copy the edges that have both vertices to a new table, and create the graph over
+that one:
+
+```
+CREATE TABLE knows_ok AS (
+  SELECT VALUE k FROM knows AS k, person AS s, person AS d WHERE k.src = s.id AND k.dst = d.id);
+DROP PROPERTY GRAPH social RESTRICT;
+CREATE PROPERTY GRAPH social ...
+```
+
+Building charges the statement's `--max-graph-bindings`, together with its stored graphs: one
+unit per vertex, edge and property value, nested values included, one per started 4 KiB of each
+table read, and one per full 64 bytes of an element's text. Nothing is kept between statements,
+so each statement pays for its own build.
+
+The definitions are in the read-only system table `_property_graphs`. The first property graph
+stamps the file with schema version 5, so an older pqlite refuses to open it, and the stamp is
+permanent. A file that already has a table named `_property_graphs` cannot have property graphs,
+and that table can be read but not inserted into. Copy it to another name in a new database.
 
 A value annotated `$json`, in a field or a list, is a value of type JSON (EXPERIMENTAL), in the
 shape of PartiQL-encoded Ion: a struct is an object, with its members in order and repeated
@@ -365,6 +428,7 @@ partiql-tools/
 │   │   ├── bootstrap.rs        # schema versioning, _tables self-registration
 │   │   ├── exec.rs             # dispatch, exec_ctas, exec_create_table
 │   │   ├── planner.rs          # compilation catalog, drain_source_rows
+│   │   ├── property_graph.rs   # CREATE PROPERTY GRAPH storage, and building graphs from tables
 │   │   ├── render.rs           # text / ion output formatting (both query rows and outcomes)
 │   │   ├── outcome.rs          # StatementOutcome, StatementTiming, DebugCapture
 │   │   ├── ion_output.rs       # Ion envelope for non-query outcomes + shared escape helper
@@ -488,7 +552,7 @@ Every test is a  `.test.ion`  file in  `partiql-tools/tests/pqlite/cases`  a
   expect: { affected_rows: 1 }
 }
 ```
-A bare string step is a setup script. In a struct step, `expect: $bag::[...]` is shorthand for `expect: { rows: $bag::[...] }`; the struct form of `expect:` holds either `error: "<substring>"` or one of the success keys `rows` / `affected_rows` / `created_table`. A step can be prefixed with the `skip::` annotation to load but not execute it.
+A bare string step is a setup script. In a struct step, `expect: $bag::[...]` is shorthand for `expect: { rows: $bag::[...] }`; the struct form of `expect:` holds either `error: "<substring>"` or one of the success keys `rows` / `affected_rows` / `created_table` / `created_property_graph` / `dropped_property_graph`. A step can be prefixed with the `skip::` annotation to load but not execute it.
 
 ## Common Issues
 

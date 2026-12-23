@@ -1,18 +1,8 @@
-// CREATE and DROP PROPERTY GRAPH parse, but do not run yet (SQL/PGQ §11.19, §11.27).
-"CREATE TABLE person; CREATE TABLE knows"
-
-{
-  sql: '''
-    CREATE PROPERTY GRAPH g
-      VERTEX TABLES (person KEY (id) LABEL Person PROPERTIES (name))
-      EDGE TABLES (
-        knows KEY (id)
-          SOURCE KEY (src) REFERENCES person (id)
-          DESTINATION KEY (dst) REFERENCES person (id)
-      )
-  ''',
-  expect: { error: "NotYetImplemented(\"CREATE PROPERTY GRAPH\")" }
-}
+// CREATE and DROP PROPERTY GRAPH over tables (SQL/PGQ §9.5, §11.19, §11.27).
+'''
+CREATE TABLE person AS (SELECT * FROM << {'id': 1, 'name': 'Ana', 'age': 30}, {'id': 2, 'name': 'Bo'}, {'id': 3, 'name': NULL} >>);
+CREATE TABLE knows AS (SELECT * FROM << {'id': 10, 'src': 1, 'dst': 2, 'since': 2019}, {'id': 11, 'src': 2.0, 'dst': 3} >>)
+'''
 
 // G924: the tables have no primary key, so KEY is required.
 {
@@ -34,24 +24,212 @@
 
 {
   sql: '''
-    DROP PROPERTY GRAPH g
+    CREATE PROPERTY GRAPH g
+      VERTEX TABLES (person KEY (id) LABEL Person PROPERTIES (name, age))
+      EDGE TABLES (
+        knows KEY (id)
+          SOURCE KEY (src) REFERENCES person (id)
+          DESTINATION KEY (dst) REFERENCES person (id)
+          LABEL Knows PROPERTIES ALL COLUMNS EXCEPT (src, dst)
+      )
   ''',
+  expect: { created_property_graph: "g" }
+}
+
+{
+  sql: '''
+    SELECT * FROM GRAPH_TABLE (g MATCH (a:Person)-[k:Knows]->(b)
+      COLUMNS (a.name AS a, k.since AS since, b.name AS b, b.age AS age, k.src AS src))
+  ''',
+  expect: $bag::[{ a: "Ana", since: 2019, b: "Bo" }, { a: "Bo", b: null }]
+}
+
+{
+  sql: '''
+    SELECT * FROM GRAPH_TABLE (G MATCH (a WHERE a.age = 30)-[k]->(b)
+      COLUMNS (ELEMENT_ID(a) AS a, ELEMENT_ID(k) AS k))
+  ''',
+  expect: $bag::[{ a: "[\"person\",1]", k: "[\"knows\",10]" }]
+}
+
+{
+  sql: '''SELECT VALUE COUNT(*) FROM (g MATCH (a)->(b)->(c)) AS m''',
+  expect: $bag::[1]
+}
+
+// The graph follows its tables: each statement builds it from the rows there are.
+"INSERT INTO knows SELECT * FROM << {'id': 12, 'src': 3, 'dst': 1} >>"
+{
+  sql: '''SELECT VALUE COUNT(*) FROM (g MATCH (a)->(b)->(c)) AS m''',
+  expect: $bag::[3]
+}
+
+// The rows of a graph can make a table.
+{
+  sql: '''
+    CREATE TABLE pairs AS (SELECT * FROM GRAPH_TABLE (g MATCH (a)->(b) COLUMNS (a.id AS a, b.name AS b)))
+  ''',
+  expect: { created_table: { name: ["pairs"], rows: 3 } }
+}
+{
+  sql: '''INSERT INTO pairs SELECT * FROM GRAPH_TABLE (g MATCH (a) COLUMNS (a.name AS b))''',
+  expect: { affected_rows: 3 }
+}
+
+// Two graphs that share tables, in one statement.
+{
+  sql: '''
+    CREATE PROPERTY GRAPH other VERTEX TABLES (
+      person AS p KEY (id) PROPERTIES (UPPER(name) AS shout, CAST(name AS INT) AS n)
+    )
+  ''',
+  expect: { created_property_graph: "other" }
+}
+{
+  sql: '''
+    SELECT g1.a, g2.s
+    FROM GRAPH_TABLE (g MATCH (a WHERE a.age = 30) COLUMNS (a.name AS a)) AS g1,
+         GRAPH_TABLE (other MATCH (p) COLUMNS (p.shout AS s)) AS g2
+    WHERE UPPER(g1.a) = g2.s
+  ''',
+  expect: $bag::[{ a: "Ana", s: "ANA" }]
+}
+// A property whose expression fails is MISSING.
+{
+  sql: '''SELECT * FROM GRAPH_TABLE (other MATCH (p WHERE p.shout = 'ANA') COLUMNS (p.n AS n, p.shout AS s))''',
+  expect: $bag::[{ s: "ANA" }]
+}
+
+// G923: an element table can be a query, which reads tables only.
+{
+  sql: '''
+    CREATE PROPERTY GRAPH adults VERTEX TABLES (
+      (SELECT p.id, p.name FROM person AS p WHERE p.age > 18) AS adult KEY (id)
+    )
+  ''',
+  expect: { created_property_graph: "adults" }
+}
+{
+  sql: '''SELECT * FROM GRAPH_TABLE (adults MATCH (a:adult) COLUMNS (a.id AS id, a.name AS name))''',
+  expect: $bag::[{ id: 1, name: "Ana" }]
+}
+{
+  sql: '''
+    CREATE PROPERTY GRAPH bad VERTEX TABLES ((SELECT * FROM exec('echo {id:1}') AS t) AS v KEY (id))
+  ''',
+  expect: { error: "exec" }
+}
+{
+  sql: '''
+    CREATE PROPERTY GRAPH bad VERTEX TABLES ((SELECT * FROM read('x.ion') AS t) AS v KEY (id))
+  ''',
+  expect: { error: "read" }
+}
+{
+  sql: '''
+    CREATE PROPERTY GRAPH bad VERTEX TABLES (_tables KEY (name))
+  ''',
+  expect: { error: "it reads the system table _tables" }
+}
+
+// G921
+{
+  sql: '''CREATE PROPERTY GRAPH nothing''',
+  expect: { created_property_graph: "nothing" }
+}
+{
+  sql: '''SELECT * FROM GRAPH_TABLE (nothing MATCH (a) COLUMNS (1 AS x1))''',
+  expect: $bag::[]
+}
+
+// Tables and property graphs share one namespace (§11.19 NOTE 157).
+{
+  sql: '''CREATE PROPERTY GRAPH G VERTEX TABLES (person KEY (id))''',
+  expect: { error: "already exists" }
+}
+{
+  sql: '''CREATE PROPERTY GRAPH person VERTEX TABLES (knows KEY (id))''',
+  expect: { error: "already exists" }
+}
+{
+  sql: '''CREATE TABLE g''',
+  expect: { error: "property graph already exists: `g`" }
+}
+
+// A graph is not a table, and the definitions are read-only.
+{
+  sql: '''SELECT * FROM g''',
+  expect: { error: "g" }
+}
+{
+  sql: '''SELECT t.name, t.format, t.tables FROM _property_graphs AS t WHERE t.name = 'g' ''',
+  expect: $bag::[{ name: "g", format: 1, tables: ["knows", "person"] }]
+}
+{
+  sql: '''INSERT INTO _property_graphs SELECT * FROM << {'name': 'x'} >>''',
+  expect: { error: "_property_graphs" }
+}
+
+// §9.5: an edge without a vertex is an error in each statement that names the graph, whether or
+// not the statement reaches it.
+"INSERT INTO knows SELECT * FROM << {'id': 13, 'src': 1, 'dst': 99} >>"
+{
+  sql: '''SELECT * FROM GRAPH_TABLE (g MATCH (a) COLUMNS (a.name AS a))''',
+  expect: { error: "22G0L: property graph `g`: row 4 of edge table `knows` has a destination key that matches no row of vertex table `person`" }
+}
+{
+  sql: '''
+    SELECT * FROM << >> AS t, GRAPH_TABLE (g MATCH (a) COLUMNS (a.name AS a)) AS r
+  ''',
+  expect: { error: "22G0L" }
+}
+{
+  sql: '''SELECT VALUE COUNT(*) FROM GRAPH_TABLE (other MATCH (p) COLUMNS (1 AS x1)) AS t''',
+  expect: $bag::[3]
+}
+
+{
+  sql: '''DROP PROPERTY GRAPH g''',
   expect: { error: "DROP PROPERTY GRAPH `g` needs RESTRICT" }
 }
-
-{
-  sql: '''
-    DROP PROPERTY GRAPH g RESTRICT
-  ''',
-  expect: { error: "NotYetImplemented(\"DROP PROPERTY GRAPH\")" }
-}
-
 // G980
 {
-  sql: '''
-    DROP PROPERTY GRAPH g CASCADE
-  ''',
+  sql: '''DROP PROPERTY GRAPH g CASCADE''',
   expect: { error: "CASCADE (SQL/PGQ feature G980)" }
+}
+{
+  sql: '''DROP PROPERTY GRAPH G RESTRICT''',
+  expect: { dropped_property_graph: "g" }
+}
+{
+  sql: '''DROP PROPERTY GRAPH g RESTRICT''',
+  expect: { error: "property graph `g` does not exist" }
+}
+// The way out of 22G0L in PQLITE.md: a table of the edges that have both vertices.
+'''
+CREATE TABLE knows_ok AS (
+  SELECT VALUE k FROM knows AS k, person AS s, person AS d WHERE k.src = s.id AND k.dst = d.id);
+CREATE PROPERTY GRAPH g
+  VERTEX TABLES (person KEY (id))
+  EDGE TABLES (
+    knows_ok KEY (id)
+      SOURCE KEY (src) REFERENCES person (id)
+      DESTINATION KEY (dst) REFERENCES person (id)
+  )
+'''
+{
+  sql: '''SELECT VALUE COUNT(*) FROM (g MATCH (a)->(b)) AS m''',
+  expect: $bag::[3]
+}
+"DROP PROPERTY GRAPH g RESTRICT"
+
+{
+  sql: '''DROP PROPERTY GRAPH person RESTRICT''',
+  expect: { error: "`person` is a table, not a property graph" }
+}
+{
+  sql: '''SELECT * FROM GRAPH_TABLE (g MATCH (a) COLUMNS (1 AS x1))''',
+  expect: { error: "g" }
 }
 
 // The DDL words are not reserved: they still name tables and aliases.

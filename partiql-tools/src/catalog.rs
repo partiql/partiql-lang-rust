@@ -13,6 +13,7 @@ use partiql_vm::source::{
     BufferStability, CatalogScans, DataSource, DataSourceHandle, DataSourceMetadata,
     RegisterWriter, ScanId, ScanSource,
 };
+use partiql_vm::value::VmGraph;
 use partiql_vm::{CompilationCatalog, EngineError, ExecutionCatalog};
 use smallvec::SmallVec;
 
@@ -48,12 +49,14 @@ impl CompilationCatalog for HeedCompilationCatalog {
             return None;
         }
         let canonical = canonical_name(&path[0])?;
-        if !table_exists(&self.db, &canonical) {
+        let metadata: Arc<dyn DataSourceMetadata> = if table_exists(&self.db, &canonical) {
+            Arc::new(HeedTableMetadata)
+        } else if property_graph_exists(&self.db, &canonical) {
+            Arc::new(PropertyGraphMetadata)
+        } else {
             return None;
-        }
+        };
         let entry_id = hash_to_entry_id(&canonical);
-
-        let metadata: Arc<dyn DataSourceMetadata> = Arc::new(HeedTableMetadata);
         Some(DataSourceHandle::new(entry_id, metadata))
     }
 }
@@ -72,11 +75,57 @@ impl DataSourceMetadata for HeedTableMetadata {
     }
 }
 
+/// A property graph is one graph value, not a collection of rows.
+struct PropertyGraphMetadata;
+
+impl DataSourceMetadata for PropertyGraphMetadata {
+    fn buffer_stability(&self) -> BufferStability {
+        BufferStability::UntilNext
+    }
+
+    fn resolve(&self, _field_name: &str) -> Option<ScanSource> {
+        None
+    }
+
+    fn is_collection(&self) -> bool {
+        false
+    }
+}
+
+/// The property graphs a statement reads, built from their tables, by entry id.
+pub(crate) type PropertyGraphs = HashMap<EntryId, Arc<VmGraph>>;
+
+/// Reads one property graph: a single row that is the graph.
+struct PropertyGraphSource {
+    graph: Arc<VmGraph>,
+    done: bool,
+}
+
+impl DataSource for PropertyGraphSource {
+    fn open(&mut self) -> EvalResult<()> {
+        self.done = false;
+        Ok(())
+    }
+
+    fn next_row(&mut self, writer: &mut RegisterWriter<'_, '_>) -> EvalResult<bool> {
+        if std::mem::replace(&mut self.done, true) {
+            return Ok(false);
+        }
+        writer.write_graph(0, Arc::clone(&self.graph))?;
+        Ok(true)
+    }
+
+    fn close(&mut self) -> EvalResult<()> {
+        Ok(())
+    }
+}
+
 pub struct HeedExecutionCatalog {
     db: Arc<HeedDB>,
     /// The statement's stored-graph budget, the graphs it has charged and the session's cache of
     /// decoded graphs, which every scan shares.
     graphs: Arc<GraphRead>,
+    property_graphs: PropertyGraphs,
     scans: HashMap<ScanId, EntryId>,
     entry_to_name: HashMap<EntryId, String>,
     /// `prepare` returns `()`, so storage errors during index rebuild must be
@@ -90,10 +139,17 @@ impl HeedExecutionCatalog {
         Self {
             db,
             graphs,
+            property_graphs: PropertyGraphs::new(),
             scans: HashMap::new(),
             entry_to_name: HashMap::new(),
             prepare_error: None,
         }
+    }
+
+    /// The same, with the property graphs the statement reads.
+    pub(crate) fn with_property_graphs(mut self, property_graphs: PropertyGraphs) -> Self {
+        self.property_graphs = property_graphs;
+        self
     }
 
     fn rebuild_entry_index(&mut self) -> Result<(), StorageError> {
@@ -122,7 +178,9 @@ impl ExecutionCatalog for HeedExecutionCatalog {
             return;
         }
         for (scan_id, entry_id, _layout) in scans.iter() {
-            if self.entry_to_name.contains_key(&entry_id) {
+            if self.entry_to_name.contains_key(&entry_id)
+                || self.property_graphs.contains_key(&entry_id)
+            {
                 self.scans.insert(scan_id, entry_id);
             }
         }
@@ -138,6 +196,12 @@ impl ExecutionCatalog for HeedExecutionCatalog {
                 scan_id
             ))
         })?;
+        if let Some(graph) = self.property_graphs.get(&entry_id) {
+            return Ok(Box::new(PropertyGraphSource {
+                graph: Arc::clone(graph),
+                done: false,
+            }));
+        }
         let name = self.entry_to_name.get(&entry_id).ok_or_else(|| {
             EngineError::IllegalState(format!(
                 "entry_id {:?} missing from index; prepare() must run first",
@@ -145,27 +209,20 @@ impl ExecutionCatalog for HeedExecutionCatalog {
             ))
         })?;
 
-        Ok(Box::new(HeedTableSource {
-            db: Arc::clone(&self.db),
-            graphs: Arc::clone(&self.graphs),
-            table: name.clone(),
-            table_key: Arc::from(name.as_str()),
-            row_ids: Vec::new(),
-            chunk_txn: None,
-            bytes: Vec::new(),
-            offsets: Vec::new(),
-            pos: 0,
-            resume_after: None,
-            exhausted: false,
-            rows_emitted: 0,
-        }))
+        let rows = Rows::Chunk(RowBlock::default());
+        Ok(Box::new(HeedTableSource::new(
+            &self.db,
+            &self.graphs,
+            name,
+            rows,
+        )))
     }
 }
 
 /// The name a table `name` names is stored under. Bare identifiers (case-insensitive) fold
 /// to lowercase; quoted identifiers (case-sensitive) are taken verbatim. This is the standard
 /// SQL identifier canonicalization rule.
-fn canonical_name(name: &BindingsName<'_>) -> Option<String> {
+pub(crate) fn canonical_name(name: &BindingsName<'_>) -> Option<String> {
     match name {
         BindingsName::CaseInsensitive(s) => Some(s.to_lowercase()),
         BindingsName::CaseSensitive(s) => Some(s.to_string()),
@@ -180,8 +237,16 @@ fn table_exists(db: &HeedDB, canonical: &str) -> bool {
         .is_ok_and(|rtxn| db.open_table(&rtxn, canonical).is_ok())
 }
 
-/// The planner's catalog: the table functions of `functions`, and the tables of `db`, looked
-/// up when the planner resolves a name, so that it plans a table's name as the table
+/// Whether `db` has a property graph named `canonical`.
+fn property_graph_exists(db: &HeedDB, canonical: &str) -> bool {
+    db.read_txn().is_ok_and(|rtxn| {
+        db.property_graph_row(&rtxn, canonical)
+            .is_ok_and(|row| row.is_some())
+    })
+}
+
+/// The planner's catalog: the table functions of `functions`, and the tables and property
+/// graphs of `db`, looked up when the planner resolves a name, so that it plans a table's name as the table
 /// (`COLL_COUNT(t)` in a query with FROM) rather than as an attribute of a FROM binding.
 #[derive(Debug)]
 pub struct HeedPlannerCatalog {
@@ -233,25 +298,114 @@ impl ReadOnlyCatalog for HeedPlannerCatalog {
             return None;
         }
         let id = ObjectId::new(self.catalog_id, hash_to_entry_id(&canonical));
-        // A table is a bag of rows of any type
-        Some(TypeEntry::new(
-            id,
-            PartiqlShapeBuilder::default().new_bag_of_dyn(),
-        ))
+        Some(table_type(id))
     }
+
+    fn is_property_graph(&self, name: &BindingsName<'_>) -> bool {
+        match (&self.db, canonical_name(name)) {
+            (Some(db), Some(canonical)) => property_graph_exists(db, &canonical),
+            _ => false,
+        }
+    }
+}
+
+/// The type of a table: a bag of rows of any type.
+pub(crate) fn table_type(id: ObjectId) -> TypeEntry {
+    TypeEntry::new(id, PartiqlShapeBuilder::default().new_bag_of_dyn())
 }
 
 impl SharedCatalog for HeedPlannerCatalog {}
 
 #[inline]
-fn hash_to_entry_id(name: &str) -> EntryId {
+pub(crate) fn hash_to_entry_id(name: &str) -> EntryId {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(name, &mut hasher);
     EntryId::from(std::hash::Hasher::finish(&hasher))
 }
 
-/// Streams a table one CHUNK_ROWS-sized buffer at a time. `resume_after` is a
-/// keyset cursor (the real last key, not a counter) so chunk boundaries stay
+/// Encoded rows of one table, packed.
+#[derive(Default)]
+pub(crate) struct RowBlock {
+    bytes: Vec<u8>,
+    /// Per-row slices into `bytes`.
+    offsets: Vec<std::ops::Range<u32>>,
+    /// Per-row ids, for user tables; empty for system tables.
+    row_ids: Vec<u64>,
+    /// The commit whose snapshot the rows were read from, if known.
+    txn: Option<u64>,
+}
+
+impl RowBlock {
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.offsets.clear();
+        self.row_ids.clear();
+    }
+
+    /// Adds the row that `table` stores as `value` under `key`.
+    fn push(&mut self, table: &str, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+        // User tables have 8-byte BE-u64 keys. System tables are string-keyed.
+        if !is_system_table(table) {
+            let id = <[u8; 8]>::try_from(key).map_err(|_| {
+                StorageError::Codec(format!(
+                    "table {table}: row key is {} bytes, expected 8 (BE u64)",
+                    key.len()
+                ))
+            })?;
+            self.row_ids.push(u64::from_be_bytes(id));
+        }
+        let start = self.offsets.last().map_or(0, |last| last.end);
+        self.bytes.extend_from_slice(value);
+        let end = u32::try_from(self.bytes.len()).map_err(|_| StorageError::ScanTooLarge {
+            table: table.to_string(),
+            observed_bytes: self.bytes.len(),
+        })?;
+        self.offsets.push(start..end);
+        Ok(())
+    }
+
+    /// Every row of the user table `table`, as `rtxn`, whose snapshot commit `txn` made, sees it.
+    /// `admit` gets the bytes of each row before it is copied, and stops the copy with an error.
+    pub(crate) fn copy_table<E: From<StorageError>>(
+        db: &HeedDB,
+        rtxn: &heed::RoTxn<'_>,
+        txn: Option<u64>,
+        table: &str,
+        mut admit: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<RowBlock, E> {
+        let mut block = RowBlock {
+            txn,
+            ..RowBlock::default()
+        };
+        let rows = db.open_table(rtxn, table)?;
+        for row in rows.iter(rtxn).map_err(StorageError::Heed)? {
+            let (key, value) = row.map_err(StorageError::Heed)?;
+            admit(value.len())?;
+            block.push(table, key, value)?;
+        }
+        Ok(block)
+    }
+}
+
+/// The rows a [`HeedTableSource`] has at hand.
+enum Rows {
+    /// Its own buffer, refilled a chunk at a time from the live table.
+    Chunk(RowBlock),
+    /// The whole table as one snapshot had it. It is never refilled.
+    Snapshot(Arc<RowBlock>),
+}
+
+impl Rows {
+    fn block(&self) -> &RowBlock {
+        match self {
+            Rows::Chunk(block) => block,
+            Rows::Snapshot(block) => block,
+        }
+    }
+}
+
+/// Streams a table one CHUNK_ROWS-sized buffer at a time, or a snapshot of it. `resume_after` is
+/// a keyset cursor (the real last key, not a counter) so chunk boundaries stay
 /// correct across the gaps a future DELETE would leave.
 pub(crate) struct HeedTableSource {
     db: Arc<HeedDB>,
@@ -259,56 +413,57 @@ pub(crate) struct HeedTableSource {
     table: String,
     /// The table's name as the key of its stored graphs.
     table_key: Arc<str>,
-    bytes: Vec<u8>, // current chunk's packed rows
-    /// Per-row ids of the current chunk, for user tables; empty for system tables.
-    row_ids: Vec<u64>,
-    /// The commit whose snapshot the current chunk was read from, if known.
-    chunk_txn: Option<u64>,
-    offsets: Vec<std::ops::Range<u32>>, // per-row slices into `bytes`
-    pos: usize,                         // next row within the chunk
+    rows: Rows,
+    pos: usize,                              // next row within the block
     resume_after: Option<SmallVec<[u8; 8]>>, // opaque keyset cursor; heap-free for u64 keys
-    exhausted: bool,                    // last chunk was short: no more rows
-    rows_emitted: u64,                  // total so far, for decode-error messages
+    exhausted: bool,                         // last chunk was short: no more rows
+    rows_emitted: u64,                       // total so far, for decode-error messages
 }
 
 impl DataSource for HeedTableSource {
     fn open(&mut self) -> EvalResult<()> {
         // Reset for a fresh scan (VM lifecycle: open once, next_row until false, close once).
-        self.bytes.clear();
-        self.offsets.clear();
-        self.row_ids.clear();
+        self.exhausted = match &mut self.rows {
+            Rows::Chunk(block) => {
+                block.clear();
+                false
+            }
+            // Its one block is all there is
+            Rows::Snapshot(_) => true,
+        };
         self.pos = 0;
         self.resume_after = None;
-        self.exhausted = false;
         self.rows_emitted = 0;
         Ok(())
     }
 
     fn next_row(&mut self, writer: &mut RegisterWriter<'_, '_>) -> EvalResult<bool> {
-        if self.pos >= self.offsets.len() {
+        if self.pos >= self.rows.block().offsets.len() {
             if self.exhausted {
                 return Ok(false);
             }
             self.load_next_chunk()
                 .map_err(|e| EngineError::ReaderError(format!("chunk scan failed: {e}")))?;
-            if self.offsets.is_empty() {
+            if self.rows.block().offsets.is_empty() {
                 return Ok(false);
             }
         }
-        let r = self.offsets[self.pos].clone();
-        let row = &self.bytes[r.start as usize..r.end as usize];
+        let block = self.rows.block();
+        let r = block.offsets[self.pos].clone();
+        let row = &block.bytes[r.start as usize..r.end as usize];
         // Safety: `row`'s string/bytes leaves are laundered into the arena, so
         // they must outlive the engine's use of this row. `BufferStability::
         // UntilNext` guarantees the engine won't hold a row past the next
-        // `next_row` call (later consumers deep-copy), and `self.bytes` is only
+        // `next_row` call (later consumers deep-copy), and a chunk is only
         // refilled in load_next_chunk on a subsequent `next_row` — so no live
-        // borrow aliases the buffer at refill. See deserialize_row_into's
-        // # Safety block.
-        let origin = self.row_ids.get(self.pos).map(|&row| RowOrigin {
+        // borrow aliases the buffer at refill. A snapshot's block is never
+        // refilled, and `self` keeps it alive as it keeps a chunk. See
+        // deserialize_row_into's # Safety block.
+        let origin = block.row_ids.get(self.pos).map(|&row| RowOrigin {
             db: self.db.id(),
             table: &self.table_key,
             row,
-            txn: self.chunk_txn,
+            txn: block.txn,
         });
         unsafe { deserialize_row_into(row, writer, 0, &self.graphs, origin) }.map_err(
             |e: DeserializeError| {
@@ -326,20 +481,36 @@ impl DataSource for HeedTableSource {
 }
 
 impl HeedTableSource {
+    fn new(db: &Arc<HeedDB>, graphs: &Arc<GraphRead>, table: &str, rows: Rows) -> Self {
+        HeedTableSource {
+            db: Arc::clone(db),
+            graphs: Arc::clone(graphs),
+            table: table.to_string(),
+            table_key: Arc::from(table),
+            rows,
+            pos: 0,
+            resume_after: None,
+            exhausted: false,
+            rows_emitted: 0,
+        }
+    }
+
     /// Fetch up to CHUNK_ROWS rows via one read txn and a sequential range scan
     /// (leaf-page walk, not point-gets), packing them into the reused buffer.
     /// Resumes strictly after the last key read (keyset pagination) so gaps from
     /// future DELETEs never cause skipped or double-read rows.
     fn load_next_chunk(&mut self) -> Result<(), StorageError> {
+        let Rows::Chunk(block) = &mut self.rows else {
+            self.exhausted = true;
+            return Ok(());
+        };
         let (rtxn, txn) = self.db.read_txn_at()?;
-        self.chunk_txn = txn;
         // Per-chunk _tables membership re-open is interim cost; a cached catalog
         // handle is deferred to the streaming/handle work.
         let tbl = self.db.open_table(&rtxn, &self.table)?;
 
-        self.bytes.clear();
-        self.offsets.clear();
-        self.row_ids.clear();
+        block.clear();
+        block.txn = txn;
         self.pos = 0;
 
         // Range lower bound: strictly after the last key of the previous chunk,
@@ -352,34 +523,11 @@ impl HeedTableSource {
             None => (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded),
         };
 
-        // Loop-invariant (table name is fixed for the whole scan), hoisted out.
-        let key_len_checked = !is_system_table(&self.table);
         let mut count = 0usize;
-        let mut prev_end: u32 = 0;
         let mut last_key: SmallVec<[u8; 8]> = SmallVec::new(); // reused; inline for u64 keys
         for result in tbl.range(&rtxn, &range).map_err(StorageError::Heed)? {
             let (k, v) = result.map_err(StorageError::Heed)?;
-            // Corruption canary: user tables MUST use 8-byte BE-u64 keys. System
-            // tables (_tables) are string-keyed by design, so they opt out.
-            if key_len_checked && k.len() != 8 {
-                return Err(StorageError::Codec(format!(
-                    "table {}: row key is {} bytes, expected 8 (BE u64)",
-                    self.table,
-                    k.len()
-                )));
-            }
-            self.bytes.extend_from_slice(v);
-            let end = u32::try_from(self.bytes.len()).map_err(|_| StorageError::ScanTooLarge {
-                table: self.table.clone(),
-                observed_bytes: self.bytes.len(),
-            })?;
-            self.offsets.push(prev_end..end);
-            if let Ok(id) = <[u8; 8]>::try_from(k) {
-                if key_len_checked {
-                    self.row_ids.push(u64::from_be_bytes(id));
-                }
-            }
-            prev_end = end;
+            block.push(&self.table, k, v)?;
             last_key.clear();
             last_key.extend_from_slice(k);
             count += 1;
@@ -398,6 +546,75 @@ impl HeedTableSource {
             self.exhausted = true;
         }
         Ok(())
+    }
+}
+
+/// Tables as one snapshot had them, by canonical name: all that the row queries of a property
+/// graph can read. A name it does not have is not found, and there are no table functions, so a
+/// stored definition cannot read a file or run a command whatever its text says.
+#[derive(Clone)]
+pub(crate) struct SnapshotCatalog {
+    db: Arc<HeedDB>,
+    graphs: Arc<GraphRead>,
+    tables: Arc<HashMap<EntryId, (String, Arc<RowBlock>)>>,
+    scans: HashMap<ScanId, EntryId>,
+}
+
+impl SnapshotCatalog {
+    /// Two names with one entry id are an error, since one would hide the other.
+    pub(crate) fn new(
+        db: &Arc<HeedDB>,
+        graphs: &Arc<GraphRead>,
+        blocks: impl IntoIterator<Item = (String, Arc<RowBlock>)>,
+    ) -> Result<Self, StorageError> {
+        let mut tables: HashMap<_, (String, _)> = HashMap::new();
+        for (name, block) in blocks {
+            let id = hash_to_entry_id(&name);
+            if let Some((existing, _)) = tables.insert(id, (name.clone(), block)) {
+                return Err(StorageError::HashCollision {
+                    existing,
+                    new: name,
+                });
+            }
+        }
+        Ok(SnapshotCatalog {
+            db: Arc::clone(db),
+            graphs: Arc::clone(graphs),
+            tables: Arc::new(tables),
+            scans: HashMap::new(),
+        })
+    }
+}
+
+impl CompilationCatalog for SnapshotCatalog {
+    fn get_table(&self, path: &[BindingsName<'_>]) -> Option<DataSourceHandle> {
+        let [name] = path else {
+            return None;
+        };
+        let canonical = canonical_name(name)?;
+        let id = hash_to_entry_id(&canonical);
+        let (table, _) = self.tables.get(&id)?;
+        (*table == canonical).then(|| DataSourceHandle::new(id, Arc::new(HeedTableMetadata)))
+    }
+}
+
+impl ExecutionCatalog for SnapshotCatalog {
+    fn prepare(&mut self, scans: &CatalogScans) {
+        self.scans = scans.iter().map(|(scan, entry, _)| (scan, entry)).collect();
+    }
+
+    fn create(&self, scan_id: ScanId) -> EvalResult<Box<dyn DataSource>> {
+        let entry = self.scans.get(&scan_id);
+        let (name, block) = entry.and_then(|id| self.tables.get(id)).ok_or_else(|| {
+            EngineError::IllegalState("a scan of a table that is not in the snapshot".to_string())
+        })?;
+        let rows = Rows::Snapshot(Arc::clone(block));
+        Ok(Box::new(HeedTableSource::new(
+            &self.db,
+            &self.graphs,
+            name,
+            rows,
+        )))
     }
 }
 
@@ -450,10 +667,7 @@ mod tests {
             graphs: Arc::default(),
             table: table.to_string(),
             table_key: Arc::from(table),
-            row_ids: Vec::new(),
-            chunk_txn: None,
-            bytes: Vec::new(),
-            offsets: Vec::new(),
+            rows: Rows::Chunk(RowBlock::default()),
             pos: 0,
             resume_after: None,
             exhausted: false,
@@ -476,10 +690,13 @@ mod tests {
         let mut src = source_for(&db, "t");
         src.load_next_chunk().unwrap();
 
-        assert_eq!(src.offsets.len(), 3);
+        assert_eq!(src.rows.block().offsets.len(), 3);
         assert!(src.exhausted);
-        assert_eq!(src.offsets, vec![0u32..2, 2..3, 3..6]);
-        assert_eq!(src.bytes, vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+        assert_eq!(src.rows.block().offsets, vec![0u32..2, 2..3, 3..6]);
+        assert_eq!(
+            src.rows.block().bytes,
+            vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]
+        );
     }
 
     #[test]
@@ -499,19 +716,19 @@ mod tests {
         let mut src = source_for(&db, "t");
 
         src.load_next_chunk().unwrap();
-        assert_eq!(src.offsets.len(), CHUNK_ROWS);
+        assert_eq!(src.rows.block().offsets.len(), CHUNK_ROWS);
         assert!(!src.exhausted);
         assert_eq!(
             src.resume_after.as_deref(),
             Some(&(CHUNK_ROWS as u64 - 1).to_be_bytes()[..])
         );
-        let chunk1: Vec<u8> = src.bytes.clone();
+        let chunk1: Vec<u8> = src.rows.block().bytes.clone();
         assert_eq!(chunk1, (0..CHUNK_ROWS as u8).collect::<Vec<u8>>());
 
         src.load_next_chunk().unwrap();
-        assert_eq!(src.offsets.len(), 5);
+        assert_eq!(src.rows.block().offsets.len(), 5);
         assert!(src.exhausted);
-        let chunk2: Vec<u8> = src.bytes.clone();
+        let chunk2: Vec<u8> = src.rows.block().bytes.clone();
         assert_eq!(
             chunk2[0], CHUNK_ROWS as u8,
             "chunk 2 resumes at row 64, no re-read"
@@ -536,8 +753,8 @@ mod tests {
         let mut src = source_for(&db, "t");
         src.load_next_chunk().unwrap();
 
-        assert!(src.offsets.is_empty());
-        assert!(src.bytes.is_empty());
+        assert!(src.rows.block().offsets.is_empty());
+        assert!(src.rows.block().bytes.is_empty());
         assert!(src.exhausted);
     }
 
@@ -560,9 +777,9 @@ mod tests {
         let mut src = source_for(&db, "t");
         src.load_next_chunk().unwrap();
 
-        assert_eq!(src.offsets.len(), 6);
+        assert_eq!(src.rows.block().offsets.len(), 6);
         assert!(src.exhausted);
-        assert_eq!(src.bytes, (0u8..6).collect::<Vec<u8>>());
+        assert_eq!(src.rows.block().bytes, (0u8..6).collect::<Vec<u8>>());
         assert_eq!(src.resume_after.as_deref(), Some(&200u64.to_be_bytes()[..]));
     }
 
@@ -588,7 +805,7 @@ mod tests {
         let mut src = source_for(&db, "t");
 
         src.load_next_chunk().unwrap();
-        assert_eq!(src.offsets.len(), CHUNK_ROWS);
+        assert_eq!(src.rows.block().offsets.len(), CHUNK_ROWS);
         assert!(!src.exhausted);
         assert_eq!(
             src.resume_after.as_deref(),
@@ -596,9 +813,10 @@ mod tests {
         );
 
         src.load_next_chunk().unwrap();
-        assert_eq!(src.offsets.len(), 6);
+        assert_eq!(src.rows.block().offsets.len(), 6);
         assert!(src.exhausted);
-        let first = &src.bytes[src.offsets[0].start as usize..src.offsets[0].end as usize];
+        let first = &src.rows.block().bytes
+            [src.rows.block().offsets[0].start as usize..src.rows.block().offsets[0].end as usize];
         assert_eq!(
             first,
             &[0xF0],
@@ -620,7 +838,7 @@ mod tests {
             .unwrap();
         let mut src = source_for(&db, "_tables");
         src.load_next_chunk().unwrap(); // must NOT fire the 8-byte canary
-        assert_eq!(src.offsets.len(), 1);
+        assert_eq!(src.rows.block().offsets.len(), 1);
         assert_eq!(src.resume_after.as_deref(), Some(&b"_tables"[..]));
         assert!(src.exhausted);
     }
@@ -642,7 +860,11 @@ mod tests {
         }
         let mut src = source_for(&db, "_tables");
         src.load_next_chunk().unwrap();
-        assert_eq!(src.offsets.len(), CHUNK_ROWS, "first chunk full");
+        assert_eq!(
+            src.rows.block().offsets.len(),
+            CHUNK_ROWS,
+            "first chunk full"
+        );
         assert!(!src.exhausted);
         let first_resume = src.resume_after.clone();
         src.load_next_chunk().unwrap();
@@ -651,7 +873,7 @@ mod tests {
             src.resume_after, first_resume,
             "cursor advanced past chunk 1"
         );
-        assert_eq!(src.offsets.len(), 7); // 71 total (_tables + tbl_000..069) = 64 + 7
+        assert_eq!(src.rows.block().offsets.len(), 7); // 71 total (_tables + tbl_000..069) = 64 + 7
     }
 
     #[test]

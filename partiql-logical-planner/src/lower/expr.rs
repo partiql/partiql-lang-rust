@@ -24,9 +24,10 @@ use super::cast;
 use super::datetime::{self, DatetimeError};
 use super::json;
 use super::scope::{BindingKind, Clause, Cx, Scope};
-use super::{nyi, symprim_to_binding, Lowerer, Result};
+use super::{nyi, symprim_to_binding, Lowerer, Position, Result};
 use crate::functions::Function;
 use crate::graph::{plan_graph_pattern_label, GraphToLogical};
+use crate::graph_ddl::quoted;
 
 impl Lowerer<'_> {
     /// Lowers `expr`, resolving its names in `cx`.
@@ -34,6 +35,14 @@ impl Lowerer<'_> {
     /// `cx.coerce` says whether the position expects a single value; each operator sets it for
     /// its operands, and it decides whether a SQL `SELECT` subquery is coerced to a scalar.
     pub(super) fn lower_expr(&mut self, expr: &Expr, cx: Cx<'_>) -> Result<ValueExpr> {
+        // SQL/PGQ §9.12 SR 9)b)ii)5)
+        if self.position == Position::ElementProperty {
+            match expr {
+                Expr::Query(_) => self.refuse_in_property_graph("a subquery")?,
+                Expr::CallAgg(_) => self.refuse_in_property_graph("an aggregate")?,
+                _ => {}
+            }
+        }
         Ok(match expr {
             Expr::Lit(lit) => {
                 let lit = lit_to_lit(&lit.node).unwrap_or_else(|err| {
@@ -381,6 +390,15 @@ impl Lowerer<'_> {
         }
         // Call arguments may be collections (`EXISTS`, `CARDINALITY`), so are not coerced.
         let args = self.lower_call_args(&call.args, cx)?;
+        // The planner's own functions are deterministic. One the catalog adds may not be, and a
+        // table function may read a file or run a command, so a stored definition calls neither
+        // (§9.12 SR 9)b)ii)7)).
+        if self.fnsym_tab.lookup(&name).is_none() && self.catalog.get_function(&name).is_some() {
+            self.refuse_in_property_graph(&format!(
+                "a call of {}: only built-in functions can be called",
+                quoted(&call.func_name)
+            ))?;
+        }
         let call_def_to_vexpr = |call_def: &CallDef| call_def.lookup(&args, &name);
         let expr = self
             .fnsym_tab
@@ -555,6 +573,7 @@ impl Lowerer<'_> {
         cx: Cx<'_>,
         form: GraphForm,
     ) -> Result<ValueExpr> {
+        self.refuse_in_property_graph("a graph match")?;
         let analysis = match analyze_graph_match(graph_match, form) {
             Ok(analysis) => analysis,
             Err(mut errors) => {
@@ -568,7 +587,10 @@ impl Lowerer<'_> {
             self.graph_aggregates
                 .insert(*id, (name, aggregate.variable));
         }
-        let value = Box::new(self.lower_expr(&graph_match.expr, cx)?);
+        let value = Box::new(match self.property_graph(&graph_match.expr)? {
+            Some(graph) => graph,
+            None => self.lower_expr(&graph_match.expr, cx)?,
+        });
         let mut pattern_scope = Scope::graph(cx.scope);
         let kind = match form {
             GraphForm::Match => BindingKind::Graph,

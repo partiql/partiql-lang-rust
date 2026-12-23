@@ -6,12 +6,13 @@
 //! source sees the items before it but not itself, and GROUP BY keys are visible only to the
 //! clauses after GROUP BY.
 
-use partiql_ast::ast::{CaseSensitivity, ScopeQualifier, SymbolPrimitive, VarRef};
+use partiql_ast::ast::{CaseSensitivity, Expr, ScopeQualifier, SymbolPrimitive, VarRef};
 use partiql_ast_passes::error::AstTransformError;
 use partiql_logical::{PathComponent, ValueExpr, VarRefType};
 use partiql_value::BindingsName;
 
-use super::{symprim_to_binding, Lowerer, Result, VarRefResolution};
+use super::{symprim_to_binding, Lowerer, Position, Result, VarRefResolution};
+use crate::graph_ddl::quoted;
 
 /// The clause an expression belongs to; selects the name-resolution rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,15 +250,51 @@ impl Lowerer<'_> {
         }
     }
 
-    /// A catalog table named `name`.
+    /// A catalog table named `name`. A property graph's name is an error here, since a graph has
+    /// a meaning only inside a graph match ([`Self::property_graph`]).
     fn resolve_global(&self, name: &SymbolPrimitive) -> Result<Option<ValueExpr>> {
+        if self.position == Position::ElementProperty {
+            return Ok(None);
+        }
         let binding = symprim_to_binding(name)?;
-        Ok(self.catalog.resolve_binding_type(&binding).map(|_| {
-            ValueExpr::DBRef(partiql_logical::DBRef {
-                catalog: self.catalog.name().to_string(),
-                path: vec![binding],
-            })
-        }))
+        if self.catalog.is_property_graph(&binding) {
+            let name = quoted(name);
+            return Err(AstTransformError::InvalidPropertyGraph(format!(
+                "{name} is a property graph: query it with GRAPH_TABLE ({name} MATCH ...)"
+            )));
+        }
+        if self.catalog.resolve_binding_type(&binding).is_none() {
+            return Ok(None);
+        }
+        let mut tables = self.tables.borrow_mut();
+        if !tables.contains(&binding) {
+            tables.push(binding.clone());
+        }
+        Ok(Some(self.catalog_object(binding)))
+    }
+
+    /// The object of the catalog named `name`.
+    pub(super) fn catalog_object(&self, name: BindingsName<'static>) -> ValueExpr {
+        ValueExpr::DBRef(partiql_logical::DBRef {
+            catalog: self.catalog.name().to_string(),
+            path: vec![name],
+        })
+    }
+
+    /// The property graph that `expr`, the graph of a match, names. An unqualified name is a
+    /// property graph before it is a table or a variable.
+    pub(super) fn property_graph(&self, expr: &Expr) -> Result<Option<ValueExpr>> {
+        let Expr::VarRef(var) = expr else {
+            return Ok(None);
+        };
+        if var.node.qualifier != ScopeQualifier::Unqualified {
+            return Ok(None);
+        }
+        let name = symprim_to_binding(&var.node.name)?;
+        Ok(self
+            .catalog
+            .is_property_graph(&name)
+            .then(|| self.catalog_object(name)))
     }
 
     /// [`VarRefResolution::Static`]: resolve to a single local `VarRef`, `Path` or `DBRef`.
@@ -290,7 +327,14 @@ impl Lowerer<'_> {
             }
         };
         let resolved = if globals_first {
-            match self.resolve_global(name)? {
+            // A property graph is no FROM item, so it does not hide a variable of its name
+            let hidden =
+                cx.scope.binds(name) && self.catalog.is_property_graph(&symprim_to_binding(name)?);
+            let object = match hidden {
+                true => None,
+                false => self.resolve_global(name)?,
+            };
+            match object {
                 Some(expr) => Some(expr),
                 None if cx.scope.binds(name) => Some(local(name)?),
                 None => None,
@@ -309,7 +353,13 @@ impl Lowerer<'_> {
                 return Ok(expr);
             }
         }
-        global(name)
+        match self.position {
+            Position::Query => global(name),
+            _ => Err(AstTransformError::InvalidPropertyGraph(format!(
+                "it reads {}, which is not a table",
+                quoted(name)
+            ))),
+        }
     }
 
     /// [`VarRefResolution::Dynamic`]: a [`ValueExpr::DynamicLookup`] of every candidate, in

@@ -77,6 +77,26 @@ pub(super) fn row_to_value(
     }
 }
 
+/// The `columns` columns named `c0`, `c1`, ... of one VM row. The VM gives no register for a
+/// MISSING column, so a column the row does not have is MISSING.
+pub(super) fn row_to_columns(
+    row: &partiql_vm::value::RegisterReader<'_>,
+    shape: &partiql_vm::value::Shape,
+    columns: usize,
+) -> Result<Vec<Value>, RowConvertError> {
+    let Value::Tuple(tuple) = row_to_value(row, shape)? else {
+        return Err(RowConvertError("the row has no columns".to_string()));
+    };
+    let mut values = vec![Value::Missing; columns];
+    for (name, value) in tuple.into_pairs() {
+        let position = name.strip_prefix('c').and_then(|i| i.parse::<usize>().ok());
+        *position
+            .and_then(|i| values.get_mut(i))
+            .ok_or_else(|| RowConvertError("the row has an unknown column".to_string()))? = value;
+    }
+    Ok(values)
+}
+
 fn value_view_to_value(
     view: &mut partiql_vm::value::ValueView<'_>,
 ) -> Result<Value, RowConvertError> {
