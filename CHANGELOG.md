@@ -108,6 +108,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- pqlite (EXPERIMENTAL): `read()` and friends read `$json` Ion as a value of type JSON, text output prints it in a form that reads back, and tables store it. The first one stored stamps schema version 4 ([#951](https://github.com/partiql/partiql-lang-rust/pull/951)).
+- partiql-extension-ion (EXPERIMENTAL): new `is_json` and `decode_json` read one `$json` value from any Ion reader ([#951](https://github.com/partiql/partiql-lang-rust/pull/951)).
 - pqlite: decoded stored graphs are kept between statements, within `--graph-cache-bytes` (default 1 GiB), and a commit drops them ([#946](https://github.com/partiql/partiql-lang-rust/pull/946)).
 - partiql-vm: `EngineError::Graph` for a graph match that stops ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
 - partiql-vm, pqlite: run `GRAPH_TABLE` and `(g MATCH ...)` with partiql-eval's matcher, so results, errors and graph work match. `ExecutionContext::with_max_graph_bindings` sets the budget and `PartiQLVM::graph_work_used` reads the work ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).

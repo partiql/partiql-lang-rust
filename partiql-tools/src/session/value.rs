@@ -121,6 +121,7 @@ fn value_view_to_value(
                 .map_err(|e| RowConvertError(format!("Ion literal: {e}")))?;
             Value::from(variant)
         }
+        ValueType::Json => Value::from(view.get_json().map_err(scalar_err)?),
         ValueType::Graph => {
             let graph = view.get_graph().map_err(scalar_err)?;
             let graph = graph

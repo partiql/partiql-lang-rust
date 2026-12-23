@@ -8,6 +8,7 @@ use std::time::Duration;
 use partiql_vm::value::{RegisterReader, Shape};
 
 use crate::session::ion_output::{escape_control_chars_in_strings, write_outcome_ion};
+use crate::session::json_text::value_text;
 use crate::session::naming::format_table_name;
 use crate::session::outcome::{DebugCapture, StatementOutcome, StatementTiming};
 use crate::session::value::{row_to_value, value_to_element, RowConvertError};
@@ -28,7 +29,8 @@ pub fn flush_debug(debug: &DebugCapture, err: &mut dyn Write) -> io::Result<()> 
 }
 
 /// Text-format streaming query renderer. Emits `<<\n  row,\n  ...\n>>\n` for
-/// Bag, `[...]` for List, bare `{value:?}` for Single. Row count is tracked
+/// Bag, `[...]` for List, a bare value for Single, each value in its debug form with values of
+/// type JSON in their text form (`json_text`). Row count is tracked
 /// by whatever `Iterator` the caller passes (typically session's
 /// `CountingRows` so the row count is authoritative).
 pub fn render_query_text<'vm, I>(
@@ -57,7 +59,8 @@ where
         } else {
             writeln!(out, ",")?;
         }
-        write!(out, "{tab}{v:?}")?;
+        let text = value_text(&v).map_err(|e| format!("Execution error: {e}"))?;
+        write!(out, "{tab}{text}")?;
     }
     writeln!(out)?;
     if let Some(s) = suffix {
