@@ -488,6 +488,51 @@ fn null_missing_and_passing() {
     );
 }
 
+// An Ion timestamp may have an offset that an SQL/JSON item can't hold. An SQL literal stops at 18 hours.
+#[test]
+fn a_passing_offset_past_18_hours_is_not_supported() {
+    both(
+        "JSON_VALUE('{}', 'lax $t.type()' PASSING `2024-01-27T01:02:03+18:00` AS t)",
+        "STRING:timestamp with time zone",
+    );
+    for offset in ["+18:01", "-23:59"] {
+        both(
+            &format!(
+                "JSON_VALUE('{{}}', 'lax $t.type()' PASSING `2024-01-27T01:02:03{offset}` AS t)"
+            ),
+            "error FEATURE_NOT_SUPPORTED",
+        );
+    }
+}
+
+#[test]
+fn starts_with_reads_a_computed_string() {
+    both(
+        r#"JSON_QUERY('{"abc": 1, "x": 2}', 'lax $.keyvalue() ? (@.key starts with "ab").value')"#,
+        "STRING:1",
+    );
+    both(
+        "JSON_EXISTS('[12]', 'lax $[*] ? (@.string() starts with \"1\")')",
+        "BOOL:true",
+    );
+}
+
+// A strict error names the type of a value it can't take, not the bytes of its tape.
+#[test]
+fn a_strict_error_names_the_type_not_the_tape() {
+    for query in [
+        "SELECT SUM(x) AS s FROM <<JSON('1')>> AS x",
+        "SELECT EVERY(x) AS s FROM <<JSON('true')>> AS x",
+        "COLL_SUM(JSON('1'))",
+        "SELECT x FROM <<1>> AS x LIMIT JSON('1')",
+    ] {
+        let error = vm(query, true, None);
+        assert!(error.starts_with("error "), "{query}: {error}");
+        assert!(error.contains("JSON"), "{query}: {error}");
+        assert!(!error.contains("Json(["), "{query}: {error}");
+    }
+}
+
 #[test]
 fn inputs_of_another_type_at_runtime() {
     let rows = r#"<<{'v': '{"id": 7}'}, {'v': 5}, {'v': `{id: 7}`}>>"#;

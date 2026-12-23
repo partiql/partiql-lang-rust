@@ -1621,7 +1621,8 @@ impl Program {
                     ValueRef::Null | ValueRef::Missing => ValueRef::I64(*otherwise),
                     other if *strict => {
                         return Err(EngineError::StrictModeViolation(format!(
-                            "LIMIT and OFFSET take a non-negative integer, not {other:?}"
+                            "LIMIT and OFFSET take a non-negative integer, not {}",
+                            compare::type_name(&other)
                         )))
                     }
                     _ => ValueRef::I64(*otherwise),

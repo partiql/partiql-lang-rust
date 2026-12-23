@@ -13,8 +13,20 @@ MAX_SEED = 65536
 
 FILES = ["plk-golden/text-golden.jsonl", "JSONTestSuite/test_parsing.jsonl"]
 
+# Inputs that once failed a target. libFuzzer runs every seed first, so each stays a regression test.
+REGRESSIONS = [
+    # serde_json's own key for a number, plain, escaped and nested (`NUMBER_KEY` in fuzz_json_text_oracle.rs).
+    b'{"$serde_json::private::Number":1}',
+    b'{"$serde_json::private::Number":"12"}',
+    b'[{"\\u0024serde_json::private::Number":"1","a":2}]',
+]
+
 
 def main(out):
+    def seed(b):
+        with open(os.path.join(out, hashlib.sha1(b).hexdigest()), "wb") as w:
+            w.write(b)
+
     data = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests", "data")
     os.makedirs(out, exist_ok=True)
     n = 0
@@ -28,9 +40,11 @@ def main(out):
                     for p in case["input"]
                 )
                 if len(b) <= MAX_SEED:
-                    with open(os.path.join(out, hashlib.sha1(b).hexdigest()), "wb") as w:
-                        w.write(b)
+                    seed(b)
                     n += 1
+    for b in REGRESSIONS:
+        seed(b)
+        n += 1
     print(f"{n} seeds in {out}")
 
 
