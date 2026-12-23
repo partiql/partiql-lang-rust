@@ -24,12 +24,12 @@ pub(super) const CURRENT_SCHEMA_VERSION: u32 = crate::graph_codec::LARGE_GRAPHS_
 /// file past this binary's version while it was open.
 pub(super) fn require_schema(
     db: &Arc<HeedDB>,
-    version: u32,
+    needed: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // A read first, so that a file already there takes no write transaction per statement
     let version = match db.read_schema_version()? {
-        v if v >= version => v,
-        _ => db.set_schema_version(version)?,
+        v if v >= needed => v,
+        _ => db.set_schema_version(needed)?,
     };
     if version > CURRENT_SCHEMA_VERSION {
         return Err(newer_than_this_binary(version));

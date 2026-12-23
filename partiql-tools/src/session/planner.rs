@@ -104,7 +104,8 @@ pub(super) fn build_compiled(
 
 /// The Heed catalog is `prepare()`-d from `compiled` before being boxed so
 /// `ScanId → table-name` mappings are populated before the VM calls `create()`. Its scans
-/// read stored graphs within the statement's budget, each graph on its own.
+/// read stored graphs within the statement's budget, each graph charged once, through the
+/// session's cache of decoded graphs.
 pub(super) fn build_exec_context(
     db: Option<Arc<HeedDB>>,
     catalog_id: CatalogId,
@@ -131,7 +132,8 @@ pub(super) fn build_exec_context(
     );
 
     if let Some(db) = db {
-        let read = GraphRead::new(graphs.max_graph_bindings());
+        let read = GraphRead::new(graphs.max_graph_bindings())
+            .with_cache(Arc::clone(graphs.graph_cache()));
         let mut heed_exec = HeedExecutionCatalog::new(db, Arc::new(read));
         let scans = compiled.scans_for_catalog(catalog_id);
         heed_exec.prepare(&scans);

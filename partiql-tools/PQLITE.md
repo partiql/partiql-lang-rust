@@ -135,7 +135,7 @@ A single statement prints only the `Total Timing:` line.
 
 ```
 .help
-.budget [N]   show the graph work budget, or set it up to --max-query-budget
+.budget [N]   show the graph work budget per statement, or set it up to --max-query-budget
 .quit    (alias .exit)
 ```
 
@@ -201,7 +201,9 @@ A graph also holds at most 65,536 distinct labels and 1,024 labels per element, 
 label names of at most 1 MiB each. A graph past a cap is refused when it is written, with an
 error that names the setting. Only the writer checks the caps: a reader takes any stored graph,
 whatever caps wrote it, so a file never needs its writer's settings to be read. The reader
-checks each count against the bytes left before it allocates anything for it.
+checks each count against the bytes left before it allocates anything for it, and reserves room
+for no more elements than the budget can still admit, so a large count in a small file cannot
+make a low budget allocate much.
 
 The defaults come from memory. Decoding a graph builds it twice for a moment, which peaks at
 about 675 bytes per element for small tuple payloads, such as `{id: 1, w: 2}`, and keeps about
@@ -210,29 +212,33 @@ million elements: about 1.8 GiB at the peak and 1.1 GiB kept. 128 MiB is also an
 database's 1 GiB map. Other shapes cost more memory per byte: a NULL in a payload list takes 1
 byte in its row and a 16-byte value once decoded, before the second copy, so a 128 MiB graph of
 them is about 2 GiB. A file from someone you do not trust can hold such a graph, so lower
-`--max-graph-bindings` before you read one. The budget bounds each stored graph on its own. It
-does not bound a row that holds many graphs, and an id costs one unit at any length up to 1 MiB,
-so it does not bound the bytes a graph's ids copy either.
+`--max-graph-bindings` before you read one. An id costs one unit at any length up to 1 MiB, so
+the budget does not bound the bytes a graph's ids copy.
 
 Reading a stored graph charges one unit of graph work per node, edge and payload value it
-decodes, nested values and graphs included, before it reads each one. Each stored graph must
-fit the budget on its own: a scan of many rows, or a join that reads a table again for each
-outer row, needs only its largest graph's units. This is for now: once pqlite keeps decoded
-graphs between scans of a statement, the budget will bound the statement's whole decode. Past
-the budget, the query fails with `reading a stored graph passed the limit of N units of graph
-work (--max-graph-bindings)`, at the same point every time. Writing counts the same units, and refuses a graph that needs more than the
-budget: raise `--max-graph-bindings` together with `--max-graph-bytes`. So a graph stored with
-some settings reads back with the same ones.
+decodes, nested values and graphs included, before it reads each one. A statement's reads must
+fit the budget together, and a statement charges each stored graph, by its table, row and place
+in the row, once: a join that reads a table again for each outer row charges each of its graphs
+once, not once per outer row, even if another process commits in between. Past the budget, the
+query fails with `the statement's stored-graph reads passed the limit of N units of graph work
+(--max-graph-bindings)`, at the same point every time.
 
-pqlite declares a default budget and a hard cap, as a graph store does:
+Writing counts the same units, and refuses a graph that needs more than the budget on its own:
+raise `--max-graph-bindings` together with `--max-graph-bytes`. So a graph stored with some
+settings reads back with the same ones when a statement reads it alone. A statement that reads
+several graphs needs their sum, and may need a raised `--max-graph-bindings`.
+
+pqlite declares a default budget and a cap, as a graph store does. The cap bounds what
+`--max-graph-bindings` and the REPL's `.budget N` may set, so a REPL session started with a cap
+cannot raise its budget past it:
 
 | Option | Default | Sets |
 |---|---|---|
-| `--max-graph-bindings` | 134,217,728 | the budget |
+| `--max-graph-bindings` | 134,217,728 | the budget of each statement |
 | `--max-query-budget` | 536,870,912 (4 times the default) | the most the budget may be raised to |
 
 The default budget equals the byte cap: every unit reads at least one byte, so a graph within
-the default caps always fits. A 1M-edge graph with 100,000 nodes and small tuple payloads
+the default caps always fits when a statement reads it alone. A 1M-edge graph with 100,000 nodes and small tuple payloads
 charges 3,400,000 units. A graph a pqlite before these settings wrote has at most 65,536 nodes
 and 65,536 edges, but no byte cap, so one over 128 MiB of small values needs a raised budget.
 A budget may be lowered, or raised up to the cap. pqlite refuses to start with
@@ -248,6 +254,17 @@ version 3 reads every graph a version 2 file holds. The stamp is permanent: drop
 does not make the file readable by an older pqlite again. An older pqlite that already has the
 file open when the stamp happens still fails on each row with a graph it cannot read (`stored
 graph is corrupt: it has 70000 nodes; the limit is 65536`).
+
+pqlite keeps decoded stored graphs between statements, so a graph read again is not decoded
+again. `--graph-cache-bytes` caps the memory they keep (default 1,073,741,824, 1 GiB; 0 keeps
+none), and the least recently used go first. A graph counts as whichever is larger of 9 bytes per
+byte in its row and 48 bytes per unit, an estimate from the measured decode: a 1M-edge graph
+of small tuple payloads counts about 490 MB. A graph larger than the cap is not kept. A kept
+graph is known by its database, table, row, place in the row and the commit its read saw, so any
+commit, by this pqlite or another process, makes every kept graph unreachable; this pqlite also
+drops them when it commits. If commits keep landing while a scan opens, its rows are read
+without a known commit and are not kept. A kept graph charges the units its decode charged, so
+the budget and the point a query fails at are the same with or without it.
 
 `--format ion` writes a graph back in the `$graph::` shape, which reads back equal. Text output
 prints a graph in its debug form, as `Simple(SimpleGraph { ... })`, so use `--format ion` to
