@@ -386,6 +386,7 @@ fn view_to_value(view: &mut ValueView<'_>) -> Value {
         ValueType::Integer => Value::Integer(view.get_i64().unwrap()),
         ValueType::Float => Value::from(view.get_f64().unwrap()),
         ValueType::Decimal => Value::Decimal(Box::new(view.get_decimal().unwrap())),
+        ValueType::Json => Value::from(view.get_json().unwrap()),
         ValueType::String => Value::String(Box::new(view.get_str().unwrap().to_string())),
         ValueType::Bytes => Value::Null,
         ValueType::Tuple => {

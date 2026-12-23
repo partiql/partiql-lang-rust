@@ -88,6 +88,14 @@ pub enum Expr {
     /// is evaluated only if those before it are absent; the subqueries an argument reads,
     /// though, run with the expression's others, before any of its code.
     Coalesce(Vec<Expr>),
+    /// `CASE [operand] WHEN .. THEN .. [ELSE ..] END`: the first pair whose `WHEN` is true, or equals the
+    /// operand, else the default. The operand is evaluated once, and a `WHEN` or `THEN` only when it is
+    /// reached; the subqueries they read, though, run before any of its code, as for `Coalesce`.
+    Case {
+        operand: Option<Box<Expr>>,
+        pairs: Vec<(Expr, Expr)>,
+        default: Box<Expr>,
+    },
     /// `v BETWEEN lo AND hi`, each evaluated once.
     Between(Box<Expr>, Box<Expr>, Box<Expr>),
     /// `p1 OVERLAPS p2` (see `overlaps`).
@@ -147,6 +155,18 @@ impl Expr {
                 b.for_each_subquery(f);
             }
             Expr::Coalesce(exprs) => exprs.iter().for_each(|e| e.for_each_subquery(f)),
+            Expr::Case {
+                operand,
+                pairs,
+                default,
+            } => {
+                operand.iter().for_each(|e| e.for_each_subquery(f));
+                for (when, then) in pairs {
+                    when.for_each_subquery(f);
+                    then.for_each_subquery(f);
+                }
+                default.for_each_subquery(f);
+            }
             Expr::Between(v, lo, hi) => {
                 for e in [v, lo, hi] {
                     e.for_each_subquery(f);
@@ -413,6 +433,15 @@ pub enum Inst {
     /// skip the next `skip` instructions (the arguments after it). Handled in the VM loop.
     Coalesce {
         dst: u16,
+        src: u16,
+        skip: u32,
+    },
+    /// Skip the next `skip` instructions. Relative, as `Coalesce`'s skip. Handled in the VM loop.
+    Skip {
+        skip: u32,
+    },
+    /// Skip the next `skip` instructions unless `src` is true. Handled in the VM loop.
+    SkipIfNotTrue {
         src: u16,
         skip: u32,
     },
@@ -2056,6 +2085,8 @@ impl Program {
             | Inst::DecrOrJump { .. }
             | Inst::SkipRow { .. }
             | Inst::Coalesce { .. }
+            | Inst::Skip { .. }
+            | Inst::SkipIfNotTrue { .. }
             | Inst::MaterializeCursor { .. }
             | Inst::CreateTableFnCursor { .. }
             | Inst::AssertCollection { .. }
@@ -2236,6 +2267,21 @@ impl ProgramBuilder {
             graph: self.graph,
             json_sites: self.json_sites,
             strict: self.strict,
+        }
+    }
+
+    /// Makes the skip at instruction `at` end at the next instruction pushed.
+    fn skip_to_here(&mut self, at: usize) -> Result<()> {
+        let distance = u32::try_from(self.insts.len() - at - 1)
+            .map_err(|_| EngineError::TooLarge("instructions"))?;
+        match &mut self.insts[at] {
+            Inst::Coalesce { skip, .. }
+            | Inst::Skip { skip }
+            | Inst::SkipIfNotTrue { skip, .. } => {
+                *skip = distance;
+                Ok(())
+            }
+            _ => Err(EngineError::IllegalState("no skip to patch".to_string())),
         }
     }
 
@@ -2700,12 +2746,53 @@ impl ExprCompiler<'_> {
                         .insts
                         .push(Inst::Coalesce { dst, src, skip: 0 });
                 }
-                let end = self.builder.insts.len();
                 for at in checks {
-                    if let Inst::Coalesce { skip, .. } = &mut self.builder.insts[at] {
-                        *skip = u32::try_from(end - at - 1)
-                            .map_err(|_| EngineError::TooLarge("instructions"))?;
-                    }
+                    self.builder.skip_to_here(at)?;
+                }
+                Ok(dst)
+            }
+            // ```text
+            //         <operand>
+            //         <w1>; unless w1 is true (or equals the operand): skip to 2
+            //         <t1>; dst = t1; skip to end
+            //    2:   ..
+            //         <default>; dst = default
+            //   end:
+            // ```
+            Expr::Case {
+                operand,
+                pairs,
+                default,
+            } => {
+                let dst = self.builder.alloc_reg()?;
+                let operand = match operand {
+                    Some(operand) => Some(self.compile_expr(operand)?),
+                    None => None,
+                };
+                let mut ends = Vec::with_capacity(pairs.len());
+                for (when, then) in pairs {
+                    let when = self.compile_expr(when)?;
+                    let src = match operand {
+                        Some(operand) => self.compile_expr(&Expr::Eq(
+                            Expr::SlotRef(operand).into(),
+                            Expr::SlotRef(when).into(),
+                        ))?,
+                        None => when,
+                    };
+                    let test = self.builder.insts.len();
+                    self.builder
+                        .insts
+                        .push(Inst::SkipIfNotTrue { src, skip: 0 });
+                    let src = self.compile_expr(then)?;
+                    self.builder.insts.push(Inst::StoreSlot { slot: dst, src });
+                    ends.push(self.builder.insts.len());
+                    self.builder.insts.push(Inst::Skip { skip: 0 });
+                    self.builder.skip_to_here(test)?;
+                }
+                let src = self.compile_expr(default)?;
+                self.builder.insts.push(Inst::StoreSlot { slot: dst, src });
+                for end in ends {
+                    self.builder.skip_to_here(end)?;
                 }
                 Ok(dst)
             }
@@ -2843,6 +2930,29 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
             ValueExpr::VarRef(name, VarRefType::Local) => self.resolver.is_graph_var(name),
             _ => false,
         }
+    }
+
+    /// `CASE`, with an implicit `ELSE NULL` (SQL:2023 §6.12, Syntax Rule 4).
+    fn lower_case(
+        &self,
+        operand: Option<&ValueExpr>,
+        cases: &[(Box<ValueExpr>, Box<ValueExpr>)],
+        default: Option<&ValueExpr>,
+    ) -> Result<Expr> {
+        Ok(Expr::Case {
+            operand: match operand {
+                Some(operand) => Some(self.lower_expr(operand)?.into()),
+                None => None,
+            },
+            pairs: cases
+                .iter()
+                .map(|(when, then)| Ok((self.lower_expr(when)?, self.lower_expr(then)?)))
+                .collect::<Result<_>>()?,
+            default: match default {
+                Some(default) => self.lower_expr(default)?.into(),
+                None => Expr::Literal(ValueOwned::Null).into(),
+            },
+        })
     }
 
     /// A graph function or predicate of the current match.
@@ -3154,11 +3264,11 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                 .and_then(|lowered| lowered.get(&std::ptr::from_ref(sub_query_expr).cast()))
                 .cloned()
                 .ok_or_else(|| EngineError::UnsupportedExpr(format!("{:?}", *expr))),
-            ValueExpr::SimpleCase(_simple_case) => {
-                Err(EngineError::UnsupportedExpr(format!("{:?}", *expr)))
+            ValueExpr::SimpleCase(case) => {
+                self.lower_case(Some(&case.expr), &case.cases, case.default.as_deref())
             }
-            ValueExpr::SearchedCase(_searched_case) => {
-                Err(EngineError::UnsupportedExpr(format!("{:?}", *expr)))
+            ValueExpr::SearchedCase(case) => {
+                self.lower_case(None, &case.cases, case.default.as_deref())
             }
             ValueExpr::IsTypeExpr(is_type_expr) => {
                 use partiql_logical::Type;

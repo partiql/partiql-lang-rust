@@ -948,6 +948,18 @@ impl<'vm> QueryIterator<'vm> {
                     }
                 }
 
+                Inst::Skip { skip } => self.vm.ip += *skip as usize,
+
+                Inst::SkipIfNotTrue { src, skip } => {
+                    let val = match variant::lower(regs[*src as usize], &banks[1]) {
+                        Ok(val) => val,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    if !matches!(val, ValueRef::Bool(true)) {
+                        self.vm.ip += *skip as usize;
+                    }
+                }
+
                 Inst::SkipRow {
                     counter_reg,
                     target,
