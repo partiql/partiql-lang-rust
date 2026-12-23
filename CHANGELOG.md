@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-logical-planner: a string in brackets, as in `t['Id']`, matches only an attribute of that case, as `t."Id"` does. It matched any case.
 - *BREAKING* partiql-vm (EXPERIMENTAL): `DataSourceMetadata::resolve` and `ScanSourceType::FieldPath` take a `BindingsName`, which says whether case matters. `source::field_matches` compares one with a field, and a source calls `RegisterWriter::mark_null_row` for a NULL row.
 - *BREAKING* partiql-json-item (EXPERIMENTAL): a new `BuildError::DatetimeRange`, for a real datetime past what an SQL/JSON item holds.
+- pqlite (EXPERIMENTAL): `_property_graphs` is a system table name. A table that already has it can be read but not inserted into, and its file cannot have property graphs.
 - partiql-eval: ORDER BY evaluates each row's sort keys at most once, the first time the sort compares them, where it evaluated them in every comparison ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
 - partiql-vm: a query stops at its first error, so reading on after it gives no more rows ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
 - partiql-eval (EXPERIMENTAL): an SQL/JSON array element outside its array's tape is INTERNAL_ERROR, not a MISSING row ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
@@ -117,6 +118,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - partiql-vm: `CASE`, searched and simple. A branch runs only when it is taken.
 - partiql-logical-planner, partiql-eval, partiql-vm: `<expr> IS [NOT] STRING`, `STRUCT` and `LIST`.
+- pqlite (EXPERIMENTAL): `CREATE PROPERTY GRAPH` and `DROP PROPERTY GRAPH` run, and `MATCH` reads the graph by name, built from its tables' rows for each statement. The first one stamps schema version 5.
+- partiql-logical, partiql-logical-planner (EXPERIMENTAL): `LogicalStatement::CreatePropertyGraph` and `DropPropertyGraph` plan the two statements, and `PropertyGraphDef` holds the checked definition.
+- partiql-graph (EXPERIMENTAL): `materialize` builds the graph of a `PropertyGraphDef` from rows, with errors 22004, 22G0L and 22000 for rows that make no graph.
+- partiql-catalog: `ReadOnlyCatalog::is_property_graph` tells the planner which names are property graphs. It defaults to none.
 - partiql-graph (EXPERIMENTAL): `kernel` and `seed` hold the node WHERE kernels and seed indexes both engines use, over any graph that implements `kernel::NodePayloads`. partiql-value's `Derived` keeps them with a graph value.
 - pqlite (EXPERIMENTAL): `read()` and friends read `$json` Ion as a value of type JSON, text output prints it in a form that reads back, and tables store it. The first one stored stamps schema version 4 ([#951](https://github.com/partiql/partiql-lang-rust/pull/951)).
 - partiql-extension-ion (EXPERIMENTAL): new `is_json` and `decode_json` read one `$json` value from any Ion reader ([#951](https://github.com/partiql/partiql-lang-rust/pull/951)).
@@ -237,6 +242,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-eval: `CASE WHEN` takes an Ion `true` as true.
 - partiql-vm: a quoted name of a scanned row's field, as in `t."Id"`, matches only its own case. pqlite: an unquoted name reads a field of any case from a JSON or Ion file, where it read only the exact name.
 - *BREAKING* partiql-vm: in strict mode, a path step that finds no value is an error, as in partiql-eval, a field of a scanned row included. A quoted name in a nested step matches only its own case.
+- partiql-eval: `MISSING OR TRUE` is `TRUE`, `MISSING AND FALSE` is `FALSE` and `NOT MISSING` is `NULL`, as with `NULL`. `NULL AND 1` and `NULL OR 1` are now `MISSING` ([#958](https://github.com/partiql/partiql-lang-rust/pull/958)).
+- partiql-vm (EXPERIMENTAL): in strict mode, `AND` and `OR` skip the right operand when the left one decides the result, as in partiql-eval ([#958](https://github.com/partiql/partiql-lang-rust/pull/958)).
+- partiql-ast: pretty-printing `SELECT DISTINCT` and `SELECT ALL` no longer panics.
 - partiql-vm, pqlite: a field a row doesn't have reads as MISSING, not as the previous row's value ([#957](https://github.com/partiql/partiql-lang-rust/pull/957)).
 - partiql-vm: a clone of a compiled plan reads its own string constants, not those of the plan it was cloned from, which could be freed first ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
 - partiql-graph: a selective path pattern with a group WHERE or a restrictive path mode now charges the work of building its search keys ([#933](https://github.com/partiql/partiql-lang-rust/pull/933)).

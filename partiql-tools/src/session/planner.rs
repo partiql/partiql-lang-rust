@@ -13,6 +13,7 @@ use crate::common;
 use crate::row_codec::{GraphRead, GraphWrite};
 use crate::session::debug::DebugFlags;
 use crate::session::outcome::DebugCapture;
+use crate::session::property_graph;
 use crate::session::GraphSettings;
 use crate::storage::{HeedDB, StorageError};
 
@@ -105,13 +106,14 @@ pub(super) fn build_compiled(
 /// The Heed catalog is `prepare()`-d from `compiled` before being boxed so
 /// `ScanId → table-name` mappings are populated before the VM calls `create()`. Its scans
 /// read stored graphs within the statement's budget, each graph charged once, through the
-/// session's cache of decoded graphs.
+/// session's cache of decoded graphs. The property graphs it reads are built here, once each
+/// whatever rows the statement reaches, within the same budget.
 pub(super) fn build_exec_context(
     db: Option<Arc<HeedDB>>,
     catalog_id: CatalogId,
     compiled: &partiql_vm::CompiledPlan,
     graphs: &GraphSettings,
-) -> ExecutionContext {
+) -> Result<ExecutionContext, Box<dyn std::error::Error>> {
     let mut exec_context = ExecutionContext::new();
     exec_context.register_table_function("mem", Arc::new(common::MemTableFunction));
     exec_context.register_table_function(
@@ -134,13 +136,17 @@ pub(super) fn build_exec_context(
     if let Some(db) = db {
         let read = GraphRead::new(graphs.max_graph_bindings())
             .with_cache(Arc::clone(graphs.graph_cache()));
-        let mut heed_exec = HeedExecutionCatalog::new(db, Arc::new(read));
+        let read = Arc::new(read);
         let scans = compiled.scans_for_catalog(catalog_id);
+        let entries = scans.iter().map(|(_, entry, _)| entry).collect();
+        let property_graphs = property_graph::build(&db, &entries, &read)?;
+        let mut heed_exec =
+            HeedExecutionCatalog::new(db, read).with_property_graphs(property_graphs);
         heed_exec.prepare(&scans);
         exec_context.add_catalog(catalog_id, Box::new(heed_exec));
     }
 
-    exec_context
+    Ok(exec_context)
 }
 
 /// The encoded rows, compile time, execution start, and the schema version the rows' graphs and
@@ -165,7 +171,7 @@ pub(super) fn drain_source_rows(
     let compile_time = compile_start.elapsed();
 
     let exec_start = Instant::now();
-    let exec_context = build_exec_context(Some(Arc::clone(db)), catalog_id, &compiled, graphs);
+    let exec_context = build_exec_context(Some(Arc::clone(db)), catalog_id, &compiled, graphs)?;
     let mut vm = partiql_vm::PartiQLVM::new(compiled, &exec_context)
         .map_err(|e| format!("Execution setup error: {:?}", e))?;
 

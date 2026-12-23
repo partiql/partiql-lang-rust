@@ -173,10 +173,6 @@ fn outcome(
     // The VM has no kernels, and must give the same rows and work as partiql-eval with them
     let vm = vm_runner::run_vm(g, strict, limit, query);
     match (&result, &vm.result) {
-        // partiql-eval gives NULL for `MISSING OR TRUE`, which is TRUE (PartiQL and SQL's
-        // three-valued logic), and the VM gives TRUE: a gap of partiql-eval that is not about
-        // graphs, so a WHERE with OR may keep other rows, and spend other work
-        _ if query.contains(" OR ") => {}
         (Ok(rows), Ok(vm_rows)) => {
             assert_eq!(
                 rows, vm_rows,

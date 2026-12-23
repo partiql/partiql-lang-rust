@@ -5,7 +5,13 @@ use ion_rs::element::{Element, Struct};
 use ion_rs::IonType;
 
 const EXPECT_ERROR_FIELDS: &[&str] = &["error"];
-const EXPECT_SUCCESS_FIELDS: &[&str] = &["rows", "affected_rows", "created_table"];
+const EXPECT_SUCCESS_FIELDS: &[&str] = &[
+    "rows",
+    "affected_rows",
+    "created_table",
+    "created_property_graph",
+    "dropped_property_graph",
+];
 
 #[derive(Debug)]
 pub struct StepDef {

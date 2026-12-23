@@ -7,16 +7,18 @@ use std::sync::Arc;
 use crate::common::parse_statements;
 use crate::session::debug::DebugFlags;
 use crate::session::exec;
-use crate::storage::{HeedDB, StorageError};
+use crate::storage::{HeedDB, StorageError, PROPERTY_GRAPH_SCHEMA_VERSION};
 
 /// The schema version this binary bootstraps to and requires.
 ///
 /// Version 2 adds graph columns (`TAG_GRAPH`), version 3 graphs with more than
-/// `V2_MAX_GRAPH_ELEMENTS` nodes or edges, in the same layout, and version 4 values of type JSON
-/// (`TAG_JSON`). Each is a valid file of the next version, so opening one migrates nothing; the
-/// first value written that needs a version stamps the file with it (see [`require_schema`]), so
-/// that an older binary refuses it at open rather than failing per row.
-pub(super) const CURRENT_SCHEMA_VERSION: u32 = crate::row_codec::JSON_SCHEMA_VERSION;
+/// `V2_MAX_GRAPH_ELEMENTS` nodes or edges, in the same layout, version 4 values of type JSON
+/// (`TAG_JSON`), and version 5 property graphs (`_property_graphs`). Each is a valid file of the
+/// next version, so opening one migrates nothing; the first value written that needs a version
+/// stamps the file with it (see [`require_schema`]), and the first property graph does the same
+/// (see [`HeedDB::create_property_graph`]), so that an older binary refuses it at open rather
+/// than failing per row.
+pub(super) const CURRENT_SCHEMA_VERSION: u32 = PROPERTY_GRAPH_SCHEMA_VERSION;
 
 /// Stamp `db` with at least `version`, before rows that need it are written to it.
 ///
@@ -83,7 +85,7 @@ mod schema_stamp_tests {
             let err = require_schema(&db, need).expect_err("a newer file");
             assert!(
                 err.to_string()
-                    .contains("newer than this binary supports (4)"),
+                    .contains("newer than this binary supports (5)"),
                 "{err}"
             );
             assert_eq!(
@@ -116,9 +118,9 @@ pub(super) fn open_and_bootstrap(path: &Path) -> Result<Arc<HeedDB>, Box<dyn std
     }
     // Migration ladder: each future migration is its own `version < N` block
     // that stamps N, so an older DB runs every step in order. Bumping
-    // CURRENT_SCHEMA_VERSION alone is not enough — add a block. Versions 2 to 4 are the
-    // exception: they have no migration, and `require_schema` stamps one when the first value
-    // that needs it is written.
+    // CURRENT_SCHEMA_VERSION alone is not enough — add a block. Versions 2 to 5 are the
+    // exception: they have no migration, and the first value or property graph that needs one
+    // stamps it.
     if version < 1 {
         bootstrap_v1(&db)?;
         let stamped = db.set_schema_version(1)?;

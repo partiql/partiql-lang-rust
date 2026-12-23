@@ -10,6 +10,7 @@ mod datetime;
 mod expr;
 mod json;
 mod literal;
+mod property_graph;
 mod scope;
 #[cfg(test)]
 mod tests;
@@ -33,9 +34,12 @@ use partiql_logical::{
 use partiql_value::BindingsName;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
+use std::cell::RefCell;
 
 use crate::builtins::{FnSymTab, FN_SYM_TAB};
 use scope::{BindingKind, Clause, Cx, Scope, SelectAlias};
+
+pub(crate) use property_graph::lower_property_graph;
 
 pub(crate) type Result<T> = std::result::Result<T, AstTransformError>;
 
@@ -50,6 +54,19 @@ pub enum VarRefResolution {
     /// Resolve each reference at plan time to a single local `VarRef`/`Path` or a catalog
     /// [`logical::DBRef`]. Used by the `partiql-vm` engine.
     Static,
+}
+
+/// What the expression being lowered is part of, which decides what its names may be and what it
+/// may contain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Position {
+    Query,
+    /// The subquery of an element table (SQL/PGQ feature G923). It reads tables and nothing
+    /// else, since a stored definition runs again in every statement that names the graph.
+    ElementSubquery,
+    /// A property expression of an element table. A bare name in it is a column of the table,
+    /// never a table of the catalog (§9.12 SR 9)b)ii)).
+    ElementProperty,
 }
 
 /// Lowers one query into a [`LogicalPlan`].
@@ -76,6 +93,9 @@ pub(crate) struct Lowerer<'a> {
     /// The aggregates over group variables of graph matches, by the id of their `CallAgg`:
     /// each variable's name and index.
     graph_aggregates: FxHashMap<NodeId, (String, usize)>,
+    position: Position,
+    /// The catalog tables that names resolved to.
+    tables: RefCell<Vec<BindingsName<'static>>>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -92,7 +112,22 @@ impl<'a> Lowerer<'a> {
             graph_element_vars: FxHashMap::default(),
             graph_path_vars: FxHashMap::default(),
             graph_aggregates: FxHashMap::default(),
+            position: Position::Query,
+            tables: RefCell::default(),
         }
+    }
+
+    /// An error if the expression being lowered is part of a property graph definition, which
+    /// cannot have `what`.
+    fn refuse_in_property_graph(&self, what: &str) -> Result<()> {
+        let place = match self.position {
+            Position::Query => return Ok(()),
+            Position::ElementSubquery => "an element table's subquery",
+            Position::ElementProperty => "a property expression",
+        };
+        Err(AstTransformError::InvalidPropertyGraph(format!(
+            "{place} cannot have {what}"
+        )))
     }
 
     pub fn lower(

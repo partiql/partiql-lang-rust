@@ -976,6 +976,17 @@ impl<'vm> QueryIterator<'vm> {
                     }
                 }
 
+                Inst::ShortCircuit { dst, src, on, skip } => {
+                    let value = match variant::lower(regs[*src as usize], &banks[1]) {
+                        Ok(value) => value,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    if matches!(value, ValueRef::Bool(b) if b == *on) {
+                        regs[*dst as usize] = ValueRef::Bool(*on);
+                        self.vm.ip += *skip as usize;
+                    }
+                }
+
                 Inst::SkipRow {
                     counter_reg,
                     target,

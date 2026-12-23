@@ -81,10 +81,14 @@ impl<'c> LogicalPlanner<'c> {
                 }
             }
             ast::Statement::Ddl(ast::DdlOp::CreatePropertyGraph(create)) => {
-                Err(graph_ddl::lower_create_property_graph(create))
+                let def = graph_ddl::lower_create_property_graph(self.catalog, create)?;
+                Ok(logical::LogicalStatement::CreatePropertyGraph(Box::new(
+                    def,
+                )))
             }
             ast::Statement::Ddl(ast::DdlOp::DropPropertyGraph(drop)) => {
-                Err(graph_ddl::lower_drop_property_graph(drop))
+                let name = graph_ddl::lower_drop_property_graph(drop)?;
+                Ok(logical::LogicalStatement::DropPropertyGraph { name })
             }
             ast::Statement::Ddl(_) => Err(ddl_not_yet_implemented()),
             ast::Statement::Dml(dml) => match &dml.op {
