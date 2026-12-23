@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Changed
 - *BREAKING* partiql-logical-planner: a string in brackets, as in `t['Id']`, matches only an attribute of that case, as `t."Id"` does. It matched any case.
+- *BREAKING* partiql-vm (EXPERIMENTAL): `DataSourceMetadata::resolve` and `ScanSourceType::FieldPath` take a `BindingsName`, which says whether case matters. `source::field_matches` compares one with a field, and a source calls `RegisterWriter::mark_null_row` for a NULL row.
+- *BREAKING* partiql-json-item (EXPERIMENTAL): a new `BuildError::DatetimeRange`, for a real datetime past what an SQL/JSON item holds.
 - partiql-eval: ORDER BY evaluates each row's sort keys at most once, the first time the sort compares them, where it evaluated them in every comparison ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
 - partiql-vm: a query stops at its first error, so reading on after it gives no more rows ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
 - partiql-eval (EXPERIMENTAL): an SQL/JSON array element outside its array's tape is INTERNAL_ERROR, not a MISSING row ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
@@ -234,7 +236,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-eval: SUM, AVG, ANY and EVERY of a value they don't take, such as `SUM(<<'a'>>)`, is MISSING, or an error in strict mode, as in partiql-vm. It could return the value itself.
 - partiql-eval: `CASE WHEN` takes an Ion `true` as true.
 - partiql-vm: a quoted name of a scanned row's field, as in `t."Id"`, matches only its own case. pqlite: an unquoted name reads a field of any case from a JSON or Ion file, where it read only the exact name.
-- partiql-vm: in strict mode, a path step that finds no value is an error, as in partiql-eval, a field of a scanned row included. A quoted name in a nested step matches only its own case.
+- *BREAKING* partiql-vm: in strict mode, a path step that finds no value is an error, as in partiql-eval, a field of a scanned row included. A quoted name in a nested step matches only its own case.
 - partiql-vm, pqlite: a field a row doesn't have reads as MISSING, not as the previous row's value ([#957](https://github.com/partiql/partiql-lang-rust/pull/957)).
 - partiql-vm: a clone of a compiled plan reads its own string constants, not those of the plan it was cloned from, which could be freed first ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
 - partiql-json (EXPERIMENTAL): an SQL/JSON path at the nesting limit compiles and runs in about 40% less stack, so a debug build no longer overflows a 512 KB thread stack ([#942](https://github.com/partiql/partiql-lang-rust/pull/942)).
