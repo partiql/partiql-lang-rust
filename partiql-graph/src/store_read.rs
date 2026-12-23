@@ -16,9 +16,11 @@ use std::ops::ControlFlow;
 /// What the expressions of one graph match read of each variable's element.
 #[derive(Debug, Clone, Default)]
 pub struct StoreReads {
-    /// Each variable with the names of the properties it is read for, or `None` when an
-    /// expression reads the whole element. A variable that is not here is read whole.
+    /// Each variable that is read, with the names of the properties it is read for, or `None`
+    /// when an expression reads the whole element.
     vars: Vec<(String, Option<Vec<BindingsName<'static>>>)>,
+    /// Whether `vars` has every read. If not, it is empty, and every element is read whole.
+    known: bool,
 }
 
 impl StoreReads {
@@ -27,19 +29,31 @@ impl StoreReads {
     pub fn of(graph_match: &GraphMatchExpr) -> Self {
         let mut reads = StoreReads::default();
         if let GraphMatchOutput::Columns(columns) = &graph_match.output {
-            reads.vars = graph_match
-                .variables
-                .iter()
-                .map(|name| (name.clone(), Some(vec![])))
-                .collect();
+            reads.known = true;
+            let mut walk = Walk {
+                variables: &graph_match.variables,
+                reads: &mut reads,
+            };
             for column in columns {
-                reads.add(&column.expr);
+                walk.add(&column.expr);
             }
-            reads.pattern(&graph_match.pattern);
+            walk.pattern(&graph_match.pattern);
+            if !reads.known {
+                reads.vars.clear();
+            }
         }
         reads
     }
+}
 
+/// The walk that finds what a match reads.
+struct Walk<'a> {
+    /// The variables the pattern declares.
+    variables: &'a [String],
+    reads: &'a mut StoreReads,
+}
+
+impl Walk<'_> {
     /// What the WHERE clauses of `pattern` read. Every engine plans a match with this, in
     /// memory too, so it walks the pattern and lowers nothing.
     fn pattern(&mut self, pattern: &PathPatternMatch) {
@@ -60,7 +74,7 @@ impl StoreReads {
                 self.group(group);
             }
             // A pattern this pass does not know may read anything.
-            _ => self.vars.clear(),
+            _ => self.reads.known = false,
         }
     }
 
@@ -82,7 +96,7 @@ impl StoreReads {
                 PathElement::Node(node) => self.filter(&node.spec.filter),
                 PathElement::Edge(_, edge) => self.filter(&edge.spec.filter),
                 PathElement::Group(inner) => self.group(inner),
-                _ => self.vars.clear(),
+                _ => self.reads.known = false,
             }
         }
         self.filter(&group.filter);
@@ -125,13 +139,22 @@ impl StoreReads {
     fn add_children(&mut self, expr: &ValueExpr) {
         match children(expr) {
             Some(children) => children.into_iter().for_each(|e| self.add(e)),
-            None => self.vars.clear(),
+            None => self.reads.known = false,
         }
     }
 
     /// Notes a read of `key` of the variables `name` finds, or of the whole element.
     fn var(&mut self, name: &BindingsName<'_>, key: Option<&BindingsName<'static>>) {
-        for (_, reads) in self.vars.iter_mut().filter(|(v, _)| names(name, v)) {
+        for variable in self.variables.iter().filter(|v| names(name, v)) {
+            let vars = &mut self.reads.vars;
+            let at = vars
+                .iter()
+                .position(|(v, _)| v == variable)
+                .unwrap_or_else(|| {
+                    vars.push((variable.clone(), Some(vec![])));
+                    vars.len() - 1
+                });
+            let reads = &mut vars[at].1;
             match (key, reads.as_mut()) {
                 (Some(key), Some(keys)) if !keys.contains(key) => keys.push(key.clone()),
                 (None, _) => *reads = None,
@@ -150,8 +173,10 @@ pub struct StoreReader {
     store: GraphStoreHandle,
     /// Each name the match reads a property by, and the property, if the store has it.
     names: Vec<(BindingsName<'static>, Option<Prop>)>,
-    /// Each variable with its properties, or `None` when it is read whole.
+    /// Each variable that is read, with its properties, or `None` when it is read whole.
     vars: Vec<(String, Option<Vec<Prop>>)>,
+    /// Whether `vars` has every read. If not, every element is read whole.
+    known: bool,
 }
 
 impl StoreReader {
@@ -227,7 +252,12 @@ impl StoreReader {
                 (var.clone(), props)
             })
             .collect();
-        Ok(StoreReader { store, names, vars })
+        Ok(StoreReader {
+            store,
+            names,
+            vars,
+            known: reads.known,
+        })
     }
 
     /// The store.
@@ -240,8 +270,12 @@ impl StoreReader {
     /// property.
     pub fn payload(&self, var: &str, elem: ElemKey) -> Result<Option<Value>, GraphError> {
         let mut tuple = Tuple::new();
-        let props = self.vars.iter().find(|(name, _)| name == var);
-        if let Some((_, Some(props))) = props {
+        let props = match self.vars.iter().find(|(name, _)| name == var) {
+            _ if !self.known => None,
+            Some((_, props)) => props.as_deref(),
+            None => Some(&[][..]),
+        };
+        if let Some(props) = props {
             for (name, prop) in props {
                 let read = self
                     .store

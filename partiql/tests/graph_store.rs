@@ -199,7 +199,7 @@ const QUERIES: &[&str] = &[
     "MATCH (x) -> (y) -> (z WHERE z.age > 26) COLUMNS (x.name AS n)",
     "MATCH (x) -> (y), (y) -> (z) WHERE z.age > x.age COLUMNS (y.name AS n)",
     "MATCH ANY SHORTEST (x WHERE x.age > 26) -[e]->+ (y WHERE y.age < 28) COLUMNS (y.name AS n)",
-    // An expression the reads are not known for reads whole elements
+    // A subquery may read anything, so its match reads whole elements
     "MATCH (x:Person WHERE x.name IN (SELECT VALUE n FROM <<'Ann', 'Di'>> AS n)) COLUMNS (x.name AS n, x.age AS a)",
     "MATCH (x:Person) COLUMNS (x['name'] AS n)",
 ];
@@ -402,6 +402,10 @@ fn an_unquoted_name_of_two_properties_is_ambiguous() {
             assert!(error.contains("matches 2 properties"), "{error}");
         }
     }
+    // A match that reads whole elements looks no name up, so each element's own is found.
+    let whole = rows("MATCH (x WHERE x.name IN (SELECT VALUE n FROM <<'Ann', 'Bob'>> AS n)) COLUMNS (x.name AS n)");
+    let found = both(&graph, false, usize::MAX, &whole).0;
+    assert!(found.is_ok(), "{found:?}");
     let quoted = rows("MATCH (x WHERE x.\"NAME\" = 'Bob') COLUMNS (x.\"NAME\" AS n)");
     let found = both(&graph, false, usize::MAX, &quoted).0;
     assert_eq!(
