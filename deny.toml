@@ -16,6 +16,9 @@ all-features = true
 version = 2
 
 ignore = [
+    # chrono is unmaintained (no known vulnerability). It comes in only through ion-rs 0.18;
+    # remove this when ion-rs no longer depends on it.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, transitive through ion-rs" },
 ]
 
 

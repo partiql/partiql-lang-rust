@@ -43,6 +43,10 @@ pub(crate) enum ValueRef<'a> {
     Variant(&'a [u8], &'a str),
     /// A graph, kept alive by the arena that made the reference.
     Graph(GraphRef<'a>),
+    /// A value of type JSON (EXPERIMENTAL): the bytes of one SQL/JSON item's node, without the version byte a
+    /// stored tape has. They are valid: they come from a JSON item, the builder, or a sub-node of a valid item.
+    /// Like `Str` and `Bytes`, no one reads them after their bank is reset or rewound.
+    Json(&'a [u8]),
 }
 
 impl<'a> ValueRef<'a> {
@@ -100,6 +104,7 @@ impl<'a> ValueRef<'a> {
                 ValueRef::Variant(bytes.as_slice(), type_name.as_str())
             }
             ValueOwned::Graph(g) => ValueRef::Graph(g.as_ref()),
+            ValueOwned::Json(node) => ValueRef::Json(node),
         }
     }
 
@@ -182,6 +187,7 @@ pub(crate) fn value_ref_to_owned(value: ValueRef<'_>) -> ValueOwned {
             ValueOwned::Variant(bytes.to_vec(), type_name.to_string())
         }
         ValueRef::Graph(g) => ValueOwned::Graph(g.to_handle()),
+        ValueRef::Json(node) => ValueOwned::Json(node.into()),
     }
 }
 

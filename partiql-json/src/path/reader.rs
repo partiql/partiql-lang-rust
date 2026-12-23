@@ -401,95 +401,213 @@ impl<'a> Checker<'a> {
         }
     }
 
+    // The check recurses once per level of `(`, `[`, filter and prefix operator, up to MAX_NESTING levels. Each
+    // function on that path only dispatches and keeps few locals, and the rest of its work is in a helper that
+    // returns before the next level starts. A debug build gives every local its own stack slot, so the helpers are
+    // `inline(never)` there, which keeps a deep path well under a 512 KB thread stack. Optimized builds inline as
+    // the compiler chooses.
+
     fn wff(&mut self, w: &raw::Wff) -> Checked<PathExpr> {
-        let (mut e, mut d) = self.multiplicative(&w.first)?;
-        for (op, m) in &w.rest {
+        // Most wffs are one accessor with no operator. They skip the two frames between.
+        let m = &w.first;
+        if w.rest.is_empty() && m.rest.is_empty() && m.first.prefix.is_empty() {
+            return self.accessor(&m.first.accessor);
+        }
+        self.wff_with_operators(w)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn wff_with_operators(&mut self, w: &raw::Wff) -> Checked<PathExpr> {
+        let first = self.multiplicative(&w.first)?;
+        if w.rest.is_empty() {
+            return Ok(first);
+        }
+        self.additive_rest(first, &w.rest)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn additive_rest(
+        &mut self,
+        (mut e, mut d): (PathExpr, usize),
+        rest: &[(BinaryOp, raw::Multiplicative)],
+    ) -> Checked<PathExpr> {
+        for (op, m) in rest {
             let (r, rd) = self.multiplicative(m)?;
-            let node = PathExpr::Binary {
-                op: *op,
-                left: Box::new(e),
-                right: Box::new(r),
-            };
-            (e, d) = self.expr(node, d.max(rd));
+            (e, d) = self.binary(*op, e, r, d.max(rd));
         }
         Ok((e, d))
     }
 
     fn multiplicative(&mut self, m: &raw::Multiplicative) -> Checked<PathExpr> {
-        let (mut e, mut d) = self.unary(&m.first)?;
-        for (op, u) in &m.rest {
+        let first = self.unary(&m.first)?;
+        if m.rest.is_empty() {
+            return Ok(first);
+        }
+        self.multiplicative_rest(first, &m.rest)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn multiplicative_rest(
+        &mut self,
+        (mut e, mut d): (PathExpr, usize),
+        rest: &[(BinaryOp, raw::Unary)],
+    ) -> Checked<PathExpr> {
+        for (op, u) in rest {
             let (r, rd) = self.unary(u)?;
-            let node = PathExpr::Binary {
-                op: *op,
-                left: Box::new(e),
-                right: Box::new(r),
-            };
-            (e, d) = self.expr(node, d.max(rd));
+            (e, d) = self.binary(*op, e, r, d.max(rd));
         }
         Ok((e, d))
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn binary(
+        &mut self,
+        op: BinaryOp,
+        left: PathExpr,
+        right: PathExpr,
+        child: usize,
+    ) -> (PathExpr, usize) {
+        let node = PathExpr::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+        };
+        self.expr(node, child)
+    }
+
     fn unary(&mut self, u: &raw::Unary) -> Checked<PathExpr> {
-        let (mut e, mut d) = self.accessor(&u.accessor)?;
-        for op in u.prefix.iter().rev() {
+        let operand = self.accessor(&u.accessor)?;
+        if u.prefix.is_empty() {
+            return Ok(operand);
+        }
+        Ok(self.prefix(operand, &u.prefix))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn prefix(&mut self, (mut e, mut d): (PathExpr, usize), ops: &[UnaryOp]) -> (PathExpr, usize) {
+        for op in ops.iter().rev() {
             let node = PathExpr::Unary {
                 op: *op,
                 operand: Box::new(e),
             };
             (e, d) = self.expr(node, d);
         }
-        Ok((e, d))
+        (e, d)
     }
 
     fn accessor(&mut self, a: &raw::Accessor) -> Checked<PathExpr> {
-        let (mut e, mut d) = self.primary(&a.primary)?;
+        let mut e = self.primary(&a.primary)?;
         for step in &a.steps {
-            let base = Box::new(e);
-            let (node, child) = match step {
-                raw::Step::MemberKey(k) => {
-                    let key = self.key_name(*k)?;
-                    (PathExpr::Member { base, key }, d)
-                }
-                raw::Step::MemberString(s) => {
-                    let key = self.string(*s)?.into_boxed_str();
-                    (PathExpr::Member { base, key }, d)
-                }
-                raw::Step::WildcardMember => (PathExpr::WildcardMember { base }, d),
-                raw::Step::WildcardArray => (PathExpr::WildcardElements { base }, d),
-                raw::Step::ArrayAccessor(subs) => {
-                    let mut subscripts = Vec::with_capacity(subs.len());
-                    let mut max = d;
-                    for s in subs {
-                        let (sub, sd) = self.subscript(s)?;
-                        max = max.max(sd);
-                        subscripts.push(sub);
-                    }
-                    let subscripts = subscripts.into_boxed_slice();
-                    (PathExpr::Elements { base, subscripts }, max)
-                }
-                raw::Step::Filter(p) => {
-                    self.predicates = self.predicates.saturating_add(1);
-                    let checked = self.predicate(p);
-                    self.predicates = self.predicates.saturating_sub(1);
-                    let (predicate, pd) = checked?;
-                    let predicate = Box::new(predicate);
-                    (PathExpr::Filter { base, predicate }, d.max(pd))
-                }
-                raw::Step::Method(m) => {
-                    let method = self.method(m)?;
-                    (PathExpr::Method { base, method }, d)
-                }
-            };
-            (e, d) = self.expr(node, child);
+            e = self.step(e, step)?;
         }
-        Ok((e, d))
+        Ok(e)
+    }
+
+    /// One accessor step over `base`. The two that recurse, subscripts and filters, have their own helpers.
+    fn step(&mut self, base: (PathExpr, usize), step: &raw::Step) -> Checked<PathExpr> {
+        match step {
+            raw::Step::ArrayAccessor(subs) => self.elements(base, subs),
+            raw::Step::Filter(p) => self.filter(base, p),
+            other => self.simple_step(base, other),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn simple_step(&mut self, (e, d): (PathExpr, usize), step: &raw::Step) -> Checked<PathExpr> {
+        let base = Box::new(e);
+        let node = match step {
+            raw::Step::MemberKey(k) => {
+                let key = self.key_name(*k)?;
+                PathExpr::Member { base, key }
+            }
+            raw::Step::MemberString(s) => {
+                let key = self.string(*s)?.into_boxed_str();
+                PathExpr::Member { base, key }
+            }
+            raw::Step::WildcardMember => PathExpr::WildcardMember { base },
+            raw::Step::WildcardArray => PathExpr::WildcardElements { base },
+            raw::Step::Method(m) => {
+                let method = self.method(m)?;
+                PathExpr::Method { base, method }
+            }
+            // `step` sends these to their own helpers, so this only keeps the match whole.
+            raw::Step::ArrayAccessor(subs) => return self.elements((*base, d), subs),
+            raw::Step::Filter(p) => return self.filter((*base, d), p),
+        };
+        Ok(self.expr(node, d))
+    }
+
+    fn elements(
+        &mut self,
+        (e, d): (PathExpr, usize),
+        subs: &[raw::Subscript],
+    ) -> Checked<PathExpr> {
+        let mut subscripts = Vec::with_capacity(subs.len());
+        let mut max = d;
+        for s in subs {
+            let (sub, sd) = self.subscript(s)?;
+            max = max.max(sd);
+            subscripts.push(sub);
+        }
+        Ok(self.elements_node(e, subscripts, max))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn elements_node(
+        &mut self,
+        e: PathExpr,
+        subscripts: Vec<Subscript>,
+        child: usize,
+    ) -> (PathExpr, usize) {
+        let node = PathExpr::Elements {
+            base: Box::new(e),
+            subscripts: subscripts.into_boxed_slice(),
+        };
+        self.expr(node, child)
+    }
+
+    fn filter(&mut self, (e, d): (PathExpr, usize), p: &raw::Predicate) -> Checked<PathExpr> {
+        self.predicates = self.predicates.saturating_add(1);
+        let checked = self.predicate(p);
+        self.predicates = self.predicates.saturating_sub(1);
+        let (predicate, pd) = checked?;
+        let node = PathExpr::Filter {
+            base: Box::new(e),
+            predicate: Box::new(predicate),
+        };
+        Ok(self.expr(node, d.max(pd)))
     }
 
     fn subscript(&mut self, s: &raw::Subscript) -> Checked<Subscript> {
         self.subscripts = self.subscripts.saturating_add(1);
-        let checked = self.subscript_parts(s);
+        let from = self.wff(&s.from);
+        let to = match &s.to {
+            Some(t) if from.is_ok() => Some(self.wff(t)),
+            _ => None,
+        };
         self.subscripts = self.subscripts.saturating_sub(1);
-        let (from, fd, to, td) = checked?;
+        self.subscript_of(from, to)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn subscript_of(
+        &mut self,
+        from: Checked<PathExpr>,
+        to: Option<Checked<PathExpr>>,
+    ) -> Checked<Subscript> {
+        let (from, fd) = from?;
+        let (to, td) = match to {
+            Some(t) => {
+                let (e, d) = t?;
+                (Some(e), d)
+            }
+            None => (None, 0),
+        };
+        Ok(self.subscript_node(Subscript { from, to }, fd, td))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn subscript_node(&mut self, sub: Subscript, fd: usize, td: usize) -> (Subscript, usize) {
         let d = fd.max(td).saturating_add(1);
         if d > MAX_DEPTH {
             self.too_deep = true;
@@ -497,28 +615,22 @@ impl<'a> Checker<'a> {
                 from: PathExpr::Context,
                 to: None,
             };
-            return Ok((leaf, TOO_DEEP));
+            return (leaf, TOO_DEEP);
         }
-        Ok((Subscript { from, to }, d))
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn subscript_parts(
-        &mut self,
-        s: &raw::Subscript,
-    ) -> Result<(PathExpr, usize, Option<PathExpr>, usize), PathError> {
-        let (from, fd) = self.wff(&s.from)?;
-        let (to, td) = match &s.to {
-            Some(t) => {
-                let (e, d) = self.wff(t)?;
-                (Some(e), d)
-            }
-            None => (None, 0),
-        };
-        Ok((from, fd, to, td))
+        (sub, d)
     }
 
     fn primary(&mut self, p: &raw::Primary) -> Checked<PathExpr> {
+        // Parentheses leave no node.
+        if let raw::Primary::Parenthesized(w) = p {
+            return self.wff(w);
+        }
+        self.leaf(p)
+    }
+
+    /// A primary that isn't in parentheses: a literal, a variable or a context item.
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn leaf(&mut self, p: &raw::Primary) -> Checked<PathExpr> {
         let e = match p {
             raw::Primary::Literal(kind, t) => PathExpr::Literal(self.literal(*kind, *t)?),
             raw::Primary::Dollar => PathExpr::Context,
@@ -540,7 +652,7 @@ impl<'a> Checker<'a> {
                 }
                 PathExpr::Last
             }
-            // Parentheses leave no node.
+            // `primary` takes these, so this only keeps the match whole.
             raw::Primary::Parenthesized(w) => return self.wff(w),
         };
         Ok((e, 1))
@@ -830,8 +942,20 @@ impl<'a> Checker<'a> {
     }
 
     fn predicate(&mut self, p: &raw::Predicate) -> Checked<PathPredicate> {
-        let (mut q, mut d) = self.conjunction(&p.first)?;
-        for c in &p.rest {
+        let first = self.conjunction(&p.first)?;
+        if p.rest.is_empty() {
+            return Ok(first);
+        }
+        self.disjunction_rest(first, &p.rest)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn disjunction_rest(
+        &mut self,
+        (mut q, mut d): (PathPredicate, usize),
+        rest: &[raw::Conjunction],
+    ) -> Checked<PathPredicate> {
+        for c in rest {
             let (r, rd) = self.conjunction(c)?;
             (q, d) = self.pred(PathPredicate::Or(Box::new(q), Box::new(r)), d.max(rd));
         }
@@ -839,8 +963,20 @@ impl<'a> Checker<'a> {
     }
 
     fn conjunction(&mut self, c: &raw::Conjunction) -> Checked<PathPredicate> {
-        let (mut q, mut d) = self.negation(&c.first)?;
-        for n in &c.rest {
+        let first = self.negation(&c.first)?;
+        if c.rest.is_empty() {
+            return Ok(first);
+        }
+        self.conjunction_rest(first, &c.rest)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn conjunction_rest(
+        &mut self,
+        (mut q, mut d): (PathPredicate, usize),
+        rest: &[raw::Negation],
+    ) -> Checked<PathPredicate> {
+        for n in rest {
             let (r, rd) = self.negation(n)?;
             (q, d) = self.pred(PathPredicate::And(Box::new(q), Box::new(r)), d.max(rd));
         }
@@ -850,26 +986,53 @@ impl<'a> Checker<'a> {
     fn negation(&mut self, n: &raw::Negation) -> Checked<PathPredicate> {
         match n {
             raw::Negation::Not(dp) => {
-                let (q, d) = self.delimited(dp)?;
-                Ok(self.pred(PathPredicate::Not(Box::new(q)), d))
+                let checked = self.delimited(dp)?;
+                Ok(self.wrap(checked, |q| PathPredicate::Not(Box::new(q))))
             }
             raw::Negation::Primary(pp) => self.predicate_primary(pp),
         }
     }
 
+    /// `node` over a checked predicate.
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn wrap(
+        &mut self,
+        (q, d): (PathPredicate, usize),
+        node: impl FnOnce(PathPredicate) -> PathPredicate,
+    ) -> (PathPredicate, usize) {
+        self.pred(node(q), d)
+    }
+
     fn delimited(&mut self, dp: &raw::Delimited) -> Checked<PathPredicate> {
         match dp {
             raw::Delimited::Exists(w) => {
-                let (e, d) = self.wff(w)?;
-                Ok(self.pred(PathPredicate::Exists(e), d))
+                let checked = self.wff(w)?;
+                Ok(self.exists(checked))
             }
             raw::Delimited::Parenthesized(p) => self.predicate(p),
         }
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn exists(&mut self, (e, d): (PathExpr, usize)) -> (PathPredicate, usize) {
+        self.pred(PathPredicate::Exists(e), d)
+    }
+
     fn predicate_primary(&mut self, pp: &raw::PredicatePrimary) -> Checked<PathPredicate> {
         match pp {
             raw::PredicatePrimary::Delimited(dp) => self.delimited(dp),
+            raw::PredicatePrimary::Unknown(p) => {
+                let checked = self.predicate(p)?;
+                Ok(self.wrap(checked, |q| PathPredicate::IsUnknown(Box::new(q))))
+            }
+            other => self.predicate_over_operands(other),
+        }
+    }
+
+    /// A predicate over one or two operands: a comparison, `like_regex` or `starts with`.
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn predicate_over_operands(&mut self, pp: &raw::PredicatePrimary) -> Checked<PathPredicate> {
+        match pp {
             raw::PredicatePrimary::Comparison(l, op, r) => {
                 let (left, ld) = self.wff(l)?;
                 let (right, rd) = self.wff(r)?;
@@ -883,8 +1046,8 @@ impl<'a> Checker<'a> {
             raw::PredicatePrimary::LikeRegex(w) => {
                 self.unsupported("like_regex in an SQL/JSON path");
                 // A stand-in, so the rest of the path is still checked.
-                let (e, d) = self.wff(w)?;
-                Ok(self.pred(PathPredicate::Exists(e), d))
+                let checked = self.wff(w)?;
+                Ok(self.exists(checked))
             }
             raw::PredicatePrimary::StartsWith(w, i) => {
                 let (whole, d) = self.wff(w)?;
@@ -895,9 +1058,11 @@ impl<'a> Checker<'a> {
                 };
                 Ok(self.pred(PathPredicate::StartsWith { whole, initial }, d))
             }
+            // `predicate_primary` takes these, so this only keeps the match whole.
+            raw::PredicatePrimary::Delimited(dp) => self.delimited(dp),
             raw::PredicatePrimary::Unknown(p) => {
-                let (q, d) = self.predicate(p)?;
-                Ok(self.pred(PathPredicate::IsUnknown(Box::new(q)), d))
+                let checked = self.predicate(p)?;
+                Ok(self.wrap(checked, |q| PathPredicate::IsUnknown(Box::new(q))))
             }
         }
     }

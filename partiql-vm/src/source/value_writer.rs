@@ -132,6 +132,13 @@ impl<'w, 'a> RegisterWriter<'w, 'a> {
         self.write_to_slot(slot, ValueRef::Graph(graph))
     }
 
+    /// Write a value of type JSON to the specified slot (EXPERIMENTAL). The item's node is copied into the arena,
+    /// so the item need not outlive the row. A `JsonItem` always holds a valid node.
+    pub fn write_json(&mut self, slot: SlotId, value: &partiql_json_item::JsonItem) -> Result<()> {
+        let node = self.arena.alloc_slice(value.view().as_bytes());
+        self.write_to_slot(slot, ValueRef::Json(node))
+    }
+
     /// Internal helper for slot-targeted writes with bounds checking
     #[inline]
     fn write_to_slot(&mut self, slot: SlotId, value: ValueRef<'a>) -> Result<()> {
@@ -426,6 +433,13 @@ impl<'w, 'a> ValueWriter<'w, 'a> {
             ));
         }
         Ok(())
+    }
+
+    /// Put a value of type JSON into the current container (EXPERIMENTAL). The item's node is copied into the
+    /// arena, as in [`RegisterWriter::write_json`].
+    pub fn put_json(&mut self, value: &partiql_json_item::JsonItem) -> Result<()> {
+        let node = self.arena.alloc_slice(value.view().as_bytes());
+        self.put_scalar(ValueRef::Json(node))
     }
 
     /// Put a graph into the current container. The arena keeps the graph alive until it is

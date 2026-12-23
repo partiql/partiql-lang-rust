@@ -7,6 +7,7 @@ use crate::arena::Arena;
 use crate::error::Result;
 use crate::plan::SortOrder;
 use crate::value::{variant, TupleField, TupleRef, ValueRef};
+use partiql_json_item::JsonView;
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
@@ -54,6 +55,8 @@ fn order_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>, nulls_low: bool) -> Ordering {
         // Graphs by their canonical forms, as in `partiql_value` (the order has no other
         // meaning)
         (ValueRef::Graph(a), ValueRef::Graph(b)) => a.cmp(*b),
+        // The items' canonical order, as in `partiql_value`. It is not an SQL order.
+        (ValueRef::Json(a), ValueRef::Json(b)) => json_cmp(a, b),
         (ValueRef::List(_) | ValueRef::Tuple(_) | ValueRef::Bag(_), _) if same_type(a, b) => {
             // Nested values sort with the same NULL order; bags and tuples are put in a
             // canonical order first, which puts NULLs low
@@ -170,6 +173,8 @@ impl<'a> EqOperand<'a> {
             }
             // Graphs are equal when they are structurally equal, as in `partiql_value`
             (ValueRef::Graph(a), ValueRef::Graph(b)) => ValueRef::Bool(a.cmp(b).is_eq()),
+            // Items are equal by kind and value, as in `partiql_value` (EXPERIMENTAL)
+            (ValueRef::Json(a), ValueRef::Json(b)) => ValueRef::Bool(json_cmp(a, b).is_eq()),
             // A list's or bag's key has its elements, so lengths that differ settle it
             (ValueRef::List(a), ValueRef::List(b)) | (ValueRef::Bag(a), ValueRef::Bag(b))
                 if a.len() != b.len() =>
@@ -215,7 +220,13 @@ pub(crate) fn type_name(value: &ValueRef<'_>) -> &'static str {
         ValueRef::Tuple(_) => "STRUCT",
         ValueRef::Variant(..) => "VARIANT",
         ValueRef::Graph(_) => "GRAPH",
+        ValueRef::Json(_) => "JSON",
     }
+}
+
+/// Two SQL/JSON items in their canonical order, which agrees with their `==`.
+fn json_cmp(a: &[u8], b: &[u8]) -> Ordering {
+    JsonView::from_trusted(a).cmp(&JsonView::from_trusted(b))
 }
 
 /// Whether `=` compares `value` by its `eqg` key.
@@ -330,6 +341,8 @@ pub(crate) fn eqg_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Ordering {
         }
         // Structural, so two graphs built from the same data are one key
         (ValueRef::Graph(a), ValueRef::Graph(b)) => a.cmp(*b),
+        // The items' canonical order, which agrees with their `==`, as in `partiql_value`
+        (ValueRef::Json(a), ValueRef::Json(b)) => json_cmp(a, b),
         _ => match (Number::of(a), Number::of(b)) {
             (Some(a), Some(b)) => a.cmp(b),
             _ => eqg_rank(a).cmp(&eqg_rank(b)),
@@ -458,6 +471,10 @@ fn write_key(key: &ValueRef<'_>, state: &mut impl Hasher) {
             state.write_u8(14);
             g.hash(state);
         }
+        ValueRef::Json(node) => {
+            state.write_u8(15);
+            JsonView::from_trusted(node).hash(state);
+        }
     }
 }
 
@@ -529,8 +546,10 @@ fn type_rank(v: &ValueRef<'_>) -> u8 {
         ValueRef::Bag(_) => 11,
         // After every other complex value, as in `partiql_value`
         ValueRef::Graph(_) => 12,
-        // Not decoded: an Ion variant orders after every other type
+        // Not decoded: an Ion variant orders after every other type but JSON
         ValueRef::Variant(_, _) => 13,
+        // Last, as in `partiql_value`
+        ValueRef::Json(_) => 14,
     }
 }
 

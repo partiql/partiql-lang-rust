@@ -43,6 +43,8 @@ pub(crate) enum ValueOwned {
     Variant(Vec<u8>, String),
     /// A graph, shared: a copy is an `Arc` clone.
     Graph(GraphHandle),
+    /// A value of type JSON (EXPERIMENTAL): the bytes of one SQL/JSON item's node, as in `ValueRef::Json`.
+    Json(Box<[u8]>),
 }
 
 impl fmt::Display for ValueOwned {
@@ -95,6 +97,9 @@ impl fmt::Display for ValueOwned {
                 write!(f, "Variant({type_name}::{text})")
             }
             ValueOwned::Graph(g) => write!(f, "{g:?}"),
+            ValueOwned::Json(node) => {
+                write!(f, "{}", partiql_json_item::JsonView::from_trusted(node))
+            }
         }
     }
 }

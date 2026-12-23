@@ -23,6 +23,8 @@ pub enum ValueType {
     Variant,
     /// A graph; read it with [`ValueView::get_graph`].
     Graph,
+    /// A value of type JSON, one SQL/JSON item (EXPERIMENTAL); read it with [`ValueView::get_json`].
+    Json,
 }
 
 /// Cursor for single-pass traversal of hierarchical PartiQL values
@@ -111,6 +113,7 @@ impl<'a> ValueView<'a> {
             ValueRef::Interval(_) => ValueType::Interval,
             ValueRef::Variant(_, _) => ValueType::Variant,
             ValueRef::Graph(_) => ValueType::Graph,
+            ValueRef::Json(_) => ValueType::Json,
         }
     }
 
@@ -243,6 +246,17 @@ impl<'a> ValueView<'a> {
             ValueRef::Variant(bytes, type_name) => Ok((bytes, type_name)),
             _ => Err(EngineError::TypeError(format!(
                 "expected Variant, got {:?}",
+                self.get_type()
+            ))),
+        }
+    }
+
+    /// Get a value of type JSON, as an SQL/JSON item that outlives the view (EXPERIMENTAL)
+    pub fn get_json(&self) -> Result<partiql_json_item::JsonItem> {
+        match self.current {
+            ValueRef::Json(node) => crate::json::item_of(node),
+            _ => Err(EngineError::TypeError(format!(
+                "expected Json, got {:?}",
                 self.get_type()
             ))),
         }

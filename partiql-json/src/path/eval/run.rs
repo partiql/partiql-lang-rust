@@ -541,26 +541,24 @@ impl<'a, 'm> Run<'a, 'm> {
     // ---- expressions ----
 
     /// Evaluates `e`. An accessor chain is walked from its innermost base outward, in a loop.
+    ///
+    /// The evaluator recurses once per level of a subscript, a filter or an operand, up to the reader's
+    /// MAX_NESTING levels. Each function on that path keeps few locals, and the rest of its work is in a helper
+    /// that returns before the next level starts. A debug build gives every local its own stack slot, so the
+    /// helpers are `inline(never)` there, which keeps a deep path well under a 512 KB thread stack. Optimized
+    /// builds inline as the compiler chooses. For the same reason the links
+    /// of a chain aren't kept in an array: link `i` is found again by walking `i` bases from `e`, which is at most
+    /// CHAIN steps.
     fn eval(&mut self, e: &'a PathExpr) -> R<Buf> {
-        let mut chain: [Option<&'a PathExpr>; CHAIN] = [None; CHAIN];
-        let mut cur = e;
-        for link in chain.iter_mut() {
-            match base_of(cur) {
-                Some(base) => {
-                    *link = Some(cur);
-                    cur = base;
-                }
-                None => break,
-            }
-        }
-        let mut seq = if base_of(cur).is_some() {
-            // A chain longer than the array: its inner part recurses.
-            self.eval(cur)?
+        let (links, inner) = chain_of(e);
+        let mut seq = if base_of(inner).is_some() {
+            // A chain longer than CHAIN: its inner part recurses.
+            self.eval(inner)?
         } else {
-            self.primary(cur)?
+            self.primary(inner)?
         };
-        for link in chain.iter().rev().flatten() {
-            seq = self.step(link, seq)?;
+        for i in (0..links).rev() {
+            seq = self.step(nth_link(e, i), seq)?;
         }
         Ok(seq)
     }
@@ -758,13 +756,38 @@ impl<'a, 'm> Run<'a, 'm> {
     /// GR 11g.ii.3 and 4: `[...]` and `[*]` (when `subscripts` is `None`).
     fn elements(&mut self, base: Buf, subscripts: Option<&'a [Subscript]>) -> R<Buf> {
         if self.strict {
-            if let Some(&bad) = base.iter().find(|i| !self.is_array(**i)) {
-                let kind = self.kind(bad);
+            if let Some(e) = self.not_all_arrays(&base) {
                 self.give(base);
-                return Err(PathStatus::on(SqlState::ArrayNotFound, "an array step", kind?).into());
+                return Err(e);
             }
         }
-        self.with_out(base, |s, base, out| s.elements_into(base, subscripts, out))
+        // `with_out`, written out to keep a frame off the recursion.
+        let mut out = self.take();
+        let r = self.elements_into(&base, subscripts, &mut out);
+        self.finish(base, out, r)
+    }
+
+    /// In strict mode, the error for an array step over an item that isn't an array.
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn not_all_arrays(&self, base: &[Item]) -> Option<EvalError> {
+        let &bad = base.iter().find(|i| !self.is_array(**i))?;
+        Some(match self.kind(bad) {
+            Ok(kind) => PathStatus::on(SqlState::ArrayNotFound, "an array step", kind).into(),
+            Err(e) => e,
+        })
+    }
+
+    /// The end of [`Run::with_out`]: gives `input` back, and `out` too when `r` is an error.
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn finish(&mut self, input: Buf, out: Buf, r: R<()>) -> R<Buf> {
+        self.give(input);
+        match r {
+            Ok(()) => Ok(out),
+            Err(e) => {
+                self.give(out);
+                Err(e)
+            }
+        }
     }
 
     fn elements_into(
@@ -775,31 +798,48 @@ impl<'a, 'm> Run<'a, 'm> {
     ) -> R<()> {
         for &item in base {
             self.tick(1)?;
-            // GR 7, Wrap: in lax mode an item that isn't an array is read as a one-element array. It isn't built.
-            let arr = self.container(item).filter(|c| !c.is_object());
-            let Some(subscripts) = subscripts else {
-                match arr {
-                    Some(a) => {
-                        self.reserve(out, a.len())?;
-                        for i in 0..a.len() {
-                            let it = self.child_at(item, &a, i)?;
-                            self.add(out, it)?;
-                        }
-                    }
-                    None => self.add(out, item)?,
-                }
-                continue;
-            };
-            let size = match arr {
-                Some(a) => i64::try_from(a.len()).unwrap_or(i64::MAX),
-                None => 1,
-            };
-            let ranges = self.ranges(subscripts, size.saturating_sub(1))?;
-            let r = self.add_ranges(item, arr, size, &ranges, out);
-            self.give_ranges(ranges);
-            r?;
+            match subscripts {
+                Some(subscripts) => self.subscripted(item, subscripts, out)?,
+                None => self.all_elements(item, out)?,
+            }
         }
         Ok(())
+    }
+
+    /// `[*]` on one item. GR 7, Wrap: in lax mode an item that isn't an array is read as a one-element array. It
+    /// isn't built.
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn all_elements(&mut self, item: Item, out: &mut Buf) -> R<()> {
+        match self.container(item).filter(|c| !c.is_object()) {
+            Some(a) => {
+                self.reserve(out, a.len())?;
+                for i in 0..a.len() {
+                    let it = self.child_at(item, &a, i)?;
+                    self.add(out, it)?;
+                }
+                Ok(())
+            }
+            None => self.add(out, item),
+        }
+    }
+
+    /// `[...]` on one item, wrapped as `all_elements` wraps it.
+    fn subscripted(&mut self, item: Item, subscripts: &'a [Subscript], out: &mut Buf) -> R<()> {
+        let (arr, size) = self.array_of(item);
+        let ranges = self.ranges(subscripts, size.saturating_sub(1))?;
+        let r = self.add_ranges(item, arr, size, &ranges, out);
+        self.give_ranges(ranges);
+        r
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn array_of(&self, item: Item) -> (Option<Container<'a>>, i64) {
+        let arr = self.container(item).filter(|c| !c.is_object());
+        let size = match arr {
+            Some(a) => i64::try_from(a.len()).unwrap_or(i64::MAX),
+            None => 1,
+        };
+        (arr, size)
     }
 
     /// Adds the elements of each range of one array accessor, which reads `arr`, or `item` wrapped.
@@ -849,20 +889,26 @@ impl<'a, 'm> Run<'a, 'm> {
     fn ranges(&mut self, subscripts: &'a [Subscript], last: i64) -> R<Ranges> {
         let saved_last = self.last.replace(last);
         let mark = (self.sx.arena.len(), self.sx.arena_bytes);
-        let r = self.read_ranges(subscripts);
+        let mut ranges = self.take_ranges();
+        let r = self.fill_ranges(subscripts, &mut ranges);
         self.last = saved_last;
         self.truncate_arena(mark.0, mark.1);
-        r
+        self.ranges_of(ranges, r)
     }
 
-    fn read_ranges(&mut self, subscripts: &'a [Subscript]) -> R<Ranges> {
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn take_ranges(&mut self) -> Ranges {
         let mut ranges = self.sx.range_pool.pop().unwrap_or_default();
         ranges.clear();
         self.sx.live_bytes = self
             .sx
             .live_bytes
             .saturating_add(ranges.capacity().saturating_mul(RANGE_BYTES));
-        let r = self.fill_ranges(subscripts, &mut ranges);
+        ranges
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn ranges_of(&mut self, ranges: Ranges, r: R<()>) -> R<Ranges> {
         match r {
             Ok(()) => Ok(ranges),
             Err(e) => {
@@ -898,6 +944,11 @@ impl<'a, 'm> Run<'a, 'm> {
     /// A subscript's value: a singleton number (GR 11g.ii.3.E), truncated toward zero (IA073) and clamped to `i64`.
     fn index(&mut self, e: &'a PathExpr) -> R<i64> {
         let seq = self.eval(e)?;
+        self.index_of(seq)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn index_of(&mut self, seq: Buf) -> R<i64> {
         let mut meter = Meter::new();
         let n = match seq.as_slice() {
             [item] => self.number(*item, &mut meter)?,
@@ -1068,27 +1119,17 @@ impl<'a, 'm> Run<'a, 'm> {
     /// Tests a predicate. A status raised in an operand makes it Unknown, so only a fatal error comes out.
     fn test(&mut self, p: &'a PathPredicate) -> R<Truth> {
         Ok(match p {
-            PathPredicate::Exists(e) => {
-                let saved = self.save();
-                match self.eval(e) {
-                    Ok(seq) => {
-                        let t = if seq.is_empty() {
-                            Truth::False
-                        } else {
-                            Truth::True
-                        };
-                        self.give(seq);
-                        t
-                    }
-                    Err(EvalError::Status(_)) => {
-                        self.restore(saved);
-                        Truth::Unknown
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
+            PathPredicate::Exists(e) => self.exists(e)?,
             PathPredicate::Comparison { op, left, right } => self.compare(*op, left, right)?,
             PathPredicate::StartsWith { whole, initial } => self.starts_with(whole, initial)?,
+            other => self.logical(other)?,
+        })
+    }
+
+    /// GR 12f to 12i: `is unknown`, `!`, `&&` and `||`.
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn logical(&mut self, p: &'a PathPredicate) -> R<Truth> {
+        Ok(match p {
             PathPredicate::IsUnknown(q) => {
                 if self.test(q)? == Truth::Unknown {
                     Truth::True
@@ -1118,7 +1159,37 @@ impl<'a, 'm> Run<'a, 'm> {
                     _ => Truth::False,
                 },
             },
+            // `test` takes these, so this only keeps the match whole.
+            PathPredicate::Exists(_)
+            | PathPredicate::Comparison { .. }
+            | PathPredicate::StartsWith { .. } => self.test(p)?,
         })
+    }
+
+    fn exists(&mut self, e: &'a PathExpr) -> R<Truth> {
+        let saved = self.save();
+        let r = self.eval(e);
+        self.exists_of(r, saved)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn exists_of(&mut self, r: R<Buf>, saved: Saved) -> R<Truth> {
+        match r {
+            Ok(seq) => {
+                let t = if seq.is_empty() {
+                    Truth::False
+                } else {
+                    Truth::True
+                };
+                self.give(seq);
+                Ok(t)
+            }
+            Err(EvalError::Status(_)) => {
+                self.restore(saved);
+                Ok(Truth::Unknown)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// The one item of an operand that is `$`, `@` or a literal, read without a buffer. `None` for any other
@@ -1323,6 +1394,35 @@ impl<'a, 'm> Run<'a, 'm> {
 }
 
 /// The base of a chain link: an accessor's base, or a binary operator's left operand.
+/// The number of links of the chain `e` heads, at most CHAIN, and the expression below them.
+#[cfg_attr(debug_assertions, inline(never))]
+fn chain_of(e: &PathExpr) -> (usize, &PathExpr) {
+    let mut links = 0;
+    let mut cur = e;
+    while links < CHAIN {
+        match base_of(cur) {
+            Some(base) => {
+                cur = base;
+                links = links.saturating_add(1);
+            }
+            None => break,
+        }
+    }
+    (links, cur)
+}
+
+/// The link `i` bases below `e`, which [`Run::eval`] found has at least `i` bases.
+fn nth_link(e: &PathExpr, i: usize) -> &PathExpr {
+    let mut cur = e;
+    for _ in 0..i {
+        match base_of(cur) {
+            Some(base) => cur = base,
+            None => break,
+        }
+    }
+    cur
+}
+
 fn base_of(e: &PathExpr) -> Option<&PathExpr> {
     match e {
         PathExpr::Member { base, .. }

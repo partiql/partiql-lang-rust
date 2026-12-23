@@ -209,7 +209,11 @@ impl EvalJsonOp {
                     ValueOutcome::EmptyDefault => on_empty.clone(),
                     ValueOutcome::ErrorDefault => on_error.clone(),
                     ValueOutcome::Value(v) => cast_value(v)?,
-                    _ => return Err(internal("a JSON_VALUE outcome of an unknown kind")),
+                    _ => {
+                        return Err(JsonError::internal(
+                            "a JSON_VALUE outcome of an unknown kind",
+                        ))
+                    }
                 },
             ),
             JsonOpKind::Query(options) => Ok(
@@ -218,7 +222,11 @@ impl EvalJsonOp {
                     QueryOutcome::Null => Value::Null,
                     QueryOutcome::Text(s) => Value::from(s),
                     QueryOutcome::Json(out) => Value::from(json_out(out, input, passing)?),
-                    _ => return Err(internal("a JSON_QUERY outcome of an unknown kind")),
+                    _ => {
+                        return Err(JsonError::internal(
+                            "a JSON_QUERY outcome of an unknown kind",
+                        ))
+                    }
                 },
             ),
             JsonOpKind::Exists(on_error) => Ok(
@@ -226,15 +234,15 @@ impl EvalJsonOp {
                     ExistsOutcome::Missing => Value::Missing,
                     ExistsOutcome::Null => Value::Null,
                     ExistsOutcome::Bool(b) => Value::Boolean(b),
-                    _ => return Err(internal("a JSON_EXISTS outcome of an unknown kind")),
+                    _ => {
+                        return Err(JsonError::internal(
+                            "a JSON_EXISTS outcome of an unknown kind",
+                        ))
+                    }
                 },
             ),
         }
     }
-}
-
-fn internal(detail: &str) -> JsonError {
-    JsonError::internal(detail)
 }
 
 /// A value as an operator argument. An Ion value is lowered first; one that can't be lowered is a value of
@@ -323,7 +331,7 @@ fn offset_of(minutes: i16) -> Option<time::UtcOffset> {
 /// A `RETURNING` cast's result as a PartiQL value. A REAL is its `f32` value widened, since PartiQL Rust has no
 /// 32-bit float.
 fn cast_value(v: CastValue<'static>) -> Result<Value, JsonError> {
-    let bad = || internal("a RETURNING cast result that is not a PartiQL value");
+    let bad = || JsonError::internal("a RETURNING cast result that is not a PartiQL value");
     Ok(match v {
         CastValue::Null => Value::Null,
         CastValue::String(s) => Value::from(s.into_owned()),
@@ -365,7 +373,11 @@ fn json_out(
         JsonOut::Item(item) => return Ok(item),
         JsonOut::Input(view) => (Some(input), view),
         JsonOut::Passing(i, view) => (passing.get(i).map(|v| v.as_ref()), view),
-        _ => return Err(internal("a JSON_QUERY result of an unknown kind")),
+        _ => {
+            return Err(JsonError::internal(
+                "a JSON_QUERY result of an unknown kind",
+            ))
+        }
     };
     if let Some(item) = shared(owner, view) {
         return Ok(item);
@@ -374,7 +386,7 @@ fn json_out(
     let mut b = JsonBuilder::new();
     b.item(view)
         .and_then(|()| b.finish())
-        .map_err(|e| internal(&format!("copying a JSON_QUERY result: {e}")))
+        .map_err(|e| JsonError::internal(format!("copying a JSON_QUERY result: {e}")))
 }
 
 /// The date a call passes when no cast reads it: only `JSON_VALUE ... RETURNING TIMESTAMP` of a TIME does.
@@ -391,9 +403,9 @@ fn today(ctx: &dyn EvalContext) -> Result<JsonDate, JsonError> {
         DateTime::TimestampWithTz(ts) => ts.to_offset(time::UtcOffset::UTC).date(),
         DateTime::Timestamp(ts) => ts.date(),
         DateTime::Date(d) => *d,
-        _ => return Err(internal("the query clock holds no date")),
+        _ => return Err(JsonError::internal("the query clock holds no date")),
     };
-    json_date(&date).ok_or_else(|| internal("the query clock's year is out of range"))
+    json_date(&date).ok_or_else(|| JsonError::internal("the query clock's year is out of range"))
 }
 
 impl Debug for EvalJsonOp {
