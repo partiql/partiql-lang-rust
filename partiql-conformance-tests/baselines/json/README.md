@@ -80,6 +80,9 @@ way.
 `FROM` and a set operation iterate an SQL/JSON array on both engines, with `AT` from 0, as `partiql-vm/tests/json.rs`
 checks against PLK's `JsonFromTest`.
 
+A JSON number compares by value, so an SQL/JSON BIGINT past 2^53 is not equal to the DOUBLE nearest to it. PLK's
+matcher converts both to DOUBLE, and calls them equal. No case depends on it.
+
 When neither the result nor the expected value holds a value of type JSON, the matcher counts MISSING as equal to
 an expected `null`, at the top and nested (`tests/test_value.rs`). So a row that expects `null` with no `$json`
 passes whether PLR returns NULL or MISSING. When either side holds JSON, `result_matches` (a port of PLK's
@@ -119,6 +122,10 @@ PLK, in a partiql-lang-kotlin checkout at tag `v1.9.0` (`4b392736`), with `DATA`
    `JSON_PROBE_DIR=$DATA/eval/primitives/json JSON_PROBE_OUT=/tmp/plk-probe.tsv ./gradlew
    :test:partiql-tests-runner:test --tests 'org.partiql.runner.probe.JsonBaselineProbe'`. It runs each JSON case as
    the runner does, and writes each result with the error's code and phase. Its pass list must equal the report's.
+   Its `code` and `phase` columns are `plk_code` and `plk_phase`, which are set only for an EvaluationFail case PLK
+   passes. The `fail/` rows are not in it.
+3. Set the `note` column by hand, from the meanings above. `tests/json_baseline.rs` checks that it agrees with the
+   other columns.
 
 PLR, from the repository root:
 1. `cargo test -p partiql-conformance-tests --test mod --features "conformance_test, experimental"` gives the

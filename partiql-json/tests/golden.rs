@@ -1,6 +1,6 @@
 //! Checks every case of the golden file, `tests/data/plk-golden/text-golden.jsonl`, which PLK 1.9.0's own
-//! `JsonTextParser` produced. See `tests/data/plk-golden/README.md`. Each text case runs twice: through `parse`,
-//! which takes the fast path when it can, and through the exact path alone, which must match PLK by itself.
+//! `JsonTextParser` produced. See `tests/data/plk-golden/README.md`. Each case that is
+//! UTF-8 runs twice: through `parse` or `parse_utf8`, which takes the fast path when it can, and through the exact path alone, which must match PLK by itself.
 
 mod common;
 
@@ -27,8 +27,14 @@ fn every_golden_case_matches_plk() {
         let want = case["result"].as_object().unwrap();
         let skip_offset = OFFSET_MISMATCHES.contains(&name);
         if case["entry"] == "utf8" {
-            let got = parse_utf8(&common::input_bytes(parts), unique);
+            let bytes = common::input_bytes(parts);
+            let got = parse_utf8(&bytes, unique);
             failures.extend(common::compare(name, got, want, skip_offset));
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                let exact = JsonTextParser::new().parse_without_fast_path(text, unique);
+                let exact_name = format!("{name} (exact path)");
+                failures.extend(common::compare(&exact_name, exact, want, skip_offset));
+            }
         } else {
             let text = common::input_text(parts);
             let got = parse(&text, unique);

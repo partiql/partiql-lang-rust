@@ -151,9 +151,7 @@ pub fn error_fields(e: &JsonError) -> Map<String, Value> {
         }
         JsonError::JsonLimitExceeded { limit, max, .. } => {
             m.insert("limit".into(), limit.name().into());
-            if let Some(x) = max {
-                m.insert("max".into(), (*x).into());
-            }
+            m.insert("max".into(), (*max).into());
         }
         JsonError::JsonDuplicateKey { offset, .. } => {
             m.insert("offset".into(), (*offset).into());

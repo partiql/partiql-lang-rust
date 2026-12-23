@@ -23,6 +23,9 @@ const HEADER: &str = "file\tname\tmode\tassert\tplk\tplk_code\tplk_phase\tlegacy
 /// The note of a case PLR must pass: PLK passes it for the reason the case tests.
 const TARGET: &str = "target";
 
+/// The note of a case PLK passes on its INTERNAL_ERROR for every `CAST(x AS JSON)`, at compile time.
+const PLK_CAST_BUG: &str = "plk-cast-bug";
+
 /// The notes of an EvaluationFail case that PLK's runner passes on an error the case does not test,
 /// each with the PLK error codes it allows. These rows are not in the target.
 const PLK_NOT_TARGET: &[(&str, &[&str])] = &[
@@ -31,7 +34,7 @@ const PLK_NOT_TARGET: &[(&str, &[&str])] = &[
         "plk-lacks-feature",
         &["UNEXPECTED_TOKEN", "FUNCTION_NOT_FOUND"],
     ),
-    ("plk-cast-bug", &["INTERNAL_ERROR"]),
+    (PLK_CAST_BUG, &["INTERNAL_ERROR"]),
 ];
 
 /// The `PError` codes PLK 1.9.0 raises on the EvaluationFail cases it passes.
@@ -162,7 +165,8 @@ fn cases_in_tests(root: &Path) -> Vec<Key> {
     let mut files: Vec<String> = std::fs::read_dir(root.join(DATA).join(EVAL_DIR))
         .expect("the JSON eval directory; is the partiql-tests submodule checked out?")
         .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .filter(|f| f.ends_with(".ion"))
+        // A directory or another kind of file would hold cases this misses
+        .inspect(|f| assert!(f.ends_with(".ion"), "{EVAL_DIR}/{f} is not an Ion file"))
         .map(|f| format!("{EVAL_DIR}/{f}"))
         .collect();
     files.push(FAIL_FILE.to_string());
@@ -239,6 +243,18 @@ fn check_row(cols: &[&str]) -> Result<Vec<String>, String> {
             ));
         }
     }
+    // A target row passes for the reason it tests, so its error is none of PLK's refusals
+    let refusal = PLK_NOT_TARGET
+        .iter()
+        .find(|(_, codes)| codes.contains(code));
+    if let Some((name, _)) = refusal.filter(|_| notes.contains(&TARGET)) {
+        return Err(format!(
+            "`{TARGET}` has the error {code}, which is `{name}`"
+        ));
+    }
+    if notes.contains(&PLK_CAST_BUG) && *phase != "compile" {
+        return Err(format!("`{PLK_CAST_BUG}` is raised at compile time"));
+    }
     // A PLR pass is either a target row or an accidental pass.
     let plr_pass = *legacy == "pass" || *vm == "pass";
     let accidental = notes.contains(&PLR_ACCIDENTAL);
@@ -287,23 +303,18 @@ fn json_baseline_lists_every_json_case() {
     let mut errors = vec![];
     for (i, line) in lines.enumerate() {
         let cols: Vec<&str> = line.split('\t').collect();
+        // A row that is not valid is still listed, so it is not reported as missing too
+        if let [file, name, mode, assert, ..] = cols[..] {
+            let key: Key = (file.into(), name.into(), mode.into(), assert.into());
+            if !listed.insert(key.clone()) {
+                errors.push(format!("line {}: duplicate row {key:?}", i + 2));
+            }
+        }
         match check_row(&cols) {
             Ok(t) => t
                 .into_iter()
                 .for_each(|t| *totals.entry(t).or_default() += 1),
-            Err(e) => {
-                errors.push(format!("line {}: {e}", i + 2));
-                continue;
-            }
-        }
-        let key: Key = (
-            cols[0].into(),
-            cols[1].into(),
-            cols[2].into(),
-            cols[3].into(),
-        );
-        if !listed.insert(key.clone()) {
-            errors.push(format!("line {}: duplicate row {key:?}", i + 2));
+            Err(e) => errors.push(format!("line {}: {e}", i + 2)),
         }
     }
 

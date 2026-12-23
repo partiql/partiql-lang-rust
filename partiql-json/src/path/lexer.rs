@@ -381,7 +381,8 @@ fn dollar(lex: &mut logos::Lexer<'_, Raw>) -> Tok {
     variable_rest(lex)
 }
 
-/// A `\` starts a variable, written `$`, an identifier that starts with an escape, or nothing.
+/// A `\` starts a variable, whose `$` is written `\u0024`, or an identifier that starts with an escape, or
+/// nothing.
 fn backslash(lex: &mut logos::Lexer<'_, Raw>) -> Tok {
     let rest = lex.remainder().as_bytes();
     if rest.starts_with(b"u0024") {

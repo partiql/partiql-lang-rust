@@ -448,10 +448,9 @@ impl crate::JsonExpr {
     /// Checks the node as lowering does, for a plan that lowering did not build, such as a deserialized one. It
     /// recompiles the path from its text and requires the same variables and slots, checks the `RETURNING` type
     /// and the operator's set of `RETURNING` types, refuses `OMIT QUOTES` with no `RETURNING` over a JSON input or
-    /// with a `WITH` wrapper,
-    /// and requires each `DEFAULT` to be a value of the `RETURNING` type, which it casts to itself.
+    /// with a `WITH` wrapper, and requires each `DEFAULT` to be a value of the `RETURNING` type, which it casts to itself.
     ///
-    /// The legacy engine calls it before it runs a node.
+    /// Both engines call it before they run a node.
     pub fn validate(&self) -> Result<(), JsonPlanError> {
         use crate::JsonExpr;
         let (api, returning) = match self {

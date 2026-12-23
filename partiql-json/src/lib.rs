@@ -37,11 +37,10 @@
 //!   `JSON_VALUE ... RETURNING` to read an SQL value. An Ion value to JSON is FEATURE_NOT_SUPPORTED, because the
 //!   RFC hasn't decided how each Ion value maps.
 //! - **Comparison.** Comparing a value of type JSON, with JSON or with any other type, is FEATURE_NOT_SUPPORTED
-//!   in both modes: `=`, `<>`, `<`, `BETWEEN`, `IN`, `NULLIF`, simple `CASE`, a join on it, `DISTINCT`,
-//!   in an aggregate or a `COLL_*` function too, `GROUP BY`, `ORDER BY`, `MIN`, `MAX` and the set operations that
-//!   match rows, with JSON at any depth. A pair with NULL or MISSING at
-//!   the top is not compared, and neither is one value alone in `ORDER BY` or `MIN`. Compare an SQL value read
-//!   with `JSON_VALUE` instead.
+//!   in both modes: `=`, `<>`, `<`, `BETWEEN`, `IN`, `NULLIF`, simple `CASE`, a join on a JSON key,
+//!   `DISTINCT`, in an aggregate or a `COLL_*` function too, `GROUP BY`, `ORDER BY`, `MIN`, `MAX` and the set
+//!   operations that match rows, with JSON at any depth. A pair with NULL or MISSING at the top is not compared,
+//!   and neither is one value alone in `ORDER BY` or `MIN`. Compare an SQL value read with `JSON_VALUE` instead.
 //! - **`||` and `IN`** don't take a value of type JSON (`||` on either side, `IN` on the right):
 //!   FUNCTION_TYPE_MISMATCH. Read a scalar with `JSON_VALUE` first. `FROM` iterates an SQL/JSON array.
 //!
@@ -77,7 +76,8 @@
 //! differ on the JVM.
 //!
 //! **Fatal errors.** A lone surrogate, escaped, is [`JsonError::FeatureNotSupported`], and a limit is
-//! [`JsonError::JsonLimitExceeded`]. Both are fatal in both modes: one row can stop a permissive query.
+//! [`JsonError::JsonLimitExceeded`]. [`JsonError::Internal`] is a bug in this crate. All three are fatal in both
+//! modes: one row can stop a permissive query.
 
 #![deny(rust_2018_idioms)]
 #![deny(clippy::all)]

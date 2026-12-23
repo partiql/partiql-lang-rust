@@ -477,16 +477,23 @@ pub fn target(edges: usize, query: Query, start: Start) -> Target {
 /// Lowers and plans `query` in permissive mode.
 pub fn plan(query: &str) -> EvalPlan {
     let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let logical = lower(&catalog, query);
     EvaluatorPlanner::new(EvaluationMode::Permissive, &catalog)
-        .compile(&logical(query))
+        .compile(&logical)
         .expect("the query plans")
 }
 
 /// Lowers `query` as [`plan`] does, with no catalog.
 pub fn logical(query: &str) -> partiql_logical::LogicalPlan<partiql_logical::BindingsOp> {
-    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    lower(&PartiqlCatalog::default().to_shared_catalog(), query)
+}
+
+fn lower(
+    catalog: &dyn SharedCatalog,
+    query: &str,
+) -> partiql_logical::LogicalPlan<partiql_logical::BindingsOp> {
     let parsed = Parser::default().parse(query).expect("the query parses");
-    LogicalPlanner::new(&catalog as &dyn SharedCatalog)
+    LogicalPlanner::new(catalog)
         .lower(&parsed)
         .expect("the query lowers")
 }

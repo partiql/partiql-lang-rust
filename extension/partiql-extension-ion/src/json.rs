@@ -35,6 +35,12 @@ fn invalid(reason: impl Into<String>) -> IonDecodeError {
     IonDecodeError::InvalidJson(reason.into())
 }
 
+/// The text of `s`, which is `what`. A symbol can have no text, as `$0` has none.
+fn symbol_text<'a>(s: &'a Symbol, what: &str) -> Result<&'a str, IonDecodeError> {
+    s.text()
+        .ok_or_else(|| invalid(format!("{what} must have text")))
+}
+
 /// A builder error, for depth or size, with its own text.
 fn build_error(e: BuildError) -> IonDecodeError {
     invalid(e.to_string())
@@ -134,7 +140,7 @@ impl Annotations {
         }
         for annot in reader.annotations().skip(skip) {
             let annot = annot?;
-            let text = annot.text_or_error()?;
+            let text = symbol_text(&annot, "an annotation")?;
             if a.len == 0 {
                 a.datetime = DatetimeKind::from_annotation(text);
             }
@@ -336,9 +342,7 @@ where
                     break;
                 }
                 let name = reader.field_name()?;
-                let key = name
-                    .text()
-                    .ok_or_else(|| invalid("a field name must have text"))?;
+                let key = symbol_text(&name, "a field name")?;
                 b.key(key).map_err(build_error)?;
                 let annotations = Annotations::read(reader, 0)?;
                 read_item(reader, item, &annotations, b)?;
@@ -361,6 +365,8 @@ where
 /// The scale of `d`, in O(1). ion-rs' `Decimal::scale()` negates the exponent, which overflows for an exponent of
 /// `i64::MIN`, as in `1d-9223372036854775808`: a debug build panics and a release build returns `i64::MIN`. That
 /// scale is past every limit, so it is `None` here in both. ion-rs has no other way to read the exponent.
+///
+/// A build with both overflow checks and `panic = "abort"` can't catch that panic, so such a number aborts it.
 pub(crate) fn scale(d: &Decimal) -> Option<i64> {
     std::panic::catch_unwind(|| d.scale())
         .ok()
@@ -442,7 +448,7 @@ where
             break;
         }
         let name = reader.field_name()?;
-        let name = name.text_or_error()?;
+        let name = symbol_text(&name, "a field name")?;
         let Some(field) = fields.iter().copied().find(|f| f.name() == name) else {
             return Err(invalid(format!(
                 "{annot} has an unexpected field {}",
@@ -608,6 +614,12 @@ fn read_second(d: Decimal) -> Option<(u8, u32)> {
 }
 
 /// Writes a value of type JSON: `$json::` and then the item, in the form [`decode_json`] reads.
+///
+/// Ion has one int type and no declared precision, so an item read back can differ from the one written: a BIGINT
+/// that fits INTEGER is an INTEGER, and a DECIMAL's precision is at least its scale. ion-rs' text writer doesn't
+/// escape control characters, and its text reader refuses them, so a string that holds one reads back only from
+/// binary Ion.
+// TODO: write a control character as an escape in text Ion once ion-rs' text writer does.
 pub(crate) fn encode_json<I>(writer: &mut I, item: &JsonItem) -> IonEncodeResult
 where
     I: IonWriter,

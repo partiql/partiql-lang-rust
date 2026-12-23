@@ -78,3 +78,9 @@ name = "fuzz_cast"
 path = "fuzz_targets/fuzz_cast.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "fuzz_ops"
+path = "fuzz_targets/fuzz_ops.rs"
+test = false
+doc = false

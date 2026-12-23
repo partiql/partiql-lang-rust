@@ -12,9 +12,11 @@ use partiql_ast_passes::error::AstTransformError;
 use partiql_catalog::catalog::PartiqlCatalog;
 use partiql_catalog::context::SystemContext;
 use partiql_eval::env::basic::MapBindings;
-use partiql_eval::error::EvaluationError;
+use partiql_eval::error::{EvaluationError, PlanningError};
 use partiql_eval::eval::BasicContext;
 use partiql_eval::plan::{EvaluationMode, EvaluatorPlanner};
+use partiql_logical::graph::{PathPatternMatch, ValueFilter};
+use partiql_logical::{BindingsOp, ExprQuery, JsonExpr, LogicalPlan, ValueExpr};
 use partiql_logical_planner::LogicalPlanner;
 use partiql_value::{bag, tuple, DateTime, Value};
 
@@ -543,34 +545,65 @@ fn from_over_a_json_array_is_one_row_per_element() {
     }
 }
 
-// A plan that doesn't come from the logical planner, such as a deserialized one, is checked again when it
-// compiles: here the PASSING name no longer matches the path's variable.
-#[test]
-fn an_invalid_plan_node_is_refused_when_it_compiles() {
-    use partiql_logical::{BindingsOp, ExprQuery, JsonExpr, ValueExpr};
+/// `query` lowered to a plan, with `edit` applied to its one expression.
+fn edited_plan(query: &str, edit: impl Fn(&mut ValueExpr)) -> LogicalPlan<BindingsOp> {
     let catalog = PartiqlCatalog::default().to_shared_catalog();
     let parsed = partiql_parser::Parser::default()
-        .parse("JSON_VALUE('{}', 'lax $x' PASSING 1 AS x)")
+        .parse(query)
         .expect("parse");
     let mut logical = LogicalPlanner::new(&catalog).lower(&parsed).expect("lower");
     let ids: Vec<_> = logical.operators_by_id().map(|(id, _)| id).collect();
     let mut changed = false;
     for id in ids {
-        if let Some(BindingsOp::ExprQuery(ExprQuery {
-            expr: ValueExpr::Json(JsonExpr::Value(v)),
-            ..
-        })) = logical.operator_as_mut(id)
-        {
-            v.api.passing[0].name = "y".to_string();
+        if let Some(BindingsOp::ExprQuery(ExprQuery { expr, .. })) = logical.operator_as_mut(id) {
+            edit(expr);
             changed = true;
         }
     }
-    assert!(changed, "the plan has a JSON_VALUE node");
-    for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
-        let err = EvaluatorPlanner::new(mode, &catalog)
-            .compile(&logical)
-            .err()
-            .expect("an invalid plan is refused");
-        assert!(format!("{err:?}").contains("INVALID_JSON_PATH"), "{err:?}");
+    assert!(changed, "{query} is one expression");
+    logical
+}
+
+// A plan that doesn't come from the logical planner, such as a deserialized one, is checked again when it
+// compiles: here the PASSING name no longer matches the path's variable. The plan is wrong and not this crate,
+// so the error is not an `IllegalState`.
+#[test]
+fn an_invalid_plan_node_is_refused_when_it_compiles() {
+    let query = "JSON_VALUE('{}', 'lax $x' PASSING 1 AS x)";
+    let renamed = edited_plan(query, |expr| match expr {
+        ValueExpr::Json(JsonExpr::Value(v)) => v.api.passing[0].name = "y".to_string(),
+        other => panic!("{other:?}"),
+    });
+    let in_a_graph_where = edited_plan(
+        "(g MATCH (n WHERE JSON_EXISTS('{}', 'lax $x' PASSING 1 AS x)))",
+        |expr| {
+            let ValueExpr::GraphMatch(m) = expr else {
+                panic!("{expr:?}");
+            };
+            let PathPatternMatch::Node(node) = &mut m.pattern else {
+                panic!("{:?}", m.pattern);
+            };
+            match &mut node.spec.filter {
+                ValueFilter::Filter(exprs) => match exprs.as_mut_slice() {
+                    [ValueExpr::Json(JsonExpr::Exists(e))] => {
+                        e.api.passing[0].name = "y".to_string();
+                    }
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            }
+        },
+    );
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    for plan in [renamed, in_a_graph_where] {
+        for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
+            let Err(err) = EvaluatorPlanner::new(mode, &catalog).compile(&plan) else {
+                panic!("an invalid plan is refused");
+            };
+            let [PlanningError::InvalidPlan(why)] = err.errors.as_slice() else {
+                panic!("{err:?}");
+            };
+            assert!(why.contains("INVALID_JSON_PATH"), "{why}");
+        }
     }
 }
