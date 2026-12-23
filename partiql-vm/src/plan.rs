@@ -99,8 +99,9 @@ pub struct CursorInfo {
     /// The source's rows are in an order known when the query compiles (a list), so each
     /// has a position (`AT`). A cursor bound to a value when it opens learns it then.
     pub ordered: bool,
-    /// How many registers the source fills, from `slot_base`: one per projection of its layout.
-    pub(crate) slots: u16,
+    /// The registers in this cursor's window: one per projection of the scan's layout, or one for
+    /// a scan that reads whole values. The source can write no others.
+    pub(crate) width: u16,
 }
 
 /// Compiled query execution plan — pure bytecode.
@@ -790,12 +791,15 @@ impl<'vm> QueryIterator<'vm> {
                     banks[1].rewind(floor);
                     banks[bank_id].reset();
                     let info = &self.vm.compiled.cursors[c];
-                    let window = &mut regs[info.slot_base as usize..];
+                    let base = info.slot_base as usize;
+                    let Some(window) = regs.get_mut(base..base + info.width as usize) else {
+                        return Some(Err(EngineError::IllegalState(format!(
+                            "the registers of cursor {cursor_id} are out of range"
+                        ))));
+                    };
                     // A source may write only the fields the row has. The rest must not keep the
                     // last row's values, whose memory was just reset
-                    for reg in window.iter_mut().take(info.slots as usize) {
-                        *reg = ValueRef::Missing;
-                    }
+                    window.fill(ValueRef::Missing);
 
                     let cursor = match self.vm.cursors.get_mut(c) {
                         Some(Some(c)) => c,

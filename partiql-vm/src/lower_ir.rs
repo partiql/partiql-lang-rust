@@ -690,20 +690,15 @@ impl<'a> Lowerer<'a> {
         id
     }
 
-    /// Register a cursor reading `scan_id` into the registers from `slot_base`.
-    fn add_cursor(&mut self, scan_id: ScanId, slot_base: SlotId) -> Result<u16> {
+    /// Register a cursor reading `scan_id` into the registers of `window`.
+    fn add_cursor(&mut self, scan_id: ScanId, window: Range<SlotId>) -> Result<u16> {
         let cursor_id = count_u16(self.cursors.len(), "cursors")?;
         let ordered = self.ordered_scans.contains(&scan_id);
-        // A scan with no layout of its own reads whole values
-        let slots = match self.scan_metadata.get(&scan_id) {
-            Some(scan) => count_u16(scan.layout.projections.len(), "fields of a scan")?,
-            None => 1,
-        };
         self.cursors.push(CursorInfo {
             scan_id,
-            slot_base,
+            slot_base: window.start,
             ordered,
-            slots,
+            width: count_u16(window.len(), "fields of a scan")?,
         });
         Ok(cursor_id)
     }
@@ -926,7 +921,7 @@ impl<'a> Lowerer<'a> {
                 unbound: false,
             });
             return Ok(Op::Scan(ScanLoop {
-                cursor: self.add_cursor(scan_id, row)?,
+                cursor: self.add_cursor(scan_id, row..row + 1)?,
                 open: Open::Expr {
                     src,
                     expr,
@@ -976,7 +971,7 @@ impl<'a> Lowerer<'a> {
         );
         self.scans.insert(scan_id, ScanKind::Bound);
         Ok(Some(Op::Scan(ScanLoop {
-            cursor: self.add_cursor(scan_id, row)?,
+            cursor: self.add_cursor(scan_id, row..row + 1)?,
             open: Open::Bound,
             window: row..row + 1,
             whole_row: true,
@@ -1022,7 +1017,7 @@ impl<'a> Lowerer<'a> {
                     scan_id,
                     expr: &scan.expr,
                     binding: binding.clone(),
-                    cursor: self.add_cursor(scan_id, window.start)?,
+                    cursor: self.add_cursor(scan_id, window.clone())?,
                     window,
                     whole_row: binding.base_row_slot.is_some(),
                     position,
@@ -1348,7 +1343,7 @@ impl<'a> Lowerer<'a> {
         self.inline_scans.insert(scan_id, vec![ValueOwned::Missing]);
         let window = self.alloc(1)?;
         let input = Op::Scan(ScanLoop {
-            cursor: self.add_cursor(scan_id, window.start)?,
+            cursor: self.add_cursor(scan_id, window.clone())?,
             open: Open::Bound,
             window,
             whole_row: true,
@@ -1448,7 +1443,7 @@ impl<'a> Lowerer<'a> {
         self.scan_metadata
             .insert(scan_id, ScanMetadata { layout, object_id });
         self.scans.insert(scan_id, ScanKind::Bound);
-        let cursor = self.add_cursor(scan_id, row)?;
+        let cursor = self.add_cursor(scan_id, row..row + 1)?;
         let sorter = count_u16(self.sorters.len(), "subqueries")?;
         self.sorters.push(SorterMetadata {
             keys: SortKeys::Group(0),

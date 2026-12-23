@@ -191,7 +191,8 @@ pub trait DataSource {
     /// Returns `Ok(true)` if a row was read, `Ok(false)` if no more rows.
     /// The writer is used to populate the target slots specified in the
     /// `ScanLayout` that was passed when creating this data source. The VM sets each of them to
-    /// MISSING before the call, so a source may leave out a field its row doesn't have.
+    /// MISSING before every call, also after the source is opened again, so a source may leave out a
+    /// field its row doesn't have. The writer refuses any other slot.
     fn next_row(&mut self, writer: &mut super::RegisterWriter<'_, '_>) -> Result<bool>;
 
     /// Close the data source and release any resources.

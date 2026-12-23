@@ -18,8 +18,8 @@ use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 /// The fields each row has: `k` its number, `s` a string, `n` a number, `l` a list of a string, and
-/// `j` a value of type JSON.
-const ROWS: [&str; 4] = ["ksnlj", "k", "ks", "k"];
+/// `j` a value of type JSON. Reading `past` writes one slot past the field's own.
+const ROWS: [&[&str]; 4] = [&["k", "s", "n", "l", "j"], &["k"], &["k", "s"], &["k"]];
 
 struct Rows {
     layout: ScanLayout,
@@ -33,7 +33,8 @@ impl Rows {
         self.text.push(text.into());
         let stored: &str = self.text.last().expect("just pushed");
         // SAFETY: the boxed text doesn't move when the `Vec` grows, and lives until the next row, as
-        // `BufferStability::UntilNext` says.
+        // `BufferStability::UntilNext` says. `next_row` passes the result only to its `writer`, in the
+        // same call.
         unsafe { std::mem::transmute::<&str, &'s str>(stored) }
     }
 }
@@ -56,7 +57,10 @@ impl DataSource for Rows {
             let ScanSourceType::FieldPath(name) = projection.source.source_type.clone() else {
                 panic!("only fields are read");
             };
-            if !fields.contains(&name) {
+            if name == "past" {
+                writer.write_i64(slot + 1, 0)?;
+            }
+            if !fields.contains(&name.as_str()) {
                 continue;
             }
             match name.as_str() {
@@ -151,6 +155,10 @@ fn text(view: &mut ValueView<'_>) -> String {
 
 /// The rows of `query` over the table `t`, each as its columns' texts.
 fn run(query: &str) -> Vec<String> {
+    try_run(query).expect("rows")
+}
+
+fn try_run(query: &str) -> crate::Result<Vec<String>> {
     let mut catalog = PartiqlCatalog::default();
     let mut shapes = PartiqlShapeBuilder::default();
     let open = shapes.new_struct(StructType::new(
@@ -181,7 +189,7 @@ fn run(query: &str) -> Vec<String> {
     let ExecutionResult::Query(rows) = vm.execute().expect("execute");
     let mut out = vec![];
     for row in rows {
-        let row = row.expect("a row");
+        let row = row?;
         let columns: Vec<String> = fields
             .iter()
             .map(|FieldShape { value, .. }| match value {
@@ -193,7 +201,7 @@ fn run(query: &str) -> Vec<String> {
             .collect();
         out.push(columns.join(" "));
     }
-    out
+    Ok(out)
 }
 
 #[test]
@@ -207,6 +215,15 @@ fn an_absent_field_is_missing() {
             "3 s3 - - -",
             "4 - - - -"
         ]
+    );
+}
+
+#[test]
+fn a_source_can_not_write_past_its_fields() {
+    let err = try_run("SELECT t.k, t.past FROM t").expect_err("a stray write");
+    assert!(
+        matches!(err, crate::EngineError::SlotOutOfBounds(_)),
+        "{err:?}"
     );
 }
 
