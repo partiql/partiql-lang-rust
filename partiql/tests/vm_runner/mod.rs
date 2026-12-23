@@ -10,6 +10,7 @@ use partiql_catalog::catalog::{MutableCatalog, PartiqlCatalog, TypeEnvEntry};
 use partiql_common::catalog::EntryId;
 use partiql_logical_planner::{LogicalPlanner, VarRefResolution};
 use partiql_types::{PartiqlShapeBuilder, StructConstraint, StructType};
+use partiql_value::SimpleGraph;
 use partiql_value::{Bag, BindingsName, List, Tuple, Value};
 use partiql_vm::source::{
     BufferStability, CatalogScans, DataSource, DataSourceHandle, DataSourceMetadata, PhysicalType,
@@ -20,6 +21,8 @@ use partiql_vm::{
     CompilationCatalog, CompilationContext, EngineError, EvaluationMode, ExecutionCatalog,
     ExecutionContext, ExecutionResult, PartiQLVM, PlanCompiler,
 };
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 /// What a VM run gives: its rows, or the message of its first error; and its graph work.
@@ -587,12 +590,32 @@ fn write_value_to_slot(
     }
 }
 
-/// A `partiql_value` graph as the VM holds it, sharing its topology.
-fn vm_graph(graph: &partiql_value::Graph) -> partiql_vm::Result<std::sync::Arc<VmGraph>> {
-    match graph {
-        partiql_value::Graph::Simple(g) => VmGraph::try_from_simple(g),
-        _ => Err(EngineError::NotImplemented),
-    }
+thread_local! {
+    /// The VM graph of each graph value this thread converted that is still alive.
+    static VM_GRAPHS: RefCell<Vec<(Weak<SimpleGraph>, Arc<VmGraph>)>> = const { RefCell::new(vec![]) };
+}
+
+/// A `partiql_value` graph as the VM holds it, sharing its topology. One graph value gives the
+/// same VM graph on every run, so what the VM keeps with it, such as its seed indexes, lasts
+/// as long as the value, as `partiql-eval`'s does with the value itself.
+fn vm_graph(graph: &partiql_value::Graph) -> partiql_vm::Result<Arc<VmGraph>> {
+    let partiql_value::Graph::Simple(g) = graph else {
+        return Err(EngineError::NotImplemented);
+    };
+    VM_GRAPHS.with(|graphs| {
+        let mut graphs = graphs.borrow_mut();
+        graphs.retain(|(value, _)| value.strong_count() > 0);
+        // A held `Weak` keeps the allocation, so no other graph value takes its address
+        if let Some((_, vm)) = graphs
+            .iter()
+            .find(|(value, _)| value.as_ptr() == Rc::as_ptr(g))
+        {
+            return Ok(Arc::clone(vm));
+        }
+        let vm = VmGraph::try_from_simple(g)?;
+        graphs.push((Rc::downgrade(g), Arc::clone(&vm)));
+        Ok(vm)
+    })
 }
 
 /// A `partiql_value` datetime written into the VM, its fraction of a second rounded to

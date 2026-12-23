@@ -18,12 +18,14 @@ use crate::error::{EngineError, Result};
 use crate::graph_match::{GraphFunc, GraphSiteCode, Routine, SiteOutput};
 use crate::plan::{copy_value_ref_to_bank, EvaluationMode};
 use crate::value::{variant, ValueRef};
-use crate::value::{GraphHandle, VmGraph};
+use crate::value::{GraphHandle, NodeField, ValueOwned, VmGraph};
 use crate::value::{TupleField, TupleRef};
 use partiql_graph::element::{self, ElementError, ElementValue};
 use partiql_graph::evaluator::GraphEvaluator;
+use partiql_graph::kernel::{self, ProvenKernels};
 use partiql_graph::plan::FilterId;
 use partiql_graph::result::GraphElement;
+use partiql_graph::seed::{SeedIndexes, SeedKey, SeedRead, SeedValue};
 use partiql_graph::simple_graph::engine::SimpleGraphEngine;
 use partiql_graph::simple_graph::types::SimpleGraphTypes;
 use partiql_graph::{GraphError, GraphHost, GraphWork};
@@ -182,6 +184,12 @@ impl QueryIterator<'_> {
                 failed: Cell::new(false),
                 kept: RefCell::new(vec![None; code.filters.len()]),
                 nodes: graph.topology().node_count(),
+                graph: &graph,
+                proven: match code.kernels.is_empty() {
+                    true => ProvenKernels::default(),
+                    false => kernel::prove(&*graph, &code.kernels, code.filters.len()),
+                },
+                strict,
             };
             let engine = SimpleGraphEngine::over_topology(Arc::clone(graph.topology()), &host);
             let evaluator = GraphEvaluator::new(engine);
@@ -606,6 +614,10 @@ struct VmHost<'h, 'c, 'vm> {
     /// For each node WHERE whose result can be kept, what it gave at each node so far.
     kept: RefCell<Vec<Option<Box<[Kept]>>>>,
     nodes: usize,
+    graph: &'h Arc<VmGraph>,
+    /// The node WHERE expressions whose kernel is proven over this graph, by `FilterId`.
+    proven: ProvenKernels,
+    strict: bool,
 }
 
 /// What a node WHERE gave at a node, kept for the rest of one run of a match, as
@@ -623,6 +635,82 @@ impl VmHost<'_, '_, '_> {
     fn fail(&self, error: EngineError) {
         if !self.failed.replace(true) {
             *self.error.borrow_mut() = Some(error);
+        }
+    }
+
+    /// Whether WHERE `id`'s result at a node can be kept when only `variable` is bound.
+    fn keeps(&self, id: FilterId, variable: &str) -> bool {
+        self.code
+            .node_only
+            .get(id.0 as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|reads| reads.iter().all(|r| r.matcher().matches(variable)))
+    }
+
+    /// What kept WHERE `id` gives at `node`, bound to `variable`, as `partiql-eval` answers
+    /// it: from its proven kernel, from its table, or by testing it once. `None` when it
+    /// raises an error at `node`; the caller then evaluates it in place, which reports it.
+    fn kept_test(&self, id: FilterId, variable: &str, node: GNodeId) -> Option<bool> {
+        if let Some(Some(kernel)) = self.proven.get(id.0 as usize) {
+            if let Some(result) = kernel.test(&**self.graph, node) {
+                return Some(result);
+            }
+        }
+        let index = id.0 as usize;
+        let known = self.kept.borrow()[index]
+            .as_ref()
+            .map_or(Kept::Unknown, |table| table[node.index()]);
+        let kept = match known {
+            Kept::Unknown => {
+                let answer = self
+                    .cx
+                    .borrow_mut()
+                    .node_test(self.code, id, variable, node);
+                let kept = match answer {
+                    Some(true) => Kept::True,
+                    Some(false) => Kept::False,
+                    None => Kept::Errors,
+                };
+                let mut tables = self.kept.borrow_mut();
+                let table = tables[index]
+                    .get_or_insert_with(|| vec![Kept::Unknown; self.nodes].into_boxed_slice());
+                table[node.index()] = kept;
+                kept
+            }
+            known => known,
+        };
+        match kept {
+            Kept::True => Some(true),
+            Kept::False => Some(false),
+            Kept::Errors | Kept::Unknown => None,
+        }
+    }
+
+    /// What seed read `read` gives at `node`, as the VM's path step reads it with only the
+    /// head bound: the index is exact only where the step raises no error.
+    fn seed_value(&self, read: &SeedRead, node: GNodeId) -> SeedValue {
+        let field = match read {
+            SeedRead::ElementId => {
+                return match self.graph.topology().id(GElemRef::Node(node)) {
+                    Some(id) => SeedValue::Key(SeedKey::Str(id.to_string())),
+                    None => SeedValue::Inexact,
+                }
+            }
+            SeedRead::Property(key) => self.graph.node_field(node, key),
+        };
+        match field {
+            NodeField::Value(ValueOwned::I64(i)) => SeedValue::Key(SeedKey::Int(*i)),
+            NodeField::Value(ValueOwned::String(s)) => SeedValue::Key(SeedKey::Str(s.clone())),
+            NodeField::Value(ValueOwned::Null) => SeedValue::Null,
+            NodeField::Value(ValueOwned::Missing) => SeedValue::Missing,
+            NodeField::Value(_) => SeedValue::Inexact,
+            // A step on NULL finds MISSING with no error
+            NodeField::Null => SeedValue::Missing,
+            // A step that finds no value is an error in strict mode
+            NodeField::NoPayload | NodeField::NotStruct | NodeField::Absent if self.strict => {
+                SeedValue::Inexact
+            }
+            NodeField::NoPayload | NodeField::NotStruct | NodeField::Absent => SeedValue::Missing,
         }
     }
 }
@@ -649,6 +737,38 @@ impl GraphHost for VmHost<'_, '_, '_> {
         if self.failed.get() {
             return false;
         }
+        // A node bound alone: a WHERE that reads only it gives what it gave at the node
+        // before, as in `partiql-eval`
+        if let ([(name, GElemRef::Node(node))], []) = (singles, groups) {
+            for (at, id) in filters.iter().enumerate() {
+                let answer = match self.keeps(*id, name) {
+                    true => self.kept_test(*id, name, *node),
+                    false => None,
+                };
+                let pass = match answer {
+                    Some(pass) => pass,
+                    None => {
+                        let answer = self.cx.borrow_mut().filter(
+                            self.code,
+                            &filters[at..=at],
+                            singles,
+                            groups,
+                        );
+                        match answer {
+                            Ok(pass) => pass,
+                            Err(e) => {
+                                self.fail(e);
+                                return false;
+                            }
+                        }
+                    }
+                };
+                if !pass || self.failed.get() {
+                    return false;
+                }
+            }
+            return true;
+        }
         let answer = self
             .cx
             .borrow_mut()
@@ -667,48 +787,31 @@ impl GraphHost for VmHost<'_, '_, '_> {
         if self.failed.get() {
             return None;
         }
-        let keeps = |id: &FilterId| {
-            self.code
-                .node_only
-                .get(id.0 as usize)
-                .and_then(Option::as_ref)
-                .is_some_and(|reads| reads.iter().all(|r| r.matcher().matches(variable)))
-        };
-        if !filters.iter().all(keeps) {
+        if !filters.iter().all(|id| self.keeps(*id, variable)) {
             return None;
         }
         // In order, stopping at the first that is not true, as `filter` does
         for id in filters {
-            let index = id.0 as usize;
-            let known = self.kept.borrow()[index]
-                .as_ref()
-                .map_or(Kept::Unknown, |table| table[node.index()]);
-            let kept = match known {
-                Kept::Unknown => {
-                    let answer = self
-                        .cx
-                        .borrow_mut()
-                        .node_test(self.code, *id, variable, node);
-                    let kept = match answer {
-                        Some(true) => Kept::True,
-                        Some(false) => Kept::False,
-                        None => Kept::Errors,
-                    };
-                    let mut tables = self.kept.borrow_mut();
-                    let table = tables[index]
-                        .get_or_insert_with(|| vec![Kept::Unknown; self.nodes].into_boxed_slice());
-                    table[node.index()] = kept;
-                    kept
-                }
-                known => known,
-            };
-            match kept {
-                Kept::True => {}
-                Kept::False => return Some(false),
-                Kept::Errors | Kept::Unknown => return None,
+            if !self.kept_test(*id, variable, node)? {
+                return Some(false);
             }
         }
         Some(true)
+    }
+
+    fn seed(&self, variable: &str, filter: FilterId) -> Option<Vec<GNodeId>> {
+        if self.failed.get() {
+            return None;
+        }
+        let hint = self.code.seeds.iter().find(|hint| hint.filter == filter)?;
+        if !hint.var.matcher().matches(variable) {
+            return None;
+        }
+        let index = SeedIndexes::answer(&**self.graph, &hint.read, self.strict, |node| {
+            self.seed_value(&hint.read, node)
+        })
+        .index()?;
+        index.lookup(&hint.key).map(<[GNodeId]>::to_vec)
     }
 }
 

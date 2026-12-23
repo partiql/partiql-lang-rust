@@ -275,9 +275,26 @@ pub struct SimpleGraph {
     derived: Derived,
 }
 
-/// One value of each type that callers keep with a graph value, by type.
+/// One value of each type that callers keep with a graph value, by type (EXPERIMENTAL). A
+/// graph value of another engine, such as `partiql-vm`'s, keeps one too, so the same derived
+/// types serve both.
 #[derive(Default)]
-struct Derived(Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>);
+pub struct Derived(Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>);
+
+impl Derived {
+    /// The `T` kept here; the first call for a `T` makes it with `T::default()`.
+    pub fn get<T: Any + Default + Send + Sync>(&self) -> Arc<T> {
+        let mut derived = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let value = derived
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Arc::new(T::default()))
+            .clone();
+        drop(derived);
+        value
+            .downcast::<T>()
+            .expect("the entry for TypeId::of::<T>() holds a T")
+    }
+}
 
 impl SimpleGraph {
     /// The graph's ids, labels, edge ends, adjacency index and order.
@@ -338,19 +355,7 @@ impl SimpleGraph {
     /// `Mutex`, and `T` must be `Send + Sync`, so that it stays sound when graph values can be
     /// shared across threads.
     pub fn derived<T: Any + Default + Send + Sync>(&self) -> Arc<T> {
-        let mut derived = self
-            .derived
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let value = derived
-            .entry(TypeId::of::<T>())
-            .or_insert_with(|| Arc::new(T::default()))
-            .clone();
-        drop(derived);
-        value
-            .downcast::<T>()
-            .expect("the entry for TypeId::of::<T>() holds a T")
+        self.derived.get()
     }
 
     /// The payload slot of `elem`, `&None` for an element the graph does not have.

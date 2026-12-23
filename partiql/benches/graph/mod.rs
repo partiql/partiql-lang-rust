@@ -477,13 +477,18 @@ pub fn target(edges: usize, query: Query, start: Start) -> Target {
 /// Lowers and plans `query` in permissive mode.
 pub fn plan(query: &str) -> EvalPlan {
     let catalog = PartiqlCatalog::default().to_shared_catalog();
-    let parsed = Parser::default().parse(query).expect("the query parses");
-    let logical = LogicalPlanner::new(&catalog as &dyn SharedCatalog)
-        .lower(&parsed)
-        .expect("the query lowers");
     EvaluatorPlanner::new(EvaluationMode::Permissive, &catalog)
-        .compile(&logical)
+        .compile(&logical(query))
         .expect("the query plans")
+}
+
+/// Lowers `query` as [`plan`] does, with no catalog.
+pub fn logical(query: &str) -> partiql_logical::LogicalPlan<partiql_logical::BindingsOp> {
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let parsed = Parser::default().parse(query).expect("the query parses");
+    LogicalPlanner::new(&catalog as &dyn SharedCatalog)
+        .lower(&parsed)
+        .expect("the query lowers")
 }
 
 /// The bindings of a query over `graph`: `g` is the graph. Cloning them shares the graph, so
@@ -572,3 +577,4 @@ impl EvalContext for WorkContext<'_> {
 }
 
 pub mod search;
+pub mod vm;

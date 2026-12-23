@@ -16,6 +16,7 @@ use crate::expr::{
     LoweredSubqueries, SlotResolver,
 };
 use crate::field_resolver::{CompileContext, ExprFieldExtractor};
+use crate::graph_match::SeedHint;
 use crate::plan::{
     CursorInfo, EvaluationMode, ObjectId, ScanId, ScanMetadata, SortKeys, SortOrder,
     SorterMetadata, TableFnScanMetadata,
@@ -24,6 +25,7 @@ use crate::source::{
     DataSourceHandle, ScanLayout, ScanProjection, ScanSource, TableFunctionHandle,
 };
 use crate::value::{variant, FieldName, FieldShape, PhysicalType, RowShape, Shape, ValueOwned};
+use partiql_graph::kernel::KernelHint;
 use partiql_graph::lower::{self as graph_lower, LowerError, WhereLowering, WhereSite};
 use partiql_graph::plan::{FilterId, PathPatternMatch};
 use partiql_graph::reach as graph_reach;
@@ -308,6 +310,8 @@ pub(crate) struct GraphSite {
     /// For each `FilterId` of a node WHERE that reads only element variables and literals,
     /// the variables it reads.
     pub(crate) node_only: Vec<Option<Vec<BindingsName<'static>>>>,
+    pub(crate) kernels: Vec<KernelHint>,
+    pub(crate) seeds: Vec<SeedHint>,
     /// `GRAPH_TABLE`'s columns, each with its register; none for the `(g MATCH ...)` form.
     pub(crate) columns: Option<Vec<(String, Expr, SlotId)>>,
     /// The match's value is the number of its rows, which are not built.
@@ -1271,6 +1275,8 @@ impl<'a> Lowerer<'a> {
             plan,
             filters,
             node_only: wheres.node_only,
+            kernels: wheres.kernels,
+            seeds: wheres.seeds,
             columns,
             count,
             declared,
@@ -2605,6 +2611,8 @@ struct CollectWheres {
     /// For each expression of a node WHERE that reads only element variables and literals
     /// ([`graph_lower::node_only_reads`]), the variables it reads.
     node_only: Vec<Option<Vec<BindingsName<'static>>>>,
+    kernels: Vec<KernelHint>,
+    seeds: Vec<SeedHint>,
 }
 
 impl WhereLowering for CollectWheres {
@@ -2615,13 +2623,34 @@ impl WhereLowering for CollectWheres {
     ) -> std::result::Result<Box<[FilterId]>, LowerError> {
         let mut ids = Vec::with_capacity(exprs.len());
         for expr in exprs {
-            let mut reads = vec![];
-            let node_only = matches!(site, WhereSite::Node(_))
-                && graph_lower::node_only_reads(expr, self.elements, &mut reads);
-            self.node_only.push(node_only.then_some(reads));
             let id = u32::try_from(self.exprs.len()).map_err(|_| {
                 LowerError::IllegalState("a graph match with too many WHERE clauses".into())
             })?;
+            let mut reads = vec![];
+            let node_only = matches!(site, WhereSite::Node(_))
+                && graph_lower::node_only_reads(expr, self.elements, &mut reads);
+            // As `partiql-eval` plans them: a node WHERE expression that reads only its node
+            // may run as a kernel, and a node WHERE of one expression may seed its head
+            if let (true, WhereSite::Node(label)) = (node_only, site) {
+                if let Some(kernel) = graph_lower::plan_kernel(expr) {
+                    self.kernels.push(KernelHint {
+                        filter: FilterId(id),
+                        kernel,
+                        label: label.clone(),
+                    });
+                }
+            }
+            if let ([_], WhereSite::Node(_)) = (exprs, site) {
+                if let Some((var, read, _, key)) = graph_lower::seed_conjunct(expr, self.elements) {
+                    self.seeds.push(SeedHint {
+                        filter: FilterId(id),
+                        var,
+                        read,
+                        key,
+                    });
+                }
+            }
+            self.node_only.push(node_only.then_some(reads));
             self.exprs.push(expr.clone());
             ids.push(FilterId(id));
         }
