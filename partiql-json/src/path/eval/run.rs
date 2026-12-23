@@ -543,9 +543,10 @@ impl<'a, 'm> Run<'a, 'm> {
     /// Evaluates `e`. An accessor chain is walked from its innermost base outward, in a loop.
     ///
     /// The evaluator recurses once per level of a subscript, a filter or an operand, up to the reader's
-    /// MAX_NESTING levels. Each function on that path keeps few locals, and the rest of its work is in an
-    /// `#[inline(never)]` helper that returns before the next level starts. A debug build gives every local its
-    /// own stack slot, so this keeps a deep path well under a 512 KB thread stack. For the same reason the links
+    /// MAX_NESTING levels. Each function on that path keeps few locals, and the rest of its work is in a helper
+    /// that returns before the next level starts. A debug build gives every local its own stack slot, so the
+    /// helpers are `inline(never)` there, which keeps a deep path well under a 512 KB thread stack. Optimized
+    /// builds inline as the compiler chooses. For the same reason the links
     /// of a chain aren't kept in an array: link `i` is found again by walking `i` bases from `e`, which is at most
     /// CHAIN steps.
     fn eval(&mut self, e: &'a PathExpr) -> R<Buf> {
@@ -767,7 +768,7 @@ impl<'a, 'm> Run<'a, 'm> {
     }
 
     /// In strict mode, the error for an array step over an item that isn't an array.
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn not_all_arrays(&self, base: &[Item]) -> Option<EvalError> {
         let &bad = base.iter().find(|i| !self.is_array(**i))?;
         Some(match self.kind(bad) {
@@ -777,7 +778,7 @@ impl<'a, 'm> Run<'a, 'm> {
     }
 
     /// The end of [`Run::with_out`]: gives `input` back, and `out` too when `r` is an error.
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn finish(&mut self, input: Buf, out: Buf, r: R<()>) -> R<Buf> {
         self.give(input);
         match r {
@@ -807,7 +808,7 @@ impl<'a, 'm> Run<'a, 'm> {
 
     /// `[*]` on one item. GR 7, Wrap: in lax mode an item that isn't an array is read as a one-element array. It
     /// isn't built.
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn all_elements(&mut self, item: Item, out: &mut Buf) -> R<()> {
         match self.container(item).filter(|c| !c.is_object()) {
             Some(a) => {
@@ -831,7 +832,7 @@ impl<'a, 'm> Run<'a, 'm> {
         r
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn array_of(&self, item: Item) -> (Option<Container<'a>>, i64) {
         let arr = self.container(item).filter(|c| !c.is_object());
         let size = match arr {
@@ -895,7 +896,7 @@ impl<'a, 'm> Run<'a, 'm> {
         self.ranges_of(ranges, r)
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn take_ranges(&mut self) -> Ranges {
         let mut ranges = self.sx.range_pool.pop().unwrap_or_default();
         ranges.clear();
@@ -906,7 +907,7 @@ impl<'a, 'm> Run<'a, 'm> {
         ranges
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn ranges_of(&mut self, ranges: Ranges, r: R<()>) -> R<Ranges> {
         match r {
             Ok(()) => Ok(ranges),
@@ -946,7 +947,7 @@ impl<'a, 'm> Run<'a, 'm> {
         self.index_of(seq)
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn index_of(&mut self, seq: Buf) -> R<i64> {
         let mut meter = Meter::new();
         let n = match seq.as_slice() {
@@ -1126,7 +1127,7 @@ impl<'a, 'm> Run<'a, 'm> {
     }
 
     /// GR 12f to 12i: `is unknown`, `!`, `&&` and `||`.
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn logical(&mut self, p: &'a PathPredicate) -> R<Truth> {
         Ok(match p {
             PathPredicate::IsUnknown(q) => {
@@ -1171,7 +1172,7 @@ impl<'a, 'm> Run<'a, 'm> {
         self.exists_of(r, saved)
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn exists_of(&mut self, r: R<Buf>, saved: Saved) -> R<Truth> {
         match r {
             Ok(seq) => {
@@ -1394,7 +1395,7 @@ impl<'a, 'm> Run<'a, 'm> {
 
 /// The base of a chain link: an accessor's base, or a binary operator's left operand.
 /// The number of links of the chain `e` heads, at most CHAIN, and the expression below them.
-#[inline(never)]
+#[cfg_attr(debug_assertions, inline(never))]
 fn chain_of(e: &PathExpr) -> (usize, &PathExpr) {
     let mut links = 0;
     let mut cur = e;

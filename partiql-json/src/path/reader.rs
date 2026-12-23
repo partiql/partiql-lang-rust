@@ -402,9 +402,10 @@ impl<'a> Checker<'a> {
     }
 
     // The check recurses once per level of `(`, `[`, filter and prefix operator, up to MAX_NESTING levels. Each
-    // function on that path only dispatches and keeps few locals, and the rest of its work is in an
-    // `#[inline(never)]` helper that returns before the next level starts. A debug build gives every local its
-    // own stack slot, so this keeps a deep path well under a 512 KB thread stack.
+    // function on that path only dispatches and keeps few locals, and the rest of its work is in a helper that
+    // returns before the next level starts. A debug build gives every local its own stack slot, so the helpers are
+    // `inline(never)` there, which keeps a deep path well under a 512 KB thread stack. Optimized builds inline as
+    // the compiler chooses.
 
     fn wff(&mut self, w: &raw::Wff) -> Checked<PathExpr> {
         // Most wffs are one accessor with no operator. They skip the two frames between.
@@ -415,7 +416,7 @@ impl<'a> Checker<'a> {
         self.wff_with_operators(w)
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn wff_with_operators(&mut self, w: &raw::Wff) -> Checked<PathExpr> {
         let first = self.multiplicative(&w.first)?;
         if w.rest.is_empty() {
@@ -424,7 +425,7 @@ impl<'a> Checker<'a> {
         self.additive_rest(first, &w.rest)
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn additive_rest(
         &mut self,
         (mut e, mut d): (PathExpr, usize),
@@ -445,7 +446,7 @@ impl<'a> Checker<'a> {
         self.multiplicative_rest(first, &m.rest)
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn multiplicative_rest(
         &mut self,
         (mut e, mut d): (PathExpr, usize),
@@ -458,7 +459,7 @@ impl<'a> Checker<'a> {
         Ok((e, d))
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn binary(
         &mut self,
         op: BinaryOp,
@@ -482,7 +483,7 @@ impl<'a> Checker<'a> {
         Ok(self.prefix(operand, &u.prefix))
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn prefix(&mut self, (mut e, mut d): (PathExpr, usize), ops: &[UnaryOp]) -> (PathExpr, usize) {
         for op in ops.iter().rev() {
             let node = PathExpr::Unary {
@@ -511,7 +512,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn simple_step(&mut self, (e, d): (PathExpr, usize), step: &raw::Step) -> Checked<PathExpr> {
         let base = Box::new(e);
         let node = match step {
@@ -551,7 +552,7 @@ impl<'a> Checker<'a> {
         Ok(self.elements_node(e, subscripts, max))
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn elements_node(
         &mut self,
         e: PathExpr,
@@ -588,7 +589,7 @@ impl<'a> Checker<'a> {
         self.subscript_of(from, to)
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn subscript_of(
         &mut self,
         from: Checked<PathExpr>,
@@ -605,7 +606,7 @@ impl<'a> Checker<'a> {
         Ok(self.subscript_node(Subscript { from, to }, fd, td))
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn subscript_node(&mut self, sub: Subscript, fd: usize, td: usize) -> (Subscript, usize) {
         let d = fd.max(td).saturating_add(1);
         if d > MAX_DEPTH {
@@ -628,7 +629,7 @@ impl<'a> Checker<'a> {
     }
 
     /// A primary that isn't in parentheses: a literal, a variable or a context item.
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn leaf(&mut self, p: &raw::Primary) -> Checked<PathExpr> {
         let e = match p {
             raw::Primary::Literal(kind, t) => PathExpr::Literal(self.literal(*kind, *t)?),
@@ -948,7 +949,7 @@ impl<'a> Checker<'a> {
         self.disjunction_rest(first, &p.rest)
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn disjunction_rest(
         &mut self,
         (mut q, mut d): (PathPredicate, usize),
@@ -969,7 +970,7 @@ impl<'a> Checker<'a> {
         self.conjunction_rest(first, &c.rest)
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn conjunction_rest(
         &mut self,
         (mut q, mut d): (PathPredicate, usize),
@@ -993,7 +994,7 @@ impl<'a> Checker<'a> {
     }
 
     /// `node` over a checked predicate.
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn wrap(
         &mut self,
         (q, d): (PathPredicate, usize),
@@ -1012,7 +1013,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn exists(&mut self, (e, d): (PathExpr, usize)) -> (PathPredicate, usize) {
         self.pred(PathPredicate::Exists(e), d)
     }
@@ -1029,7 +1030,7 @@ impl<'a> Checker<'a> {
     }
 
     /// A predicate over one or two operands: a comparison, `like_regex` or `starts with`.
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn predicate_over_operands(&mut self, pp: &raw::PredicatePrimary) -> Checked<PathPredicate> {
         match pp {
             raw::PredicatePrimary::Comparison(l, op, r) => {
