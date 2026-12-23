@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798013964614,
+  "lastUpdate": 1798015286519,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -85075,6 +85075,390 @@ window.BENCHMARK_DATA = {
             "name": "parse-complex-match",
             "value": 16470,
             "range": "± 122",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "122423248+XuechunHHH@users.noreply.github.com",
+            "name": "Xuechun Hua",
+            "username": "XuechunHHH"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fde8f9f8f63bb9110b7af3c7b8742ec216bc814f",
+          "message": "feat(vm): run graph matches in partiql-vm with partiql-eval's matcher (#940)\n\n* refactor(graph): share the pattern lowering and the element functions, and let a host stop a match\n\nThe VM needs the same plan, the same element functions and a way to stop a\nmatch on its own error. partiql-eval now lowers graph patterns with\npartiql_graph::lower and computes element functions with\npartiql_graph::element, with no change in results, counts or messages.\nSimpleGraphEngine::over_topology matches a graph whose payloads the host keeps,\nand GraphHost::failed stops a match at its next charge.\n\n* style(graph): format\n\n* feat(vm): run graph matches in partiql-vm with partiql-eval's matcher\n\nGRAPH_TABLE and the (g MATCH ...) form lower to a subquery that runs\npartiql-graph's matcher. The VM host answers each WHERE by running its\ncompiled routine in a nested run of the dispatch loop, and the row callback\nruns the COLUMNS routine the same way, so both engines run the same search\nwith the same charges. Pattern variables are registers in the VM's scope\nchain; graph functions, group aggregates and property steps read the current\nmatch as partiql-eval does. COUNT(*) over a GRAPH_TABLE counts without\nbuilding rows, behind a check both engines share. Every query of the graph\ntests runs on both engines.\n\n* fix(vm): a cloned plan reads its own string constants\n\nProgram::clone built its constant refs from the original program's strings,\nso a clone read freed memory once the original was dropped. A string WHERE\nin a graph match found nothing that way.\n\n* feat(vm): run endpoint-only path queries as reachability, as partiql-eval does\n\nThe proof that a scan's graph match may keep one path per pair of\nendpoints (N11, #937) moves from partiql-eval's planner to\npartiql_graph::reach, and the VM applies it to the scans of each plan and\nEXISTS subquery. The reachability tests check the VM's rows and work.\n\n* fix(graph): review round 1 for the shared pieces\n\nRecord an error for an element function result partiql-eval does not read,\nbuild partiql_graph::element::ElementFn in the planner, count path patterns\nwith path_patterns, add SimpleGraphEngine::stopped_by_host, and test the\nfailed host, the topology-only engine and PROPERTY_EXISTS's caller test.\n\n* feat(vm): answer a node WHERE once per node, as partiql-eval does\n\nN2 (#929) lets a host answer a node WHERE that reads only its node once per\nnode, which changes how much work a match spends. The VM host now answers it\ntoo, from the WHERE's routine, keeping each node's result unless it raises\nan error there. node_only_reads moves to partiql_graph::lower so both\nengines use one rule. The kernel tests check the VM's rows and work.\n\n* docs(graph): say that partiql-vm runs graph queries\n\n* fix(vm): read a graph match's rows in place from FROM, and check large results with one copy held\n\nA (g MATCH ...) or GRAPH_TABLE in FROM kept its rows twice: once in the\nmatch's bank, and again as owned values that MaterializeCursor copied for an\ninline cursor. Its cursor now reads the rows in place, as the bank keeps them\nuntil the match runs again. The VM checks in the graph tests run the VM\nfirst and keep a hash per row, so a test with a large result holds one\nengine's rows at a time. graph_quantifiers' unbounded-budget cases peaked at\n11.3 GB RSS natively and ran out of wasm32's 4 GiB; they now peak at 5.5 GB\nfor the whole file natively (partiql-eval alone: 4.7 GB for the largest\ntest) and pass under wasmtime.\n\n* fix(vm): address review round 1 on the graph match operator\n\nRestore a group variable's register after a group match, rewind the dispatch loop before\neach error, and fold property keys with Unicode case folding. List the exempt parity\nqueries by text, add a FULL JOIN test of two borrowed graph sites, a pqlite case for\nstored graphs and its budget, and the PR links.\n\n* fix(vm): address review round 2 on the graph match operator\n\nSay in PQLITE.md that --max-graph-bindings and .budget bound only the decode of stored\ngraphs, drop a subquery's scratch floor when a graph routine fails, rewind on every exit of\na row, and check the SUM-over-group gap fails in both engines. Move the EngineError::Graph\nline to Added and fix two doc comments.",
+          "timestamp": "2026-12-23T00:17:55-08:00",
+          "tree_id": "8bad6d830d2b943cc1f7bfa4fa035f2e16f7c27e",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/fde8f9f8f63bb9110b7af3c7b8742ec216bc814f"
+        },
+        "date": 1798015284511,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 497555,
+            "range": "± 2273",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 774313,
+            "range": "± 2388",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 740889,
+            "range": "± 3147",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 770965,
+            "range": "± 3007",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 742658,
+            "range": "± 3399",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 769784,
+            "range": "± 4999",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 749345,
+            "range": "± 3178",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 776862,
+            "range": "± 2911",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 742813,
+            "range": "± 2751",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 771264,
+            "range": "± 3075",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 967230,
+            "range": "± 4286",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1244321,
+            "range": "± 5621",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1741082,
+            "range": "± 6328",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1117905,
+            "range": "± 7546",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1410232,
+            "range": "± 5285",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 1894690,
+            "range": "± 6365",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 3855,
+            "range": "± 15",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 36020,
+            "range": "± 157",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 71184,
+            "range": "± 310",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1117,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 15062,
+            "range": "± 76",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 30509,
+            "range": "± 141",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 47667,
+            "range": "± 233",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 737896,
+            "range": "± 3098",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1496001,
+            "range": "± 11329",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 11941251,
+            "range": "± 31103",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 74249320,
+            "range": "± 657723",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 145107573,
+            "range": "± 515284",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 508910784,
+            "range": "± 5309624",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 370361931,
+            "range": "± 358282",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7389,
+            "range": "± 47",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2181,
+            "range": "± 14",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 286,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 18,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "json_text_rows/parse/10000",
+            "value": 3806844,
+            "range": "± 10190",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "json_text_rows/parse_unique_keys/10000",
+            "value": 6166486,
+            "range": "± 23603",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P0 compile/lax $.a.b",
+            "value": 851,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P0 compile/200 chars",
+            "value": 19467,
+            "range": "± 92",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P1/lax $.a.b/cached",
+            "value": 84788,
+            "range": "± 776",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P1/lax $.a.b/large",
+            "value": 10829332,
+            "range": "± 988230",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P2/strict $.a.b/cached",
+            "value": 66845,
+            "range": "± 455",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P2/strict $.a.b/large",
+            "value": 8601295,
+            "range": "± 537181",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P3/lax $.items[*].sku/cached",
+            "value": 251675,
+            "range": "± 5469",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P3/lax $.items[*].sku/large",
+            "value": 28412158,
+            "range": "± 491445",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P5 integer/lax $.a.n * 2 + 1/cached",
+            "value": 216957,
+            "range": "± 826",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P5 integer/lax $.a.n * 2 + 1/large",
+            "value": 23476746,
+            "range": "± 340444",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P5 decimal/lax $.a.n * 2 + 1/cached",
+            "value": 306767,
+            "range": "± 2074",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P5 decimal/lax $.a.n * 2 + 1/large",
+            "value": 33032857,
+            "range": "± 560124",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P4/integers",
+            "value": 4404683,
+            "range": "± 11032",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P4/doubles",
+            "value": 6037310,
+            "range": "± 16793",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P6/double/lax $.a.n.double()",
+            "value": 137924,
+            "range": "± 931",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P6/string/lax $.a.n.string()",
+            "value": 187416,
+            "range": "± 1410",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P6/keyvalue/lax $.o.keyvalue()",
+            "value": 989689,
+            "range": "± 2853",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P6/date filter/lax $.xs ? (@.date() > \"2024-06-30\".date())",
+            "value": 2371194,
+            "range": "± 5393",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 577,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1695,
+            "range": "± 12",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5319,
+            "range": "± 21",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 13363,
+            "range": "± 59",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 19521,
+            "range": "± 69",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 16378,
+            "range": "± 104",
             "unit": "ns/iter"
           }
         ]
