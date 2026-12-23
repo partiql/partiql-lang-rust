@@ -283,7 +283,8 @@ impl<const STRICT: bool> BoundGraphMatch<STRICT> {
                 .match_over(&**g.topology(), HostGraph::Value(g), bindings, ctx, run)
                 .map_err(stopped),
             Graph::Store(store) => {
-                let store = StoreReader::new(store.clone(), &self.reads).map_err(stopped)?;
+                let store = StoreReader::new(store.clone(), &self.reads, ctx.graph_work())
+                    .map_err(stopped)?;
                 let store = StoreMatch::new(store, ctx);
                 let graph = HostGraph::Store(&store);
                 let result = self.match_over(store.reader.store(), graph, bindings, ctx, run);

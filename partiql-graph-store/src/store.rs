@@ -128,16 +128,16 @@ pub enum PropRead<'a, N: ?Sized> {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ScalarRef<'a> {
+    /// A BOOLEAN.
     Bool(bool),
+    /// An integer.
     Int(i64),
     /// Past `i64::MAX` the query reads a DECIMAL.
     UInt(u64),
+    /// A DOUBLE. It may be infinite or not a number.
     Float(f64),
     /// `mantissa / 10^scale`. One with more digits than PartiQL keeps stops the query.
-    Decimal {
-        mantissa: i128,
-        scale: u32,
-    },
+    Decimal { mantissa: i128, scale: u32 },
     /// Nanoseconds from 1970-01-01T00:00:00. With an offset they count from that instant in UTC,
     /// and the query reads a TIMESTAMP WITH TIME ZONE at the offset. With none they count local
     /// time, and the query reads a TIMESTAMP.
@@ -154,7 +154,9 @@ pub enum ScalarRef<'a> {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SeedKey<'a> {
+    /// An integer literal. It equals a value of any numeric type with the same number.
     Int(i64),
+    /// A string literal, compared exactly.
     Str(&'a str),
 }
 
@@ -165,7 +167,8 @@ pub enum NoNative {}
 /// Why a store could not answer. It stops the query with an error in every mode.
 ///
 /// It holds no text of the store's, so nothing the store holds can reach a query's error
-/// message. A store that wants the cause kept logs it before it returns this.
+/// message. A store that wants the cause kept logs it before it returns this. The query's error
+/// has nothing that points to that log entry.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum StoreError {
@@ -203,7 +206,23 @@ impl Error for StoreError {}
 ///   [`Self::REENTRANT`].
 /// - **Stopping.** A callback that returns `Break` wants no more. The store returns `Ok(())`
 ///   soon after. PartiQL counts the work of each item in the callback and breaks when the
-///   query's budget (`max_graph_bindings`) is spent; the store never counts it.
+///   query's budget (`max_graph_bindings`) is spent; the store never counts it. The properties
+///   of one element ([`Self::for_each_prop`]) are not counted, as in a graph value.
+///
+/// # What a query checks
+///
+/// A query stops with [`StoreError::Contract`] at a key that does not read back, and at a
+/// [`Self::seed`] list that is out of order. It does not look for any other broken rule, such as a
+/// neighbor that is not at the edge's other end or an edge given twice: that would read the store
+/// again at each step. A store that breaks one gives wrong rows and no error, so run
+/// `testkit::check_store` in its tests. It checks the rules over a whole graph.
+///
+/// # Names that ignore case
+///
+/// A query that reads a property by an unquoted name is an error when two properties of the store
+/// match it. That holds for the names the match reads from its own variables. A subquery inside
+/// the match, or a query over the tuples that `(g MATCH ...)` returns, reads a tuple, where an
+/// unquoted name takes the first attribute that matches.
 ///
 /// The trait asks for neither `Send` nor `Sync`. A store behind a [`GraphStoreHandle`] needs both.
 pub trait GraphStore: 'static {
@@ -223,7 +242,8 @@ pub trait GraphStore: 'static {
     fn node_count(&self) -> u64;
 
     /// The label `name` of nodes or of edges, compared exactly. `None` when no such element has
-    /// it. PartiQL asks once per label of a pattern.
+    /// it. PartiQL asks once per label of a pattern, and once per label each time it evaluates an
+    /// `IS LABELED`.
     fn label(&self, name: &str, kind: ElemKind) -> Result<Option<Self::Label>, StoreError>;
 
     /// The property `name`, compared exactly. `None` when no element has it. PartiQL asks once

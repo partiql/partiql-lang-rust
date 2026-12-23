@@ -24,6 +24,7 @@ use partiql_vm::{
     ExecutionContext, ExecutionResult, PartiQLVM, PlanCompiler,
 };
 use std::cell::RefCell;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
@@ -111,17 +112,28 @@ pub fn run_vm_rows(
         Err(e) => return fail(e.to_string()),
     };
     let shape = vm.shape().clone();
-    let ExecutionResult::Query(iter) = vm.execute().expect("execute");
+    let ExecutionResult::Query(mut iter) = vm.execute().expect("execute");
     let mut error = None;
-    for row in iter {
+    loop {
+        // A panic, such as a graph store's, ends the query. It goes on to the test after that.
+        let next = catch_unwind(AssertUnwindSafe(|| {
+            iter.next().map(|r| r.map(|r| row_to_value(&r, &shape)))
+        }));
+        let next = next.unwrap_or_else(|panic| {
+            let after = iter.next().map(|r| r.is_ok());
+            assert_eq!(after, None, "the query went on after a panic");
+            resume_unwind(panic)
+        });
+        let Some(row) = next else { break };
         match row {
-            Ok(row) => each(row_to_value(&row, &shape)),
+            Ok(row) => each(row),
             Err(e) => {
                 error = Some(e.to_string());
                 break;
             }
         }
     }
+    drop(iter);
     let result = match error {
         Some(e) => Err(e),
         None => Ok(shape),

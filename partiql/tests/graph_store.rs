@@ -7,6 +7,7 @@ use partiql_graph_store::testkit::{check_store, ShardedTestStore, TestValue};
 use partiql_graph_store::{GraphStoreHandle, ScalarRef, SeedKey};
 use partiql_value::{tuple, Bag, EdgeDirection, Graph, GraphBuilder, SimpleGraph, Tuple, Value};
 use rust_decimal::Decimal;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use crate::common::{compile, lower, parse, CountingContext};
 
@@ -204,6 +205,9 @@ const QUERIES: &[&str] = &[
     "MATCH (x:Person) COLUMNS (x['name'] AS n)",
 ];
 
+/// How many names the test store's `for_each_prop_name` gives: those of its labels too.
+const NAMES: usize = 9;
+
 /// The rows of `query`, a pattern and its columns, and the count of its matches.
 fn queries(query: &str) -> [String; 2] {
     let pattern = &query[..query.rfind(" COLUMNS").expect("columns")];
@@ -229,11 +233,18 @@ fn a_store_gives_what_the_same_graph_in_memory_gives() {
                     let empty = rows.sequence_iter().is_none_or(|mut r| r.next().is_none());
                     assert!(none || !empty, "`{query}` found nothing");
                     if !query.contains("COUNT(*)") {
-                        assert_eq!(used, work, "work of `{query}` (strict: {strict})");
+                        // A match that reads an unquoted name also pays for the names it looks at.
+                        assert!(
+                            [work, work + NAMES].contains(&used),
+                            "work of `{query}` (strict: {strict}): {used}, in memory {work}"
+                        );
                     }
                 }
-                // The first error depends on the order of the elements.
-                (Err(_), Err(_)) if strict => {}
+                // Which element's error comes first depends on the order of the elements.
+                (Err(a), Err(b)) if strict => assert!(
+                    [a, b].iter().all(|e| e.contains("found no value")),
+                    "`{query}`: {a}, not {b}"
+                ),
                 _ => panic!("`{query}` (strict: {strict}): {rows:?}, not {expected:?}"),
             }
         }
@@ -250,7 +261,7 @@ fn handle(store: ShardedTestStore) -> Value {
 
 #[test]
 fn every_kind_of_graph_keeps_the_rules_of_a_store() {
-    let labels = ["Person", "Admin", "Knows", "Inside", "Nobody"];
+    let labels = ["Person", "Admin", "City", "Knows", "Inside", "Of", "Nobody"];
     let keys = [SeedKey::Int(25), SeedKey::Int(1), SeedKey::Str("Ann")];
     check_store(&store(), &labels, &keys).expect("the store");
     check_store(&store().with_seeds(), &labels, &keys).expect("the store with an index");
@@ -362,8 +373,56 @@ fn an_index_of_the_store_seeds_the_head() {
         assert_eq!(strict, both(&scanned, true, usize::MAX, &text), "{text}");
     }
     // No node has a property that the store does not know, so nothing is scanned.
-    let unknown = rows("MATCH (x WHERE x.nothing = 1) COLUMNS (x.name AS n)");
+    let unknown = rows("MATCH (x WHERE x.\"nothing\" = 1) COLUMNS (x.\"name\" AS n)");
     assert_eq!(both(&scanned, false, 0, &unknown).1, 0);
+}
+
+/// Looking an unquoted name up reads every property name of the store, once per run of the match.
+#[test]
+fn looking_a_name_up_is_charged() {
+    let graph = handle(store());
+    let quoted = "GRAPH_TABLE (g MATCH (x:Nobody) COLUMNS (x.\"name\" AS n)) AS r";
+    let unquoted = quoted.replace('"', "");
+    let query = |table: &str| format!("SELECT VALUE r FROM <<1, 2>> AS t, {table}");
+    let all = both(&graph, false, usize::MAX, &query(quoted)).1 + 2 * NAMES;
+    let (rows, used) = both(&graph, false, all, &query(&unquoted));
+    assert!(rows.is_ok(), "{rows:?}");
+    assert_eq!(used, all);
+    for limit in 0..all {
+        let error = both(&graph, false, limit, &query(&unquoted))
+            .0
+            .expect_err("an error");
+        assert!(
+            error.contains("passed its limit") && error.ends_with("path pattern 1 of 1"),
+            "{error}"
+        );
+    }
+}
+
+/// A caller that catches a store's panic gets no more rows from the query. `run_vm` checks it.
+#[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "a panic ends the process")]
+fn a_query_ends_when_its_store_panics() {
+    let query = "SELECT VALUE r FROM <<1, 2, 3>> AS t, GRAPH_TABLE (g MATCH (x WHERE x.age > 26) -[e:Knows]-> (y) COLUMNS (y.name AS n)) AS r";
+    let mut panics = 0;
+    loop {
+        let graph = handle(store().panicking_at(panics));
+        let run = catch_unwind(AssertUnwindSafe(|| {
+            vm_runner::run_vm(&graph, false, usize::MAX, query)
+        }));
+        match run {
+            Ok(done) => {
+                assert!(done.result.is_ok(), "{:?}", done.result);
+                break;
+            }
+            Err(panic) => {
+                let text = panic.downcast_ref::<String>().expect("a message");
+                assert!(text.contains("the store panics"), "call {panics}: {text}");
+            }
+        }
+        panics += 1;
+    }
+    assert!(panics > 0, "no call panics");
 }
 
 /// A store with several nodes of one name, which its index gives in the wrong order.
@@ -396,16 +455,22 @@ fn an_unquoted_name_of_two_properties_is_ambiguous() {
         for columns in [
             "MATCH (x) COLUMNS (x.name AS n)",
             "MATCH (x WHERE x.Name = 'Ann') COLUMNS (ELEMENT_ID(x) AS n)",
+            // Also when the match reads whole elements
+            "MATCH (x WHERE ELEMENT_ID(x) IN (SELECT VALUE n FROM <<'a'>> AS n)) COLUMNS (x.name AS n)",
         ] {
             let error = both(&graph, strict, usize::MAX, &rows(columns)).0;
             let error = error.expect_err("an error");
             assert!(error.contains("matches 2 properties"), "{error}");
         }
     }
-    // A match that reads whole elements looks no name up, so each element's own is found.
-    let whole = rows("MATCH (x WHERE x.name IN (SELECT VALUE n FROM <<'Ann', 'Bob'>> AS n)) COLUMNS (x.name AS n)");
-    let found = both(&graph, false, usize::MAX, &whole).0;
-    assert!(found.is_ok(), "{found:?}");
+    let whole = "SELECT VALUE r FROM (g MATCH (x WHERE x.name = 'Ann')) AS r";
+    let error = both(&graph, false, usize::MAX, whole)
+        .0
+        .expect_err("an error");
+    assert!(error.contains("matches 2 properties"), "{error}");
+    // Each row of that form is a tuple of its own, where a name finds the first attribute.
+    let tuples = "SELECT VALUE r.x.name FROM (g MATCH (x)) AS r";
+    assert!(both(&graph, false, usize::MAX, tuples).0.is_ok());
     let quoted = rows("MATCH (x WHERE x.\"NAME\" = 'Bob') COLUMNS (x.\"NAME\" AS n)");
     let found = both(&graph, false, usize::MAX, &quoted).0;
     assert_eq!(
@@ -436,6 +501,8 @@ fn read(scalar: ScalarRef<'static>) -> Result<Value, String> {
 fn a_value_out_of_range_is_an_error() {
     assert_eq!(read(ScalarRef::Bool(true)), Ok(Value::from(true)));
     assert_eq!(read(ScalarRef::UInt(7)), Ok(Value::from(7)));
+    assert_eq!(read(ScalarRef::Float(1.5)), Ok(Value::from(1.5)));
+    assert_eq!(read(ScalarRef::Str("Ann".into())), Ok(Value::from("Ann")));
     assert_eq!(
         read(ScalarRef::UInt(u64::MAX)),
         Ok(Value::from(Decimal::from(u64::MAX)))

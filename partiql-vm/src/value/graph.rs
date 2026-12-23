@@ -573,6 +573,7 @@ impl From<Arc<VmGraph>> for GraphHandle {
 
 impl From<GraphStoreHandle> for GraphHandle {
     fn from(store: GraphStoreHandle) -> Self {
+        // `ArcPtr` needs a thin pointer to a sized value, which the handle's own `Arc<dyn _>` is not.
         GraphHandle::Store(Arc::new(store))
     }
 }

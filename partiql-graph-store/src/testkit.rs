@@ -78,8 +78,13 @@ pub struct ShardedTestStore {
     shards: Vec<Mutex<Shard>>,
     ids: HashMap<String, u64>,
     names: Vec<String>,
-    /// How many more calls succeed.
-    calls_left: AtomicU64,
+    calls: AtomicU64,
+    /// How many calls succeed.
+    max_calls: u64,
+    /// The call that panics, from 0.
+    panics_at: Option<u64>,
+    /// Whether every element says it has a label, which breaks a rule.
+    all_labeled: bool,
     /// Whether [`GraphStore::seed`] answers, and whether it breaks its order.
     seeds: bool,
     seeds_backwards: bool,
@@ -92,7 +97,10 @@ impl ShardedTestStore {
             shards: (0..shards.max(1)).map(|_| Mutex::default()).collect(),
             ids: HashMap::new(),
             names: vec![],
-            calls_left: AtomicU64::new(u64::MAX),
+            calls: AtomicU64::new(0),
+            max_calls: u64::MAX,
+            panics_at: None,
+            all_labeled: false,
             seeds: false,
             seeds_backwards: false,
         }
@@ -111,8 +119,14 @@ impl ShardedTestStore {
     }
 
     /// The store, failing every call after the first `calls`.
-    pub fn failing_after(self, calls: u64) -> Self {
-        self.calls_left.store(calls, Ordering::Relaxed);
+    pub fn failing_after(mut self, calls: u64) -> Self {
+        self.max_calls = calls;
+        self
+    }
+
+    /// The store, with a panic in call `call`, from 0. The calls after it succeed.
+    pub fn panicking_at(mut self, call: u64) -> Self {
+        self.panics_at = Some(call);
         self
     }
 
@@ -167,10 +181,13 @@ impl ShardedTestStore {
     }
 
     fn call(&self) -> Result<(), StoreError> {
-        self.calls_left
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-            .map(drop)
-            .map_err(|_| StoreError::Failed)
+        let call = self.calls.fetch_add(1, Ordering::Relaxed);
+        assert_ne!(Some(call), self.panics_at, "the store panics");
+        if call < self.max_calls {
+            Ok(())
+        } else {
+            Err(StoreError::Failed)
+        }
     }
 
     fn shard(&self, at: usize) -> MutexGuard<'_, Shard> {
@@ -247,7 +264,7 @@ impl GraphStore for ShardedTestStore {
         Ok(match elem {
             Elem::Node(node) => {
                 let (shard, at) = place(node);
-                !self.shard(shard).nodes[at].labels.is_empty()
+                self.all_labeled || !self.shard(shard).nodes[at].labels.is_empty()
             }
             Elem::Edge(_) => true,
         })
@@ -414,8 +431,9 @@ fn key_reads_back<K: StoreKey>(key: K) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks `store` against the rules of [`GraphStore`], over the whole graph, with `labels` and
-/// `values` to ask about. `Err` says which rule it breaks. Give a small graph that has parallel
+/// Checks `store` against the rules of [`GraphStore`], over the whole graph. `labels` must have
+/// every label of the graph, and may have others. `values` are what to ask an index for. `Err`
+/// says which rule the store breaks. Give a small graph that has parallel
 /// edges, self-loops, nodes with no label, and a property that some nodes do not have.
 pub fn check_store<S: GraphStore>(
     store: &S,
@@ -453,7 +471,35 @@ pub fn check_store<S: GraphStore>(
             "two elements have the id of {elem:?}"
         );
     }
+    check_labels(store, &elems, labels)?;
     check_props(store, &elems, &nodes, values)
+}
+
+fn check_labels<S: GraphStore>(
+    store: &S,
+    elems: &[StoreElem<S>],
+    labels: &[&str],
+) -> Result<(), String> {
+    for elem in elems {
+        let kind = match elem {
+            Elem::Node(_) => ElemKind::Node,
+            Elem::Edge(_) => ElemKind::Edge,
+        };
+        let mut labeled = false;
+        for name in labels {
+            if let Some(label) = ok(store.label(name, kind))? {
+                key_reads_back(label)?;
+                labeled |= ok(store.has_label(*elem, label))?;
+            }
+        }
+        ensure!(
+            ok(store.has_any_label(*elem))? == labeled,
+            "`has_any_label` of {elem:?} is {}, and it has {} of the labels {labels:?}",
+            !labeled,
+            if labeled { "one" } else { "none" }
+        );
+    }
+    Ok(())
 }
 
 fn nodes_of<S: GraphStore>(store: &S) -> Result<Vec<S::Node>, String> {
@@ -605,10 +651,17 @@ fn check_props<S: GraphStore>(
     }
     for elem in elems {
         let mut listed = BTreeMap::new();
+        let mut twice = None;
         ok(store.for_each_prop(*elem, |name, value| {
-            listed.insert(name.to_string(), format!("{value:?}"));
+            if listed
+                .insert(name.to_string(), format!("{value:?}"))
+                .is_some()
+            {
+                twice = Some(name.to_string());
+            }
             ControlFlow::Continue(())
         }))?;
+        ensure!(twice.is_none(), "{elem:?} has the property {twice:?} twice");
         ensure!(
             listed.keys().all(|name| props.contains_key(name)),
             "{elem:?} has a property that for_each_prop_name does not give"
@@ -685,14 +738,15 @@ mod tests {
             .edge("bag", "F", "null")
     }
 
+    const LABELS: &[&str] = &["E", "F", "P", "Q", "Other"];
     const VALUES: &[SeedKey<'_>] = &[SeedKey::Int(1), SeedKey::Int(2), SeedKey::Str("x")];
 
     #[test]
     fn the_sharded_store_keeps_the_rules() {
-        assert_eq!(check_store(&store(), &["E", "F", "P"], VALUES), Ok(()));
+        assert_eq!(check_store(&store(), LABELS, VALUES), Ok(()));
         // And so does a handle to it.
         let handle = GraphStoreHandle::new(store());
-        assert_eq!(check_store(&handle, &["E", "F", "P"], VALUES), Ok(()));
+        assert_eq!(check_store(&handle, LABELS, VALUES), Ok(()));
         let keys = nodes_of(&handle).expect("nodes");
         assert!(keys.iter().all(|k| *k > u64::from(u32::MAX)));
     }
@@ -700,10 +754,14 @@ mod tests {
     #[test]
     fn a_broken_rule_is_found() {
         let backwards = store().with_backward_seeds();
-        let error = check_store(&backwards, &["E"], VALUES).expect_err("a broken rule");
+        let error = check_store(&backwards, LABELS, VALUES).expect_err("a broken rule");
         assert!(error.contains("the seed of k = Int(1)"), "{error}");
-        let error = check_store(&store().failing_after(40), &["E"], VALUES);
+        let error = check_store(&store().failing_after(40), LABELS, VALUES);
         assert_eq!(error, Err("the graph store failed".to_string()));
+        let mut labeled = store();
+        labeled.all_labeled = true;
+        let error = check_store(&labeled, LABELS, VALUES).expect_err("a broken rule");
+        assert!(error.contains("`has_any_label` of Node"), "{error}");
     }
 
     #[test]

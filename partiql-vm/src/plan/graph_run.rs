@@ -138,7 +138,8 @@ impl QueryIterator<'_> {
             ValueRef::Graph(g) => match g.to_handle() {
                 GraphHandle::Value(g) => FrameGraph::Value(g),
                 GraphHandle::Store(store) => {
-                    let reader = StoreReader::new(store.as_ref().clone(), &code.reads);
+                    let work = Some(&*self.vm.graph_work);
+                    let reader = StoreReader::new(store.as_ref().clone(), &code.reads, work);
                     FrameGraph::Store(Arc::new(reader.map_err(EngineError::Graph)?))
                 }
             },
@@ -641,13 +642,15 @@ impl Cx<'_, '_> {
                     return Err(EngineError::IllegalState("no graph frame".to_string()));
                 };
                 for (name, element) in named {
-                    let value = payload_ref(frame, name, ElemKey::from(element), scratch)?;
+                    let value = payload_ref(frame, name, ElemKey::from(element), scratch)
+                        .inspect_err(|_| scratch.rewind(mark))?;
                     if !matches!(value, ValueRef::Missing) {
                         fields.push((name, to_static(value)));
                     }
                 }
                 for (name, elements) in &groups {
-                    let list = payload_list(frame, name, elements, scratch)?;
+                    let list = payload_list(frame, name, elements, scratch)
+                        .inspect_err(|_| scratch.rewind(mark))?;
                     fields.push((name, to_static(list)));
                 }
             }

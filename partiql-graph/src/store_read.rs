@@ -5,6 +5,7 @@
 use crate::error::GraphError;
 use crate::reach::{children, names};
 use crate::seed::SeedKey;
+use crate::work::GraphWork;
 use partiql_graph_store::{
     ElemKey, GraphStore, GraphStoreHandle, SeedKey as StoreSeedKey, StoreError, StoreKey,
 };
@@ -16,31 +17,43 @@ use std::ops::ControlFlow;
 /// What the expressions of one graph match read of each variable's element.
 #[derive(Debug, Clone, Default)]
 pub struct StoreReads {
-    /// Each variable that is read, with the names of the properties it is read for, or `None`
-    /// when an expression reads the whole element.
-    vars: Vec<(String, Option<Vec<BindingsName<'static>>>)>,
+    /// The names that properties are read by. An element that is read whole may have more.
+    names: Vec<BindingsName<'static>>,
+    /// Each variable that is read, with the properties it is read for, as positions in `names`,
+    /// or `None` when an expression reads the whole element.
+    vars: Vec<(String, Option<Vec<usize>>)>,
     /// Whether `vars` has every read. If not, it is empty, and every element is read whole.
     known: bool,
+    /// How many path patterns the match has.
+    patterns: usize,
 }
 
 impl StoreReads {
     /// What the WHERE clauses and the columns of `graph_match` read. The `(g MATCH ...)` form
     /// reads every element whole.
     pub fn of(graph_match: &GraphMatchExpr) -> Self {
-        let mut reads = StoreReads::default();
-        if let GraphMatchOutput::Columns(columns) = &graph_match.output {
-            reads.known = true;
-            let mut walk = Walk {
-                variables: &graph_match.variables,
-                reads: &mut reads,
-            };
-            for column in columns {
-                walk.add(&column.expr);
-            }
-            walk.pattern(&graph_match.pattern);
-            if !reads.known {
-                reads.vars.clear();
-            }
+        let columns = match &graph_match.output {
+            GraphMatchOutput::Columns(columns) => Some(columns),
+            _ => None,
+        };
+        let mut reads = StoreReads {
+            known: columns.is_some(),
+            patterns: match &graph_match.pattern {
+                PathPatternMatch::Graph(graph) => graph.patterns.len(),
+                _ => 1,
+            },
+            ..StoreReads::default()
+        };
+        let mut walk = Walk {
+            variables: &graph_match.variables,
+            reads: &mut reads,
+        };
+        for column in columns.into_iter().flatten() {
+            walk.add(&column.expr);
+        }
+        walk.pattern(&graph_match.pattern);
+        if !reads.known {
+            reads.vars.clear();
         }
         reads
     }
@@ -111,9 +124,9 @@ impl Walk<'_> {
     fn add(&mut self, expr: &ValueExpr) {
         match expr {
             ValueExpr::VarRef(name, _) => self.var(name, None),
-            ValueExpr::Path(base, steps) => match (base.as_ref(), steps.as_slice()) {
-                (ValueExpr::VarRef(name, _), [PathComponent::Key(key), rest @ ..]) => {
-                    self.var(name, Some(key));
+            ValueExpr::Path(base, steps) => match steps.as_slice() {
+                [PathComponent::Key(key), rest @ ..] => {
+                    self.key(base, key);
                     for step in rest {
                         if let PathComponent::KeyExpr(e) | PathComponent::IndexExpr(e) = step {
                             self.add(e);
@@ -135,6 +148,15 @@ impl Walk<'_> {
         }
     }
 
+    /// Notes the reads of `base.key`.
+    fn key(&mut self, base: &ValueExpr, key: &BindingsName<'static>) {
+        match base {
+            ValueExpr::VarRef(name, _) => self.var(name, Some(key)),
+            ValueExpr::DynamicLookup(lookups) => lookups.iter().for_each(|b| self.key(b, key)),
+            _ => self.add(base),
+        }
+    }
+
     /// An expression this pass does not look into, such as a subquery, may read any variable.
     fn add_children(&mut self, expr: &ValueExpr) {
         match children(expr) {
@@ -146,7 +168,13 @@ impl Walk<'_> {
     /// Notes a read of `key` of the variables `name` finds, or of the whole element.
     fn var(&mut self, name: &BindingsName<'_>, key: Option<&BindingsName<'static>>) {
         for variable in self.variables.iter().filter(|v| names(name, v)) {
-            let vars = &mut self.reads.vars;
+            let StoreReads { names, vars, .. } = &mut *self.reads;
+            let key = key.map(|key| {
+                names.iter().position(|n| n == key).unwrap_or_else(|| {
+                    names.push(key.clone());
+                    names.len() - 1
+                })
+            });
             let at = vars
                 .iter()
                 .position(|(v, _)| v == variable)
@@ -156,12 +184,16 @@ impl Walk<'_> {
                 });
             let reads = &mut vars[at].1;
             match (key, reads.as_mut()) {
-                (Some(key), Some(keys)) if !keys.contains(key) => keys.push(key.clone()),
+                (Some(key), Some(keys)) if !keys.contains(&key) => keys.push(key),
                 (None, _) => *reads = None,
                 _ => {}
             }
         }
     }
+}
+
+fn unreadable(what: &'static str) -> GraphError {
+    GraphError::StoreValue(what.to_string())
 }
 
 /// A property a match reads: its name in the store, and its key.
@@ -180,19 +212,20 @@ pub struct StoreReader {
 }
 
 impl StoreReader {
-    /// A reader of `store` for a match that reads `reads`.
+    /// A reader of `store` for a match that reads `reads`. An unquoted name is looked for among
+    /// all the store's property names, and each of them charges one unit to `work`.
     ///
     /// # Errors
-    /// A failure of the store, and [`GraphError::AmbiguousProperty`] for an unquoted name that
+    /// A failure of the store, [`GraphError::LimitExceeded`], and [`GraphError::AmbiguousProperty`] for an unquoted name that
     /// several properties match. Which one a query would read could change with the data, so it
     /// is an error even where one of them has exactly that name.
-    pub fn new(store: GraphStoreHandle, reads: &StoreReads) -> Result<Self, GraphError> {
-        let mut names: Vec<(BindingsName<'static>, Option<Prop>)> = vec![];
-        for key in reads.vars.iter().filter_map(|(_, r)| r.as_ref()).flatten() {
-            if names.iter().all(|(n, _)| n != key) {
-                names.push((key.clone(), None));
-            }
-        }
+    pub fn new(
+        store: GraphStoreHandle,
+        reads: &StoreReads,
+        work: Option<&GraphWork>,
+    ) -> Result<Self, GraphError> {
+        let mut names: Vec<(BindingsName<'static>, Option<Prop>)> =
+            reads.names.iter().map(|n| (n.clone(), None)).collect();
         let mut folded: Vec<(usize, Vec<Prop>)> = vec![];
         for (i, (name, prop)) in names.iter_mut().enumerate() {
             match name {
@@ -206,8 +239,17 @@ impl StoreReader {
             }
         }
         if !folded.is_empty() {
+            let mut stopped = None;
             store
                 .for_each_prop_name(|found, key| {
+                    if let Some(work) = work.filter(|work| !work.charge(1)) {
+                        stopped = Some(GraphError::LimitExceeded {
+                            limit: work.limit(),
+                            pattern: 1,
+                            patterns: reads.patterns,
+                        });
+                        return ControlFlow::Break(());
+                    }
                     for (i, props) in &mut folded {
                         if names[*i].0.matcher().matches(found) {
                             props.push((found.to_string(), key));
@@ -216,6 +258,9 @@ impl StoreReader {
                     ControlFlow::Continue(())
                 })
                 .map_err(GraphError::StoreReadFailed)?;
+            if let Some(stopped) = stopped {
+                return Err(stopped);
+            }
         }
         for (i, mut props) in folded {
             let (name, prop) = &mut names[i];
@@ -225,7 +270,7 @@ impl StoreReader {
                         BindingsName::CaseSensitive(n) | BindingsName::CaseInsensitive(n) => {
                             n.to_string()
                         }
-                        _ => String::new(),
+                        _ => "?".to_string(),
                     },
                     count: props.len(),
                 });
@@ -238,11 +283,7 @@ impl StoreReader {
             .map(|(var, reads)| {
                 let props = reads.as_ref().map(|keys| {
                     let mut props: Vec<Prop> = vec![];
-                    for prop in names
-                        .iter()
-                        .filter(|(n, _)| keys.contains(n))
-                        .filter_map(|(_, p)| p.as_ref())
-                    {
+                    for prop in keys.iter().filter_map(|at| names[*at].1.as_ref()) {
                         if !props.contains(prop) {
                             props.push(prop.clone());
                         }
@@ -281,7 +322,7 @@ impl StoreReader {
                     .store
                     .read(elem, *prop)
                     .map_err(GraphError::StoreReadFailed)?;
-                if let Some(value) = property_value(read).map_err(GraphError::StoreValue)? {
+                if let Some(value) = property_value(read).map_err(unreadable)? {
                     tuple.insert(name, value);
                 }
             }
@@ -297,7 +338,7 @@ impl StoreReader {
                     ControlFlow::Continue(())
                 }
                 Err(what) => {
-                    failed = Some(GraphError::StoreValue(what));
+                    failed = Some(unreadable(what));
                     ControlFlow::Break(())
                 }
             })
