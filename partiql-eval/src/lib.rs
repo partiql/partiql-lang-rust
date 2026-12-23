@@ -7,6 +7,16 @@ pub mod eval;
 pub mod plan;
 pub mod test_value;
 
+/// Counters that this workspace's tests read. Unstable, and not part of the API.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod graph_test_support {
+    /// How many seed indexes this thread has built, exact or not.
+    pub fn seed_index_builds() -> usize {
+        crate::eval::graph::seed::builds()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use assert_matches::assert_matches;

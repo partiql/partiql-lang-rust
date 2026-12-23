@@ -1,0 +1,3 @@
+# `SimpleGraph`'s `Derived` slot holds a `Mutex`, but equality, hashing and ordering of a graph
+# ignore it, so a `Value` stays a sound hash key. `bytes::Bytes` is clippy's default entry.
+ignore-interior-mutability = ["bytes::Bytes", "partiql_value::graph::Derived"]

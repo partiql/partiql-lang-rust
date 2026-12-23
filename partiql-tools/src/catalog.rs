@@ -16,7 +16,7 @@ use partiql_vm::source::{
 use partiql_vm::{CompilationCatalog, EngineError, ExecutionCatalog};
 use smallvec::SmallVec;
 
-use crate::row_codec::{deserialize_row_into, DeserializeError};
+use crate::row_codec::{deserialize_row_into, DeserializeError, GraphRead};
 use crate::storage::{is_system_table, HeedDB, StorageError};
 
 type EvalResult<T> = std::result::Result<T, EngineError>;
@@ -74,6 +74,8 @@ impl DataSourceMetadata for HeedTableMetadata {
 
 pub struct HeedExecutionCatalog {
     db: Arc<HeedDB>,
+    /// The statement's stored-graph budget and work, which every scan shares.
+    graphs: Arc<GraphRead>,
     scans: HashMap<ScanId, EntryId>,
     entry_to_name: HashMap<EntryId, String>,
     /// `prepare` returns `()`, so storage errors during index rebuild must be
@@ -82,9 +84,11 @@ pub struct HeedExecutionCatalog {
 }
 
 impl HeedExecutionCatalog {
-    pub fn new(db: Arc<HeedDB>) -> Self {
+    /// A catalog whose scans read stored graphs through `graphs`.
+    pub fn new(db: Arc<HeedDB>, graphs: Arc<GraphRead>) -> Self {
         Self {
             db,
+            graphs,
             scans: HashMap::new(),
             entry_to_name: HashMap::new(),
             prepare_error: None,
@@ -142,6 +146,7 @@ impl ExecutionCatalog for HeedExecutionCatalog {
 
         Ok(Box::new(HeedTableSource {
             db: Arc::clone(&self.db),
+            graphs: Arc::clone(&self.graphs),
             table: name.clone(),
             bytes: Vec::new(),
             offsets: Vec::new(),
@@ -246,6 +251,7 @@ fn hash_to_entry_id(name: &str) -> EntryId {
 /// correct across the gaps a future DELETE would leave.
 pub(crate) struct HeedTableSource {
     db: Arc<HeedDB>,
+    graphs: Arc<GraphRead>,
     table: String,
     bytes: Vec<u8>,                          // current chunk's packed rows
     offsets: Vec<std::ops::Range<u32>>,      // per-row slices into `bytes`
@@ -287,9 +293,11 @@ impl DataSource for HeedTableSource {
         // refilled in load_next_chunk on a subsequent `next_row` — so no live
         // borrow aliases the buffer at refill. See deserialize_row_into's
         // # Safety block.
-        unsafe { deserialize_row_into(row, writer, 0) }.map_err(|e: DeserializeError| {
-            EngineError::ReaderError(format!("row {} decode failed: {e}", self.rows_emitted))
-        })?;
+        unsafe { deserialize_row_into(row, writer, 0, &self.graphs) }.map_err(
+            |e: DeserializeError| {
+                EngineError::ReaderError(format!("row {} decode failed: {e}", self.rows_emitted))
+            },
+        )?;
         self.pos += 1;
         self.rows_emitted += 1;
         Ok(true)
@@ -415,6 +423,7 @@ mod tests {
     fn source_for(db: &Arc<HeedDB>, table: &str) -> HeedTableSource {
         HeedTableSource {
             db: Arc::clone(db),
+            graphs: Arc::default(),
             table: table.to_string(),
             bytes: Vec::new(),
             offsets: Vec::new(),
