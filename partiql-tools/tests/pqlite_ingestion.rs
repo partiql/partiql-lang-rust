@@ -904,7 +904,8 @@ fn graphs_from_rows_match_laterally() {
         input,
     );
     assert!(ok, "stderr: {stderr}");
-    // A value that is no graph matches as MISSING, which FROM reads as one row of MISSING
+    // pqlite runs in permissive mode, where a value that is no graph matches as MISSING,
+    // which FROM reads as one row of MISSING
     assert_eq!(
         stdout.trim(),
         "{rows: $bag::[{name: \"one\", s: \"a\", w: 1}, {name: \"none\"}]}"
