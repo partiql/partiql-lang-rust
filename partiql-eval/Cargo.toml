@@ -63,7 +63,7 @@ criterion = "0.5"
 [features]
 default = []
 # Counters for this workspace's tests. Unstable, and not part of the API.
-test-support = []
+test-support = ["partiql-graph/test-support"]
 serde = [
     "dep:serde",
     "partiql-common/serde",

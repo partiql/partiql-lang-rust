@@ -13,12 +13,12 @@ pub mod test_value;
 pub mod graph_test_support {
     /// How many seed indexes this thread has built, exact or not.
     pub fn seed_index_builds() -> usize {
-        crate::eval::graph::seed::builds()
+        partiql_graph::seed::builds()
     }
 
     /// How many passes over a graph's nodes this thread has made to prove node WHERE kernels.
     pub fn kernel_proof_passes() -> usize {
-        crate::eval::graph::kernel::passes()
+        partiql_graph::kernel::passes()
     }
 }
 
