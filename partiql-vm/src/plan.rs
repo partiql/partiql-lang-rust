@@ -17,6 +17,8 @@ use graph_run::{as_static, GraphFrame};
 use partiql_graph::GraphWork;
 use std::rc::Rc;
 
+#[cfg(test)]
+mod absent_fields;
 mod graph_run;
 
 /// Where a run of the dispatch loop stopped.
@@ -97,6 +99,8 @@ pub struct CursorInfo {
     /// The source's rows are in an order known when the query compiles (a list), so each
     /// has a position (`AT`). A cursor bound to a value when it opens learns it then.
     pub ordered: bool,
+    /// How many registers the source fills, from `slot_base`: one per projection of its layout.
+    pub(crate) slots: u16,
 }
 
 /// Compiled query execution plan — pure bytecode.
@@ -785,7 +789,13 @@ impl<'vm> QueryIterator<'vm> {
                     let floor = self.vm.scratch_floors.last().copied().unwrap_or_default();
                     banks[1].rewind(floor);
                     banks[bank_id].reset();
-                    let slot_base = self.vm.compiled.cursors[c].slot_base as usize;
+                    let CursorInfo {
+                        slot_base, slots, ..
+                    } = self.vm.compiled.cursors[c];
+                    let (slot_base, slots) = (slot_base as usize, slots as usize);
+                    // A source may write only the fields the row has. The rest must not keep the
+                    // last row's values, whose memory was just reset
+                    regs[slot_base..slot_base + slots].fill(ValueRef::Missing);
 
                     let cursor = match self.vm.cursors.get_mut(c) {
                         Some(Some(c)) => c,

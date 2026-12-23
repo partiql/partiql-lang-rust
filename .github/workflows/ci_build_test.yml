@@ -193,7 +193,8 @@ jobs:
           # Every partiql/tests/graph*.rs, so a new graph test file runs here too
           tests=$(for f in partiql/tests/graph*.rs; do printf -- '--test %s ' "$(basename "$f" .rs)"; done)
           cargo test --target wasm32-wasip1 -p partiql $tests
-  # Miri checks the VM arena's unsafe code, which hands out references to graphs it owns.
+  # Miri checks the VM arena's unsafe code, which hands out references to graphs it owns, and that no
+  # register outlives the row it points into.
   # The nightly is pinned so that a new Miri cannot fail CI on its own.
   miri:
     name: Miri (partiql-vm arena and graph values)
@@ -211,7 +212,7 @@ jobs:
           toolchain: nightly-2026-12-17
           components: miri
       - name: Cargo Miri Test
-        run: "cargo miri test -p partiql-vm --lib -- value::graph arena:: plan::graph_run"
+        run: "cargo miri test -p partiql-vm --lib -- value::graph arena:: plan::graph_run plan::absent_fields"
 
   coverage:
     name: Code Coverage

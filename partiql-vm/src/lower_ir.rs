@@ -694,10 +694,16 @@ impl<'a> Lowerer<'a> {
     fn add_cursor(&mut self, scan_id: ScanId, slot_base: SlotId) -> Result<u16> {
         let cursor_id = count_u16(self.cursors.len(), "cursors")?;
         let ordered = self.ordered_scans.contains(&scan_id);
+        // A scan with no layout of its own reads whole values
+        let slots = match self.scan_metadata.get(&scan_id) {
+            Some(scan) => count_u16(scan.layout.projections.len(), "fields of a scan")?,
+            None => 1,
+        };
         self.cursors.push(CursorInfo {
             scan_id,
             slot_base,
             ordered,
+            slots,
         });
         Ok(cursor_id)
     }
