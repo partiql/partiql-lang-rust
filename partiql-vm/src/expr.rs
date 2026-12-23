@@ -4,7 +4,7 @@ use crate::compare;
 use crate::error::{count_u16, EngineError, Result};
 use crate::graph_match::{GraphCallCode, GraphCode, GraphFunc};
 use crate::overlaps;
-use crate::value::{value_get_field_ref, variant, ValueOwned, ValueRef};
+use crate::value::{variant, ValueOwned, ValueRef};
 use partiql_json::{feature, JsonError};
 use partiql_json_item::JsonBuilder;
 use partiql_logical::{CallExpr, CallName, DBRef, Lit, PathComponent, ValueExpr, VarRefType};
@@ -13,6 +13,7 @@ use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
+use unicase::UniCase;
 
 #[derive(Clone, Debug)]
 pub enum Expr {
@@ -57,7 +58,6 @@ pub enum Expr {
         pattern: Box<Expr>,
         escape: Box<Expr>,
     },
-    GetField(Box<Expr>, String),
     /// `base[index]`: the element of a list at a position.
     Index(Box<Expr>, Box<Expr>),
     UdfCall {
@@ -94,9 +94,15 @@ pub enum Expr {
     Overlaps(Box<Expr>, Box<Expr>),
     /// A graph function or predicate of the current graph match.
     GraphCall(Box<GraphCallCode>),
-    /// A path step from a graph element's payload, as `partiql-eval` takes it: the name
-    /// matches by its case rule, and in strict mode a step that finds no value in anything but
-    /// NULL is an error.
+    /// Field `key` of a scan's row, which the scan loaded into `slot` by name. In strict mode it is an
+    /// error when the row has no such field: `slot` is MISSING while `row_present` is true.
+    RowField {
+        slot: SlotId,
+        row_present: SlotId,
+        key: String,
+    },
+    /// A key step of a path, as `partiql-eval` takes it: the name matches by its case rule, and in
+    /// strict mode a step that finds no value in anything but NULL is an error.
     PropertyStep(Box<Expr>, BindingsName<'static>),
     /// `JSON(...)`, `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS` (EXPERIMENTAL; see `json`).
     Json(Box<crate::json::JsonCall>),
@@ -107,7 +113,7 @@ impl Expr {
     pub(crate) fn for_each_subquery(&self, f: &mut dyn FnMut(u32)) {
         match self {
             Expr::Subquery { id, .. } => f(*id),
-            Expr::Literal(_) | Expr::SlotRef(_) | Expr::GraphCall(_) => {}
+            Expr::Literal(_) | Expr::SlotRef(_) | Expr::RowField { .. } | Expr::GraphCall(_) => {}
             Expr::Like { value, .. } => value.for_each_subquery(f),
             Expr::Add(a, b)
             | Expr::Sub(a, b)
@@ -130,7 +136,6 @@ impl Expr {
             Expr::Not(e)
             | Expr::Neg(e)
             | Expr::Pos(e)
-            | Expr::GetField(e, _)
             | Expr::PropertyStep(e, _)
             | Expr::CollToScalar(e)
             | Expr::IsNull(e)
@@ -488,9 +493,10 @@ pub enum Inst {
     AssertOrdered {
         cursor_id: u16,
     },
-    GetField {
-        dst: u16,
-        base: u16,
+    /// Fail if the field of a scan's row in `slot` is absent: MISSING while `row_present` is true.
+    RowField {
+        slot: SlotId,
+        row_present: SlotId,
         key_idx: u16,
     },
     /// `dst = base.key`, with `key_idx` matched exactly when `exact`, else ignoring case. In
@@ -1789,19 +1795,21 @@ impl Program {
                     _ => ValueRef::Missing,
                 };
             }
-            Inst::GetField { dst, base, key_idx } => {
-                let key = self
-                    .keys
-                    .get(*key_idx as usize)
-                    .ok_or_else(|| EngineError::IllegalState("invalid key index".to_string()))?;
-                let base = regs[*base as usize];
-                if matches!(base, ValueRef::Json(_)) {
-                    return Err(path_step_on_json());
+            Inst::RowField {
+                slot,
+                row_present,
+                key_idx,
+            } => {
+                if is_missing(regs[*slot as usize])
+                    && matches!(regs[*row_present as usize], ValueRef::Bool(true))
+                {
+                    let key = self.keys.get(*key_idx as usize).ok_or_else(|| {
+                        EngineError::IllegalState("invalid key index".to_string())
+                    })?;
+                    return Err(EngineError::IllegalState(format!(
+                        "path step `.{key}` found no value in a row of its table"
+                    )));
                 }
-                // TODO: in strict mode, a key step on a value that is not a tuple, such as a string, should be an
-                // error, as it is in partiql-eval and partiql-lang-kotlin. The VM gives MISSING in both modes,
-                // which the JSON conformance baseline's README records.
-                regs[*dst as usize] = value_get_field_ref(base, key);
             }
             Inst::PropertyStep {
                 dst,
@@ -1815,16 +1823,26 @@ impl Program {
                     .get(*key_idx as usize)
                     .ok_or_else(|| EngineError::IllegalState("invalid key index".to_string()))?;
                 let base = regs[*base as usize];
+                if matches!(base, ValueRef::Json(_)) {
+                    return Err(path_step_on_json());
+                }
                 let found = match base {
-                    ValueRef::Tuple(t) => t
-                        .fields
-                        .iter()
-                        .find(|f| match exact {
-                            true => f.name == key,
-                            // As `partiql-eval`'s `BindingsMatcher`, which folds Unicode case
-                            false => unicase::UniCase::new(f.name) == unicase::UniCase::new(key),
-                        })
-                        .map(|f| f.value),
+                    ValueRef::Tuple(t) => {
+                        let key_ascii = key.is_ascii();
+                        t.fields
+                            .iter()
+                            .find(|f| match exact {
+                                true => f.name == key,
+                                // As `partiql-eval`'s `BindingsMatcher`, which folds Unicode case.
+                                // Two ASCII names, the usual case, need only the first test.
+                                false => {
+                                    f.name.eq_ignore_ascii_case(key)
+                                        || !(key_ascii && f.name.is_ascii())
+                                            && UniCase::new(f.name) == UniCase::new(key)
+                                }
+                            })
+                            .map(|f| f.value)
+                    }
                     _ => None,
                 };
                 regs[*dst as usize] = match found {
@@ -2088,6 +2106,11 @@ pub trait SlotResolver {
         alias: &BindingsName<'_>,
         field: &BindingsName<'_>,
     ) -> Option<SlotId>;
+    /// For the slot of a field loaded by name in strict mode, the slot that is true while its row
+    /// is not NULL.
+    fn row_present(&self, _field: SlotId) -> Option<SlotId> {
+        None
+    }
     /// Whether `name` resolves to a variable of a graph match, whose payload a path steps
     /// into as `partiql-eval` does.
     fn is_graph_var(&self, _name: &BindingsName<'_>) -> bool {
@@ -2429,16 +2452,18 @@ impl ExprCompiler<'_> {
                 });
                 Ok(dst)
             }
-            Expr::GetField(base, key) => {
-                let base_reg = self.compile_expr(base)?;
-                let dst = self.builder.alloc_reg()?;
+            Expr::RowField {
+                slot,
+                row_present,
+                key,
+            } => {
                 let key_idx = self.builder.intern_key(key.clone())?;
-                self.builder.insts.push(Inst::GetField {
-                    dst,
-                    base: base_reg,
+                self.builder.insts.push(Inst::RowField {
+                    slot: *slot,
+                    row_present: *row_present,
                     key_idx,
                 });
-                Ok(dst)
+                Ok(*slot)
             }
             Expr::PropertyStep(base, name) => {
                 let base = self.compile_expr(base)?;
@@ -2859,10 +2884,7 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
         components
             .iter()
             .try_fold(base, |current, component| match component {
-                PathComponent::Key(name) => Ok(Expr::GetField(
-                    current.into(),
-                    bindings_name_to_string(name),
-                )),
+                PathComponent::Key(name) => Ok(Expr::PropertyStep(current.into(), name.clone())),
                 &PathComponent::Index(i) => Ok(Expr::Index(
                     current.into(),
                     Expr::Literal(ValueOwned::I64(i)).into(),
@@ -2874,6 +2896,18 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                     "unsupported path component: {component:?}"
                 ))),
             })
+    }
+
+    /// The field `name` that a scan loaded into `slot`.
+    fn row_field(&self, slot: SlotId, name: &BindingsName<'_>) -> Expr {
+        match self.resolver.row_present(slot) {
+            Some(row_present) => Expr::RowField {
+                slot,
+                row_present,
+                key: bindings_name_to_string(name),
+            },
+            None => Expr::SlotRef(slot),
+        }
     }
 
     /// Lower `expr`, resolving its names to registers.
@@ -2923,25 +2957,17 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                 }
                 Err(EngineError::UnsupportedExpr("dynamic lookup".to_string()))
             }
-            // A property of a graph element: each key step as `partiql-eval` takes it
-            ValueExpr::Path(base, components) if self.is_graph_element(base) => components
-                .iter()
-                .try_fold(
-                    self.lower_expr(base)?,
-                    |current, component| match component {
-                        PathComponent::Key(name) => {
-                            Ok(Expr::PropertyStep(current.into(), name.clone()))
-                        }
-                        _ => self.path_tail(current, std::slice::from_ref(component)),
-                    },
-                ),
+            // A property of a graph element, which no scan loads into a register
+            ValueExpr::Path(base, components) if self.is_graph_element(base) => {
+                self.path_tail(self.lower_expr(base)?, components)
+            }
             ValueExpr::Path(base, components) => {
                 // `alias.field` the scan of `alias` projected into its own slot
                 if let (ValueExpr::VarRef(alias, _), Some(PathComponent::Key(field))) =
                     (&**base, components.first())
                 {
                     if let Some(slot) = self.resolver.resolve_qualified(alias, field) {
-                        return self.path_tail(Expr::SlotRef(slot), &components[1..]);
+                        return self.path_tail(self.row_field(slot, field), &components[1..]);
                     }
                 }
 
@@ -2963,7 +2989,7 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                         .then(|| self.resolver.resolve_field(name))
                         .flatten()
                     {
-                        return self.path_tail(Expr::SlotRef(slot), &components[1..]);
+                        return self.path_tail(self.row_field(slot, name), &components[1..]);
                     }
                 }
 
@@ -2971,7 +2997,7 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                 if let Some((is_alias, base_slot)) = resolve_alias_info(self.resolver, base) {
                     if is_alias {
                         if let Some(base_slot) = base_slot {
-                            // We have a resolved base slot - build GetField chain
+                            // We have a resolved base slot - build a chain of steps
                             return self.path_tail(Expr::SlotRef(base_slot), components);
                         }
                         // is_alias=true but base_slot=None means VarRef(Local) that can't be resolved yet
@@ -2979,7 +3005,7 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                     }
                 }
 
-                // Generic path handling - lower the base expression and build GetField chain
+                // Generic path handling - lower the base expression and build a chain of steps
                 self.path_tail(self.lower_expr(base)?, components)
             }
             ValueExpr::BinaryExpr(op, left, right) => {
@@ -3424,9 +3450,7 @@ impl ValueOperands {
             | Inst::CastValue { dst, src, .. }
             | Inst::CoerceToTuple { dst, src, .. } => ops(Some(dst), &[src]),
             Inst::Cast { dst, from, .. } => ops(Some(dst), &[from]),
-            Inst::GetField { dst, base, .. } | Inst::PropertyStep { dst, base, .. } => {
-                ops(Some(dst), &[base])
-            }
+            Inst::PropertyStep { dst, base, .. } => ops(Some(dst), &[base]),
             Inst::GetIndex {
                 dst, base, index, ..
             } => ops(Some(dst), &[base, index]),

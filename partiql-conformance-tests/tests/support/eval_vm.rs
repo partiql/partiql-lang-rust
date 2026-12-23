@@ -228,6 +228,9 @@ impl DataSource for InMemorySource {
         }
         let row = &self.rows[self.cursor];
         self.cursor += 1;
+        if matches!(row, Value::Null) {
+            writer.mark_null_row();
+        }
 
         for mapping in &self.mappings {
             match mapping {

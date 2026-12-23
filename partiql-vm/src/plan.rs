@@ -97,6 +97,8 @@ pub struct CursorInfo {
     /// The source's rows are in an order known when the query compiles (a list), so each
     /// has a position (`AT`). A cursor bound to a value when it opens learns it then.
     pub ordered: bool,
+    /// The register for whether the row is not NULL, if the plan asks (see `Inst::RowField`).
+    pub(crate) row_present: Option<u16>,
 }
 
 /// Compiled query execution plan — pure bytecode.
@@ -798,14 +800,17 @@ impl<'vm> QueryIterator<'vm> {
                     };
 
                     // Write next row into registers via RegisterWriter (row bank)
-                    let has_row = {
+                    let (has_row, null_row) = {
                         let mut writer =
                             RegisterWriter::new(&mut regs[slot_base..], &banks[bank_id]);
                         match cursor.next_row(&mut writer) {
-                            Ok(has) => has,
+                            Ok(has) => (has, writer.null_row),
                             Err(e) => return Some(Err(e)),
                         }
                     };
+                    if let Some(present) = self.vm.compiled.cursors[c].row_present {
+                        regs[present as usize] = ValueRef::Bool(!null_row);
+                    }
 
                     match has_row {
                         true => self.vm.positions[c].row += 1,

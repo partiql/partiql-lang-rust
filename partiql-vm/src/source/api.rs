@@ -49,7 +49,8 @@ pub enum PhysicalType {
 pub enum ScanSourceType {
     /// Access by column index (zero-based)
     ColumnIndex(usize),
-    /// Access by field path (string key)
+    /// Access by field path (string key). A row without the field, or that is no tuple, gives MISSING. For a row that
+    /// is NULL, the source also calls `RegisterWriter::mark_null_row`.
     FieldPath(String),
     /// Return the entire row/value as-is
     WholeValue,

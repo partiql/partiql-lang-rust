@@ -139,21 +139,6 @@ impl<'a> ValueRef<'a> {
     }
 }
 
-pub(crate) fn value_get_field_ref<'a>(value: ValueRef<'a>, key: &str) -> ValueRef<'a> {
-    match value {
-        ValueRef::Tuple(tuple_ref) => {
-            // Fast path: direct field lookup in arena-allocated tuple
-            tuple_ref
-                .fields
-                .iter()
-                .find(|field| field.name.eq_ignore_ascii_case(key))
-                .map(|field| field.value)
-                .unwrap_or(ValueRef::Missing)
-        }
-        _ => ValueRef::Missing,
-    }
-}
-
 pub(crate) fn value_ref_to_owned(value: ValueRef<'_>) -> ValueOwned {
     match value {
         ValueRef::Missing => ValueOwned::Missing,

@@ -22,7 +22,7 @@ use crate::plan::{
     SorterMetadata, TableFnScanMetadata,
 };
 use crate::source::{
-    DataSourceHandle, ScanLayout, ScanProjection, ScanSource, TableFunctionHandle,
+    DataSourceHandle, ScanLayout, ScanProjection, ScanSource, ScanSourceType, TableFunctionHandle,
 };
 use crate::value::{variant, FieldName, FieldShape, PhysicalType, RowShape, Shape, ValueOwned};
 use partiql_graph::kernel::KernelHint;
@@ -691,13 +691,20 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Register a cursor reading `scan_id` into the registers from `slot_base`.
-    fn add_cursor(&mut self, scan_id: ScanId, slot_base: SlotId) -> Result<u16> {
+    /// `row_present` is the binding's register of that name.
+    fn add_cursor(
+        &mut self,
+        scan_id: ScanId,
+        slot_base: SlotId,
+        row_present: Option<SlotId>,
+    ) -> Result<u16> {
         let cursor_id = count_u16(self.cursors.len(), "cursors")?;
         let ordered = self.ordered_scans.contains(&scan_id);
         self.cursors.push(CursorInfo {
             scan_id,
             slot_base,
             ordered,
+            row_present,
         });
         Ok(cursor_id)
     }
@@ -920,7 +927,7 @@ impl<'a> Lowerer<'a> {
                 unbound: false,
             });
             return Ok(Op::Scan(ScanLoop {
-                cursor: self.add_cursor(scan_id, row)?,
+                cursor: self.add_cursor(scan_id, row, None)?,
                 open: Open::Expr {
                     src,
                     expr,
@@ -970,7 +977,7 @@ impl<'a> Lowerer<'a> {
         );
         self.scans.insert(scan_id, ScanKind::Bound);
         Ok(Some(Op::Scan(ScanLoop {
-            cursor: self.add_cursor(scan_id, row)?,
+            cursor: self.add_cursor(scan_id, row, None)?,
             open: Open::Bound,
             window: row..row + 1,
             whole_row: true,
@@ -1016,7 +1023,7 @@ impl<'a> Lowerer<'a> {
                     scan_id,
                     expr: &scan.expr,
                     binding: binding.clone(),
-                    cursor: self.add_cursor(scan_id, window.start)?,
+                    cursor: self.add_cursor(scan_id, window.start, binding.row_present)?,
                     window,
                     whole_row: binding.base_row_slot.is_some(),
                     position,
@@ -1342,7 +1349,7 @@ impl<'a> Lowerer<'a> {
         self.inline_scans.insert(scan_id, vec![ValueOwned::Missing]);
         let window = self.alloc(1)?;
         let input = Op::Scan(ScanLoop {
-            cursor: self.add_cursor(scan_id, window.start)?,
+            cursor: self.add_cursor(scan_id, window.start, None)?,
             open: Open::Bound,
             window,
             whole_row: true,
@@ -1369,6 +1376,7 @@ impl<'a> Lowerer<'a> {
             at_slot: None,
             table_name: None,
             column_slots,
+            row_present: None,
             group_output: true,
         });
         let op = Op::Project(Box::new(Project { input, outputs }));
@@ -1442,7 +1450,7 @@ impl<'a> Lowerer<'a> {
         self.scan_metadata
             .insert(scan_id, ScanMetadata { layout, object_id });
         self.scans.insert(scan_id, ScanKind::Bound);
-        let cursor = self.add_cursor(scan_id, row)?;
+        let cursor = self.add_cursor(scan_id, row, None)?;
         let sorter = count_u16(self.sorters.len(), "subqueries")?;
         self.sorters.push(SorterMetadata {
             keys: SortKeys::Group(0),
@@ -1742,6 +1750,7 @@ impl<'a> Lowerer<'a> {
             at_slot: None,
             table_name: None,
             column_slots,
+            row_present: None,
             group_output: true,
         });
 
@@ -1823,6 +1832,7 @@ impl<'a> Lowerer<'a> {
         scan: &Scan,
         ctx: &CompileContext,
     ) -> Result<(ScanId, PipelineSlotResolver, usize)> {
+        let strict = self.mode == EvaluationMode::Strict;
         // Literal collections are inlined at compile time
         if let Some((values, kind)) = try_expr_to_inline_values(&scan.expr) {
             if self.mode == EvaluationMode::Strict && kind == InlineKind::Value {
@@ -1844,8 +1854,8 @@ impl<'a> Lowerer<'a> {
                 if let Some(handle) = self.resolve_table_function(func_name) {
                     let table_name = Some(func_name.clone());
                     let (binding, layout) =
-                        pushdown(scan, table_name, ctx, |field| handle.resolve(field));
-                    let width = layout.projections.len();
+                        pushdown(scan, table_name, ctx, strict, |field| handle.resolve(field));
+                    let width = binding.width(&layout);
                     let tf = TableFnScan {
                         func_name: func_name.clone(),
                         layout: layout.clone(),
@@ -1883,9 +1893,10 @@ impl<'a> Lowerer<'a> {
             ));
         }
         let table_name = extract_table_name(&scan.expr);
-        let (binding, layout) =
-            pushdown(scan, table_name, ctx, |field| reader_factory.resolve(field));
-        let width = layout.projections.len();
+        let (binding, layout) = pushdown(scan, table_name, ctx, strict, |field| {
+            reader_factory.resolve(field)
+        });
+        let width = binding.width(&layout);
         let scan_id = self.alloc_scan_id();
         let object_id = ObjectId::new(catalog_id, reader_factory.entry_id);
         self.scan_metadata
@@ -1978,10 +1989,14 @@ impl<'a> Lowerer<'a> {
 
 /// Projection pushdown: load only the fields the query reads from the scan, each into its
 /// own register, when the source can `resolve` every one of them; else the whole row.
+///
+/// In `strict` mode, a step on a row without the field is an error. So a scan that loads a field by
+/// name also gets a register for whether its row is not NULL ([`PipelineSlotResolver::row_present`]).
 fn pushdown(
     scan: &Scan,
     table_name: Option<String>,
     ctx: &CompileContext,
+    strict: bool,
     resolve: impl Fn(&str) -> Option<ScanSource>,
 ) -> (PipelineSlotResolver, ScanLayout) {
     let requests = ctx.requests_for_alias(&scan.as_key, table_name.as_deref());
@@ -1994,6 +2009,7 @@ fn pushdown(
         at_slot: None,
         table_name,
         column_slots: FxHashMap::default(),
+        row_present: None,
         group_output: false,
     };
     if !whole_value {
@@ -2010,6 +2026,11 @@ fn pushdown(
             binding.column_slots.insert(req.field_name.clone(), slot);
         }
         if projections.len() == requests.len() {
+            // A column read by its position is in every row
+            let by_name =
+                |p: &ScanProjection| matches!(p.source.source_type, ScanSourceType::FieldPath(_));
+            binding.row_present =
+                (strict && projections.iter().any(by_name)).then_some(projections.len() as SlotId);
             return (binding, ScanLayout { projections });
         }
         binding.column_slots.clear();
@@ -2026,6 +2047,7 @@ fn whole_row_binding(scan: &Scan) -> PipelineSlotResolver {
         at_slot: None,
         table_name: None,
         column_slots: FxHashMap::default(),
+        row_present: None,
         group_output: false,
     }
 }
@@ -2340,6 +2362,13 @@ impl SlotResolver for ResolverKind {
             ResolverKind::Empty | ResolverKind::Graph(_) => None,
         }
     }
+    fn row_present(&self, field: SlotId) -> Option<SlotId> {
+        match self {
+            ResolverKind::Pipeline(r) => r.row_present(field),
+            ResolverKind::Multi(rs) => rs.iter().find_map(|r| r.row_present(field)),
+            ResolverKind::Empty | ResolverKind::Graph(_) => None,
+        }
+    }
     fn is_graph_var(&self, name: &BindingsName<'_>) -> bool {
         match self {
             ResolverKind::Graph(g) => g.names.iter().any(|n| bindings_name_matches(name, n)),
@@ -2467,6 +2496,13 @@ impl SlotResolver for ScopedResolver<'_> {
         self.read_outer(depth);
         Some(slot)
     }
+    fn row_present(&self, field: SlotId) -> Option<SlotId> {
+        self.inner.row_present(field).or_else(|| {
+            self.outer
+                .iter()
+                .find_map(|s| s.resolver.row_present(field))
+        })
+    }
     fn is_graph_var(&self, name: &BindingsName<'_>) -> bool {
         // The scope that answers the name, innermost first
         let answers = |r: &ResolverKind| r.resolve_var(name, VarRefType::Local).is_some();
@@ -2492,11 +2528,20 @@ struct PipelineSlotResolver {
     at_slot: Option<SlotId>,
     table_name: Option<String>,
     column_slots: FxHashMap<String, SlotId>,
+    /// In strict mode, the register that is true while the scan's row is not NULL, if it loads
+    /// fields by name. A field that is MISSING then is absent from the row, which is an error to
+    /// read. A row that is NULL, or pads an outer join, has no such error.
+    row_present: Option<SlotId>,
     /// GROUP BY's output instead: its keys and aggregates by name, with no alias.
     group_output: bool,
 }
 
 impl PipelineSlotResolver {
+    /// The registers a scan with `layout` fills.
+    fn width(&self, layout: &ScanLayout) -> usize {
+        layout.projections.len() + usize::from(self.row_present.is_some())
+    }
+
     /// Whether `name` is the binding's `AT` variable.
     fn matches_at(&self, name: &BindingsName<'_>) -> bool {
         self.at_alias
@@ -2530,7 +2575,10 @@ impl PipelineSlotResolver {
             match self.resolve_field(&BindingsName::CaseInsensitive(
                 request.field_name.as_str().into(),
             )) {
-                Some(slot) => regs.push(slot),
+                Some(slot) => {
+                    regs.push(slot);
+                    regs.extend(self.row_present);
+                }
                 None => whole_row = true,
             }
         }
@@ -2544,6 +2592,7 @@ impl PipelineSlotResolver {
     /// The same binding with its registers moved up by `offset`.
     fn shifted(mut self, offset: SlotId) -> Self {
         self.base_row_slot = self.base_row_slot.map(|s| s + offset);
+        self.row_present = self.row_present.map(|s| s + offset);
         for slot in self.column_slots.values_mut() {
             *slot += offset;
         }
@@ -2552,6 +2601,11 @@ impl PipelineSlotResolver {
 }
 
 impl SlotResolver for PipelineSlotResolver {
+    fn row_present(&self, field: SlotId) -> Option<SlotId> {
+        self.row_present
+            .filter(|_| self.column_slots.values().any(|s| *s == field))
+    }
+
     fn resolve_qualified(
         &self,
         alias: &BindingsName<'_>,
@@ -2859,6 +2913,7 @@ mod tests {
             at_slot: None,
             table_name: None,
             column_slots: fields.iter().map(|&(f, s)| (f.to_string(), s)).collect(),
+            row_present: None,
             group_output: false,
         })
     }

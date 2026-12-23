@@ -106,6 +106,9 @@ impl DataSource for InMemorySource {
         }
         let row = &self.rows[self.cursor];
         self.cursor += 1;
+        if matches!(row, Value::Null) {
+            writer.mark_null_row();
+        }
 
         for mapping in &self.mappings {
             match mapping {
@@ -875,6 +878,94 @@ fn strict_select_star() {
         strict("SELECT * FROM [TRUE, `1`] x"),
         [parse_ion("$bag::[{'_1': true}, {'_1': 1}]")]
     );
+}
+
+/// In strict mode, a key step that finds no value is an error, unless its base is NULL, as in the
+/// legacy evaluator. That holds for a field of a scanned row too, which permissive mode loads
+/// without the row. An unquoted name matches any case, and a quoted one only its own.
+#[test]
+fn strict_key_steps() {
+    let tables = [
+        ("t", "[{a: 1, Name: \"x\", s: {b: 2}}, {a: null}]"),
+        ("n", "[null, {a: 1}]"),
+        ("v", "[{a: 1}, 5]"),
+    ];
+    let run = |query: &str, mode| {
+        try_eval_vm_mode(query, &tables, &[None], mode)
+            .pop()
+            .expect("one run")
+            .map_err(|e| e.to_string())
+    };
+    let modes = [EvaluationMode::Permissive, EvaluationMode::Strict];
+    for (query, want) in [
+        ("SELECT VALUE t.a FROM t", "$bag::[1, null]"),
+        ("SELECT VALUE t.NAME FROM t WHERE t.a = 1", "$bag::[\"x\"]"),
+        (
+            "SELECT VALUE t.\"Name\" FROM t WHERE t.a = 1",
+            "$bag::[\"x\"]",
+        ),
+        ("SELECT VALUE t.s.b FROM t WHERE t.a = 1", "$bag::[2]"),
+        // A step on NULL is MISSING, not an error
+        (
+            "SELECT VALUE t.a.b IS MISSING FROM t WHERE t.a IS NULL",
+            "$bag::[true]",
+        ),
+        (
+            "SELECT VALUE r.a IS MISSING FROM [NULL] AS r",
+            "$bag::[true]",
+        ),
+        // So is one on the NULL that pads an outer join's row
+        (
+            "SELECT VALUE r.a IS MISSING FROM <<1>> AS x LEFT JOIN t AS r ON x = 2",
+            "$bag::[true]",
+        ),
+    ] {
+        for mode in modes {
+            assert_eq!(run(query, mode), Ok(parse_ion(want)), "{query} ({mode:?})");
+        }
+    }
+    for (query, want) in [
+        ("SELECT VALUE t.s IS MISSING FROM t", "$bag::[false, true]"),
+        ("SELECT VALUE t.s.b FROM t", "$bag::[2, $missing::null]"),
+        (
+            "SELECT VALUE t.a.b FROM t WHERE t.a = 1",
+            "$bag::[$missing::null]",
+        ),
+        ("SELECT t.nope FROM t WHERE t.a = 1", "$bag::[{}]"),
+        ("SELECT VALUE COUNT(t.s) FROM t", "$bag::[1]"),
+        ("SELECT VALUE v.a FROM v", "$bag::[1, $missing::null]"),
+        // The field is read where the row is no longer the scan's current one: after a sort, on the
+        // inner side of a join, in a correlated subquery, and by a function
+        (
+            "SELECT VALUE t.s IS MISSING FROM t ORDER BY t.a NULLS LAST",
+            "[false, true]",
+        ),
+        (
+            "SELECT VALUE t.s IS MISSING FROM <<0>> AS x, t",
+            "$bag::[false, true]",
+        ),
+        (
+            "SELECT VALUE (SELECT VALUE t.s IS MISSING FROM <<0>> AS x) FROM t",
+            "$bag::[$bag::[false], $bag::[true]]",
+        ),
+        (
+            "SELECT VALUE UPPER(t.Name) FROM t",
+            "$bag::[\"X\", $missing::null]",
+        ),
+        (
+            "SELECT VALUE 'abc'.b IS MISSING FROM <<0>> AS x",
+            "$bag::[true]",
+        ),
+        (
+            "SELECT VALUE MISSING.b IS MISSING FROM <<0>> AS x",
+            "$bag::[true]",
+        ),
+    ] {
+        let [permissive, strict] = modes.map(|mode| run(query, mode));
+        assert_eq!(permissive, Ok(parse_ion(want)), "{query}");
+        let error = strict.expect_err(query);
+        assert!(error.contains("found no value"), "{query}: {error}");
+    }
 }
 
 /// In strict mode, a LIMIT or OFFSET count that is not a non-negative integer is an error
