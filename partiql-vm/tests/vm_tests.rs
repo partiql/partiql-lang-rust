@@ -896,6 +896,11 @@ fn strict_limit_offset_counts() {
     ] {
         let err = strict_error(query);
         assert!(err.contains("non-negative integer"), "{query}: {err}");
+        assert_eq!(
+            query.ends_with("1 - 2"),
+            err.contains("not a negative INT"),
+            "{query}: {err}"
+        );
     }
 }
 

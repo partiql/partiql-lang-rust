@@ -435,7 +435,7 @@ impl JsonBuilder {
 
     /// A DATE.
     pub fn date(&mut self, d: JsonDate) -> Result<(), BuildError> {
-        check_date(&d).map_err(BuildError::Datetime)?;
+        check_date(&d).map_err(|why| date_error(&d, why))?;
         self.scalar(&[&[TAG_DATE], &date_bytes(&d)])
     }
 
@@ -445,7 +445,7 @@ impl JsonBuilder {
         match offset {
             None => self.scalar(&[&[TAG_TIME], &time_bytes(&t)]),
             Some(o) => {
-                check_offset(o).map_err(BuildError::Datetime)?;
+                check_offset(o).map_err(BuildError::DatetimeRange)?;
                 self.scalar(&[&[TAG_TIME_TZ], &time_bytes(&t), &o.to_le_bytes()])
             }
         }
@@ -458,12 +458,12 @@ impl JsonBuilder {
         t: JsonTime,
         offset: Option<i16>,
     ) -> Result<(), BuildError> {
-        check_date(&d).map_err(BuildError::Datetime)?;
+        check_date(&d).map_err(|why| date_error(&d, why))?;
         check_time(&t).map_err(BuildError::Datetime)?;
         match offset {
             None => self.scalar(&[&[TAG_TIMESTAMP], &date_bytes(&d), &time_bytes(&t)]),
             Some(o) => {
-                check_offset(o).map_err(BuildError::Datetime)?;
+                check_offset(o).map_err(BuildError::DatetimeRange)?;
                 self.scalar(&[
                     &[TAG_TIMESTAMP_TZ],
                     &date_bytes(&d),
@@ -645,6 +645,15 @@ fn date_bytes(d: &JsonDate) -> [u8; 4] {
 fn time_bytes(t: &JsonTime) -> [u8; 7] {
     let n = t.nanosecond.to_le_bytes();
     [t.hour, t.minute, t.second, n[0], n[1], n[2], n[3]]
+}
+
+/// The error of a date `check_date` refused for `why`.
+fn date_error(d: &JsonDate, why: &'static str) -> BuildError {
+    if (crate::MIN_YEAR..=crate::MAX_YEAR).contains(&d.year) {
+        BuildError::Datetime(why)
+    } else {
+        BuildError::DatetimeRange(why)
+    }
 }
 
 #[cfg(test)]

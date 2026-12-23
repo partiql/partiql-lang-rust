@@ -1611,10 +1611,13 @@ impl Program {
                     // An unknown count is no count (`LIMIT NULL`), in strict mode too
                     ValueRef::Null | ValueRef::Missing => ValueRef::I64(*otherwise),
                     other if *strict => {
+                        let found = match other {
+                            ValueRef::I64(_) => "a negative INT",
+                            other => compare::type_name(&other),
+                        };
                         return Err(EngineError::StrictModeViolation(format!(
-                            "LIMIT and OFFSET take a non-negative integer, not {}",
-                            compare::type_name(&other)
-                        )))
+                            "LIMIT and OFFSET take a non-negative integer, not {found}"
+                        )));
                     }
                     _ => ValueRef::I64(*otherwise),
                 };

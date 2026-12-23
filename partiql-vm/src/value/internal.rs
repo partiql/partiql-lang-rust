@@ -113,7 +113,7 @@ impl<'a> ValueRef<'a> {
         match *self {
             ValueRef::I64(v) => Ok(v),
             _ => Err(EngineError::TypeError(format!(
-                "expected i64, but received a value of type {}",
+                "expected INT, but received a value of type {}",
                 type_name(self)
             ))),
         }
@@ -122,7 +122,7 @@ impl<'a> ValueRef<'a> {
         match *self {
             ValueRef::F64(v) => Ok(v),
             _ => Err(EngineError::TypeError(format!(
-                "expected f64, but received a value of type {}",
+                "expected DOUBLE PRECISION, but received a value of type {}",
                 type_name(self)
             ))),
         }
@@ -132,7 +132,7 @@ impl<'a> ValueRef<'a> {
         match *self {
             ValueRef::Decimal(d) => Ok(d),
             _ => Err(EngineError::TypeError(format!(
-                "expected decimal, but received a value of type {}",
+                "expected DECIMAL, but received a value of type {}",
                 type_name(self)
             ))),
         }
@@ -210,5 +210,34 @@ mod size_tests {
         let (value_ref, value_owned) = (24, 24);
         assert_eq!(std::mem::size_of::<ValueRef<'_>>(), value_ref);
         assert_eq!(std::mem::size_of::<ValueOwned>(), value_owned);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The instructions check the types first, so no query reaches these errors
+    #[test]
+    fn a_type_error_names_the_type_not_the_value() {
+        let item = ValueRef::Json(&[4, 1, 0, 0, 0]);
+        let text = ValueRef::Str("secret");
+        for (error, expected) in [
+            (
+                item.as_i64().map(drop),
+                "expected INT, but received a value of type JSON",
+            ),
+            (
+                text.as_f64().map(drop),
+                "expected DOUBLE PRECISION, but received a value of type STRING",
+            ),
+            (
+                text.as_decimal().map(drop),
+                "expected DECIMAL, but received a value of type STRING",
+            ),
+        ] {
+            let error = error.expect_err(expected).to_string();
+            assert!(error.ends_with(expected), "{error}");
+        }
     }
 }

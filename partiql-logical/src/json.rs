@@ -6,7 +6,7 @@ use std::num::NonZeroU8;
 use partiql_json::cast::{json_value_cast, CastError, CastValue, SqlJsonTypeError};
 use partiql_json::path::PathError;
 use partiql_json::JsonErrorCode;
-use partiql_json_item::{JsonBuilder, JsonDate, JsonItem, JsonTime};
+use partiql_json_item::{BuildError, JsonBuilder, JsonDate, JsonItem, JsonTime};
 use partiql_value::DateTime;
 use rust_decimal::Decimal as RustDecimal;
 
@@ -373,7 +373,10 @@ fn datetime(b: &mut JsonBuilder, dt: &DateTime) -> Result<(), JsonPlanError> {
             ))
         }
     }
-    .map_err(|_| unsupported())
+    .map_err(|e| match e {
+        BuildError::DatetimeRange(_) => unsupported(),
+        _ => JsonPlanError::Invalid("a DEFAULT datetime that is not a real one"),
+    })
 }
 
 /// The literal of a cast's result.
@@ -555,17 +558,26 @@ mod tests {
     #[test]
     fn a_default_with_an_offset_no_item_holds_is_not_supported() {
         let time = time::Time::from_hms(1, 2, 3).expect("a time");
+        let date = time::Date::from_calendar_date(2024, time::Month::May, 6).expect("a date");
         let cast = |seconds: i32| {
             let offset = time::UtcOffset::from_whole_seconds(seconds).expect("an offset");
-            let lit = Lit::DateTime(DateTime::TimeWithTz(time, offset));
-            cast_default(&lit, &SqlJsonType::String, EPOCH)
+            let timestamp = date.with_time(time).assume_offset(offset);
+            [
+                DateTime::TimeWithTz(time, offset),
+                DateTime::TimestampWithTz(timestamp),
+            ]
+            .map(|dt| cast_default(&Lit::DateTime(dt), &SqlJsonType::String, EPOCH))
         };
-        assert!(matches!(cast(64_800), Ok(JsonValueOn::Default(_))));
+        for result in cast(64_800) {
+            assert!(matches!(result, Ok(JsonValueOn::Default(_))));
+        }
         for seconds in [3_601, 64_860, -64_860] {
-            assert!(
-                matches!(cast(seconds), Err(JsonPlanError::NotSupported(_))),
-                "{seconds}"
-            );
+            for result in cast(seconds) {
+                assert!(
+                    matches!(result, Err(JsonPlanError::NotSupported(_))),
+                    "{seconds}"
+                );
+            }
         }
     }
 }

@@ -85,7 +85,13 @@ fn eval_with(
             .errors
             .iter()
             .map(|e| match e {
-                EvaluationError::Json(e) => e.code().name().to_string(),
+                EvaluationError::Json(e) => match e.to_string() {
+                    // The two refusals of a PASSING value have one code
+                    text if text.contains("an SQL/JSON item can't hold") => {
+                        format!("{} (datetime range)", e.code().name())
+                    }
+                    _ => e.code().name().to_string(),
+                },
                 other => format!("{other:?}"),
             })
             .collect();
@@ -473,8 +479,8 @@ fn a_passing_offset_with_seconds_is_not_supported() {
     let date = time::Date::from_calendar_date(2024, time::Month::January, 27).expect("a date");
     for (seconds, expected) in [
         (3_600, "1"),
-        (3_601, "error FEATURE_NOT_SUPPORTED"),
-        (-1, "error FEATURE_NOT_SUPPORTED"),
+        (3_601, "error FEATURE_NOT_SUPPORTED (datetime range)"),
+        (-1, "error FEATURE_NOT_SUPPORTED (datetime range)"),
     ] {
         let offset = time::UtcOffset::from_whole_seconds(seconds).expect("an offset");
         for value in [
