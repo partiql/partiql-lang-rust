@@ -717,13 +717,13 @@ fn json_depth(item: JsonView<'_>) -> usize {
     let mut deepest = 0;
     let mut stack = vec![(item, 0usize)];
     while let Some((v, depth)) = stack.pop() {
-        let children: Box<dyn Iterator<Item = JsonView<'_>>> = match v.kind() {
-            JsonKind::Array => Box::new(v.elements()),
-            JsonKind::Object => Box::new(v.members().map(|(_, m)| m)),
+        let inner = depth + 1;
+        match v.kind() {
+            JsonKind::Array => stack.extend(v.elements().map(|e| (e, inner))),
+            JsonKind::Object => stack.extend(v.members().map(|(_, m)| (m, inner))),
             _ => continue,
-        };
-        deepest = deepest.max(depth + 1);
-        stack.extend(children.map(|c| (c, depth + 1)));
+        }
+        deepest = deepest.max(inner);
     }
     deepest
 }

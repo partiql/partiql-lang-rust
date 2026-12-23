@@ -150,6 +150,8 @@ fn main() {
 
 To query property graphs with SQL/PGQ `GRAPH_TABLE`, see [Graph queries](docs/graph-queries.md).
 
+To query JSON with `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS`, see [SQL/JSON](docs/json.md).
+
 ## Getting help
 
 - Questions and bug reports: [GitHub issues](https://github.com/partiql/partiql-lang-rust/issues)

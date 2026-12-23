@@ -530,9 +530,11 @@ impl<'a> Checker<'a> {
                 let method = self.method(m)?;
                 PathExpr::Method { base, method }
             }
-            // `step` sends these to their own helpers, so this only keeps the match whole.
-            raw::Step::ArrayAccessor(subs) => return self.elements((*base, d), subs),
-            raw::Step::Filter(p) => return self.filter((*base, d), p),
+            raw::Step::ArrayAccessor(_) | raw::Step::Filter(_) => {
+                return Err(PathError::Internal {
+                    reason: "a step that `step` takes",
+                })
+            }
         };
         Ok(self.expr(node, d))
     }
@@ -652,8 +654,11 @@ impl<'a> Checker<'a> {
                 }
                 PathExpr::Last
             }
-            // `primary` takes these, so this only keeps the match whole.
-            raw::Primary::Parenthesized(w) => return self.wff(w),
+            raw::Primary::Parenthesized(_) => {
+                return Err(PathError::Internal {
+                    reason: "a primary that `primary` takes",
+                })
+            }
         };
         Ok((e, 1))
     }
@@ -1058,11 +1063,10 @@ impl<'a> Checker<'a> {
                 };
                 Ok(self.pred(PathPredicate::StartsWith { whole, initial }, d))
             }
-            // `predicate_primary` takes these, so this only keeps the match whole.
-            raw::PredicatePrimary::Delimited(dp) => self.delimited(dp),
-            raw::PredicatePrimary::Unknown(p) => {
-                let checked = self.predicate(p)?;
-                Ok(self.wrap(checked, |q| PathPredicate::IsUnknown(Box::new(q))))
+            raw::PredicatePrimary::Delimited(_) | raw::PredicatePrimary::Unknown(_) => {
+                Err(PathError::Internal {
+                    reason: "a predicate that `predicate_primary` takes",
+                })
             }
         }
     }

@@ -808,7 +808,6 @@ fn shl_wide(m: u128, k: u32) -> (u128, u128) {
 mod tests {
     use super::*;
     use crate::arena::Arena;
-    use crate::cast;
     use crate::value::{Date, Offset, Time, Timestamp};
     use partiql_logical::Type;
     use partiql_value::Interval;

@@ -10,8 +10,8 @@
 //!   gives `None`.
 
 use libfuzzer_sys::fuzz_target;
-use partiql_json::{parse, write, InvalidTextReason, JsonError, JsonErrorCode, JsonLimit};
-use partiql_json_item::{JsonBuilder, JsonDate, JsonItem, JsonTime};
+use partiql_json::{parse, write, InvalidTextReason, JsonError, JsonErrorCode, JsonLimit, MAX_NUMBER_LENGTH};
+use partiql_json_item::{JsonBuilder, JsonDate, JsonItem, JsonKind, JsonScalar, JsonTime, JsonView};
 
 /// Reads fuzz bytes in order, with zeros once they run out.
 struct Bytes<'a>(&'a [u8]);
@@ -69,7 +69,8 @@ fn build(b: &mut Bytes<'_>) -> Option<JsonItem> {
     let mut builder = JsonBuilder::with_limits(1 << 20, 255);
     let mut open = 0usize;
     while !b.0.is_empty() {
-        let ok = match b.u8() % 14 {
+        // A refused call is part of the input, not a failure
+        let _refused = match b.u8() % 14 {
             0 => builder.begin_array().is_ok().then(|| open += 1).is_some(),
             1 => builder.begin_object().is_ok().then(|| open += 1).is_some(),
             2 => builder.end().is_ok().then(|| open -= 1).is_some(),
@@ -102,7 +103,6 @@ fn build(b: &mut Bytes<'_>) -> Option<JsonItem> {
                 }
             }
         };
-        let _ = ok;
     }
     // Close what is open. A key with no value gets a null.
     while open > 0 {
@@ -113,6 +113,20 @@ fn build(b: &mut Bytes<'_>) -> Option<JsonItem> {
         open -= 1;
     }
     builder.finish().ok()
+}
+
+/// Whether an item at any depth is a DECIMAL whose plain text is over the parser's limit.
+fn has_long_decimal(v: JsonView<'_>) -> bool {
+    match v.kind() {
+        JsonKind::Array => v.elements().any(has_long_decimal),
+        JsonKind::Object => v.members().any(|(_, e)| has_long_decimal(e)),
+        _ => {
+            matches!(v.scalar(), Some(JsonScalar::Decimal(_)))
+                && write(v, usize::MAX)
+                    .expect("writes")
+                    .is_some_and(|t| units(&t) > MAX_NUMBER_LENGTH)
+        }
+    }
 }
 
 fn units(s: &str) -> usize {
@@ -143,7 +157,7 @@ fuzz_target!(|data: &[u8]| {
                 Err(JsonError::JsonLimitExceeded {
                     limit: JsonLimit::NumberLength,
                     ..
-                }) => {}
+                }) => assert!(has_long_decimal(item.view()), "{text:?}"),
                 Err(e) => panic!("{text:?}: {e}"),
             }
             assert_eq!(write(item.view(), n).expect("writes"), Some(text));

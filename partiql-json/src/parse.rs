@@ -27,7 +27,7 @@
 
 use std::str::from_utf8;
 
-use partiql_json_item::{JsonBuilder, JsonItem};
+use partiql_json_item::{BuildError, JsonBuilder, JsonItem};
 
 use crate::error::{InvalidTextReason as R, JsonError, JsonLimit};
 use crate::ident;
@@ -85,6 +85,12 @@ pub struct JsonTextParser {
     digits: String,
 }
 
+impl std::fmt::Debug for JsonTextParser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsonTextParser").finish_non_exhaustive()
+    }
+}
+
 impl Default for JsonTextParser {
     fn default() -> Self {
         Self::new()
@@ -100,6 +106,20 @@ struct Frame {
     keys: Option<KeySet>,
     /// The length of the key buffer when the object opened.
     key_mark: usize,
+}
+
+/// The most decimal digits that always fit an `i128`.
+const MAX_I128_DIGITS: usize = 38;
+
+/// Writes the exact number `v` × 10^-`scale`, with the type PLK's `numberOf` gives it: INTEGER or BIGINT when it is
+/// written with no point and fits, else DECIMAL.
+#[inline(always)]
+fn exact_number(b: &mut JsonBuilder, v: i128, scale: Option<u16>) -> Result<(), BuildError> {
+    match (scale, i32::try_from(v), i64::try_from(v)) {
+        (None, Ok(i), _) => b.int(i),
+        (None, Err(_), Ok(l)) => b.bigint(l),
+        _ => b.decimal_i128(v, scale.unwrap_or(0)),
+    }
 }
 
 /// A value token, lexed as far as Jackson lexes it before it returns it.
@@ -472,7 +492,10 @@ impl Run<'_, '_> {
         let b = &mut self.p.builder;
         if n.exp {
             let d: f64 = text.parse().map_err(|_| JsonError::Internal {
-                detail: format!("the lexer passed a number that doesn't parse: {text}"),
+                detail: format!(
+                    "the lexer passed a number that doesn't parse: {}",
+                    number_preview(text)
+                ),
             })?;
             if d.is_infinite() {
                 return Err(JsonError::NumericValueOutOfRange {
@@ -492,18 +515,13 @@ impl Run<'_, '_> {
         let scale = u16::try_from(frac.len()).map_err(|_| JsonError::Internal {
             detail: "a decimal scale over u16".to_string(),
         })?;
-        let r = if int.len() + frac.len() <= 38 {
-            // At most 38 digits fit an i128 with room to spare.
+        let r = if int.len() + frac.len() <= MAX_I128_DIGITS {
             let abs = int
                 .iter()
                 .chain(frac)
                 .fold(0i128, |acc, d| acc * 10 + i128::from(d - b'0'));
             let v = if n.neg { -abs } else { abs };
-            match (n.dot, i32::try_from(v), i64::try_from(v)) {
-                (None, Ok(i), _) => b.int(i),
-                (None, Err(_), Ok(l)) => b.bigint(l),
-                _ => b.decimal_i128(v, scale),
-            }
+            exact_number(b, v, n.dot.map(|_| scale))
         } else {
             let digits = &mut self.p.digits;
             digits.clear();

@@ -4,8 +4,8 @@
 //! PartiQL runtime values.
 //!
 //! [`Value::Json`] is a value of type JSON, one SQL/JSON item from [`json`]. It is EXPERIMENTAL. SQL
-//! comparison, `ORDER BY`, `DISTINCT` and `GROUP BY` do not refuse it yet, and use the item's canonical order and
-//! hash instead, so no crate release is cut until they refuse it.
+//! comparison, `ORDER BY`, `DISTINCT` and `GROUP BY` refuse it. The `Ord` and `Hash` of [`Value`] use the item's
+//! canonical order and hash, which are not SQL semantics.
 //!
 //! The `test-support` feature exposes counters for this workspace's own tests. It is unstable
 //! and not for use outside the workspace.

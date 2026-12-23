@@ -44,7 +44,8 @@ fn variables_of(path: &str) -> Vec<String> {
                 ..
             }) => {
                 let name = reason
-                    .trim_start_matches("no PASSING argument is named ")
+                    .strip_prefix("no PASSING argument is named ")
+                    .unwrap_or_else(|| panic!("{path:?}: {reason}"))
                     .to_string();
                 names.push(name);
             }
@@ -500,61 +501,96 @@ fn positions_count_code_points_not_utf16_units() {
     assert_eq!(syntax_error("lax \"\u{1F600}\\9\"").1, 6);
 }
 
-#[test]
-fn like_regex_and_datetime_parse_but_are_not_supported_yet() {
-    for path in [
-        "lax $ ? (@ like_regex \"a.*\")",
-        "lax $ ? (@ like_regex \"a\" flag \"i\")",
-        "lax $.datetime()",
-        "lax $.datetime(\"YYYY-MM-DD\")",
-    ] {
-        assert_eq!(code(path), PathErrorCode::FeatureNotSupported, "{path:?}");
+/// The FEATURE_NAME of a FEATURE_NOT_SUPPORTED path.
+fn feature(path: &str) -> String {
+    match read(path) {
+        Err(PathError::FeatureNotSupported { feature, .. }) => feature.to_string(),
+        other => panic!("{path:?}: {other:?}"),
     }
 }
 
-/// IA039: lexical features of ECMAScript editions after 5.1.
+const LIKE_REGEX: &str = "like_regex in an SQL/JSON path";
+const DATETIME: &str = "the .datetime() item method in an SQL/JSON path";
+
+#[test]
+fn like_regex_and_datetime_parse_but_are_not_supported_yet() {
+    for (path, name) in [
+        ("lax $ ? (@ like_regex \"a.*\")", LIKE_REGEX),
+        ("lax $ ? (@ like_regex \"a\" flag \"i\")", LIKE_REGEX),
+        ("lax $.datetime()", DATETIME),
+        ("lax $.datetime(\"YYYY-MM-DD\")", DATETIME),
+        // The first of two is reported
+        ("lax $.datetime() ? (@ like_regex \"a\")", DATETIME),
+        ("lax $ ? (@ like_regex \"a\").datetime()", LIKE_REGEX),
+    ] {
+        assert_eq!(feature(path), name, "{path:?}");
+    }
+}
+
+/// Each feature's name, and paths that use it.
+const LATER_FEATURES: &[(&str, &[&str])] = &[
+    (
+        "a binary or octal numeric literal",
+        &["lax 0b101", "lax 0B1", "lax 0o17", "lax 0O7"],
+    ),
+    ("a BigInt literal", &["lax 10n", "lax 0n", "lax 0xFFn"]),
+    (
+        "a numeric separator",
+        &[
+            "lax 1_000",
+            "lax 1_0.5",
+            "lax 1.5_1",
+            "lax 1e1_0",
+            "lax .5_1",
+            "lax 0x1_F",
+            "lax $[1_0]",
+        ],
+    ),
+    (
+        "a \\u{...} escape in a string literal",
+        &["lax \"\\u{41}\"", "lax '\\u{1F600}'"],
+    ),
+    (
+        "a raw U+2028 or U+2029 in a string literal",
+        &["lax \"a\u{2028}b\"", "lax 'a\u{2029}b'"],
+    ),
+    (
+        "a \\u{...} escape in an identifier",
+        &["lax $.\\u{61}", "lax $.a\\u{62}"],
+    ),
+    (
+        "a character outside the Basic Multilingual Plane in an identifier",
+        &["lax $.a\u{1D400}", "lax $.\u{1D400}", "lax $\u{1D400}"],
+    ),
+];
+
+/// IA039: lexical features of ECMAScript editions after 5.1, by the names PLK gives them.
 #[test]
 fn lexical_features_of_later_ecmascript_editions_are_not_supported_yet() {
-    for path in [
-        "lax 0b101",
-        "lax 0B1",
-        "lax 0o17",
-        "lax 0O7",
-        "lax 10n",
-        "lax 0n",
-        "lax 0xFFn",
-        "lax 1_000",
-        "lax 1_0.5",
-        "lax 1.5_1",
-        "lax 1e1_0",
-        "lax .5_1",
-        "lax 0x1_F",
-        "lax $[1_0]",
-        "lax \"\\u{41}\"",
-        "lax '\\u{1F600}'",
-        "lax \"a\u{2028}b\"",
-        "lax 'a\u{2029}b'",
-        "lax $.\\u{61}",
-        "lax $.a\\u{62}",
-        "lax $.a\u{1D400}",
-        "lax $.\u{1D400}",
-        "lax $\u{1D400}",
-    ] {
-        assert_eq!(code(path), PathErrorCode::FeatureNotSupported, "{path:?}");
+    for (name, paths) in LATER_FEATURES {
+        for path in *paths {
+            assert_eq!(
+                feature(path),
+                format!("{name} in an SQL/JSON path (a later ECMAScript edition than 5.1)"),
+                "{path:?}"
+            );
+        }
     }
 }
 
 #[test]
 fn a_lone_surrogate_in_a_string_literal_is_not_supported_yet_as_in_json_text() {
-    assert_eq!(code("lax \"\\uD800\""), PathErrorCode::FeatureNotSupported);
-    assert_eq!(
-        code("lax $.\"a\\uDC00\""),
-        PathErrorCode::FeatureNotSupported
-    );
-    assert_eq!(
-        code("lax \"\\uDE00\\uD83D\""),
-        PathErrorCode::FeatureNotSupported
-    );
+    for path in [
+        "lax \"\\uD800\"",
+        "lax $.\"a\\uDC00\"",
+        "lax \"\\uDE00\\uD83D\"",
+    ] {
+        assert_eq!(
+            feature(path),
+            "a lone surrogate in an SQL/JSON path string literal",
+            "{path:?}"
+        );
+    }
 }
 
 #[test]

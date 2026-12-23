@@ -28,7 +28,8 @@
 //! VM), and most by under 3%. That is far inside the Benchmark workflow's 150% alert.
 //!
 //! Set `PARTIQL_JSON_BENCH_ROWS` for another row count in B0 to B5. A table larger than the L3 cache measures
-//! memory latency as well, and its numbers are not comparable with the default's.
+//! memory latency as well, and its numbers are not comparable with the default's. 1,000,000 rows need about 14 GB
+//! of memory, for both engines' copies of the table.
 //!
 //! The targets. On the VM, B1 and B2, each minus B0, aim for at most about 2,100 ns and 1,150 ns per row at
 //! 1,000,000 rows on a 2.5 GHz Xeon (Platinum 8259CL), single-threaded. B1 meets its target, at about 1,540 ns.
@@ -141,10 +142,13 @@ impl Table {
 }
 
 fn rows() -> usize {
-    std::env::var("PARTIQL_JSON_BENCH_ROWS")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(DEFAULT_ROWS)
+    match std::env::var("PARTIQL_JSON_BENCH_ROWS") {
+        Ok(n) => match n.parse() {
+            Ok(rows) if rows > 0 => rows,
+            _ => panic!("PARTIQL_JSON_BENCH_ROWS is `{n}`, not a count above 0"),
+        },
+        Err(_) => DEFAULT_ROWS,
+    }
 }
 
 /// The type environment both planners see: `t` is a table of open structs.

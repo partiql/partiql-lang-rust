@@ -4,10 +4,8 @@ coverage:
       default:
         target: 75%
         threshold: 5%
-    patch:
-      default:
-        target: 85%
-        threshold: 5%
+    # Coverage runs after a merge, not on a pull request, so no patch status can be reported there.
+    patch: off
 
 # Unpublished crates; excluded from coverage reporting and status checks.
 # TODO: remove these exclusions once we begin to use partiql-vm.
