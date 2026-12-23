@@ -400,6 +400,7 @@ impl<'c> EvaluatorPlanner<'c> {
                         name: a_e.name.to_string(),
                         expr: self.plan_value::<{ STRICT }>(&a_e.expr),
                         func,
+                        compares: matches!(a_e.func, AggFunc::AggMin | AggFunc::AggMax),
                     };
                     match a_e.setq {
                         SetQuantifier::All => aggs.push(agg),
@@ -591,7 +592,7 @@ impl<'c> EvaluatorPlanner<'c> {
         use logical::JsonExpr;
         use partiql_json::ops::{JsonOpSite, JsonQueryOptions, JsonValueOptions, PassingSpec};
         if let Err(e) = json.validate() {
-            return self.err(PlanningError::IllegalState(format!(
+            return self.err(PlanningError::InvalidPlan(format!(
                 "{}: {e}",
                 e.code().name()
             )));
@@ -611,7 +612,7 @@ impl<'c> EvaluatorPlanner<'c> {
             .collect();
         let site = match JsonOpSite::new(&api.path.path, &names, specs) {
             Ok(site) => site,
-            Err(e) => return self.err(PlanningError::IllegalState(e.to_string())),
+            Err(e) => return self.err(PlanningError::InvalidPlan(e.to_string())),
         };
         let kind = match json {
             JsonExpr::Value(v) => {
@@ -622,7 +623,7 @@ impl<'c> EvaluatorPlanner<'c> {
                         Ok(Value::String(s)) => {
                             match partiql_json::cast::padded_default(*s, &v.returning) {
                                 Ok(s) => Ok(Value::from(s)),
-                                Err(e) => Err(PlanningError::IllegalState(e.to_string())),
+                                Err(e) => Err(PlanningError::InvalidPlan(e.to_string())),
                             }
                         }
                         other => other,
@@ -973,7 +974,6 @@ impl<'c> EvaluatorPlanner<'c> {
                         expr: self.plan_value::<{ STRICT }>(c.expr.as_ref()),
                         as_type: c.as_type.clone(),
                         strict: STRICT,
-                        json_input: c.json_input,
                     }) as Box<dyn EvalExpr>),
                 )
             }
@@ -1337,7 +1337,9 @@ impl<const STRICT: bool> WhereLowering for EvalWheres<'_, '_, STRICT> {
             .plan_graph_where::<STRICT>(exprs, site)
             .map_err(|e| match e {
                 PlanningError::NotYetImplemented(what) => LowerError::NotYetImplemented(what),
-                PlanningError::IllegalState(what) => LowerError::IllegalState(what),
+                PlanningError::IllegalState(what) | PlanningError::InvalidPlan(what) => {
+                    LowerError::IllegalState(what)
+                }
             })
     }
 }

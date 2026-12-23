@@ -7,9 +7,7 @@
 //! The model follows PLK 1.9.0's `DatumJson` (`partiql-spi/src/main/java/org/partiql/spi/value/DatumJson.java`):
 //! the same 11 scalar types, no NaN or infinity, and `-0e0` stored as `0e0`.
 //!
-//! No crate release is cut while values of type JSON are partly supported, from the change that adds
-//! `partiql_value::Value::Json` until SQL refuses to compare them. Until then, `ORDER BY`, `DISTINCT` and
-//! `GROUP BY` reach this crate's `Ord` and `Hash`, which are not SQL semantics.
+//! This crate's `Ord` and `Hash` are not SQL semantics. SQL refuses to compare values of type JSON.
 //!
 //! - [`JsonBuilder`] builds an item, checking every cap before it writes.
 //! - [`JsonItem`] owns an item, and [`JsonView`] borrows one.
@@ -111,7 +109,7 @@ mod walk;
 pub use builder::JsonBuilder;
 pub use error::{BuildError, TapeError};
 pub use item::{ItemElements, ItemMembers, JsonItem};
-pub use scalar::{JsonDate, JsonDecimal, JsonKind, JsonScalar, JsonTime};
+pub use scalar::{ClockDate, JsonDate, JsonDecimal, JsonKind, JsonScalar, JsonTime};
 pub use view::{Elements, JsonView, Members};
 
 /// The version byte at the start of a stored tape.

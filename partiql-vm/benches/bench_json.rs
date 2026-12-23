@@ -28,8 +28,8 @@
 //! VM), and most by under 3%. That is far inside the Benchmark workflow's 150% alert.
 //!
 //! Set `PARTIQL_JSON_BENCH_ROWS` for another row count in B0 to B5. A table larger than the L3 cache measures
-//! memory latency as well, and its numbers are not comparable with the default's. 1,000,000 rows need about 14 GB of
-//! memory.
+//! memory latency as well, and its numbers are not comparable with the default's. 1,000,000 rows need about 14 GB
+//! of memory, for both engines' copies of the table.
 //!
 //! The targets. On the VM, B1 and B2, each minus B0, aim for at most about 2,100 ns and 1,150 ns per row at
 //! 1,000,000 rows on a 2.5 GHz Xeon (Platinum 8259CL), single-threaded. At the default 1,000 rows both are below
@@ -63,8 +63,6 @@ use partiql_vm::{
     ExecutionResult, PartiQLVM, PlanCompiler,
 };
 
-/// The variable that sets the rows of B0 to B5.
-const ROWS_VARIABLE: &str = "PARTIQL_JSON_BENCH_ROWS";
 /// The rows of B0 to B5 by default: about 330 KB of text, inside a 1 MB L2 cache.
 const DEFAULT_ROWS: usize = 1_000;
 /// The rows of B6, and the size of each text.
@@ -145,13 +143,12 @@ impl Table {
 
 /// The rows of B0 to B5. A value that isn't a count of rows is an error, so a typo never times the default.
 fn rows() -> usize {
-    match std::env::var(ROWS_VARIABLE) {
-        Err(std::env::VarError::NotPresent) => DEFAULT_ROWS,
-        Err(e) => panic!("{ROWS_VARIABLE}: {e}"),
+    match std::env::var("PARTIQL_JSON_BENCH_ROWS") {
         Ok(n) => match n.parse() {
             Ok(rows) if rows > 0 => rows,
-            _ => panic!("{ROWS_VARIABLE} must be a whole number of rows from 1, not {n:?}"),
+            _ => panic!("PARTIQL_JSON_BENCH_ROWS is `{n}`, not a count above 0"),
         },
+        Err(_) => DEFAULT_ROWS,
     }
 }
 

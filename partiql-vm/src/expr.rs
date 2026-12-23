@@ -6,8 +6,7 @@ use crate::graph_match::{GraphCallCode, GraphCode, GraphFunc};
 use crate::overlaps;
 use crate::value::{value_get_field_ref, variant, ValueOwned, ValueRef};
 use partiql_json::{feature, JsonError};
-use partiql_json_item::JsonBuilder;
-use partiql_logical::{CallExpr, CallName, DBRef, Lit, PathComponent, ValueExpr, VarRefType};
+use partiql_logical::{CallExpr, CallName, DBRef, Lit, PathComponent, Type, ValueExpr, VarRefType};
 use partiql_value::BindingsName;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
@@ -409,6 +408,15 @@ pub enum Inst {
     Coalesce {
         dst: u16,
         src: u16,
+        skip: u32,
+    },
+    /// The left operand of AND (`on` false) or OR (`on` true) in strict mode: if `src` is the
+    /// boolean `on`, it decides the result, so set `dst` to it and skip the next `skip`
+    /// instructions (the right operand and the operator). Handled in the VM loop.
+    ShortCircuit {
+        dst: u16,
+        src: u16,
+        on: bool,
         skip: u32,
     },
     /// COLL_TO_SCALAR (spec 9.1): a collection of one tuple with one attribute becomes that
@@ -1515,7 +1523,7 @@ impl Program {
                 let av = regs[*a as usize];
                 let bv = regs[*b as usize];
                 if matches!(av, ValueRef::Json(_)) || matches!(bv, ValueRef::Json(_)) {
-                    regs[*dst as usize] = undefined_on_json("concat", *strict)?;
+                    regs[*dst as usize] = undefined_on_json("||", *strict)?;
                 // Null/Missing propagation
                 } else if matches!(av, ValueRef::Null | ValueRef::Missing)
                     || matches!(bv, ValueRef::Null | ValueRef::Missing)
@@ -1545,7 +1553,7 @@ impl Program {
                 let coll = regs[*collection as usize];
                 // A value of type JSON on the right is not iterated, as PLK has no overload for it
                 if matches!(coll, ValueRef::Json(_)) {
-                    regs[*dst as usize] = undefined_on_json("in_collection", *strict)?;
+                    regs[*dst as usize] = undefined_on_json("IN", *strict)?;
                 // Null/Missing propagation for value
                 } else if matches!(val, ValueRef::Null | ValueRef::Missing) {
                     regs[*dst as usize] = ValueRef::Null;
@@ -1698,22 +1706,39 @@ impl Program {
                 to,
                 strict,
             } => {
-                // PLK 1.9.0 has no cast from JSON to any type: UNDEFINED_CAST, MISSING in permissive mode
-                if matches!(regs[*src as usize], ValueRef::Json(_)) {
-                    if *strict {
-                        return Err(EngineError::Json(JsonError::undefined_cast(
-                            cast::type_name(to),
-                        )));
+                // RFC 0107's CAST table: only a value of type JSON casts to JSON, unchanged, and a value of type
+                // JSON casts to nothing else. Any other cast into or out of JSON is UNDEFINED_CAST, MISSING in
+                // permissive mode. An Ion value to JSON has no mapping yet: FEATURE_NOT_SUPPORTED, fatal.
+                let value = regs[*src as usize];
+                let json_target = **to == Type::JsonType;
+                match (value, json_target) {
+                    (ValueRef::Null | ValueRef::Missing | ValueRef::Json(_), true) => {
+                        regs[*dst as usize] = value;
+                        return Ok(());
                     }
-                    regs[*dst as usize] = ValueRef::Missing;
-                    return Ok(());
+                    (ValueRef::Variant(..), true) => {
+                        return Err(EngineError::Json(JsonError::not_supported(
+                            feature::CAST_ION_TO_JSON,
+                        )))
+                    }
+                    (_, true) | (ValueRef::Json(_), false) => {
+                        if *strict {
+                            return Err(EngineError::Json(JsonError::undefined_cast(
+                                compare::type_name(&value),
+                                to.name(),
+                            )));
+                        }
+                        regs[*dst as usize] = ValueRef::Missing;
+                        return Ok(());
+                    }
+                    _ => {}
                 }
                 regs[*dst as usize] = match cast::cast(regs[*src as usize], to, arena) {
                     Ok(v) => v,
                     Err(why) if *strict => {
                         return Err(EngineError::TypeError(format!(
                             "CAST to {}: {why}",
-                            cast::type_name(to)
+                            to.name()
                         )))
                     }
                     Err(_) => ValueRef::Missing,
@@ -2008,6 +2033,7 @@ impl Program {
             | Inst::DecrOrJump { .. }
             | Inst::SkipRow { .. }
             | Inst::Coalesce { .. }
+            | Inst::ShortCircuit { .. }
             | Inst::MaterializeCursor { .. }
             | Inst::CreateTableFnCursor { .. }
             | Inst::AssertCollection { .. }
@@ -2234,6 +2260,37 @@ struct ExprCompiler<'b> {
 }
 
 impl ExprCompiler<'_> {
+    /// Compiles `left AND right` (`dominant` false) or `left OR right` (`dominant` true).
+    ///
+    /// In strict mode, `right` is not evaluated when `left` decides the result, as in
+    /// partiql-eval, so an error in it is not raised: `FALSE AND CAST('a' AS INT) = 1` is FALSE.
+    /// SQL leaves that choice to the implementation (SQL:2023 part 1, 6.3.3.3, UA005). A subquery
+    /// in `right` has already run. In permissive mode both operands are evaluated, because `right`
+    /// may be no boolean, which makes the result MISSING.
+    fn compile_logical(&mut self, left: &Expr, right: &Expr, dominant: bool) -> Result<u16> {
+        let a = self.compile_expr(left)?;
+        let dst = self.builder.alloc_reg()?;
+        let check = self.builder.insts.len();
+        if self.builder.strict {
+            self.builder.insts.push(Inst::ShortCircuit {
+                dst,
+                src: a,
+                on: dominant,
+                skip: 0,
+            });
+        }
+        let b = self.compile_expr(right)?;
+        self.builder.insts.push(match dominant {
+            false => Inst::AndBool { dst, a, b },
+            true => Inst::OrBool { dst, a, b },
+        });
+        let after = self.builder.insts.len() - check - 1;
+        if let Some(Inst::ShortCircuit { skip, .. }) = self.builder.insts.get_mut(check) {
+            *skip = u32::try_from(after).map_err(|_| EngineError::TooLarge("instructions"))?;
+        }
+        Ok(dst)
+    }
+
     fn compile_expr(&mut self, expr: &Expr) -> Result<u16> {
         match expr {
             Expr::Literal(value) => {
@@ -2319,20 +2376,8 @@ impl ExprCompiler<'_> {
                 });
                 Ok(dst)
             }
-            Expr::And(left, right) => {
-                let l = self.compile_expr(left)?;
-                let r = self.compile_expr(right)?;
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::AndBool { dst, a: l, b: r });
-                Ok(dst)
-            }
-            Expr::Or(left, right) => {
-                let l = self.compile_expr(left)?;
-                let r = self.compile_expr(right)?;
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::OrBool { dst, a: l, b: r });
-                Ok(dst)
-            }
+            Expr::And(left, right) => self.compile_logical(left, right, false),
+            Expr::Or(left, right) => self.compile_logical(left, right, true),
             Expr::Not(expr) => {
                 let src = self.compile_expr(expr)?;
                 let dst = self.builder.alloc_reg()?;
@@ -2658,9 +2703,13 @@ impl ExprCompiler<'_> {
                     self.compile_expr(hi)?,
                 );
                 let reg = |r| Box::new(Expr::SlotRef(r));
-                let at_least = Expr::Compare(Comparison::GtEq, reg(value), reg(lo));
-                let at_most = Expr::Compare(Comparison::LtEq, reg(value), reg(hi));
-                self.compile_expr(&Expr::And(at_least.into(), at_most.into()))
+                // Both comparisons run, whatever the first gives: in strict mode a bound of
+                // another type is an error
+                let a = self.compile_expr(&Expr::Compare(Comparison::GtEq, reg(value), reg(lo)))?;
+                let b = self.compile_expr(&Expr::Compare(Comparison::LtEq, reg(value), reg(hi)))?;
+                let dst = self.builder.alloc_reg()?;
+                self.builder.insts.push(Inst::AndBool { dst, a, b });
+                Ok(dst)
             }
             Expr::CollToScalar(expr) => {
                 let src = self.compile_expr(expr)?;
@@ -3146,12 +3195,6 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                             "MISSING"
                         }
                     ))),
-                    // Lowering knew the operand has type JSON, so the cast is UNDEFINED_CAST on every row, an SQL
-                    // NULL included, and the operand isn't evaluated: cast an SQL/JSON null instead.
-                    _ if cast.json_input => Ok(Expr::Cast(
-                        Expr::Literal(ValueOwned::Json(json_null_node())).into(),
-                        cast.as_type.clone(),
-                    )),
                     _ => Ok(Expr::Cast(
                         self.lower_expr(&cast.expr)?.into(),
                         cast.as_type.clone(),
@@ -3305,34 +3348,27 @@ fn datetime_value(value: &partiql_value::DateTime) -> Option<ValueOwned> {
     })
 }
 
-/// Three-valued AND (`dominant` false) or OR (`dominant` true). The dominant value decides
-/// the result even next to an unknown; otherwise an unknown makes NULL, a mismatch MISSING.
-/// The node of an SQL/JSON null.
-fn json_null_node() -> Box<[u8]> {
-    let mut b = JsonBuilder::new();
-    match b.null().and_then(|()| b.finish()) {
-        Ok(item) => item.view().as_bytes().into(),
-        // Not reached: one null is a whole item.
-        Err(_) => Box::default(),
-    }
-}
-
-/// A path step on a value of type JSON: SQL:2023's simplified accessor (§6.36), which PLK 1.9.0 doesn't implement.
-/// It is a fatal FEATURE_NOT_SUPPORTED in both modes, as in PLK (`JsonValues.rejectPathStep`) and partiql-eval.
+/// A path step on a value of type JSON: SQL:2023's simplified accessor (§6.36), which partiql-lang-kotlin 1.9.0
+/// doesn't implement. It is a fatal FEATURE_NOT_SUPPORTED in both modes, as in partiql-lang-kotlin
+/// (`JsonValues.rejectPathStep`) and partiql-eval.
 fn path_step_on_json() -> EngineError {
     EngineError::Json(JsonError::not_supported(feature::PATH_STEP))
 }
 
-/// PLK 1.9.0's `function` has no overload for an operand of type JSON: FUNCTION_TYPE_MISMATCH, an error in strict
-/// mode and MISSING in permissive mode, before any NULL or MISSING rule.
-fn undefined_on_json<'a>(function: &'static str, strict: bool) -> Result<ValueRef<'a>> {
+/// `operator`, as written, doesn't take an operand of type JSON: FUNCTION_TYPE_MISMATCH, an error in strict mode and
+/// MISSING in permissive mode, before any NULL or MISSING rule, as partiql-lang-kotlin 1.9.0's dispatch gives.
+fn undefined_on_json<'a>(operator: &'static str, strict: bool) -> Result<ValueRef<'a>> {
     if strict {
-        Err(EngineError::Json(JsonError::undefined_function(function)))
+        Err(EngineError::Json(JsonError::operator_type_mismatch(
+            operator,
+        )))
     } else {
         Ok(ValueRef::Missing)
     }
 }
 
+/// Three-valued AND (`dominant` false) or OR (`dominant` true). The dominant value decides
+/// the result even next to an unknown; otherwise an unknown makes NULL, a mismatch MISSING.
 fn logic<'a>(a: ValueRef<'a>, b: ValueRef<'a>, dominant: bool) -> ValueRef<'a> {
     let logical =
         |v: &ValueRef<'_>| matches!(v, ValueRef::Null | ValueRef::Missing | ValueRef::Bool(_));
@@ -3392,6 +3428,8 @@ impl ValueOperands {
             Some(ops)
         };
         match *inst {
+            // A CAST to JSON reads an Ion value as it is, since RFC 0107 has no mapping for it yet
+            Inst::CastValue { ref to, .. } if **to == Type::JsonType => None,
             Inst::AddDynamic { dst, a, b, .. }
             | Inst::SubDynamic { dst, a, b, .. }
             | Inst::ModDynamic { dst, a, b, .. }

@@ -453,8 +453,7 @@ fn number(s: &[u8], text: &str, start: usize, builder: &mut JsonBuilder) -> Opti
     let abs = if digits <= 19 {
         // At most 19 digits fit a u64.
         i128::from(acc)
-    } else if digits <= 38 {
-        // At most 38 digits fit an i128 with room to spare.
+    } else if digits <= MAX_I128_DIGITS {
         s[int_start..p]
             .iter()
             .filter(|d| d.is_ascii_digit())
@@ -463,18 +462,17 @@ fn number(s: &[u8], text: &str, start: usize, builder: &mut JsonBuilder) -> Opti
         return None;
     };
     let v = if neg { -abs } else { abs };
-    let r = if frac_len == 0 {
-        match (i32::try_from(v), i64::try_from(v)) {
-            (Ok(i), _) => builder.int(i),
-            (Err(_), Ok(l)) => builder.bigint(l),
-            _ => builder.decimal_i128(v, 0),
-        }
-    } else {
-        builder.decimal_i128(v, u16::try_from(frac_len).ok()?)
+    let scale = match frac_len {
+        0 => None,
+        n => Some(u16::try_from(n).ok()?),
     };
-    r.ok()?;
+    exact_number(builder, v, scale).ok()?;
     Some(p)
 }
+
+/// The longest number with an exponent the fast path reads. A double needs at most 24 characters, such as
+/// `-2.2250738585072014E-308`. A longer number takes the exact path, which checks the length limit.
+const MAX_FAST_DOUBLE_LENGTH: usize = 32;
 
 /// The rest of a number with an exponent, from `p`, past the `e`.
 #[inline(never)]
@@ -500,7 +498,7 @@ pub(super) fn exponent(s: &[u8], text: &str, start: usize, mut p: usize) -> Opti
         p += 1;
     }
     // No exponent digit, or a number that may be over a length limit.
-    if p == exp_start || p - start > MAX_NUMBER_PREVIEW_LENGTH {
+    if p == exp_start || p - start > MAX_FAST_DOUBLE_LENGTH {
         return None;
     }
     let d: f64 = text[start..p].parse().ok()?;

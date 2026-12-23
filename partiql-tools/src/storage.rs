@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use partiql_common::quote::quoted_name;
+
 /// Virtual address space reserved for the LMDB map; sparse on disk.
 const DEFAULT_MAP_SIZE: usize = 1024 * 1024 * 1024; // 1 GiB
 
@@ -10,14 +12,23 @@ const MAX_DBS: u32 = 128;
 
 pub(crate) const TABLES_DB: &str = "_tables";
 
+/// The property graphs of the file: canonical name to definition. The first
+/// `CREATE PROPERTY GRAPH` makes it, together with the schema version stamp.
+pub(crate) const PROPERTY_GRAPHS_DB: &str = "_property_graphs";
+
+/// The schema version that first has property graphs. From it on, `_property_graphs` is the
+/// system table. A later version must keep that true: when it stamps a file older than this one,
+/// it makes the table too, and refuses a file with a user table of that name.
+pub(crate) const PROPERTY_GRAPH_SCHEMA_VERSION: u32 = 5;
+
 /// NUL-prefixed so a user table (names can't contain NUL) can't collide.
 const SCHEMA_VERSION_KEY: &str = "\0schema_version";
 
-/// True for exact system-table names (currently just `_tables`). `pub` because
+/// True for exact system-table names. `pub` because
 /// the binary is a separate crate target and needs it for the INSERT guard —
 /// the single definition of "system name" that every guard checks against.
 pub fn is_system_table(name: &str) -> bool {
-    name == TABLES_DB
+    name == TABLES_DB || name == PROPERTY_GRAPHS_DB
 }
 
 type TablesDb = heed::Database<heed::types::Str, heed::types::Bytes>;
@@ -68,6 +79,12 @@ pub enum StorageError {
     Io(std::io::Error),
     Heed(heed::Error),
     TableExists(String),
+    PropertyGraphExists(String),
+    PropertyGraphMissing(String),
+    /// `DROP PROPERTY GRAPH` of a table.
+    NotAPropertyGraph(String),
+    /// A user table made before the name was the system's keeps property graphs out of the file.
+    PropertyGraphsNameTaken,
     SystemTableReadOnly(String),
     /// Interior NUL byte (heed would otherwise panic).
     InvalidName(String),
@@ -95,6 +112,21 @@ impl std::fmt::Display for StorageError {
             StorageError::Io(e) => write!(f, "storage I/O error: {e}"),
             StorageError::Heed(e) => write!(f, "storage engine error: {e}"),
             StorageError::TableExists(name) => write!(f, "table already exists: {name}"),
+            StorageError::PropertyGraphExists(name) => {
+                write!(f, "property graph already exists: {}", quoted_name(name))
+            }
+            StorageError::PropertyGraphMissing(name) => {
+                write!(f, "property graph {} does not exist", quoted_name(name))
+            }
+            StorageError::NotAPropertyGraph(name) => {
+                write!(f, "{} is a table, not a property graph", quoted_name(name))
+            }
+            StorageError::PropertyGraphsNameTaken => write!(
+                f,
+                "this database has a table named {PROPERTY_GRAPHS_DB}, the name of the system \
+                 table for property graphs: copy the table to another name in a new database to \
+                 use property graphs"
+            ),
             StorageError::SystemTableReadOnly(name) => {
                 write!(f, "cannot modify system table '{name}'")
             }
@@ -125,6 +157,10 @@ impl std::error::Error for StorageError {
             StorageError::Io(e) => Some(e),
             StorageError::Heed(e) => Some(e),
             StorageError::TableExists(_)
+            | StorageError::PropertyGraphExists(_)
+            | StorageError::PropertyGraphMissing(_)
+            | StorageError::NotAPropertyGraph(_)
+            | StorageError::PropertyGraphsNameTaken
             | StorageError::SystemTableReadOnly(_)
             | StorageError::InvalidName(_)
             | StorageError::TableMissing(_)
@@ -236,7 +272,16 @@ impl HeedDB {
         tables_value: &[u8],
     ) -> Result<TableWriter<'_>, StorageError> {
         Self::guard_name(name)?;
+        if name == PROPERTY_GRAPHS_DB {
+            return Err(StorageError::SystemTableReadOnly(name.to_string()));
+        }
         let mut wtxn = self.env.write_txn()?;
+        // Tables and property graphs share one namespace (SQL/PGQ §11.19 NOTE 157)
+        if let Some(graphs) = self.property_graphs_ro(&wtxn)? {
+            if graphs.get(&wtxn, name)?.is_some() {
+                return Err(StorageError::PropertyGraphExists(name.to_string()));
+            }
+        }
         // Create the target DB FIRST. For the bootstrap call `name == "_tables"`
         // this brings the catalog into existence (self-referential, no special-
         // casing). When txn ownership moves to the app layer for streaming, this
@@ -255,6 +300,109 @@ impl HeedDB {
             table,
             row_id: 0,
             key_buf: [0u8; 8],
+        })
+    }
+
+    /// Open `_property_graphs` for reading. `None` if the file has never had a property graph; an
+    /// older file can have a user table of that name.
+    fn property_graphs_ro(&self, txn: &heed::RoTxn<'_>) -> Result<Option<TablesDb>, StorageError> {
+        if self.schema_version_in(txn)? < PROPERTY_GRAPH_SCHEMA_VERSION {
+            return Ok(None);
+        }
+        Ok(self.env.open_database(txn, Some(PROPERTY_GRAPHS_DB))?)
+    }
+
+    /// The definition row of the property graph `name`, if there is one.
+    pub fn property_graph_row<'t>(
+        &self,
+        txn: &'t heed::RoTxn<'_>,
+        name: &str,
+    ) -> Result<Option<&'t [u8]>, StorageError> {
+        Self::guard_name(name)?;
+        Ok(match self.property_graphs_ro(txn)? {
+            Some(graphs) => graphs.get(txn, name)?,
+            None => None,
+        })
+    }
+
+    /// The name of every property graph, in key order.
+    pub fn list_property_graph_names(
+        &self,
+        txn: &heed::RoTxn<'_>,
+    ) -> Result<Vec<String>, StorageError> {
+        let Some(graphs) = self.property_graphs_ro(txn)? else {
+            return Ok(Vec::new());
+        };
+        let names = graphs.iter(txn)?.map(|entry| Ok(entry?.0.to_string()));
+        names.collect()
+    }
+
+    /// Stores the definition `row` of the new property graph `name`, which reads `tables`. The
+    /// first one also makes `_property_graphs`, lists it in `_tables` with `system_row`, and
+    /// stamps the schema version, all in the same transaction, so a CREATE that fails leaves the
+    /// file as it was.
+    pub fn create_property_graph(
+        &self,
+        name: &str,
+        row: &[u8],
+        tables: &[String],
+        system_row: &[u8],
+    ) -> Result<(), StorageError> {
+        Self::guard_name(name)?;
+        let mut wtxn = self.env.write_txn()?;
+        let all_tables = self
+            .tables_ro(&wtxn)?
+            .ok_or_else(|| StorageError::TableMissing(TABLES_DB.to_string()))?;
+        if all_tables.get(&wtxn, name)?.is_some() {
+            return Err(StorageError::TableExists(name.to_string()));
+        }
+        for table in tables {
+            if all_tables.get(&wtxn, table)?.is_none() {
+                return Err(StorageError::TableMissing(table.clone()));
+            }
+        }
+        if self.schema_version_in(&wtxn)? < PROPERTY_GRAPH_SCHEMA_VERSION {
+            if all_tables.get(&wtxn, PROPERTY_GRAPHS_DB)?.is_some() {
+                return Err(StorageError::PropertyGraphsNameTaken);
+            }
+            self.env
+                .create_database::<heed::types::Str, heed::types::Bytes>(
+                    &mut wtxn,
+                    Some(PROPERTY_GRAPHS_DB),
+                )?;
+            all_tables.put(&mut wtxn, PROPERTY_GRAPHS_DB, system_row)?;
+            let version = PROPERTY_GRAPH_SCHEMA_VERSION.to_le_bytes();
+            self.default_db
+                .put(&mut wtxn, SCHEMA_VERSION_KEY, &version)?;
+        }
+        let graphs = self
+            .property_graphs_ro(&wtxn)?
+            .ok_or_else(|| StorageError::TableMissing(PROPERTY_GRAPHS_DB.to_string()))?;
+        if graphs.get(&wtxn, name)?.is_some() {
+            return Err(StorageError::PropertyGraphExists(name.to_string()));
+        }
+        graphs.put(&mut wtxn, name, row)?;
+        Ok(wtxn.commit()?)
+    }
+
+    /// Removes the property graph `name`.
+    pub fn drop_property_graph(&self, name: &str) -> Result<(), StorageError> {
+        Self::guard_name(name)?;
+        let mut wtxn = self.env.write_txn()?;
+        let deleted = match self.property_graphs_ro(&wtxn)? {
+            Some(graphs) => graphs.delete(&mut wtxn, name)?,
+            None => false,
+        };
+        if deleted {
+            return Ok(wtxn.commit()?);
+        }
+        let is_table = match self.tables_ro(&wtxn)? {
+            Some(tables) => tables.get(&wtxn, name)?.is_some(),
+            None => false,
+        };
+        Err(match is_table {
+            true => StorageError::NotAPropertyGraph(name.to_string()),
+            false => StorageError::PropertyGraphMissing(name.to_string()),
         })
     }
 
@@ -371,18 +519,21 @@ impl HeedDB {
     }
 
     pub fn read_schema_version(&self) -> Result<u32, StorageError> {
-        let rtxn = self.env.read_txn()?;
-        match self.default_db.get(&rtxn, SCHEMA_VERSION_KEY)? {
-            Some(b) => Ok(u32::from_le_bytes(<[u8; 4]>::try_from(b).map_err(
-                |_| {
-                    StorageError::Codec(format!(
-                        "schema_version is {} bytes, expected 4 (u32 LE)",
-                        b.len()
-                    ))
-                },
-            )?)),
-            None => Ok(0),
-        }
+        self.schema_version_in(&self.env.read_txn()?)
+    }
+
+    /// The schema version that `txn` sees, 0 if none is stamped.
+    fn schema_version_in(&self, txn: &heed::RoTxn<'_>) -> Result<u32, StorageError> {
+        let Some(stamp) = self.default_db.get(txn, SCHEMA_VERSION_KEY)? else {
+            return Ok(0);
+        };
+        let stamp = <[u8; 4]>::try_from(stamp).map_err(|_| {
+            StorageError::Codec(format!(
+                "schema_version is {} bytes, expected 4 (u32 LE)",
+                stamp.len()
+            ))
+        })?;
+        Ok(u32::from_le_bytes(stamp))
     }
 
     /// Stamp the version (raw u32 LE). Monotonic: never decreases. Returns the
@@ -390,15 +541,7 @@ impl HeedDB {
     /// newer stamp and reject the DB.
     pub fn set_schema_version(&self, version: u32) -> Result<u32, StorageError> {
         let mut wtxn = self.env.write_txn()?;
-        let current = match self.default_db.get(&wtxn, SCHEMA_VERSION_KEY)? {
-            Some(b) => u32::from_le_bytes(<[u8; 4]>::try_from(b).map_err(|_| {
-                StorageError::Codec(format!(
-                    "schema_version is {} bytes, expected 4 (u32 LE)",
-                    b.len()
-                ))
-            })?),
-            None => 0,
-        };
+        let current = self.schema_version_in(&wtxn)?;
         if current >= version {
             return Ok(current);
         }
@@ -440,6 +583,32 @@ impl HeedDB {
             .expect("row db must exist");
         let key = row_id.to_be_bytes();
         tbl.put(&mut wtxn, &key[..], payload).unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    /// Make the empty table `name`, whatever its name.
+    #[cfg(test)]
+    pub fn inject_table_for_tests(&self, name: &str) {
+        let mut row = Vec::new();
+        crate::row_codec::serialize_name_row(&[name], &mut row).unwrap();
+        let mut wtxn = self.env.write_txn().unwrap();
+        self.env
+            .create_database::<heed::types::Bytes, heed::types::Bytes>(&mut wtxn, Some(name))
+            .unwrap();
+        let tables = self.tables_ro(&wtxn).unwrap().expect("_tables must exist");
+        tables.put(&mut wtxn, name, &row).unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    /// Write the row of a property graph, whatever it holds.
+    #[cfg(test)]
+    pub fn inject_property_graph_for_tests(&self, key: &str, row: &[u8]) {
+        let mut wtxn = self.env.write_txn().unwrap();
+        let graphs = self
+            .property_graphs_ro(&wtxn)
+            .unwrap()
+            .expect("the file has property graphs");
+        graphs.put(&mut wtxn, key, row).unwrap();
         wtxn.commit().unwrap();
     }
 

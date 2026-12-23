@@ -1,11 +1,15 @@
 //! The parser's fast path against its exact path. `parse` takes the fast path when it can, and the exact path
-//! otherwise. The two must give the same item, or the same error, for every text. The texts here are small valid
-//! texts that reach each case of the fast path, and many mutations of them, most of which are invalid.
+//! otherwise. The two must give the same item, or the same error, for every text. The texts here are small
+//! texts, most of them valid, that reach each case of the fast path, and many mutations of them, most of which are
+//! invalid.
 
 mod common;
 
 use common::mutate::{mutate, Rng};
-use partiql_json::{JsonError, JsonTextParser};
+use partiql_json::{
+    JsonError, JsonLimit, JsonTextParser, MAX_DEPTH, MAX_KEY_LENGTH, MAX_NUMBER_LENGTH,
+    MAX_STRING_LENGTH,
+};
 use partiql_json_item::JsonItem;
 
 const BASES: &[&str] = &[
@@ -18,6 +22,8 @@ const BASES: &[&str] = &[
     "  {\n\t\"a\" : [ 1 , 2 ] ,\r\n \"b\" : { } , \"c\" : [ ] }  ",
     r#"{"a":{"a":{"a":[[[{"":null}]]]}},"a":false,"b\n":"x","b\n":"y"}"#,
     r#"[true,false,null,"true",{"t":true,"f":false,"n":null}]"#,
+    r#"[12345678901234567890.5,-1234567890123456789012345678901234567.8,0.12345678901234567890123456789012345678]"#,
+    r#"{"0123456789abcdef0123456789abcdef\u0041":1,"0123456789abcdef0123456789abcdef0123456789\n":"0123456789abcdef0123456789\t"}"#,
     r#""a string at the root""#,
     "12",
     "-3.5e2",
@@ -98,4 +104,45 @@ fn a_parser_is_clean_after_the_fast_path_gives_up() {
             .unwrap()
             .to_stored()
     );
+}
+
+/// A text at each of the parser's limits, and one past it, gives the same answer on both paths.
+#[test]
+fn the_limits_agree() {
+    let mut reused = JsonTextParser::new();
+    let mut at = |text: &dyn Fn(usize) -> String, limit: usize, past: JsonLimit| {
+        for (n, over) in [(limit - 1, false), (limit, false), (limit + 1, true)] {
+            let text = text(n);
+            check(&mut reused, &text);
+            let answer = reused.parse(&text, false);
+            let over_limit = matches!(&answer, Err(JsonError::JsonLimitExceeded { limit, .. }) if *limit == past);
+            assert_eq!(over_limit, over, "{past:?}, {n}: {:?}", answer.err());
+        }
+    };
+    at(
+        &|n| format!("[\"{}\"]", "a".repeat(n)),
+        MAX_STRING_LENGTH,
+        JsonLimit::StringLength,
+    );
+    at(
+        &|n| format!("{{\"{}\":1}}", "a".repeat(n)),
+        MAX_KEY_LENGTH,
+        JsonLimit::KeyLength,
+    );
+    at(
+        &|n| format!("{}{}", "[".repeat(n), "]".repeat(n)),
+        MAX_DEPTH,
+        JsonLimit::NestingDepth,
+    );
+    at(
+        &|n| format!("[{}]", "7".repeat(n)),
+        MAX_NUMBER_LENGTH,
+        JsonLimit::NumberLength,
+    );
+    // An exponent of 32 characters and more
+    for n in 30..36 {
+        for sign in ["", "-"] {
+            check(&mut reused, &format!("[1e{sign}{}5]", "0".repeat(n)));
+        }
+    }
 }

@@ -30,8 +30,8 @@ mod serde_impl;
 pub use error::{PathError, PathErrorCode, PathLimit};
 pub use eval::{
     Datetime, EvalError, ItemRef, KeyValue, PassingValue, PathLimits, PathResult, PathScratch,
-    PathStatus, SqlState, DEFAULT_MAX_JSON_STEPS, MAX_PATH_ARENA_BYTES, MAX_PATH_SEQUENCE_BYTES,
-    MAX_PATH_SEQUENCE_LENGTH,
+    PathStatus, SqlState, DEFAULT_MAX_JSON_STEPS, DEFAULT_MAX_PATH_ARENA_BYTES,
+    DEFAULT_MAX_PATH_SEQUENCE_BYTES, DEFAULT_MAX_PATH_SEQUENCE_LENGTH,
 };
 pub use ir::JsonPath;
 
@@ -48,7 +48,8 @@ pub const MAX_NESTING: usize = 64;
 pub const MAX_DEPTH: usize = 256;
 
 /// The longest numeric literal, in characters. A longer one is JSON_LIMIT_EXCEEDED, with LIMIT
-/// `path number length` (`JsonTextParser.kt:58`).
+/// `path number length` (`JsonTextParser.kt:58`). A hex literal hits the limit of a number's digits first, at more
+/// than about 830 hex digits, since its value has more than 1,000 decimal digits.
 pub const MAX_NUMBER_LENGTH: usize = 1_000;
 
 /// The largest precision of `.decimal(p, s)`, PartiQL's largest DECIMAL precision.

@@ -5,7 +5,8 @@
 use std::borrow::Cow;
 
 use partiql_json_item::{
-    BuildError, JsonBuilder, JsonDate, JsonItem, JsonKind, JsonScalar, JsonTime, JsonView,
+    BuildError, ClockDate, JsonBuilder, JsonDate, JsonItem, JsonKind, JsonScalar, JsonTime,
+    JsonView,
 };
 
 use super::{IntWidth, JsonExistsOn, JsonQueryOn, JsonQuotes, JsonWrapper};
@@ -16,7 +17,7 @@ use crate::parse::{Member, Want};
 use crate::path::eval::{Datetime, EvalError, ItemRef, KeyValue, PassingValue, PathScratch};
 use crate::path::ir::{PathExpr, PathMode};
 use crate::path::{
-    Bound, JsonPath, PathError, PathLimits, PathResult, SqlState, MAX_PATH_SEQUENCE_BYTES,
+    Bound, JsonPath, PathError, PathLimits, PathResult, SqlState, DEFAULT_MAX_PATH_SEQUENCE_BYTES,
 };
 use crate::{JsonTextParser, MAX_TEXT_LENGTH};
 
@@ -241,19 +242,6 @@ pub const UNUSED_DATE: JsonDate = JsonDate {
     day: 1,
 };
 
-/// What an engine's query clock gives for today's date in UTC. Each engine reads its own clock type, and
-/// [`today_utc`] turns this into the date both engines pass, with the same errors. EXPERIMENTAL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ClockDate {
-    /// The clock's date in UTC.
-    Date { year: i32, month: u8, day: u8 },
-    /// The clock holds no date, such as a TIME.
-    NoDate,
-    /// The clock's date in UTC is outside the range the engine's datetime type holds.
-    OutOfRange,
-}
-
 /// Today's date in UTC for a TIME that `RETURNING TIMESTAMP` casts, from the query clock. A clock with no date,
 /// and a date out of range, including a year an SQL/JSON item can't hold, are INTERNAL_ERROR: the clock is the
 /// host's, never the query's. EXPERIMENTAL.
@@ -266,6 +254,7 @@ pub fn today_utc(clock: ClockDate) -> Result<JsonDate, JsonError> {
         }),
         ClockDate::NoDate => Err(JsonError::internal("the query clock holds no date")),
         ClockDate::OutOfRange => Err(clock_out_of_range()),
+        _ => Err(JsonError::internal("a query clock of an unknown kind")),
     }
 }
 
@@ -409,11 +398,11 @@ fn build_error(e: BuildError) -> Fail {
     Fail::Raise(match e {
         BuildError::TapeSize { max } => JsonError::JsonLimitExceeded {
             limit: JsonLimit::TapeSize,
-            max: Some(max as u64),
+            max: max as u64,
         },
         BuildError::Depth { max } => JsonError::JsonLimitExceeded {
             limit: JsonLimit::NestingDepth,
-            max: Some(max as u64),
+            max: max as u64,
         },
         BuildError::DecimalSize { .. } => JsonError::FeatureNotSupported {
             feature: "a DECIMAL of more than 1,000 digits or scale in an SQL/JSON item",
@@ -688,7 +677,7 @@ fn text_member<'a>(
     let steps = (text.len() / 4).saturating_add(keys.len().saturating_mul(2));
     if u64::try_from(steps).unwrap_or(u64::MAX) > cx.limits.max_steps()
         || cx.limits.max_sequence_length() == 0
-        || cx.limits.max_sequence_bytes() < MAX_PATH_SEQUENCE_BYTES
+        || cx.limits.max_sequence_bytes() < DEFAULT_MAX_PATH_SEQUENCE_BYTES
     {
         return None;
     }

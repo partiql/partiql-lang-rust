@@ -36,6 +36,9 @@ env:
   VM_COMPARISON_REPORT_NAME: vm-cts-comparison-report.md
   RUST_TEST_TIME_UNIT: 150,5000
   RUST_TEST_TIME_INTEGRATION: 150,5000
+  # The tests take longer to run than to compile, and the graph tests most of all. Debug assertions and overflow checks
+  # stay on. `cargo test` inherits this from the dev profile.
+  CARGO_PROFILE_DEV_OPT_LEVEL: 1
 
 permissions:
   contents: read
@@ -102,6 +105,17 @@ jobs:
         run: cargo test --verbose -p partiql-json-item --features serde
       - name: Cargo Test of partiql-json with serde
         run: cargo test --verbose -p partiql-json --features serde
+      # These time or size a release build, so the debug test run above skips them or gives them more stack.
+      - name: Cargo Test of the JSON time and stack limits, in release
+        run: |
+          cargo test --verbose --release -p partiql-json --test path_attacks
+          cargo test --verbose --release -p partiql-extension-ion --test json mixed_nesting
+      # The fuzz crates are workspaces of their own, so nothing above compiles them. The nightly workflow runs them.
+      - name: Check that the JSON fuzz targets compile
+        run: |
+          for dir in partiql-json-item partiql-json extension/partiql-extension-ion; do
+            cargo check --manifest-path "$dir/fuzz/Cargo.toml"
+          done
       - name: Cargo Test of experimental features (partiql-catalog typed module)
         run: cargo test --verbose -p partiql-catalog --features experimental
 
@@ -193,7 +207,8 @@ jobs:
           # Every partiql/tests/graph*.rs, so a new graph test file runs here too
           tests=$(for f in partiql/tests/graph*.rs; do printf -- '--test %s ' "$(basename "$f" .rs)"; done)
           cargo test --target wasm32-wasip1 -p partiql $tests
-  # Miri checks the VM arena's unsafe code, which hands out references to graphs it owns.
+  # Miri checks the VM arena's unsafe code, which hands out references to graphs it owns, and that no
+  # register outlives the row it points into.
   # The nightly is pinned so that a new Miri cannot fail CI on its own.
   miri:
     name: Miri (partiql-vm arena and graph values)
@@ -211,10 +226,12 @@ jobs:
           toolchain: nightly-2026-12-17
           components: miri
       - name: Cargo Miri Test
-        run: "cargo miri test -p partiql-vm --lib -- value::graph arena:: plan::graph_run"
+        run: "cargo miri test -p partiql-vm --lib -- value::graph arena:: plan::graph_run plan::absent_fields"
 
+  # Runs the same tests as the other jobs, so it runs once per merge and not on each push to a PR.
   coverage:
     name: Code Coverage
+    if: github.event_name != 'pull_request'
     runs-on: codebuild-partiql-lang-rust-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Git Checkout

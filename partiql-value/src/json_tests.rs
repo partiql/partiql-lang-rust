@@ -8,7 +8,7 @@ use rust_decimal_macros::dec;
 use std::cmp::Ordering;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::mem::size_of;
+use std::mem::{forget, size_of};
 
 /// One value of each kind but JSON, with two of some kinds.
 fn old_kinds() -> Vec<Value> {
@@ -194,6 +194,10 @@ fn nested_json_compares_and_hashes_by_item() {
         assert_eq!(hash_of(a), hash_of(b));
     }
     let bags = [
+        (
+            bag![bag![bag![object(false)]]],
+            bag![bag![bag![object(true)]]],
+        ),
         (bag![object(false), 1], bag![1, object(true)]),
         (
             bag![bag![object(false), one()]],
@@ -235,4 +239,22 @@ fn json_serde_round_trip() {
     let text = serde_json::to_string(&v).expect("serialize");
     let back: Value = serde_json::from_str(&text).expect("deserialize");
     assert_eq!(v, back);
+}
+
+/// `contains_json` finds a value of type JSON at any depth, and keeps its own stack, so a value nested 100,000 levels
+/// deep doesn't overflow it.
+#[test]
+fn contains_json_at_any_depth() {
+    let item = || Value::from(json(|b| b.null()));
+    assert!(item().contains_json());
+    assert!(!Value::from(1).contains_json());
+    assert!(Value::from(list![1, tuple![("a", bag![item()])]]).contains_json());
+    assert!(!Value::from(list![1, tuple![("a", bag![2])]]).contains_json());
+    let mut deep = item();
+    for _ in 0..100_000 {
+        deep = Value::from(list![deep]);
+    }
+    assert!(deep.contains_json());
+    // Dropping the value recurses once per level, which this test doesn't measure
+    forget(deep);
 }

@@ -1,7 +1,9 @@
 # SQL/JSON fuzz tests
 
-***Note***: This crate is for testing only and is *not* published. CI does not build it. The nightly fuzz workflow
-(`.github/workflows/fuzz_nightly.yml`) runs each target for 5 minutes.
+***Note***: This crate is for testing only and is *not* published. CI checks that it compiles,
+and the nightly fuzz workflow (`.github/workflows/fuzz_nightly.yml`) runs each target for 5 minutes. It keeps each
+corpus between runs. When a nightly run fails, open an issue with the crashing input, which the run keeps as an
+artifact.
 
 ## Setup
 
@@ -20,7 +22,8 @@ cargo install cargo-fuzz
   Unique keys on accepts only what off accepts, with the same tape, and refuses what off refuses.
 - `fuzz_json_text_oracle`: UTF-8 text of up to 4 KB against serde_json, which this workspace builds with
   `arbitrary_precision` and `preserve_order`. Both accept the same texts, except for the parser's known refusals: a
-  lone surrogate, a double out of range, and a limit. serde_json refuses nesting past 128, which is skipped. When
+  lone surrogate, a double out of range, and a limit. Text that nests past 127 levels is skipped, as serde_json refuses
+  it. When
   the text has no repeated key, the strings, the structure, and each number's type and text also match.
 - `fuzz_json_write`: an item built from fuzz bytes through `JsonBuilder`, written with a `max_len` from the same
   bytes. `write` fails only for a datetime. Its text is at most `max_len` units, parses, and is written the same
@@ -36,7 +39,11 @@ cargo install cargo-fuzz
   1,000,000 steps, twice on one scratch. Nothing may panic, a call fails only with a status, JSON_LIMIT_EXCEEDED or
   FEATURE_NOT_SUPPORTED, a result stays within its budget, and the second call gives the first call's answer. Its
   seed corpus is `fuzz/inputs/eval_seed`, cases of the evaluator's and the item methods' golden files. Run it with `-timeout=1`.
-- `fuzz_cast`: the input bytes as a string and as JSON text, cast to every `RETURNING` type. No cast may panic,
+  The nightly run allows 10 seconds, since its runner is shared.
+- `fuzz_ops`: a path and a JSON text, split as above, with random `PASSING` arguments, through `JSON_VALUE`,
+  `JSON_QUERY` and `JSON_EXISTS` with random options, twice on one scratch. Nothing may panic or fail with
+  INTERNAL_ERROR, and the second call gives the first call's answer. It takes the seeds of `fuzz_path_eval`.
+- `fuzz_cast`: the input bytes as a string, as datetimes and as JSON text, cast to every `RETURNING` type. No cast may panic,
   and a result must fit its type: a CHAR(n) has `n` code points, an integer is in range, and a DECIMAL has at most
   `p` digits at scale `s`.
 - `fuzz_member_read`: a path and a JSON text, split at the first NUL byte, through `JSON_VALUE`, `JSON_QUERY` and

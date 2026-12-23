@@ -1076,8 +1076,8 @@ column cannot raise an error: a literal; `ELEMENT_ID`, `IS LABELED` or
 `PROPERTY_EXISTS` of one element variable, when the pattern has no quantified or parenthesized
 part; and, in `Permissive` mode only, a property read such as `a.id`. In `Strict` mode a property
 read can be an error, so the rows are built. Such a count raises the same errors as building the
-rows, except where it runs out of the work budget at another point, as below. Other forms, such as `COUNT(r.k)`, `COUNT(DISTINCT 1)` or a column `a.id + 1`, build the
-rows.
+rows, except where it runs out of the work budget at another point, as below. Other forms, such as
+`COUNT(r.k)`, `COUNT(DISTINCT 1)` or a column `a.id + 1`, build the rows.
 
 When the last step of a path has nothing to test, such as `-[:E]-> (b)` in
 `(a:A) -[:E]-> (m) -[:E]-> (b)`, the count reads the number of steps from each path that reaches

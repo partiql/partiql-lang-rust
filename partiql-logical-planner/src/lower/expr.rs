@@ -8,14 +8,14 @@ use partiql_ast::ast::{
 use partiql_ast_passes::error::AstTransformError;
 use partiql_ast_passes::graph::{analyze_graph_match, element_call_outside_graph_table, GraphForm};
 use partiql_catalog::call_defs::{CallArgument, CallDef};
-use partiql_json::{feature, JsonErrorCode};
+use partiql_json::feature;
 use partiql_logical as logical;
 use partiql_logical::AggFunc::{AggAny, AggAvg, AggCount, AggEvery, AggMax, AggMin, AggSum};
 use partiql_logical::{
     AggregateExpression, BagExpr, BetweenExpr, CastExpr, GraphColumn, GraphElementArg,
     GraphElementCallExpr, GraphMatchExpr, GraphMatchOutput, GraphPathVariable, IsTypeExpr,
     LikeMatch, LikeNonStringNonLiteralMatch, ListExpr, OverlapsExpr, PathComponent, Pattern,
-    PatternMatchExpr, TupleExpr, ValueExpr, VarRefType,
+    PatternMatchExpr, TupleExpr, Type, ValueExpr, VarRefType,
 };
 use partiql_value::BindingsName;
 use std::borrow::Cow;
@@ -24,9 +24,10 @@ use super::cast;
 use super::datetime::{self, DatetimeError};
 use super::json;
 use super::scope::{BindingKind, Clause, Cx, Scope};
-use super::{nyi, symprim_to_binding, Lowerer, Result};
+use super::{nyi, symprim_to_binding, Lowerer, Position, Result};
 use crate::functions::Function;
 use crate::graph::{plan_graph_pattern_label, GraphToLogical};
+use crate::graph_ddl::quoted;
 
 impl Lowerer<'_> {
     /// Lowers `expr`, resolving its names in `cx`.
@@ -34,6 +35,14 @@ impl Lowerer<'_> {
     /// `cx.coerce` says whether the position expects a single value; each operator sets it for
     /// its operands, and it decides whether a SQL `SELECT` subquery is coerced to a scalar.
     pub(super) fn lower_expr(&mut self, expr: &Expr, cx: Cx<'_>) -> Result<ValueExpr> {
+        // SQL/PGQ §9.12 SR 9)b)ii)5)
+        if self.position == Position::ElementProperty {
+            match expr {
+                Expr::Query(_) => self.refuse_in_property_graph("a subquery")?,
+                Expr::CallAgg(_) => self.refuse_in_property_graph("an aggregate")?,
+                _ => {}
+            }
+        }
         Ok(match expr {
             Expr::Lit(lit) => {
                 let lit = lit_to_lit(&lit.node).unwrap_or_else(|err| {
@@ -274,15 +283,11 @@ impl Lowerer<'_> {
     }
 
     /// The steps of `path` after its root, already lowered to `root`. A step on a root lowering knows has type
-    /// JSON is a compile error, whatever the step (`j.a`, `j['a']`, `j[0]`, `j[*]` or `j.*`), as in PLK 1.9.0
-    /// (`PlanTyper.kt:1385`, `:1431`, `:1486`, `:694`). SQL:2023's simplified accessor (§6.36) would give these a
-    /// meaning, and PLK doesn't implement it yet, so PLR refuses them too, an SQL NULL of type JSON included.
-    pub(super) fn lower_path_steps(
-        &mut self,
-        root: ValueExpr,
-        path: &Path,
-        cx: Cx<'_>,
-    ) -> Result<ValueExpr> {
+    /// JSON is a compile error, whatever the step (`j.a`, `j['a']`, `j[0]`, `j[*]` or `j.*`), as in
+    /// partiql-lang-kotlin 1.9.0 (`PlanTyper.kt:1385`, `:1431`, `:1486`, `:694`). SQL:2023's simplified accessor
+    /// (§6.36) would give these a meaning, which partiql-lang-kotlin doesn't implement yet, so lowering refuses them
+    /// too, an SQL NULL of type JSON included.
+    fn lower_path_steps(&mut self, root: ValueExpr, path: &Path, cx: Cx<'_>) -> Result<ValueExpr> {
         if json::is_known_json(&root) {
             self.errors
                 .push(json::refuse_known_json("path step", feature::PATH_STEP));
@@ -381,6 +386,15 @@ impl Lowerer<'_> {
         }
         // Call arguments may be collections (`EXISTS`, `CARDINALITY`), so are not coerced.
         let args = self.lower_call_args(&call.args, cx)?;
+        // The planner's own functions are deterministic. One the catalog adds may not be, and a
+        // table function may read a file or run a command, so a stored definition calls neither
+        // (§9.12 SR 9)b)ii)7)).
+        if self.fnsym_tab.lookup(&name).is_none() && self.catalog.get_function(&name).is_some() {
+            self.refuse_in_property_graph(&format!(
+                "a call of {}: only built-in functions can be called",
+                quoted(&call.func_name)
+            ))?;
+        }
         let call_def_to_vexpr = |call_def: &CallDef| call_def.lookup(&args, &name);
         let expr = self
             .fnsym_tab
@@ -414,22 +428,34 @@ impl Lowerer<'_> {
             self.errors.push(AstTransformError::Unknown(why));
             return Ok(ValueExpr::Lit(Box::new(logical::Lit::Missing)));
         }
-        // `CAST(x AS JSON)` fails at compile time with INTERNAL_ERROR in PLK 1.9.0, for every `x`
-        // (`RexConverter.kt:1498`). The RFC allows `CAST(j AS JSON)` and `CAST(NULL AS JSON)`, but PLR follows PLK
-        // until PLK implements them, and keeps PLK's error code.
+        // RFC 0107's CAST table, from SQL:2023 §6.13: only a value of type JSON casts to JSON, unchanged, and a NULL
+        // literal gives SQL NULL of type JSON. A value of type JSON casts to nothing else. A cast whose types are
+        // known here is decided here, and the others when the query runs (`Type::JsonType`).
         if cast::is_json(target) {
-            self.errors.push(AstTransformError::Json {
-                operator: "CAST",
-                code: JsonErrorCode::InternalError,
-                message: "CAST to JSON is not supported".to_string(),
+            return Ok(match (&expr, json::known_type(&expr)) {
+                (_, Some(json::Known::Json)) => expr,
+                (ValueExpr::Lit(lit), _) if matches!(**lit, logical::Lit::Null) => ValueExpr::Json(
+                    logical::JsonExpr::Parse(logical::JsonParseExpr::new(Box::new(expr), false)),
+                ),
+                (_, Some(known)) => {
+                    self.errors.push(json::undefined_cast(
+                        known.name(),
+                        "JSON",
+                        "Use JSON(text) to parse JSON text.",
+                    ));
+                    ValueExpr::Lit(Box::new(logical::Lit::Missing))
+                }
+                (_, None) => ValueExpr::CastExpr(CastExpr::new(Box::new(expr), Type::JsonType)),
             });
-            return Ok(ValueExpr::Lit(Box::new(logical::Lit::Missing)));
         }
         Ok(match cast::target(target) {
-            // PLK 1.9.0 has no cast from JSON, so a cast whose operand has type JSON at compile time is
-            // UNDEFINED_CAST on every row (`CastExpr::json_input`).
             Ok(as_type) if json::is_known_json(&expr) => {
-                ValueExpr::CastExpr(CastExpr::of_json(Box::new(expr), as_type))
+                self.errors.push(json::undefined_cast(
+                    "JSON",
+                    &as_type.name(),
+                    "Use JSON_VALUE with RETURNING to read a value of type JSON as an SQL value.",
+                ));
+                ValueExpr::Lit(Box::new(logical::Lit::Missing))
             }
             Ok(as_type) => ValueExpr::CastExpr(CastExpr::new(Box::new(expr), as_type)),
             Err(what) => {
@@ -555,6 +581,7 @@ impl Lowerer<'_> {
         cx: Cx<'_>,
         form: GraphForm,
     ) -> Result<ValueExpr> {
+        self.refuse_in_property_graph("a graph match")?;
         let analysis = match analyze_graph_match(graph_match, form) {
             Ok(analysis) => analysis,
             Err(mut errors) => {
@@ -568,7 +595,10 @@ impl Lowerer<'_> {
             self.graph_aggregates
                 .insert(*id, (name, aggregate.variable));
         }
-        let value = Box::new(self.lower_expr(&graph_match.expr, cx)?);
+        let value = Box::new(match self.property_graph(&graph_match.expr)? {
+            Some(graph) => graph,
+            None => self.lower_expr(&graph_match.expr, cx)?,
+        });
         let mut pattern_scope = Scope::graph(cx.scope);
         let kind = match form {
             GraphForm::Match => BindingKind::Graph,

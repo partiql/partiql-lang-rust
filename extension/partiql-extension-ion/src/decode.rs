@@ -1093,6 +1093,7 @@ where
 {
     fn decode_value(&self, reader: &mut R, typ: IonType) -> IonDecodeResult {
         self.check_depth(reader)?;
+        // `$json` after `$ion` is an error, not a boxed Ion value annotated `$json`: `$json` must come first.
         if json::has_json_annotation(reader)? {
             json::decode_json(reader, StreamItem::Value(typ))
         } else if has_annotation(reader, BOXED_ION_ANNOT) {

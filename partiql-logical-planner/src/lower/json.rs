@@ -88,7 +88,7 @@ struct Refusal {
     code: JsonErrorCode,
     message: String,
     /// For TYPE_UNEXPECTED: the type found and the types expected.
-    types: Option<(String, Vec<&'static str>)>,
+    types: Option<(String, &'static [&'static str])>,
 }
 
 impl Refusal {
@@ -100,11 +100,11 @@ impl Refusal {
         }
     }
 
-    fn type_unexpected(actual: impl Into<String>, expected: &[&'static str]) -> Self {
+    fn type_unexpected(actual: impl Into<String>, expected: &'static [&'static str]) -> Self {
         Refusal {
             code: JsonErrorCode::TypeUnexpected,
             message: String::new(),
-            types: Some((actual.into(), expected.to_vec())),
+            types: Some((actual.into(), expected)),
         }
     }
 
@@ -378,7 +378,9 @@ pub(super) enum Num {
 }
 
 impl Known {
-    fn name(self) -> &'static str {
+    /// The type's name in an error. These are SQL's names. partiql-lang-kotlin prints its own `PType` names, such as
+    /// `INTEGER` for INT and `DOUBLE` for DOUBLE PRECISION, so only the error code and the allowed types agree.
+    pub(super) fn name(self) -> &'static str {
         match self {
             Known::String => "STRING",
             Known::Json => "JSON",
@@ -391,6 +393,16 @@ impl Known {
             Known::Number(Num::Double) => "DOUBLE PRECISION",
             Known::Other(name) => name,
         }
+    }
+}
+
+/// The compile error for a `CAST` into or out of JSON whose types lowering knows, which RFC 0107 doesn't allow:
+/// UNDEFINED_CAST, with the input and target types and what to use instead.
+pub(super) fn undefined_cast(input: &str, target: &str, instead: &str) -> AstTransformError {
+    AstTransformError::Json {
+        operator: "CAST",
+        code: JsonErrorCode::UndefinedCast,
+        message: format!("Cannot cast input ({input}) to type: {target}. {instead}"),
     }
 }
 
@@ -546,6 +558,8 @@ fn cast_type(ty: &Type) -> Option<Known> {
         Type::StructType | Type::TupleType => Known::Other("STRUCT"),
         Type::ListType => Known::Other("LIST"),
         Type::BagType => Known::Other("BAG"),
+        // A runtime cast to JSON gives a value of type JSON, or NULL or MISSING, as `JSON(...)` does
+        Type::JsonType => Known::Json,
         _ => return None,
     })
 }
@@ -562,7 +576,7 @@ impl Lowerer<'_> {
                     self.errors.push(AstTransformError::JsonTypeUnexpected {
                         operator: JSON_PARSE_OPERATOR,
                         actual: actual.name().to_string(),
-                        expected: JSON_PARSE_EXPECTED.to_vec(),
+                        expected: &JSON_PARSE_EXPECTED,
                     });
                     return Ok(ValueExpr::Lit(Box::new(Lit::Missing)));
                 }
@@ -927,39 +941,62 @@ mod tests {
         lower("JSON_QUERY('[1]', 'lax $').a").unwrap_or_else(|e| panic!("{e:?}"));
     }
 
-    // `CAST(x AS JSON)` is INTERNAL_ERROR for every `x`, as PLK 1.9.0's bug gives it.
+    // RFC 0107's CAST table: a value of type JSON casts to JSON unchanged, a NULL literal gives SQL NULL of type
+    // JSON, a value whose type isn't known is cast when the query runs, and any other cast into or out of JSON
+    // whose types are known is UNDEFINED_CAST at compile time.
     #[test]
-    fn cast_to_json_is_an_internal_error() {
-        for text in ["CAST('{}' AS JSON)", "CAST(NULL AS json)"] {
+    fn casts_into_and_out_of_json_follow_the_rfc() {
+        let expr_of = |text: &str| {
+            let plan = lower(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+            plan.operators().iter().find_map(|op| match op {
+                BindingsOp::ExprQuery(q) => Some(q.expr.clone()),
+                _ => None,
+            })
+        };
+        assert_matches!(
+            expr_of("CAST(JSON('1') AS JSON)"),
+            Some(ValueExpr::Json(JsonExpr::Parse(_)))
+        );
+        assert_matches!(
+            expr_of("CAST(NULL AS JSON)"),
+            Some(ValueExpr::Json(JsonExpr::Parse(p))) if matches!(*p.input, ValueExpr::Lit(_))
+        );
+        for text in [
+            "CAST('{}' AS JSON)",
+            "CAST(1 AS json)",
+            "CAST(JSON('1') AS INT)",
+            "CAST(JSON(NULL) AS STRING)",
+        ] {
             let errs = errors(text);
             assert_matches!(
                 errs.as_slice(),
                 [AstTransformError::Json {
                     operator: "CAST",
-                    code: JsonErrorCode::InternalError,
+                    code: JsonErrorCode::UndefinedCast,
                     ..
                 }],
                 "{text}: {errs:?}"
             );
         }
-    }
-
-    // A cast whose operand lowering knows has type JSON is marked, so the engines refuse it on every row.
-    #[test]
-    fn a_cast_from_known_json_is_marked() {
-        let cast_of = |text: &str| {
-            let plan = lower(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
-            plan.operators().iter().find_map(|op| match op {
-                BindingsOp::ExprQuery(q) => match &q.expr {
-                    ValueExpr::CastExpr(c) => Some(c.json_input),
-                    _ => None,
-                },
-                _ => None,
-            })
-        };
-        assert_eq!(cast_of("CAST(JSON('1') AS INT)"), Some(true));
-        assert_eq!(cast_of("CAST(JSON(NULL) AS STRING)"), Some(true));
-        assert_eq!(cast_of("CAST('1' AS INT)"), Some(false));
+        // A runtime cast to JSON has type JSON, so what follows it is decided here too
+        for text in [
+            "SELECT VALUE CAST(CAST(x AS JSON) AS INT) FROM <<1>> AS x",
+            "SELECT VALUE (CAST(x AS JSON)).a FROM <<1>> AS x",
+        ] {
+            assert!(!errors(text).is_empty(), "{text}");
+        }
+        assert!(
+            errors("CAST(JSON('1') AS INT)")[0]
+                .to_string()
+                .contains("to type: INT."),
+            "the message names the target type"
+        );
+        assert!(
+            errors("CAST('{}' AS JSON)")[0]
+                .to_string()
+                .contains("Use JSON(text)"),
+            "the message names what to use instead"
+        );
     }
 
     // PLK 1.9.0 compiles these, so PLR does too. The partiql-tests cases in fail/static-analysis/primitives/json.ion
@@ -967,7 +1004,6 @@ mod tests {
     #[test]
     fn json_mixed_with_other_types_lowers_as_in_plk() {
         for text in [
-            "CAST(JSON('1') AS STRING)",
             "COALESCE(JSON('null'), 'none')",
             "CASE WHEN true THEN JSON('1') ELSE 'a' END",
             "NULLIF(JSON('1'), 'a')",

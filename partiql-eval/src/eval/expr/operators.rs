@@ -1,12 +1,14 @@
 use crate::eval::eval_expr_wrapper::{
-    ArgCheckControlFlow, ArgChecker, ArgShortCircuit, ArgValidateError, BinaryValueExpr,
-    DefaultArgChecker, EvalExprWrapper, ExecuteEvalExpr, JsonOperands, JsonRefusingArgChecker,
-    NullArgChecker, PropagateMissing, PropagateNull, TernaryValueExpr, UnaryValueExpr,
+    comparison_refusal, ArgCheckControlFlow, ArgChecker, ArgShortCircuit, ArgValidateError,
+    BinaryValueExpr, DefaultArgChecker, EvalExprWrapper, ExecuteEvalExpr, JsonComparisonArgChecker,
+    JsonOperands, JsonRefusingArgChecker, NullArgChecker, PropagateMissing, PropagateNull,
+    TernaryValueExpr, UnaryValueExpr,
 };
 
 use crate::error::EvaluationError;
-use crate::eval::expr::{BindError, BindEvalExpr, EvalExpr};
+use crate::eval::expr::{refuse_json, BindError, BindEvalExpr, EvalExpr};
 use crate::eval::EvalContext;
+use partiql_json::feature;
 
 use partiql_types::{
     type_bool, type_dynamic, type_numeric, PartiqlNoIdShapeBuilder, PartiqlShape,
@@ -21,7 +23,7 @@ use std::fmt::{Debug, Formatter};
 use std::marker::PhantomData;
 
 use partiql_value::datum::{
-    DatumCategory, DatumCategoryRef, RefTupleView, SequenceDatum, TupleDatum,
+    Datum, DatumCategory, DatumCategoryRef, RefTupleView, SequenceDatum, TupleDatum,
 };
 use std::ops::ControlFlow;
 
@@ -95,14 +97,21 @@ impl BindEvalExpr for EvalOpUnary {
         let mut bld = PartiqlNoIdShapeBuilder::default();
         let any_num = type_numeric!(&mut bld);
 
-        let unop = |types, f: fn(&Value) -> Value| {
-            UnaryValueExpr::create_typed::<{ STRICT }, _>(types, args, f)
-        };
-
         match self {
-            EvalOpUnary::Pos => unop([any_num], std::clone::Clone::clone),
-            EvalOpUnary::Neg => unop([any_num], |operand| -operand),
-            EvalOpUnary::Not => unop([type_bool!(bld)], |operand| !operand),
+            EvalOpUnary::Pos => {
+                UnaryValueExpr::create_typed::<{ STRICT }, _>([any_num], args, Value::clone)
+            }
+            EvalOpUnary::Neg => {
+                UnaryValueExpr::create_typed::<{ STRICT }, _>([any_num], args, |operand| -operand)
+            }
+            EvalOpUnary::Not => {
+                let bool_type = [type_bool!(bld)];
+                UnaryValueExpr::create_checked::<{ STRICT }, NotArgChecker<STRICT>, _>(
+                    bool_type,
+                    args,
+                    |operand| !operand,
+                )
+            }
         }
     }
 }
@@ -135,27 +144,37 @@ pub(crate) enum EvalOpBinary {
     Concat,
 }
 
-/// An [`ArgChecker`] for short-circuiting boolean logical operators.
-///
-/// `Target` is the value upon which, if found, to short-circuit
-/// `OnMissing` contains the logic for how to handle `Missing` values.
+/// An [`ArgChecker`] for `AND` and `OR`: an operand equal to `TARGET` decides the result alone, so
+/// the operands after it are not evaluated. The operator itself handles every other operand,
+/// `NULL` and `MISSING` included: `MISSING OR TRUE` is `TRUE`, as `NULL OR TRUE` is.
 #[derive(Debug)]
-struct BoolShortCircuitArgChecker<const TARGET: bool, OnMissing: ArgShortCircuit> {
-    marker: PhantomData<OnMissing>,
-}
+struct BoolShortCircuitArgChecker<const TARGET: bool> {}
 
-impl<const TARGET: bool, OnMissing: ArgShortCircuit> ArgChecker
-    for BoolShortCircuitArgChecker<TARGET, OnMissing>
-{
+impl<const TARGET: bool> ArgChecker for BoolShortCircuitArgChecker<TARGET> {
     fn arg_check<'a>(
         _typ: &PartiqlShape,
         arg: Cow<'a, Value>,
     ) -> ArgCheckControlFlow<Value, Cow<'a, Value>> {
         match arg.borrow() {
             Boolean(b) if b == &TARGET => ArgCheckControlFlow::ShortCircuit(Value::Boolean(*b)),
-            Missing => ArgCheckControlFlow::ShortCircuit(OnMissing::propagate()),
-            Null => ArgCheckControlFlow::Propagate(Null),
             _ => ArgCheckControlFlow::Continue(arg),
+        }
+    }
+}
+
+/// An [`ArgChecker`] for `NOT`: `NOT MISSING` is `NULL`, as `NOT NULL` is. A non-boolean is a
+/// mismatch.
+#[derive(Debug)]
+struct NotArgChecker<const STRICT: bool> {}
+
+impl<const STRICT: bool> ArgChecker for NotArgChecker<STRICT> {
+    fn arg_check<'a>(
+        typ: &PartiqlShape,
+        arg: Cow<'a, Value>,
+    ) -> ArgCheckControlFlow<Value, Cow<'a, Value>> {
+        match arg.borrow() {
+            Missing => ArgCheckControlFlow::Propagate(Null),
+            _ => DefaultArgChecker::<STRICT, PropagateMissing<true>>::arg_check(typ, arg),
         }
     }
 }
@@ -183,6 +202,7 @@ impl<const STRICT: bool, OnMissing: ArgShortCircuit> ArgChecker
             Err(ArgValidateError {
                 message: "data-type mismatch".to_string(),
                 propagate: OnMissing::propagate(),
+                refusal: None,
             })
         }
     }
@@ -194,14 +214,16 @@ impl BindEvalExpr for EvalOpBinary {
         self,
         args: Vec<Box<dyn EvalExpr>>,
     ) -> Result<Box<dyn EvalExpr>, BindError> {
-        type AndCheck = BoolShortCircuitArgChecker<false, PropagateNull<false>>;
-        type OrCheck = BoolShortCircuitArgChecker<true, PropagateNull<false>>;
+        type AndCheck = BoolShortCircuitArgChecker<false>;
+        type OrCheck = BoolShortCircuitArgChecker<true>;
         type InCheck<const STRICT: bool> =
             JsonRefusingArgChecker<DefaultArgChecker<STRICT, PropagateNull<false>>, InJson>;
         type ConcatCheck<const STRICT: bool> =
             JsonRefusingArgChecker<DefaultArgChecker<STRICT, PropagateMissing<true>>, ConcatJson>;
-        type EqCheck<const STRICT: bool> = DefaultArgChecker<STRICT, PropagateMissing<false>>;
-        type CompCheck<const STRICT: bool> = ComparisonArgChecker<STRICT, PropagateMissing<true>>;
+        type EqCheck<const STRICT: bool> =
+            JsonComparisonArgChecker<DefaultArgChecker<STRICT, PropagateMissing<false>>>;
+        type CompCheck<const STRICT: bool> =
+            JsonComparisonArgChecker<ComparisonArgChecker<STRICT, PropagateMissing<true>>>;
         type MathCheck<const STRICT: bool> = DefaultArgChecker<STRICT, PropagateMissing<true>>;
 
         // use DummyShapeBuilder, as we don't care about shape Ids for evaluation dispatch
@@ -290,13 +312,15 @@ impl BindEvalExpr for EvalOpBinary {
                 )
             }
             EvalOpBinary::In => {
-                create!(
-                    InCheck<STRICT>,
-                    [
-                        type_dynamic!(bld),
-                        [bld.new_array_of_dyn(), bld.new_bag_of_dyn()].into_any_of(&mut bld)
-                    ],
-                    |lhs, rhs| {
+                let types = [
+                    type_dynamic!(bld),
+                    [bld.new_array_of_dyn(), bld.new_bag_of_dyn()].into_any_of(&mut bld),
+                ];
+                EvalExprWrapper::create_checked::<{ STRICT }, 2, InCheck<STRICT>>(
+                    BinaryValueExpr::default(),
+                    types,
+                    args,
+                    |lhs, rhs, ctx| {
                         match rhs.sequence_iter() {
                             // TODO apply the changes once we clarify the rules of coercion for `IN` RHS.
                             // See also:
@@ -310,16 +334,22 @@ impl BindEvalExpr for EvalOpBinary {
                             // [1] https://github.com/partiql/partiql-lang-kotlin/issues/896
                             // [2] https://partiql.org/assets/PartiQL-Specification.pdf#section.8
                             Some(mut iter) => {
-                                let ret = iter
-                                    // init accum to `false`, look for the value
-                                    .try_fold(Boolean(false), |accum, elem| match elem {
-                                        // found it, short circuit and immediately return `true`
-                                        x if x == lhs => ControlFlow::Break(Boolean(true)),
-                                        // found null/missing; return `Null` if `lhs` is not subsequently found
-                                        Null | Missing => ControlFlow::Continue(Null),
-                                        // something else; carry forward knowledge of previous null/missing and keep looking
-                                        _ => ControlFlow::Continue(accum),
-                                    });
+                                // Each element is compared with `lhs` as `=` compares them: a NULL or MISSING
+                                // element is skipped, and a compared pair that holds a value of type JSON is
+                                // refused, as RFC 0107 doesn't specify how JSON compares.
+                                let lhs_json = lhs.contains_json();
+                                let ret = iter.try_fold(Boolean(false), |accum, elem| match elem {
+                                    // found null/missing; return `Null` if `lhs` is not subsequently found
+                                    Null | Missing => ControlFlow::Continue(Null),
+                                    x if lhs_json || x.contains_json() => {
+                                        refuse_json(ctx, feature::COMPARISON);
+                                        ControlFlow::Break(Missing)
+                                    }
+                                    // found it, short circuit and immediately return `true`
+                                    x if x == lhs => ControlFlow::Break(Boolean(true)),
+                                    // something else; carry forward knowledge of previous null/missing and keep looking
+                                    _ => ControlFlow::Continue(accum),
+                                });
                                 match ret {
                                     ControlFlow::Continue(v) => v,
                                     ControlFlow::Break(v) => v,
@@ -327,7 +357,7 @@ impl BindEvalExpr for EvalOpBinary {
                             }
                             None => Null,
                         }
-                    }
+                    },
                 )
             }
             EvalOpBinary::Concat => {
@@ -360,7 +390,7 @@ impl BindEvalExpr for EvalOpBinary {
 pub(crate) struct InJson;
 
 impl JsonOperands for InJson {
-    const FUNCTION: &'static str = "in_collection";
+    const OPERATOR: &'static str = "IN";
     fn refuses(typ: &PartiqlShape) -> bool {
         // The collection operand is the one with an expected type.
         !matches!(typ, PartiqlShape::Dynamic)
@@ -372,7 +402,7 @@ impl JsonOperands for InJson {
 pub(crate) struct ConcatJson;
 
 impl JsonOperands for ConcatJson {
-    const FUNCTION: &'static str = "concat";
+    const OPERATOR: &'static str = "||";
     fn refuses(_: &PartiqlShape) -> bool {
         true
     }
@@ -393,6 +423,16 @@ impl<const STRICT: bool> ArgChecker for BetweenArgChecker<STRICT> {
     }
 
     fn validate_args(args: Vec<Cow<'_, Value>>) -> Result<Vec<Cow<'_, Value>>, ArgValidateError> {
+        // `x BETWEEN a AND b` compares `x` with `a` and with `b`. A pair with NULL or MISSING at the top is not
+        // compared, as for `<`, and a compared pair that holds a value of type JSON is refused.
+        let compared_json = |a: &Value, b: &Value| {
+            a.is_present() && b.is_present() && (a.contains_json() || b.contains_json())
+        };
+        if args.len() == 3
+            && (compared_json(&args[0], &args[1]) || compared_json(&args[0], &args[2]))
+        {
+            return Err(comparison_refusal());
+        }
         if args.len() == 3
             && args[0].is_comparable_to(&args[1])
             && args[0].is_comparable_to(&args[2])
@@ -402,6 +442,7 @@ impl<const STRICT: bool> ArgChecker for BetweenArgChecker<STRICT> {
             Err(ArgValidateError {
                 message: "data-type mismatch".to_string(),
                 propagate: Value::Missing,
+                refusal: None,
             })
         }
     }

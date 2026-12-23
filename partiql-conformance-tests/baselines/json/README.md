@@ -49,9 +49,14 @@ PLK's runner passes an EvaluationFail case on any error. A PLK pass therefore ha
 - "no member on a value whose type is not known follows each row" in strict mode, on both engines. A path step on a
   value of type JSON is FEATURE_NOT_SUPPORTED, as on PLK, and the case expects an error for another reason.
 
-`plk-parity-drop` marks 20 rows that PLR passed only by accident and now fails, because PLR follows PLK 1.9.0:
-- 6 static-analysis rows, which PLK compiles: `CAST` from JSON to STRING (a warning on PLK), and the `COALESCE`,
-  `CASE`, `NULLIF`, `UNION ALL` and `SUM` cases. They pass again once PLK rejects them and PLR follows.
+`plr-rfc` marks 7 rows PLR passes because it follows RFC 0107's CAST table, where PLK 1.9.0 fails them with its
+INTERNAL_ERROR for every `CAST(x AS JSON)`: "json cast JSON to JSON", "json cast NULL to JSON" and "json cast an
+input whose type is not known to JSON", each in both modes, and the static-analysis case "CAST rejects JSON to
+STRING". On the strict row of the third, PLK passes on its bug, so the row also keeps `plk-cast-bug`.
+
+`plk-parity-drop` marks 19 rows that PLR passed only by accident and now fails, because PLR follows PLK 1.9.0:
+- 5 static-analysis rows, which PLK compiles: the `COALESCE`, `CASE`, `NULLIF`, `UNION ALL` and `SUM` cases. They
+  pass again once PLK rejects them and PLR follows.
 - 14 accessor rows, which passed because a path step on a value of type JSON gave MISSING, and the matcher counts
   MISSING as equal to an expected `null` that holds no JSON. A path step on a value of type JSON is now
   FEATURE_NOT_SUPPORTED in both modes on both engines, as on PLK. The cases are "unquoted key matches exact case",
@@ -62,7 +67,7 @@ PLK's runner passes an EvaluationFail case on any error. A PLK pass therefore ha
   follows.
 
 The owner allows these drops as an exception to the rule that a change never drops an accidental pass: first the 6
-static-analysis rows when `JSON(...)` landed (#900), then, on 2026-12-22, the 14 accessor rows when the path-step
+static-analysis rows when `JSON(...)` landed (#900), of which the `CAST` row passes again, then, on 2026-12-22, the 14 accessor rows when the path-step
 refusal landed. Any other row that a change makes fail still blocks it.
 
 The other PLR passes are real. On the legacy engine, they are "json accessor a string is not parsed" in both modes,
@@ -85,6 +90,9 @@ the conformance harness's reader refuses one on a value of type JSON in the same
 `FROM` and a set operation iterate an SQL/JSON array on both engines, with `AT` from 0, as `partiql-vm/tests/json.rs`
 checks against PLK's `JsonFromTest`.
 
+A JSON number compares by value, so an SQL/JSON BIGINT past 2^53 is not equal to the DOUBLE nearest to it. PLK's
+matcher converts both to DOUBLE, and calls them equal. No case depends on it.
+
 When neither the result nor the expected value holds a value of type JSON, the matcher counts MISSING as equal to
 an expected `null`, at the top and nested (`tests/test_value.rs`). So a row that expects `null` with no `$json`
 passes whether PLR returns NULL or MISSING. When either side holds JSON, `result_matches` (a port of PLK's
@@ -96,8 +104,8 @@ passes whether PLR returns NULL or MISSING. When either side holds JSON, `result
 |---|---|
 | All rows | 479 |
 | PLK passes | 225 |
-| PLR passes, legacy | 204 |
-| PLR passes, VM | 200 |
+| PLR passes, legacy | 211 |
+| PLR passes, VM | 207 |
 
 The EvaluationFail cases PLK passes, by error code:
 
@@ -124,6 +132,10 @@ PLK, in a partiql-lang-kotlin checkout at tag `v1.9.0` (`4b392736`), with `DATA`
    `JSON_PROBE_DIR=$DATA/eval/primitives/json JSON_PROBE_OUT=/tmp/plk-probe.tsv ./gradlew
    :test:partiql-tests-runner:test --tests 'org.partiql.runner.probe.JsonBaselineProbe'`. It runs each JSON case as
    the runner does, and writes each result with the error's code and phase. Its pass list must equal the report's.
+   Its `code` and `phase` columns are `plk_code` and `plk_phase`, which are set only for an EvaluationFail case PLK
+   passes. The `fail/` rows are not in it.
+3. Set the `note` column by hand, from the meanings above. `tests/json_baseline.rs` checks that it agrees with the
+   other columns.
 
 PLR, from the repository root:
 1. `cargo test -p partiql-conformance-tests --test mod --features "conformance_test, experimental"` gives the

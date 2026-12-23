@@ -329,6 +329,26 @@ fn match_statement_outcome(outcome: &StatementOutcome, expect: &Element) -> Resu
         StatementOutcome::CreateTable { canonical_key, .. } => {
             match_created_table(expect_struct, canonical_key, 0)
         }
+        StatementOutcome::CreatePropertyGraph { canonical_key, .. } => {
+            match_name(expect_struct, "created_property_graph", canonical_key)
+        }
+        StatementOutcome::DropPropertyGraph { canonical_key, .. } => {
+            match_name(expect_struct, "dropped_property_graph", canonical_key)
+        }
+    }
+}
+
+fn match_name(
+    expect_struct: &ion_rs::element::Struct,
+    field: &str,
+    name: &str,
+) -> Result<(), String> {
+    expect_struct_has_only(expect_struct, &[field])?;
+    match expect_struct.get(field).and_then(|el| el.as_text()) {
+        Some(expected) if expected == name => Ok(()),
+        _ => Err(format!(
+            "expected `{field}: {name:?}`, got {expect_struct:?}"
+        )),
     }
 }
 

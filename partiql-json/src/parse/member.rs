@@ -338,7 +338,7 @@ fn skip_number(s: &[u8], text: &str, start: usize) -> Option<usize> {
         return exponent(s, text, start, p + 1).map(|(_, end)| end);
     }
     // The fast path leaves longer numbers to the exact path.
-    (digits <= 38).then_some(p)
+    (digits <= MAX_I128_DIGITS).then_some(p)
 }
 
 #[cfg_attr(not(debug_assertions), inline(always))]

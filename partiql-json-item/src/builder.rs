@@ -35,7 +35,7 @@ struct Frame {
 /// returns the item and leaves the builder empty, so it can build the next row's item with the buffers it already
 /// has.
 ///
-/// No method panics. Each checks the size and depth caps before it writes, so the buffer never passes the size cap.
+/// No method panics. Each checks the size and depth caps before it writes, so the tape never passes the size cap.
 /// A method that returns an error leaves the builder as it was. [`reset`](Self::reset) drops a partial item.
 ///
 /// The methods a parser calls per node, and their private helpers, are inlined in optimized builds, so the builder's
@@ -222,6 +222,7 @@ impl JsonBuilder {
         self.scalar(&[&[TAG_NULL]])
     }
 
+    /// A BOOLEAN.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline)]
     pub fn bool(&mut self, v: bool) -> Result<(), BuildError> {
@@ -492,6 +493,8 @@ impl JsonBuilder {
     #[cfg_attr(debug_assertions, inline)]
     fn begin(&mut self, tag: u8) -> Result<(), BuildError> {
         if self.frames.len() >= self.max_depth {
+            // A call out of order is a misuse at any depth.
+            self.value_allowed()?;
             return Err(BuildError::Depth {
                 max: self.max_depth,
             });
@@ -499,7 +502,9 @@ impl JsonBuilder {
         self.start_value(CONTAINER_HEADER)?;
         let start = self.len;
         // The length and count are written when the container ends.
-        self.put(&[tag, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut header = [0; CONTAINER_HEADER];
+        header[0] = tag;
+        self.put(&header);
         self.frames.push(Frame {
             start,
             is_object: tag == TAG_OBJECT,
@@ -657,12 +662,15 @@ mod tests {
         b.begin_array().expect("open");
         let s = "x".repeat(1000);
         // About 30 MB of tape, in strings of 1,005 bytes and their offsets.
+        let mut growths = 0;
         for _ in 0..30_000 {
+            let before = b.buf.capacity();
             b.string(&s).expect("under the cap");
+            growths += usize::from(b.buf.capacity() != before);
             assert!(b.buf.len() <= b.len + 1005 + GROW_STEP + SPARE);
         }
-        // The capacity still doubles, so the buffer was reallocated only a few dozen times.
-        assert!(b.buf.capacity() >= b.len);
+        // The capacity still doubles.
+        assert!(growths <= 32, "{growths}");
         b.end().expect("close");
         assert!(b.buf.len() <= b.len + GROW_STEP + SPARE);
         let item = b.finish().expect("complete");
