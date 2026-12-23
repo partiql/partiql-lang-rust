@@ -6,7 +6,9 @@
 
 use crate::arena::SlotId;
 use partiql_graph::element::ElementFn;
-use partiql_graph::plan::PathPatternMatch;
+use partiql_graph::kernel::KernelHint;
+use partiql_graph::plan::{FilterId, PathPatternMatch};
+use partiql_graph::seed::{SeedKey, SeedRead};
 use partiql_graph::string_graph::StringGraphTypes;
 use partiql_value::BindingsName;
 
@@ -27,6 +29,11 @@ pub(crate) struct GraphSiteCode {
     /// For each `FilterId` of a node WHERE that reads only element variables and literals, the
     /// variables it reads: its result at a node can be kept, where it records no error.
     pub(crate) node_only: Vec<Option<Box<[BindingsName<'static>]>>>,
+    /// The node WHERE expressions that run as a proven kernel where the graph allows it, as
+    /// in `partiql-eval`.
+    pub(crate) kernels: Vec<KernelHint>,
+    /// The node WHERE clauses that can seed a path's head from an index.
+    pub(crate) seeds: Vec<SeedHint>,
     pub(crate) output: SiteOutput,
     /// The variables the pattern declares, in order: the element variables, then the path
     /// variables, then the others it names. Element functions name them by position.
@@ -38,6 +45,15 @@ pub(crate) struct GraphSiteCode {
     pub(crate) paths: Vec<(usize, usize)>,
     /// How many graph matches this one is inside: the frame it binds.
     pub(crate) depth: u16,
+}
+
+/// A node WHERE that seeds a head: `filter` is `var`'s `read` equal to `key`.
+#[derive(Debug, Clone)]
+pub(crate) struct SeedHint {
+    pub(crate) filter: FilterId,
+    pub(crate) var: BindingsName<'static>,
+    pub(crate) read: SeedRead,
+    pub(crate) key: SeedKey,
 }
 
 /// How each match becomes a row.

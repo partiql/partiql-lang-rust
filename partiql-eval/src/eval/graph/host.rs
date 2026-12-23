@@ -5,7 +5,7 @@ use crate::error::EvaluationError;
 use crate::eval::expr::EvalExpr;
 use crate::eval::graph::binding::MatchBindings;
 use crate::eval::graph::kernel::ProvenKernels;
-use crate::eval::graph::seed::{QuietContext, SeedHint, SeedIndexes, SeedMemo};
+use crate::eval::graph::seed::{QuietContext, SeedHint, SeedIndexes, SeedMemo, SeedValue};
 use crate::eval::{EvalContext, GraphWork};
 use partiql_graph::{FilterId, GraphHost};
 use partiql_value::datum::RefTupleView;
@@ -198,7 +198,7 @@ impl EvalHost<'_, '_> {
         // A proven kernel gives what the WHERE gives, with no error, while the context holds
         // none.
         if let Some(Some(kernel)) = self.proven.get(id.0 as usize) {
-            if let Some(result) = kernel.test(self.graph, node) {
+            if let Some(result) = kernel.test(&**self.graph, node) {
                 return Some(result);
             }
         }
@@ -328,13 +328,19 @@ impl GraphHost for EvalHost<'_, '_> {
             None => {
                 // The read is evaluated as the scan evaluates the WHERE: with only the head
                 // bound.
-                let answer =
-                    SeedIndexes::answer(self.graph, hint, self.strict, self.ctx, |node, quiet| {
-                        let mut bindings =
-                            MatchBindings::new(self.graph, self.declared, self.outer);
-                        bindings.bind(variable, GElemRef::Node(node));
-                        hint.expr.evaluate(&bindings, quiet).into_owned()
-                    });
+                let answer = SeedIndexes::answer(&**self.graph, &hint.read, self.strict, |node| {
+                    let quiet = QuietContext {
+                        inner: self.ctx,
+                        noted: Cell::new(false),
+                    };
+                    let mut bindings = MatchBindings::new(self.graph, self.declared, self.outer);
+                    bindings.bind(variable, GElemRef::Node(node));
+                    let value = hint.expr.evaluate(&bindings, &quiet);
+                    match quiet.noted.get() {
+                        true => SeedValue::Inexact,
+                        false => SeedValue::of(&value),
+                    }
+                });
                 if let Some(memo) = memo {
                     memo.set(self.graph, &answer);
                 }

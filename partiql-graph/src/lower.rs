@@ -5,10 +5,13 @@
 //! plans on its own, so each engine calls them where it plans those. An engine lowers each
 //! WHERE clause itself, through [`WhereLowering`], and the plan names them by [`FilterId`].
 
+use crate::kernel::{CmpOp, Kernel, Scalar};
 use crate::plan::{self as physical, FilterId, ValueFilter};
+use crate::seed::{SeedKey, SeedRead};
 use crate::string_graph::StringGraphTypes;
 use partiql_common::{MAX_GRAPH_GROUP_DEPTH, MAX_GRAPH_QUANTIFIER_BOUND};
 use partiql_logical as logical;
+use partiql_logical::Lit;
 use partiql_logical::{
     AggFunc, BinaryOp, BindingsOp, GraphMatchExpr, GraphMatchOutput, GroupingStrategy,
     PathComponent, SetQuantifier, UnaryOp, ValueExpr, VarRefType,
@@ -670,4 +673,190 @@ pub fn node_only_reads(
         }
         _ => false,
     }
+}
+
+/// The kernel of `expr`, one expression of a node WHERE that reads only its own node
+/// ([`node_only_reads`]): comparisons of a property with an integer or string literal,
+/// `IS LABELED`, boolean literals, and `NOT`, `AND` and `OR` of these. `None` for any other
+/// expression, which is evaluated as written.
+pub fn plan_kernel(expr: &ValueExpr) -> Option<Kernel> {
+    let property = |e: &ValueExpr| match e {
+        ValueExpr::Path(base, steps) => match (base.as_ref(), steps.as_slice()) {
+            (ValueExpr::VarRef(_, VarRefType::GraphElement), [PathComponent::Key(key)]) => {
+                Some(key.clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let literal = |e: &ValueExpr| match e {
+        ValueExpr::Lit(lit) => match lit.as_ref() {
+            Lit::Int8(i) => Some(Scalar::Int(i64::from(*i))),
+            Lit::Int16(i) => Some(Scalar::Int(i64::from(*i))),
+            Lit::Int32(i) => Some(Scalar::Int(i64::from(*i))),
+            Lit::Int64(i) => Some(Scalar::Int(*i)),
+            Lit::String(s) => Some(Scalar::Str(s.clone())),
+            _ => None,
+        },
+        _ => None,
+    };
+    Some(match expr {
+        ValueExpr::Lit(lit) => match lit.as_ref() {
+            Lit::Bool(b) => Kernel::Bool(*b),
+            _ => return None,
+        },
+        ValueExpr::UnExpr(UnaryOp::Not, e) => Kernel::Not(Box::new(plan_kernel(e)?)),
+        ValueExpr::BinaryExpr(BinaryOp::And, l, r) => {
+            Kernel::And(Box::new(plan_kernel(l)?), Box::new(plan_kernel(r)?))
+        }
+        ValueExpr::BinaryExpr(BinaryOp::Or, l, r) => {
+            Kernel::Or(Box::new(plan_kernel(l)?), Box::new(plan_kernel(r)?))
+        }
+        ValueExpr::BinaryExpr(op, l, r) => {
+            let op = match op {
+                BinaryOp::Eq => CmpOp::Eq,
+                BinaryOp::Neq => CmpOp::Neq,
+                BinaryOp::Lt => CmpOp::Lt,
+                BinaryOp::Lteq => CmpOp::Lteq,
+                BinaryOp::Gt => CmpOp::Gt,
+                BinaryOp::Gteq => CmpOp::Gteq,
+                _ => return None,
+            };
+            if let (Some(key), Some(lit)) = (property(l), literal(r)) {
+                Kernel::Cmp { key, op, lit }
+            } else if let (Some(lit), Some(key)) = (literal(l), property(r)) {
+                Kernel::Cmp {
+                    key,
+                    op: op.flip(),
+                    lit,
+                }
+            } else {
+                return None;
+            }
+        }
+        ValueExpr::GraphElementCall(call) if call.args.len() == 1 => match &call.func {
+            logical::GraphElementFn::IsLabeled(label) => Kernel::Labeled(label_filter(label).ok()?),
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// The seed parts ([`seed_parts`]) of one conjunct of a node WHERE, when every other conjunct
+/// cannot fail ([`test_cannot_fail`]). For a node the index leaves out, the seeded conjunct is
+/// then FALSE, NULL or MISSING with no error, and so is the whole WHERE, which is what the
+/// index promises. `elements` is the number of element variables of the match.
+pub fn seed_conjunct(
+    expr: &ValueExpr,
+    elements: usize,
+) -> Option<(BindingsName<'static>, SeedRead, &ValueExpr, SeedKey)> {
+    fn conjuncts<'e>(expr: &'e ValueExpr, out: &mut Vec<&'e ValueExpr>) {
+        match expr {
+            ValueExpr::BinaryExpr(BinaryOp::And, l, r) => {
+                conjuncts(l, out);
+                conjuncts(r, out);
+            }
+            _ => out.push(expr),
+        }
+    }
+    let mut all = vec![];
+    conjuncts(expr, &mut all);
+    all.iter().enumerate().find_map(|(i, conjunct)| {
+        let parts = seed_parts(conjunct)?;
+        all.iter()
+            .enumerate()
+            .all(|(j, other)| i == j || test_cannot_fail(other, elements))
+            .then_some(parts)
+    })
+}
+
+/// Whether `expr`, a test in an element WHERE, gives TRUE, FALSE, NULL or MISSING, records no
+/// error in either mode and does no work, whatever the graph holds. In an element WHERE every
+/// variable is bound to one element or not bound at all.
+///
+/// The tests are boolean literals, NULL and MISSING, `IS LABELED` and `PROPERTY_EXISTS` of an
+/// element variable, `ELEMENT_ID(v) = literal` and `<>`, `ELEMENT_ID(v)` ordered against a
+/// string literal (it is a string or NULL), and `NOT`, `AND` and `OR` of tests. A comparison
+/// that reads a property is not one: a comparison reads each operand's value, and a payload
+/// value of a boxed type that cannot be read is an error in both modes.
+pub fn test_cannot_fail(expr: &ValueExpr, elements: usize) -> bool {
+    let plain = |e: &ValueExpr| {
+        matches!(e, ValueExpr::Lit(lit) if matches!(lit.as_ref(),
+            Lit::Null | Lit::Missing | Lit::Bool(_) | Lit::String(_)
+                | Lit::Int8(_) | Lit::Int16(_) | Lit::Int32(_) | Lit::Int64(_)))
+    };
+    let string = |e: &ValueExpr| matches!(e, ValueExpr::Lit(lit) if matches!(lit.as_ref(), Lit::String(_) | Lit::Null));
+    let element_id = |e: &ValueExpr| {
+        matches!(e, ValueExpr::GraphElementCall(call)
+            if call.func == logical::GraphElementFn::ElementId
+                && element_args(call, elements))
+    };
+    match expr {
+        ValueExpr::Lit(lit) => matches!(lit.as_ref(), Lit::Null | Lit::Missing | Lit::Bool(_)),
+        ValueExpr::UnExpr(UnaryOp::Not, e) => test_cannot_fail(e, elements),
+        ValueExpr::BinaryExpr(BinaryOp::And | BinaryOp::Or, l, r) => {
+            test_cannot_fail(l, elements) && test_cannot_fail(r, elements)
+        }
+        ValueExpr::BinaryExpr(BinaryOp::Eq | BinaryOp::Neq, l, r) => {
+            (element_id(l) && plain(r)) || (plain(l) && element_id(r))
+        }
+        ValueExpr::BinaryExpr(
+            BinaryOp::Lt | BinaryOp::Lteq | BinaryOp::Gt | BinaryOp::Gteq,
+            l,
+            r,
+        ) => (element_id(l) && string(r)) || (string(l) && element_id(r)),
+        ValueExpr::GraphElementCall(call) => {
+            matches!(
+                call.func,
+                logical::GraphElementFn::IsLabeled(_) | logical::GraphElementFn::PropertyExists(_)
+            ) && element_args(call, elements)
+        }
+        _ => false,
+    }
+}
+
+/// The parts of a node WHERE that can seed a path's head: `v.key = literal`,
+/// `ELEMENT_ID(v) = literal`, or either written the other way round, with an integer or string
+/// literal. Gives the variable, what is read, the read's expression, and the literal.
+pub fn seed_parts(
+    expr: &ValueExpr,
+) -> Option<(BindingsName<'static>, SeedRead, &ValueExpr, SeedKey)> {
+    let ValueExpr::BinaryExpr(BinaryOp::Eq, l, r) = expr else {
+        return None;
+    };
+    let key = |lit: &ValueExpr| match lit {
+        ValueExpr::Lit(lit) => match lit.as_ref() {
+            Lit::Int8(i) => Some(SeedKey::Int(i64::from(*i))),
+            Lit::Int16(i) => Some(SeedKey::Int(i64::from(*i))),
+            Lit::Int32(i) => Some(SeedKey::Int(i64::from(*i))),
+            Lit::Int64(i) => Some(SeedKey::Int(*i)),
+            Lit::String(s) => Some(SeedKey::Str(s.clone())),
+            _ => None,
+        },
+        _ => None,
+    };
+    let read = |read: &ValueExpr| match read {
+        ValueExpr::Path(base, steps) => match (base.as_ref(), steps.as_slice()) {
+            (ValueExpr::VarRef(var, VarRefType::GraphElement), [PathComponent::Key(key)]) => {
+                Some((var.clone(), SeedRead::Property(key.clone())))
+            }
+            _ => None,
+        },
+        ValueExpr::GraphElementCall(call)
+            if call.func == logical::GraphElementFn::ElementId && call.args.len() == 1 =>
+        {
+            Some((
+                BindingsName::CaseSensitive(call.args[0].name.clone().into()),
+                SeedRead::ElementId,
+            ))
+        }
+        _ => None,
+    };
+    if let (Some((var, what)), Some(key)) = (read(l), key(r)) {
+        return Some((var, what, l.as_ref(), key));
+    }
+    if let (Some((var, what)), Some(key)) = (read(r), key(l)) {
+        return Some((var, what, r.as_ref(), key));
+    }
+    None
 }

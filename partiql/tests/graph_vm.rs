@@ -259,3 +259,40 @@ fn matching_builds_no_index() {
     }
     assert_eq!(index_builds(), before);
 }
+
+/// The VM seeds a head from an index and runs a node WHERE as a proven kernel, by the rules
+/// `partiql-eval` follows, kept with its own graph value: each engine builds the index on the
+/// second ask and makes one pass for each fact its kernels need, and they agree on rows and
+/// work.
+#[test]
+fn the_vm_seeds_and_proves_kernels_as_partiql_eval_does() {
+    use partiql_eval::graph_test_support::{kernel_proof_passes, seed_index_builds};
+    let seeded = "SELECT r.i FROM GRAPH_TABLE (g MATCH (x WHERE x.n = 2) -> (y) \
+                  COLUMNS (ELEMENT_ID(y) AS i)) AS r";
+    let kernel = "SELECT r.i FROM GRAPH_TABLE (g MATCH (x:Account WHERE x.n > 1) -> (y) \
+                  COLUMNS (ELEMENT_ID(y) AS i)) AS r";
+    for strict in [false, true] {
+        let g = graph();
+        let (builds, passes) = (seed_index_builds(), kernel_proof_passes());
+        for _ in 0..3 {
+            for query in [seeded, kernel] {
+                let (e, v) = (
+                    eval(&g, strict, DEFAULT_MAX_GRAPH_BINDINGS, query),
+                    vm(&g, strict, DEFAULT_MAX_GRAPH_BINDINGS, query),
+                );
+                match (&e.0, &v.0) {
+                    (Ok(_), Ok(_)) => assert_eq!(e, v, "`{query}` (strict: {strict})"),
+                    // Node `d` has no payload, so `x.n` is an error there in strict mode
+                    (Err(error), Err(vm_error)) if strict => assert!(
+                        vm_error.ends_with(error.trim_start_matches("Illegal State: ")),
+                        "`{query}`: {error} / {vm_error}"
+                    ),
+                    _ => panic!("`{query}` (strict: {strict}): eval {e:?}, VM {v:?}"),
+                }
+            }
+        }
+        assert_eq!(seed_index_builds() - builds, 2, "strict: {strict}");
+        // Both WHEREs are kernels, over two labels: two facts per engine
+        assert_eq!(kernel_proof_passes() - passes, 4, "strict: {strict}");
+    }
+}

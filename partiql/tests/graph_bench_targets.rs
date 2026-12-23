@@ -4,8 +4,8 @@
 #[path = "../benches/graph/mod.rs"]
 mod graph;
 
-use graph::vm::{vm, vm_graph, vm_plan, vm_run};
-use graph::{bindings, plan, run, target, GenGraph, Query, SCALES, TARGETS};
+use graph::vm::{vm, vm_graph, vm_logical, vm_plan, vm_run};
+use graph::{bindings, logical, plan, run, target, GenGraph, Query, SCALES, TARGETS};
 
 #[test]
 fn every_query_has_one_target_per_scale_and_start() {
@@ -32,6 +32,7 @@ fn the_10k_targets_match_the_oracle_and_partiql() {
     let generated = GenGraph::generate(edges);
     let starts = generated.starts();
     let value = generated.to_value();
+    let vm_value = vm_graph(&value);
     for query in Query::ALL {
         for &start in query.starts() {
             let t = target(edges, query, start);
@@ -42,13 +43,13 @@ fn the_10k_targets_match_the_oracle_and_partiql() {
             let (count, used) = run(&plan(&text), bindings(&value), t.budget);
             assert_eq!(count, t.expected, "PartiQL, {name}");
             assert!(used <= t.budget, "{name} used {used} of {}", t.budget);
-            let mut machine = vm(&vm_plan(&text), &vm_graph(&value), t.budget);
+            let mut machine = vm(&vm_plan(&text), &vm_value, t.budget);
             // A VM run again gives the same count and spends the same work
-            for run in 1..=3 {
+            for attempt in 1..=3 {
                 assert_eq!(
                     vm_run(&mut machine),
                     (count, used),
-                    "partiql-vm run {run}, {name}"
+                    "partiql-vm run {attempt}, {name}"
                 );
             }
         }
@@ -88,15 +89,67 @@ fn the_10k_search_targets_fit_their_budgets() {
     let generated = GenGraph::generate(edges);
     let starts = generated.starts();
     let value = generated.to_value();
+    let vm_value = vm_graph(&value);
     for &q in runs(edges) {
         let (text, expected) = query(&generated, starts, q);
         let limit = budget(edges, q);
         let (count, used) = run(&plan(&text), bindings(&value), limit);
         assert_eq!(count, expected, "{}", q.name());
+        let mut machine = vm(&vm_plan(&text), &vm_value, limit);
+        assert_eq!(
+            vm_run(&mut machine),
+            (count, used),
+            "partiql-vm, {}",
+            q.name()
+        );
         assert!(
             used.saturating_mul(2) <= limit,
             "{} used {used} of {limit}",
             q.name()
         );
+    }
+}
+
+/// Each benchmark query lowers to the same logical plan for both engines, but for name
+/// resolution: the VM's planner resolves `g` to the catalog and `p` to the lateral search's
+/// pairs, and `partiql-eval`'s, with no catalog, looks both up at run time. There `g` tries
+/// `p.g` first, which no pair has, so both read the same graph and pairs. So the `vm_` series
+/// and `partiql-eval`'s time one plan, and `partiql-eval`'s lateral search also pays for its
+/// lookups.
+#[test]
+fn the_eval_and_vm_plans_match() {
+    use graph::search::{query, runs};
+    let edges = SCALES[0];
+    let generated = GenGraph::generate(edges);
+    let starts = generated.starts();
+    let mut texts: Vec<String> = runs(edges)
+        .iter()
+        .map(|&q| query(&generated, starts, q).0)
+        .collect();
+    for q in Query::ALL {
+        for &start in q.starts() {
+            texts.push(q.partiql(start.node(starts)));
+        }
+    }
+    for text in texts {
+        let eval = format!("{:?}", logical(&text))
+            .replace(
+                r#"DynamicLookup([VarRef(CaseInsensitive("g"), Global), Path(VarRef(CaseInsensitive("p"), Local), [Key(CaseInsensitive("g"))])])"#,
+                "G",
+            )
+            .replace(
+                r#"DynamicLookup([VarRef(CaseInsensitive("g"), Global)])"#,
+                "G",
+            )
+            .replace(
+                r#"DynamicLookup([VarRef(CaseInsensitive("p"), Local), VarRef(CaseInsensitive("p"), Global)])"#,
+                r#"VarRef(CaseInsensitive("p"), Local)"#,
+            );
+        let vm = format!("{:?}", vm_logical(&text)).replace(
+            r#"DBRef(DBRef { catalog: "default", path: [CaseInsensitive("g")] })"#,
+            "G",
+        );
+        assert!(eval.contains("value: G"), "`{text}` reads `g`");
+        assert_eq!(eval, vm, "{text}");
     }
 }
