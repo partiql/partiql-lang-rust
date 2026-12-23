@@ -2,8 +2,8 @@
 
 use ordered_float::OrderedFloat;
 use partiql_ast::ast::{
-    self, BinOp, BinOpKind, Call, CallAgg, CallArg, CallArgNamed, Case, Expr, Like, Lit, Path,
-    PathStep, ProjectionKind, QuerySet, UniOpKind,
+    self, BinOp, BinOpKind, Call, CallAgg, CallArg, CallArgNamed, Case, CaseSensitivity, Expr,
+    Like, Lit, Path, PathStep, ProjectionKind, QuerySet, UniOpKind,
 };
 use partiql_ast_passes::error::AstTransformError;
 use partiql_ast_passes::graph::{analyze_graph_match, element_call_outside_graph_table, GraphForm};
@@ -59,7 +59,15 @@ impl Lowerer<'_> {
                     _ => return Err(nyi("Unsupported unary operator")),
                 };
                 let operand = self.lower_expr(&uni_op.node.expr, cx.coerce(true))?;
-                ValueExpr::UnExpr(op, Box::new(operand))
+                match (op, operand) {
+                    // `x IS NOT STRING` parses as `NOT (x IS STRING)`. One node, as for `IS NOT DATE`
+                    (logical::UnaryOp::Not, ValueExpr::IsTypeExpr(is))
+                        if !is.not && is_named_type(&is.is_type) =>
+                    {
+                        ValueExpr::IsTypeExpr(IsTypeExpr { not: true, ..is })
+                    }
+                    (op, operand) => ValueExpr::UnExpr(op, Box::new(operand)),
+                }
             }
             Expr::Like(like) => self.lower_like(&like.node, cx.coerce(true))?,
             Expr::Between(between) => {
@@ -166,6 +174,13 @@ impl Lowerer<'_> {
     fn lower_bin_op(&mut self, bin_op: &BinOp, cx: Cx<'_>) -> Result<ValueExpr> {
         // Operands are single-value contexts, except for the `IS` type predicate.
         let cx = cx.coerce(bin_op.kind != BinOpKind::Is);
+        if let (BinOpKind::Is, Some(is_type)) = (&bin_op.kind, named_type_test(&bin_op.rhs)) {
+            return Ok(ValueExpr::IsTypeExpr(IsTypeExpr {
+                not: false,
+                expr: Box::new(self.lower_expr(&bin_op.lhs, cx)?),
+                is_type,
+            }));
+        }
         let lhs = self.lower_expr(&bin_op.lhs, cx)?;
         let rhs = self.lower_expr(&bin_op.rhs, cx)?;
         if bin_op.kind == BinOpKind::Is {
@@ -751,4 +766,30 @@ fn aggregate(name: &str) -> Option<logical::AggFunc> {
         "every" => AggEvery,
         _ => return None,
     })
+}
+
+/// The type that `rhs` names in `<expr> IS <rhs>`, if it is one of [`NAMED_TYPES`]. A quoted name is no
+/// type, and any other name has no plan yet.
+fn named_type_test(rhs: &Expr) -> Option<logical::Type> {
+    let Expr::VarRef(var) = rhs else {
+        return None;
+    };
+    let name = &var.node.name;
+    if name.case != CaseSensitivity::CaseInsensitive {
+        return None;
+    }
+    NAMED_TYPES
+        .iter()
+        .find_map(|(n, ty)| name.value.eq_ignore_ascii_case(n).then(|| ty.clone()))
+}
+
+/// The types an `IS` names that the parser reads as a variable.
+const NAMED_TYPES: [(&str, logical::Type); 3] = [
+    ("STRING", logical::Type::StringType),
+    ("STRUCT", logical::Type::StructType),
+    ("LIST", logical::Type::ListType),
+];
+
+fn is_named_type(ty: &logical::Type) -> bool {
+    NAMED_TYPES.iter().any(|(_, named)| named == ty)
 }

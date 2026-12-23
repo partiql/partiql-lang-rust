@@ -36,10 +36,10 @@ pub enum Expr {
     Pos(Box<Expr>),
     IsNull(Box<Expr>),
     IsMissing(Box<Expr>),
-    /// `<expr> IS [NOT] DATE | TIME | TIMESTAMP` (`not` for `IS NOT`).
-    IsDatetime {
+    /// `<expr> IS [NOT] DATE | TIME | TIMESTAMP | STRING | STRUCT | LIST` (`not` for `IS NOT`).
+    IsType {
         expr: Box<Expr>,
-        ty: DatetimeType,
+        ty: TestedType,
         not: bool,
     },
     /// `a & b`: the bitwise AND of two integers.
@@ -140,7 +140,7 @@ impl Expr {
             | Expr::CollToScalar(e)
             | Expr::IsNull(e)
             | Expr::IsMissing(e)
-            | Expr::IsDatetime { expr: e, .. }
+            | Expr::IsType { expr: e, .. }
             | Expr::Cast(e, _) => e.for_each_subquery(f),
             Expr::NullIf(a, b) | Expr::Overlaps(a, b) => {
                 a.for_each_subquery(f);
@@ -432,10 +432,10 @@ pub enum Inst {
     },
     /// `src IS [NOT] <ty>` (`not` for `IS NOT`): NULL for NULL; for MISSING, MISSING, or NULL
     /// for `IS NOT`, which is `NOT (src IS <ty>)`.
-    IsDatetime {
+    IsType {
         dst: u16,
         src: u16,
-        ty: DatetimeType,
+        ty: TestedType,
         not: bool,
     },
     /// `a & b` of two integers. A value that is no number gives MISSING, or in `strict` mode an
@@ -805,23 +805,29 @@ pub enum Inst {
     },
 }
 
-/// The type `<expr> IS [NOT] <type>` tests: `DATE`, or `TIME` or `TIMESTAMP`, each with or
-/// without a time zone.
+/// The type `<expr> IS [NOT] <type>` tests: `DATE`, `TIME` or `TIMESTAMP`, the last two with or
+/// without a time zone, `STRING`, `STRUCT` or `LIST`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DatetimeType {
+pub enum TestedType {
     Date,
     Time,
     Timestamp,
+    String,
+    Struct,
+    List,
 }
 
-impl DatetimeType {
+impl TestedType {
     /// Whether `value`, neither NULL nor MISSING, is of the type.
     fn holds(self, value: ValueRef<'_>) -> bool {
         matches!(
             (self, value),
-            (DatetimeType::Date, ValueRef::Date(_))
-                | (DatetimeType::Time, ValueRef::Time(_))
-                | (DatetimeType::Timestamp, ValueRef::Timestamp(_))
+            (TestedType::Date, ValueRef::Date(_))
+                | (TestedType::Time, ValueRef::Time(_))
+                | (TestedType::Timestamp, ValueRef::Timestamp(_))
+                | (TestedType::String, ValueRef::Str(_))
+                | (TestedType::Struct, ValueRef::Tuple(_))
+                | (TestedType::List, ValueRef::List(_))
         )
     }
 }
@@ -1653,7 +1659,7 @@ impl Program {
                 regs[*dst as usize] =
                     ValueRef::Bool(matches!(regs[*src as usize], ValueRef::Missing));
             }
-            Inst::IsDatetime { dst, src, ty, not } => {
+            Inst::IsType { dst, src, ty, not } => {
                 regs[*dst as usize] = match regs[*src as usize] {
                     ValueRef::Null => ValueRef::Null,
                     ValueRef::Missing if *not => ValueRef::Null,
@@ -2377,10 +2383,10 @@ impl ExprCompiler<'_> {
                 self.builder.insts.push(Inst::IsMissing { dst, src });
                 Ok(dst)
             }
-            Expr::IsDatetime { expr, ty, not } => {
+            Expr::IsType { expr, ty, not } => {
                 let src = self.compile_expr(expr)?;
                 let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::IsDatetime {
+                self.builder.insts.push(Inst::IsType {
                     dst,
                     src,
                     ty: *ty,
@@ -3135,14 +3141,17 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                 let inner = self.lower_expr(&is_type_expr.expr)?;
                 // NULL and MISSING give NULL or MISSING, not a truth value; the instruction
                 // reads `IS NOT` itself.
-                let datetime = match &is_type_expr.is_type {
-                    Type::DateType => Some(DatetimeType::Date),
-                    Type::TimeType => Some(DatetimeType::Time),
-                    Type::TimestampType => Some(DatetimeType::Timestamp),
+                let tested = match &is_type_expr.is_type {
+                    Type::DateType => Some(TestedType::Date),
+                    Type::TimeType => Some(TestedType::Time),
+                    Type::TimestampType => Some(TestedType::Timestamp),
+                    Type::StringType => Some(TestedType::String),
+                    Type::StructType => Some(TestedType::Struct),
+                    Type::ListType => Some(TestedType::List),
                     _ => None,
                 };
-                if let Some(ty) = datetime {
-                    return Ok(Expr::IsDatetime {
+                if let Some(ty) = tested {
+                    return Ok(Expr::IsType {
                         expr: inner.into(),
                         ty,
                         not: is_type_expr.not,
@@ -3446,7 +3455,7 @@ impl ValueOperands {
             | Inst::CollToScalar { dst, src }
             | Inst::IsNull { dst, src }
             | Inst::IsMissing { dst, src }
-            | Inst::IsDatetime { dst, src, .. }
+            | Inst::IsType { dst, src, .. }
             | Inst::CastValue { dst, src, .. }
             | Inst::CoerceToTuple { dst, src, .. } => ops(Some(dst), &[src]),
             Inst::Cast { dst, from, .. } => ops(Some(dst), &[from]),
