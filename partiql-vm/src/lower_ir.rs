@@ -1882,6 +1882,7 @@ fn expr_refs<'e>(expr: &'e ValueExpr, out: &mut ExprRefs<'e>) {
         ValueExpr::NullIfExpr(n) => walk_all(&mut [&*n.lhs, &*n.rhs].into_iter()),
         ValueExpr::CoalesceExpr(c) => walk_all(&mut c.elements.iter()),
         ValueExpr::Call(c) => walk_all(&mut c.arguments.iter()),
+        ValueExpr::Json(json) => walk_all(&mut crate::json::operands(json).into_iter()),
         // Expression lowering rejects the rest
         _ => {}
     }

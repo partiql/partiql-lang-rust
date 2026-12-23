@@ -12,6 +12,7 @@ mod error;
 mod expr;
 mod field_resolver;
 mod hash_table;
+mod json;
 mod lower_ir;
 mod overlaps;
 mod plan;
