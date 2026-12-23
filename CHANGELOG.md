@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Changed
 - partiql-eval: a graph value keeps its node `WHERE` kernel proofs, and a plan reads its seed index with no lock after its first ask, so a new plan over the same graph skips the pass over its nodes ([#945](https://github.com/partiql/partiql-lang-rust/pull/945)).
+- The minimum supported Rust version is raised from 1.86.0 to 1.88.0, and every crate now declares it ([#943](https://github.com/partiql/partiql-lang-rust/pull/943)).
+- pqlite: a stored graph may have more than 65,536 nodes and edges. The first such graph stamps the file with schema version 3, which an older pqlite refuses to open ([#930](https://github.com/partiql/partiql-lang-rust/pull/930)).
+- pqlite: reading a stored graph counts against `--max-graph-bindings`, one unit per node, edge and payload value, so the graph work counted (`used()`) now includes the decode, and writing refuses a graph that needs more ([#930](https://github.com/partiql/partiql-lang-rust/pull/930)).
 - partiql-eval: seed indexes are kept with the graph value, so a new plan over the same graph reuses them ([#939](https://github.com/partiql/partiql-lang-rust/pull/939)).
 - partiql-json (EXPERIMENTAL): `parse` reads valid JSON text in one fast pass, and reads it again in PLK's exact order only to report an error. Rows of about 300 bytes parse about 2.7 times faster ([#910](https://github.com/partiql/partiql-lang-rust/pull/910)).
 - partiql-eval: a node `WHERE` that reads only its own variable is evaluated once per node. A two-step `COUNT(*)` from every node now also counts per middle node when that node has such a `WHERE`, and charges the work it does, so its `used()` drops ([#929](https://github.com/partiql/partiql-lang-rust/pull/929)).
@@ -103,6 +106,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- pqlite: `--max-graph-nodes`, `--max-graph-edges` and `--max-graph-bytes` cap a graph when it is stored. `--max-graph-bindings` and `--max-query-budget` set the graph work budget and its cap, and `.budget` changes it in the REPL ([#930](https://github.com/partiql/partiql-lang-rust/pull/930)).
 - partiql-value (EXPERIMENTAL): `SimpleGraph::derived` keeps one value per type that a caller derives from a graph value ([#939](https://github.com/partiql/partiql-lang-rust/pull/939)).
 - partiql-logical-planner, partiql-logical: plan path search prefixes such as `ANY SHORTEST` as `PathPatternMatch::Selective`. `KEEP` and explicit `ALL` with a path mode run too ([#917](https://github.com/partiql/partiql-lang-rust/pull/917)).
 - pqlite: tables store graph values, as fields and as whole rows ([#924](https://github.com/partiql/partiql-lang-rust/pull/924)).

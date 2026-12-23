@@ -135,6 +135,7 @@ A single statement prints only the `Total Timing:` line.
 
 ```
 .help
+.budget [N]   show the graph work budget, or set it up to --max-query-budget
 .quit    (alias .exit)
 ```
 
@@ -185,13 +186,65 @@ digits; the VM keeps 6`). A graph cannot be a top-level value of `read()` and fr
 run in pqlite yet.
 
 Tables store graphs, as fields and as whole rows (`INSERT INTO t SELECT VALUE s.g FROM ...`).
-A stored graph holds at most 65,536 nodes, 65,536 edges and 65,536 distinct labels, 1,024
-labels per element, and ids and label names of at most 1 MiB each; a larger graph is refused
-when it is written. The first graph written stamps the file with schema version 2, so an older
-pqlite refuses to open it rather than failing on the first row with a graph. The stamp is
-permanent: dropping the graphs does not make the file readable by an older pqlite again. An
-older pqlite that already has the file open when the stamp happens still fails on each row with
-a graph.
+Three settings cap a graph when pqlite stores it, each at most 4,294,967,295:
+
+| Option | Default | Caps |
+|---|---|---|
+| `--max-graph-nodes` | 4,194,304 (2^22) | nodes |
+| `--max-graph-edges` | 4,194,304 (2^22) | edges |
+| `--max-graph-bytes` | 134,217,728 (128 MiB) | bytes the graph takes in its row |
+
+A graph also holds at most 65,536 distinct labels and 1,024 labels per element, and ids and
+label names of at most 1 MiB each. A graph past a cap is refused when it is written, with an
+error that names the setting. Only the writer checks the caps: a reader takes any stored graph,
+whatever caps wrote it, so a file never needs its writer's settings to be read. The reader
+checks each count against the bytes left before it allocates anything for it.
+
+The defaults come from memory. Decoding a graph builds it twice for a moment, which peaks at
+about 675 bytes per element for small tuple payloads, such as `{id: 1, w: 2}`, and keeps about
+406. A graph of that shape takes about 48 bytes per element in its row, so 128 MiB is about 2.8
+million elements: about 1.8 GiB at the peak and 1.1 GiB kept. 128 MiB is also an eighth of the
+database's 1 GiB map. Other shapes cost more memory per byte: a NULL in a payload list takes 1
+byte in its row and a 16-byte value once decoded, before the second copy, so a 128 MiB graph of
+them is about 2 GiB. A file from someone you do not trust can hold such a graph, so lower
+`--max-graph-bindings` before you read one. The budget bounds each stored graph on its own. It
+does not bound a row that holds many graphs, and an id costs one unit at any length up to 1 MiB,
+so it does not bound the bytes a graph's ids copy either.
+
+Reading a stored graph charges one unit of graph work per node, edge and payload value it
+decodes, nested values and graphs included, before it reads each one. Each stored graph must
+fit the budget on its own: a scan of many rows, or a join that reads a table again for each
+outer row, needs only its largest graph's units. This is for now: once pqlite keeps decoded
+graphs between scans of a statement, the budget will bound the statement's whole decode. Past
+the budget, the query fails with `reading a stored graph passed the limit of N units of graph
+work (--max-graph-bindings)`, at the same point every time. Writing counts the same units, and refuses a graph that needs more than the
+budget: raise `--max-graph-bindings` together with `--max-graph-bytes`. So a graph stored with
+some settings reads back with the same ones.
+
+pqlite declares a default budget and a hard cap, as a graph store does:
+
+| Option | Default | Sets |
+|---|---|---|
+| `--max-graph-bindings` | 134,217,728 | the budget |
+| `--max-query-budget` | 536,870,912 (4 times the default) | the most the budget may be raised to |
+
+The default budget equals the byte cap: every unit reads at least one byte, so a graph within
+the default caps always fits. A 1M-edge graph with 100,000 nodes and small tuple payloads
+charges 3,400,000 units. A graph a pqlite before these settings wrote has at most 65,536 nodes
+and 65,536 edges, but no byte cap, so one over 128 MiB of small values needs a raised budget.
+A budget may be lowered, or raised up to the cap. pqlite refuses to start with
+`--max-graph-bindings` above `--max-query-budget`. In the REPL, `.budget` shows the budget and
+`.budget N` sets it for the statements that follow, up to the cap. The budget will also bound
+`GRAPH_TABLE` matching once that runs in pqlite. The default for literal graphs in queries
+outside pqlite stays 1,000,000.
+
+The first graph written stamps the file with schema version 2, and the first with more than
+65,536 nodes or edges stamps version 3, so an older pqlite refuses to open it rather than failing
+on the first row with a graph. The layout is the same in both versions: a pqlite that knows
+version 3 reads every graph a version 2 file holds. The stamp is permanent: dropping the graphs
+does not make the file readable by an older pqlite again. An older pqlite that already has the
+file open when the stamp happens still fails on each row with a graph it cannot read (`stored
+graph is corrupt: it has 70000 nodes; the limit is 65536`).
 
 `--format ion` writes a graph back in the `$graph::` shape, which reads back equal. Text output
 prints a graph in its debug form, as `Simple(SimpleGraph { ... })`, so use `--format ion` to
@@ -333,7 +386,7 @@ pqlite starts with a `CREATE TABLE _tables` bootstrap command in v1.pql. This is
 
 Prerequisites:
 
-- Rust toolchain (MSRV 1.86.0 per AGENTS.md)
+- Rust toolchain (MSRV 1.88.0 per AGENTS.md)
 - git submodules initialized: `git submodule update --init --recursive` (for conformance tests)
 
 ```bash

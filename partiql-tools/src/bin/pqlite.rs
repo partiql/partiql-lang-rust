@@ -2,10 +2,14 @@ use std::borrow::Cow;
 use std::io::Write;
 
 use partiql_tools::highlight::{color_enabled, PqliteHighlighter};
+use partiql_tools::row_codec::{
+    GraphLimits, DEFAULT_MAX_GRAPH_BYTES, DEFAULT_MAX_GRAPH_EDGES, DEFAULT_MAX_GRAPH_NODES,
+    DEFAULT_MAX_QUERY_BUDGET, DEFAULT_STORED_GRAPH_BINDINGS,
+};
 use partiql_tools::session::{
     flush_debug, normalize_query, parse_script, render_outcome_ion, render_outcome_text,
     render_query_ion, render_query_text, render_statement_timing, render_total_timing, DebugFlags,
-    OutputFormat, PqliteSession, RunOutcome, Script, StatementTiming,
+    GraphSettings, OutputFormat, PqliteSession, RunOutcome, Script, StatementTiming,
 };
 
 use clap::builder::{PossibleValue, PossibleValuesParser};
@@ -35,8 +39,45 @@ struct Cli {
     #[arg(long, global = true, value_delimiter = ',', value_parser = debug_values())]
     debug: Vec<String>,
 
+    /// The most nodes a graph may have when it is stored (at most 4294967295). Reading takes any
+    /// stored graph.
+    #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_GRAPH_NODES)]
+    max_graph_nodes: u32,
+
+    /// The most edges a graph may have when it is stored (at most 4294967295). Reading takes any
+    /// stored graph.
+    #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_GRAPH_EDGES)]
+    max_graph_edges: u32,
+
+    /// The most bytes a graph may take in its row when it is stored (at most 4294967295).
+    #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_GRAPH_BYTES)]
+    max_graph_bytes: u32,
+
+    /// The graph work budget, at most --max-query-budget. Reading a stored graph charges one unit
+    /// per node, edge and payload value, and each stored graph must fit it; a graph that needs
+    /// more is not stored. Raise it when a query fails reading a stored graph. In the REPL,
+    /// `.budget N` changes it. It will also bound GRAPH_TABLE matching when that runs in pqlite.
+    #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_STORED_GRAPH_BINDINGS)]
+    max_graph_bindings: usize,
+
+    /// The most the graph work budget, per stored graph, may be raised to.
+    #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_QUERY_BUDGET)]
+    max_query_budget: usize,
+
     #[command(subcommand)]
     command: CliCommand,
+}
+
+impl Cli {
+    fn graph_settings(&self) -> Result<GraphSettings, String> {
+        let limits = GraphLimits {
+            nodes: self.max_graph_nodes,
+            edges: self.max_graph_edges,
+            bytes: self.max_graph_bytes,
+        };
+        GraphSettings::new(limits, self.max_graph_bindings, self.max_query_budget)
+            .map_err(|e| format!("Error: --max-graph-bindings: {e}"))
+    }
 }
 
 /// Values accepted by `--debug`. `*` is a hidden alias of `all`: completion
@@ -88,6 +129,13 @@ enum CliCommand {
 fn main() {
     let cli = Cli::parse();
     let debug = DebugFlags::from_args(&cli.debug);
+    let graphs = match cli.graph_settings() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
 
     match cli.command {
         CliCommand::Exec { query, db, format } => {
@@ -118,7 +166,8 @@ fn main() {
                     }
                 },
                 None => PqliteSession::open_without_db(debug),
-            };
+            }
+            .with_graph_settings(graphs);
             let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
             if let Err(e) = run_script(&session, &script, format, &mut stdout, &mut stderr) {
@@ -126,7 +175,7 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        CliCommand::Open { db, no_color } => run_repl(debug, &db, color_enabled(no_color)),
+        CliCommand::Open { db, no_color } => run_repl(debug, graphs, &db, color_enabled(no_color)),
         CliCommand::Completions { shell } => {
             let mut command = Cli::command();
             let bin_name = command.get_name().to_string();
@@ -301,6 +350,8 @@ fn home_dir() -> Option<std::path::PathBuf> {
 fn print_help() {
     println!("PartiQL REPL — available commands:");
     println!("  .help     Show this help message");
+    println!("  .budget   Show the graph work budget per stored graph; `.budget N` sets it,");
+    println!("            up to the cap (--max-query-budget)");
     println!("  .quit     Exit the REPL (alias: .exit)");
     println!("  .exit     Exit the REPL (alias: .quit)");
     println!();
@@ -322,11 +373,46 @@ enum MetaOutcome {
     Quit,
 }
 
-fn handle_meta_command(input: &str) -> MetaOutcome {
-    match input {
+fn handle_meta_command(
+    session: &mut PqliteSession,
+    input: &str,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> MetaOutcome {
+    let mut words = input.split_whitespace();
+    match words.next().unwrap_or_default() {
         ".quit" | ".exit" => MetaOutcome::Quit,
         ".help" => {
             print_help();
+            MetaOutcome::Handled
+        }
+        ".budget" => {
+            let set = match (words.next(), words.next()) {
+                (None, _) => Ok(()),
+                (Some(n), None) => n
+                    .parse::<usize>()
+                    .map_err(|_| format!("Error: .budget takes a number of units, not '{n}'"))
+                    .and_then(|n| {
+                        session
+                            .set_max_graph_bindings(n)
+                            .map_err(|e| format!("Error: {e}"))
+                    }),
+                _ => Err("Error: .budget takes one number".to_string()),
+            };
+            match set {
+                Ok(()) => {
+                    let g = session.graph_settings();
+                    let _ = writeln!(
+                        stdout,
+                        "graph work budget: {} units per stored graph (cap {})",
+                        g.max_graph_bindings(),
+                        g.max_query_budget()
+                    );
+                }
+                Err(e) => {
+                    let _ = writeln!(stderr, "{e}");
+                }
+            }
             MetaOutcome::Handled
         }
         _ => {
@@ -353,14 +439,14 @@ enum EntryOutcome {
 /// `;`-separated statements, possibly spanning several lines). Errors are
 /// written to `stderr` and stop the rest of the entry, never the session.
 fn handle_entry(
-    session: &PqliteSession,
+    session: &mut PqliteSession,
     buffer: &str,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> EntryOutcome {
     let trimmed = buffer.trim();
     if trimmed.starts_with('.') {
-        return match handle_meta_command(trimmed) {
+        return match handle_meta_command(session, trimmed, stdout, stderr) {
             MetaOutcome::Handled => EntryOutcome::Continue,
             MetaOutcome::Quit => EntryOutcome::Quit,
         };
@@ -381,11 +467,11 @@ fn handle_entry(
 }
 
 /// Per-statement errors are reported but never terminate the session.
-fn run_repl(debug: DebugFlags, db_path: &std::path::Path, color: bool) {
+fn run_repl(debug: DebugFlags, graphs: GraphSettings, db_path: &std::path::Path, color: bool) {
     // Hard-fail rather than fall back to in-memory: a silently non-persisting
     // db is worse than refusing to start.
-    let session = match PqliteSession::open(db_path, debug) {
-        Ok(s) => s,
+    let mut session = match PqliteSession::open(db_path, debug) {
+        Ok(s) => s.with_graph_settings(graphs),
         Err(e) => {
             eprintln!(
                 "Error: could not open database at {}: {}",
@@ -412,7 +498,7 @@ fn run_repl(debug: DebugFlags, db_path: &std::path::Path, color: bool) {
             Ok(Signal::Success(buffer)) => {
                 let mut stdout = std::io::stdout();
                 let mut stderr = std::io::stderr();
-                match handle_entry(&session, &buffer, &mut stdout, &mut stderr) {
+                match handle_entry(&mut session, &buffer, &mut stdout, &mut stderr) {
                     EntryOutcome::Continue => {}
                     EntryOutcome::Quit => break,
                 }
@@ -440,13 +526,46 @@ mod tests {
 
     /// Drive one REPL entry without a tty (reedline needs a real terminal).
     fn entry(buffer: &str) -> (String, String) {
-        let session = PqliteSession::open_without_db(DebugFlags::default());
+        let mut session = PqliteSession::open_without_db(DebugFlags::default());
+        entry_in(&mut session, buffer)
+    }
+
+    fn entry_in(session: &mut PqliteSession, buffer: &str) -> (String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        handle_entry(&session, buffer, &mut out, &mut err);
+        handle_entry(session, buffer, &mut out, &mut err);
         (
             String::from_utf8(out).unwrap(),
             String::from_utf8(err).unwrap(),
         )
+    }
+
+    /// `.budget` shows the budget; `.budget N` lowers it, or raises it up to the cap, and
+    /// refuses a number above the cap or no number, leaving it as it was.
+    #[test]
+    fn budget_meta_command_lowers_and_raises_up_to_the_cap() {
+        let mut session = PqliteSession::open_without_db(DebugFlags::default());
+        let shown =
+            |n: usize| format!("graph work budget: {n} units per stored graph (cap 536870912)\n");
+        assert_eq!(entry_in(&mut session, ".budget").0, shown(134_217_728));
+        assert_eq!(entry_in(&mut session, ".budget 10").0, shown(10));
+        assert_eq!(
+            entry_in(&mut session, ".budget 536870912").0,
+            shown(536_870_912)
+        );
+        let (out, err) = entry_in(&mut session, ".budget 536870913");
+        assert_eq!(out, "");
+        assert!(
+            err.contains("above the cap of 536870912 (--max-query-budget)"),
+            "{err}"
+        );
+        for bad in [".budget x", ".budget 1 2"] {
+            let (out, err) = entry_in(&mut session, bad);
+            assert!(
+                out.is_empty() && err.starts_with("Error: .budget takes"),
+                "{bad}: {err}"
+            );
+        }
+        assert_eq!(entry_in(&mut session, ".budget").0, shown(536_870_912));
     }
 
     fn complete(line: &str) -> bool {
