@@ -97,14 +97,21 @@ impl BindEvalExpr for EvalOpUnary {
         let mut bld = PartiqlNoIdShapeBuilder::default();
         let any_num = type_numeric!(&mut bld);
 
-        let unop = |types, f: fn(&Value) -> Value| {
-            UnaryValueExpr::create_typed::<{ STRICT }, _>(types, args, f)
-        };
-
         match self {
-            EvalOpUnary::Pos => unop([any_num], std::clone::Clone::clone),
-            EvalOpUnary::Neg => unop([any_num], |operand| -operand),
-            EvalOpUnary::Not => unop([type_bool!(bld)], |operand| !operand),
+            EvalOpUnary::Pos => {
+                UnaryValueExpr::create_typed::<{ STRICT }, _>([any_num], args, Value::clone)
+            }
+            EvalOpUnary::Neg => {
+                UnaryValueExpr::create_typed::<{ STRICT }, _>([any_num], args, |operand| -operand)
+            }
+            EvalOpUnary::Not => {
+                let bool_type = [type_bool!(bld)];
+                UnaryValueExpr::create_checked::<{ STRICT }, NotArgChecker<STRICT>, _>(
+                    bool_type,
+                    args,
+                    |operand| !operand,
+                )
+            }
         }
     }
 }
@@ -137,27 +144,37 @@ pub(crate) enum EvalOpBinary {
     Concat,
 }
 
-/// An [`ArgChecker`] for short-circuiting boolean logical operators.
-///
-/// `Target` is the value upon which, if found, to short-circuit
-/// `OnMissing` contains the logic for how to handle `Missing` values.
+/// An [`ArgChecker`] for `AND` and `OR`: an operand equal to `TARGET` decides the result alone, so
+/// the operands after it are not evaluated. The operator itself handles every other operand,
+/// `NULL` and `MISSING` included: `MISSING OR TRUE` is `TRUE`, as `NULL OR TRUE` is.
 #[derive(Debug)]
-struct BoolShortCircuitArgChecker<const TARGET: bool, OnMissing: ArgShortCircuit> {
-    marker: PhantomData<OnMissing>,
-}
+struct BoolShortCircuitArgChecker<const TARGET: bool> {}
 
-impl<const TARGET: bool, OnMissing: ArgShortCircuit> ArgChecker
-    for BoolShortCircuitArgChecker<TARGET, OnMissing>
-{
+impl<const TARGET: bool> ArgChecker for BoolShortCircuitArgChecker<TARGET> {
     fn arg_check<'a>(
         _typ: &PartiqlShape,
         arg: Cow<'a, Value>,
     ) -> ArgCheckControlFlow<Value, Cow<'a, Value>> {
         match arg.borrow() {
             Boolean(b) if b == &TARGET => ArgCheckControlFlow::ShortCircuit(Value::Boolean(*b)),
-            Missing => ArgCheckControlFlow::ShortCircuit(OnMissing::propagate()),
-            Null => ArgCheckControlFlow::Propagate(Null),
             _ => ArgCheckControlFlow::Continue(arg),
+        }
+    }
+}
+
+/// An [`ArgChecker`] for `NOT`: `NOT MISSING` is `NULL`, as `NOT NULL` is. A non-boolean is a
+/// mismatch.
+#[derive(Debug)]
+struct NotArgChecker<const STRICT: bool> {}
+
+impl<const STRICT: bool> ArgChecker for NotArgChecker<STRICT> {
+    fn arg_check<'a>(
+        typ: &PartiqlShape,
+        arg: Cow<'a, Value>,
+    ) -> ArgCheckControlFlow<Value, Cow<'a, Value>> {
+        match arg.borrow() {
+            Missing => ArgCheckControlFlow::Propagate(Null),
+            _ => DefaultArgChecker::<STRICT, PropagateMissing<true>>::arg_check(typ, arg),
         }
     }
 }
@@ -197,8 +214,8 @@ impl BindEvalExpr for EvalOpBinary {
         self,
         args: Vec<Box<dyn EvalExpr>>,
     ) -> Result<Box<dyn EvalExpr>, BindError> {
-        type AndCheck = BoolShortCircuitArgChecker<false, PropagateNull<false>>;
-        type OrCheck = BoolShortCircuitArgChecker<true, PropagateNull<false>>;
+        type AndCheck = BoolShortCircuitArgChecker<false>;
+        type OrCheck = BoolShortCircuitArgChecker<true>;
         type InCheck<const STRICT: bool> =
             JsonRefusingArgChecker<DefaultArgChecker<STRICT, PropagateNull<false>>, InJson>;
         type ConcatCheck<const STRICT: bool> =
