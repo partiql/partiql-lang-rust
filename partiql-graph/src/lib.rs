@@ -24,6 +24,7 @@ pub mod string_graph;
 #[doc(hidden)]
 pub mod testing;
 pub mod types;
+pub(crate) mod unroll;
 pub mod work;
 
 pub use error::GraphError;

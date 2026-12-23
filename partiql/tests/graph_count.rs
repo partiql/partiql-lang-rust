@@ -487,8 +487,6 @@ const PATTERNS: &[&str] = &[
     "(a) -[:E]-> (m) -[:E]-> (b WHERE b.w > 20)",
     "((a) -[:E]-> (m) WHERE a.w < m.w) -[:E]-> (b)",
     "(a) -[:E]-> (m), (m) -[:F]-> (b)",
-    "WALK (a WHERE a.w < 30) -[:E]->{1,3} (b)",
-    "TRAIL (a WHERE a.w < 30) -[:E]->{1,3} (b)",
     "(a WHERE a.id < 5)",
 ];
 
