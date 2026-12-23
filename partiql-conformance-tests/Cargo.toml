@@ -16,6 +16,7 @@ exclude = [
 ]
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "generate_comparison_report"
