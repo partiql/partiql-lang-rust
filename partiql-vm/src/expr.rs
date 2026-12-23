@@ -1715,7 +1715,7 @@ impl Program {
                         if *strict {
                             return Err(EngineError::Json(JsonError::undefined_cast(
                                 compare::type_name(&value),
-                                cast::type_name(to),
+                                to.name(),
                             )));
                         }
                         regs[*dst as usize] = ValueRef::Missing;
@@ -1728,7 +1728,7 @@ impl Program {
                     Err(why) if *strict => {
                         return Err(EngineError::TypeError(format!(
                             "CAST to {}: {why}",
-                            cast::type_name(to)
+                            to.name()
                         )))
                     }
                     Err(_) => ValueRef::Missing,
@@ -3393,12 +3393,9 @@ impl ValueOperands {
             ops.regs[..regs.len()].copy_from_slice(regs);
             Some(ops)
         };
-        match inst {
-            // A CAST to JSON reads an Ion value as it is, since RFC 0107 has no mapping for it yet
-            Inst::CastValue { to, .. } if **to == Type::JsonType => return None,
-            _ => {}
-        }
         match *inst {
+            // A CAST to JSON reads an Ion value as it is, since RFC 0107 has no mapping for it yet
+            Inst::CastValue { ref to, .. } if **to == Type::JsonType => None,
             Inst::AddDynamic { dst, a, b, .. }
             | Inst::SubDynamic { dst, a, b, .. }
             | Inst::ModDynamic { dst, a, b, .. }

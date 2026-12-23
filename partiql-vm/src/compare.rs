@@ -137,12 +137,18 @@ pub(crate) fn comparison_refused() -> EngineError {
 
 /// Whether `value` is of type JSON, or a list, bag or tuple that holds one at any depth. A scalar costs one tag
 /// check. The walk keeps its own stack, so no nesting depth overflows it.
+#[inline]
 pub(crate) fn contains_json(value: &ValueRef<'_>) -> bool {
     match value {
-        ValueRef::Json(_) => return true,
-        ValueRef::List(_) | ValueRef::Bag(_) | ValueRef::Tuple(_) => {}
-        _ => return false,
+        ValueRef::Json(_) => true,
+        ValueRef::List(_) | ValueRef::Bag(_) | ValueRef::Tuple(_) => holds_json(value),
+        _ => false,
     }
+}
+
+/// The walk of [`contains_json`], kept out of its callers so that the tag check is inlined.
+#[inline(never)]
+fn holds_json(value: &ValueRef<'_>) -> bool {
     let mut stack = vec![*value];
     while let Some(value) = stack.pop() {
         match value {
@@ -193,8 +199,6 @@ impl<'a> EqOperand<'a> {
         Ok(match (self.value, other) {
             (ValueRef::Missing, _) | (_, ValueRef::Missing) => ValueRef::Missing,
             (ValueRef::Null, _) | (_, ValueRef::Null) => ValueRef::Null,
-            // RFC 0107 doesn't specify how a value of type JSON compares, at any depth
-            _ if self.json || contains_json(&other) => return Err(comparison_refused()),
             (ValueRef::Bool(a), ValueRef::Bool(b)) => ValueRef::Bool(a == b),
             (ValueRef::Str(a), ValueRef::Str(b)) => ValueRef::Bool(a == b),
             (ValueRef::Bytes(a), ValueRef::Bytes(b)) => ValueRef::Bool(a == b),
@@ -212,6 +216,8 @@ impl<'a> EqOperand<'a> {
             }
             // Graphs are equal when they are structurally equal, as in `partiql_value`
             (ValueRef::Graph(a), ValueRef::Graph(b)) => ValueRef::Bool(a.cmp(b).is_eq()),
+            // RFC 0107 doesn't specify how a value of type JSON compares, at any depth. The pairs above hold none
+            _ if self.json || contains_json(&other) => return Err(comparison_refused()),
             // A list's or bag's key has its elements, so lengths that differ settle it
             (ValueRef::List(a), ValueRef::List(b)) | (ValueRef::Bag(a), ValueRef::Bag(b))
                 if a.len() != b.len() =>
@@ -234,7 +240,7 @@ impl<'a> EqOperand<'a> {
 }
 
 /// The name of a value's type, for errors that must not show the value itself. Every error
-/// that names a value's type uses it, with the names [`crate::cast::type_name`] gives the cast
+/// that names a value's type uses it, with the names [`partiql_logical::Type::name`] gives the cast
 /// targets, as the legacy evaluator's `value_type_name` does.
 pub(crate) fn type_name(value: &ValueRef<'_>) -> &'static str {
     match value {
@@ -301,8 +307,6 @@ pub(crate) fn order<'a>(a: ValueRef<'a>, b: ValueRef<'a>, scratch: &'a Arena) ->
     Ok(match (a, b) {
         (ValueRef::Missing, _) | (_, ValueRef::Missing) => Order::Missing,
         (ValueRef::Null, _) | (_, ValueRef::Null) => Order::Null,
-        // RFC 0107 doesn't specify how a value of type JSON compares, at any depth
-        _ if contains_json(&a) || contains_json(&b) => return Err(comparison_refused()),
         (ValueRef::Bool(a), ValueRef::Bool(b)) => Order::Ordered(a.cmp(&b)),
         (ValueRef::Str(a), ValueRef::Str(b)) => Order::Ordered(a.cmp(b)),
         (ValueRef::Bytes(a), ValueRef::Bytes(b)) => Order::Ordered(a.cmp(b)),
@@ -319,6 +323,8 @@ pub(crate) fn order<'a>(a: ValueRef<'a>, b: ValueRef<'a>, scratch: &'a Arena) ->
         (ValueRef::Interval(a), ValueRef::Interval(b)) => {
             a.compare(&b).map_or(Order::Incomparable, Order::Ordered)
         }
+        // RFC 0107 doesn't specify how a value of type JSON compares, at any depth. The pairs above hold none
+        _ if contains_json(&a) || contains_json(&b) => return Err(comparison_refused()),
         (ValueRef::List(_), ValueRef::List(_))
         | (ValueRef::Bag(_), ValueRef::Bag(_))
         | (ValueRef::Tuple(_), ValueRef::Tuple(_)) => {
@@ -869,7 +875,7 @@ mod tests {
             (ValueRef::Bag(&[]), Type::BagType),
             (tuple, Type::StructType),
         ] {
-            assert_eq!(type_name(&value), cast::type_name(&target), "{value:?}");
+            assert_eq!(type_name(&value), target.name(), "{value:?}");
         }
         for (value, name) in [
             (ValueRef::Missing, "MISSING"),

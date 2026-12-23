@@ -434,7 +434,7 @@ impl Lowerer<'_> {
             Ok(as_type) if json::is_known_json(&expr) => {
                 self.errors.push(json::undefined_cast(
                     "JSON",
-                    &cast::type_name(&as_type),
+                    &as_type.name(),
                     "Use JSON_VALUE with RETURNING to read a value of type JSON as an SQL value.",
                 ));
                 ValueExpr::Lit(Box::new(logical::Lit::Missing))

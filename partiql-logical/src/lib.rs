@@ -1062,6 +1062,36 @@ pub enum Type {
     // TODO CustomType
 }
 
+impl Type {
+    /// The name of the type as a cast target, for messages: lowering and both engines name it the same way.
+    pub fn name(&self) -> String {
+        match self {
+            Type::BooleanType => "BOOL".into(),
+            Type::Integer2Type => "SMALLINT".into(),
+            Type::Integer4Type => "INT".into(),
+            Type::Integer8Type => "BIGINT".into(),
+            Type::DecimalType => "DECIMAL".into(),
+            Type::NumericType => "NUMERIC".into(),
+            Type::RealType => "REAL".into(),
+            Type::DoublePrecisionType => "DOUBLE PRECISION".into(),
+            Type::StringType => "STRING".into(),
+            Type::CharacterType(n) => format!("CHAR({})", n.unwrap_or(1)),
+            Type::CharacterVaryingType(n) => format!("VARCHAR({})", n.unwrap_or(1)),
+            Type::DateType => "DATE".into(),
+            Type::TimeType => "TIME".into(),
+            Type::TimestampType => "TIMESTAMP".into(),
+            Type::ZonedTimestampType => "TIMESTAMP WITH TIME ZONE".into(),
+            Type::ListType => "LIST".into(),
+            Type::BagType => "BAG".into(),
+            Type::StructType => "STRUCT".into(),
+            Type::TupleType => "TUPLE".into(),
+            Type::AnyType => "ANY".into(),
+            Type::JsonType => "JSON".into(),
+            other => format!("{other:?}"),
+        }
+    }
+}
+
 /// Represents a `NULLIF` expression, e.g. `NULLIF(v1, v2)` in `SELECT NULLIF(v1, v2) FROM data`.
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]

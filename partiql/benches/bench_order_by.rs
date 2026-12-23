@@ -1,4 +1,5 @@
 //! ORDER BY over a few thousand rows, with one sort key and with three, on the legacy engine and on the VM.
+//! Each plan is compiled once, before the timed loop, so an iteration only runs the query.
 
 use std::ops::Deref;
 use std::time::Duration;
@@ -72,19 +73,17 @@ fn bench_order_by(c: &mut Criterion) {
             &format!("SELECT VALUE t.c FROM t AS t ORDER BY {keys}"),
             VarRefResolution::Dynamic,
         );
+        let plan = EvaluatorPlanner::new(EvaluationMode::Permissive, catalog)
+            .compile(&legacy)
+            .expect("a plan");
+        let ctx = BasicContext::new(
+            bindings.clone(),
+            SystemContext {
+                now: DateTime::from_system_now_utc(),
+            },
+        );
         c.bench_function(&format!("order by {name}, legacy"), |b| {
-            b.iter(|| {
-                let plan = EvaluatorPlanner::new(EvaluationMode::Permissive, catalog)
-                    .compile(&legacy)
-                    .expect("a plan");
-                let ctx = BasicContext::new(
-                    bindings.clone(),
-                    SystemContext {
-                        now: DateTime::from_system_now_utc(),
-                    },
-                );
-                black_box(plan.execute(&ctx).expect("a result").result)
-            })
+            b.iter(|| black_box(plan.execute(&ctx).expect("a result").result))
         });
 
         let logical = lower(
