@@ -522,7 +522,6 @@ fn timestamp_to_value(ts: Timestamp) -> Option<partiql_value::DateTime> {
 }
 
 /// A graph value as the VM holds it, shared: a copy is an `Arc` clone.
-///
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum GraphHandle {
