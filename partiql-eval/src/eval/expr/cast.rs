@@ -53,7 +53,7 @@
 use crate::error::EvaluationError;
 use crate::eval::expr::EvalExpr;
 use crate::eval::EvalContext;
-use partiql_json::JsonError;
+use partiql_json::{feature, JsonError};
 
 use partiql_logical::Type;
 use partiql_value::datum::{DatumLower, RefTupleView};
@@ -70,9 +70,6 @@ pub(crate) struct EvalCastExpr {
     pub(crate) expr: Box<dyn EvalExpr>,
     pub(crate) as_type: Type,
     pub(crate) strict: bool,
-    /// Lowering knows `expr` has type JSON (`CastExpr::json_input`): the cast is UNDEFINED_CAST on every row,
-    /// and `expr` isn't evaluated.
-    pub(crate) json_input: bool,
 }
 
 impl EvalExpr for EvalCastExpr {
@@ -85,25 +82,35 @@ impl EvalExpr for EvalCastExpr {
         'c: 'a,
         'a: 'o,
     {
-        // PLK 1.9.0 has no cast from JSON to any type. A value of type JSON is UNDEFINED_CAST: MISSING in
-        // permissive mode and an error in strict mode. SQL NULL and MISSING keep their rules, unless lowering knew
-        // the operand has type JSON.
-        let value = if self.json_input {
-            None
-        } else {
-            Some(self.expr.evaluate(bindings, ctx))
-        };
-        let value = match value {
-            Some(value) if !matches!(value.as_ref(), Value::Json(_)) => value,
-            _ => {
-                if self.strict {
-                    ctx.add_error(EvaluationError::Json(JsonError::undefined_cast(type_name(
-                        &self.as_type,
-                    ))));
+        let value = self.expr.evaluate(bindings, ctx);
+        // RFC 0107's CAST table: only a value of type JSON casts to JSON, unchanged, and a value of type JSON casts
+        // to nothing else (SQL:2023 §6.13). Lowering refuses the casts whose types it knows; here the type is known
+        // only at runtime. Any other cast into or out of JSON is UNDEFINED_CAST: MISSING in permissive mode and an
+        // error in strict mode. An Ion value to JSON is allowed by the RFC, but its mapping is not decided yet, so
+        // it is FEATURE_NOT_SUPPORTED, fatal.
+        let json_target = self.as_type == Type::JsonType;
+        match (value.as_ref(), json_target) {
+            (Value::Null | Value::Missing, true) => return value,
+            (Value::Json(_), true) => return value,
+            (Value::Variant(_), true) => {
+                if !ctx.has_fatal_error() {
+                    ctx.add_error(EvaluationError::Json(JsonError::not_supported(
+                        feature::CAST_ION_TO_JSON,
+                    )));
                 }
                 return Cow::Owned(Value::Missing);
             }
-        };
+            (_, true) | (Value::Json(_), false) => {
+                if self.strict {
+                    ctx.add_error(EvaluationError::Json(JsonError::undefined_cast(
+                        value_type_name(value.as_ref()),
+                        self.as_type.name(),
+                    )));
+                }
+                return Cow::Owned(Value::Missing);
+            }
+            _ => {}
+        }
         match cast(&value, &self.as_type) {
             Ok(v) => Cow::Owned(v),
             Err(why) => {
@@ -113,7 +120,7 @@ impl EvalExpr for EvalCastExpr {
                     // variant for data errors; such a variant is a follow-up.
                     ctx.add_error(EvaluationError::IllegalState(format!(
                         "CAST to {}: {why}",
-                        type_name(&self.as_type)
+                        self.as_type.name()
                     )));
                 }
                 Cow::Owned(Value::Missing)
@@ -127,35 +134,8 @@ pub(crate) fn is_cast_target(t: &Type) -> bool {
     !matches!(t, Type::NullType | Type::MissingType)
 }
 
-/// The name of a cast target, for messages.
-pub(crate) fn type_name(t: &Type) -> String {
-    match t {
-        Type::BooleanType => "BOOL".into(),
-        Type::Integer2Type => "SMALLINT".into(),
-        Type::Integer4Type => "INT".into(),
-        Type::Integer8Type => "BIGINT".into(),
-        Type::DecimalType => "DECIMAL".into(),
-        Type::NumericType => "NUMERIC".into(),
-        Type::RealType => "REAL".into(),
-        Type::DoublePrecisionType => "DOUBLE PRECISION".into(),
-        Type::StringType => "STRING".into(),
-        Type::CharacterType(n) => format!("CHAR({})", n.unwrap_or(1)),
-        Type::CharacterVaryingType(n) => format!("VARCHAR({})", n.unwrap_or(1)),
-        Type::DateType => "DATE".into(),
-        Type::TimeType => "TIME".into(),
-        Type::TimestampType => "TIMESTAMP".into(),
-        Type::ZonedTimestampType => "TIMESTAMP WITH TIME ZONE".into(),
-        Type::ListType => "LIST".into(),
-        Type::BagType => "BAG".into(),
-        Type::StructType => "STRUCT".into(),
-        Type::TupleType => "TUPLE".into(),
-        Type::AnyType => "ANY".into(),
-        other => format!("{other:?}"),
-    }
-}
-
 /// The name of `value`'s type, for messages that must not show the value itself. Every error
-/// that names a value's type uses it, with the names [`type_name`] gives the cast targets.
+/// that names a value's type uses it, with the names [`Type::name`] gives the cast targets.
 pub(crate) fn value_type_name(value: &Value) -> &'static str {
     match value {
         Value::Null => "NULL",
@@ -731,7 +711,7 @@ mod tests {
             (Value::from(bag![]), Type::BagType),
             (Value::from(tuple![]), Type::StructType),
         ] {
-            assert_eq!(value_type_name(&value), type_name(&target), "{value:?}");
+            assert_eq!(value_type_name(&value), target.name(), "{value:?}");
         }
         let zoned_time = DateTime::from_hms_nano_tz(0, 0, 0, 0, Some(0), None);
         for (value, name) in [

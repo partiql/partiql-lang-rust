@@ -27,8 +27,10 @@
 
 mod run;
 
+pub use partiql_json_item::ClockDate;
+
 pub use run::{
-    json_exists, json_query, json_value, today_utc, ClockDate, ExistsOutcome, JsonOpSite, JsonOut,
+    json_exists, json_query, json_value, today_utc, ExistsOutcome, JsonOpSite, JsonOut,
     JsonQueryOptions, JsonValueOptions, OpCx, OpScratch, PassingSpec, QueryOutcome, SqlIn,
     ValueOutcome, UNUSED_DATE,
 };

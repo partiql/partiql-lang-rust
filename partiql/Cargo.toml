@@ -76,5 +76,9 @@ name = "bench_join"
 harness = false
 
 [[bench]]
+name = "bench_order_by"
+harness = false
+
+[[bench]]
 name = "bench_graph"
 harness = false

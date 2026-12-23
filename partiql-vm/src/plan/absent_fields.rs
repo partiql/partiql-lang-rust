@@ -1,0 +1,247 @@
+//! A field the source doesn't write reads as MISSING on every row, whatever the row before had. The
+//! source is small enough to run under Miri.
+use crate::catalog::{CatalogScans, CompilationCatalog, ExecutionCatalog};
+use crate::source::{
+    BufferStability, DataSource, DataSourceHandle, DataSourceMetadata, PhysicalType,
+    RegisterWriter, ScanId, ScanLayout, ScanSource, ScanSourceType,
+};
+use crate::value::{FieldShape, RowShape, ValueType, ValueView};
+use crate::{
+    CompilationContext, EvaluationMode, ExecutionContext, ExecutionResult, PartiQLVM, PlanCompiler,
+};
+use partiql_catalog::catalog::{MutableCatalog, PartiqlCatalog, TypeEnvEntry};
+use partiql_common::catalog::EntryId;
+use partiql_logical_planner::{LogicalPlanner, VarRefResolution};
+use partiql_types::{PartiqlShapeBuilder, StructConstraint, StructType};
+use partiql_value::BindingsName;
+use rustc_hash::FxHashMap;
+use std::sync::Arc;
+
+/// The fields each row has: `k` its number, `s` a string, `n` a number, `l` a list of a string, and
+/// `j` a value of type JSON. Reading `past` writes one slot past the field's own.
+const ROWS: [&[&str]; 4] = [&["k", "s", "n", "l", "j"], &["k"], &["k", "s"], &["k"]];
+
+struct Rows {
+    layout: ScanLayout,
+    next: usize,
+    /// The current row's text, which its registers borrow until the next row.
+    text: Vec<Box<str>>,
+}
+
+impl Rows {
+    fn text<'s>(&mut self, text: String) -> &'s str {
+        self.text.push(text.into());
+        let stored: &str = self.text.last().expect("just pushed");
+        // SAFETY: the boxed text doesn't move when the `Vec` grows, and lives until the next row, as
+        // `BufferStability::UntilNext` says. `next_row` passes the result only to its `writer`, in the
+        // same call.
+        unsafe { std::mem::transmute::<&str, &'s str>(stored) }
+    }
+}
+
+impl DataSource for Rows {
+    fn open(&mut self) -> crate::Result<()> {
+        self.next = 0;
+        Ok(())
+    }
+
+    fn next_row(&mut self, writer: &mut RegisterWriter<'_, '_>) -> crate::Result<bool> {
+        self.text.clear();
+        let Some(fields) = ROWS.get(self.next) else {
+            return Ok(false);
+        };
+        self.next += 1;
+        for i in 0..self.layout.projections.len() {
+            let projection = &self.layout.projections[i];
+            let slot = projection.target_slot;
+            let ScanSourceType::FieldPath(name) = projection.source.source_type.clone() else {
+                panic!("only fields are read");
+            };
+            if name == "past" {
+                writer.write_i64(slot + 1, 0)?;
+            }
+            if !fields.contains(&name.as_str()) {
+                continue;
+            }
+            match name.as_str() {
+                "k" => writer.write_i64(slot, self.next as i64)?,
+                "n" => writer.write_i64(slot, 7)?,
+                "s" => {
+                    let text = self.text(format!("s{}", self.next));
+                    writer.write_str(slot, text)?;
+                }
+                "l" => {
+                    let text = self.text(format!("l{}", self.next));
+                    let mut list = writer.value_writer(slot)?;
+                    list.step_in_list()?;
+                    list.put_str(text)?;
+                    list.step_out()?;
+                    list.finish()?;
+                }
+                _ => {
+                    let item = partiql_json::parse(r#"["j"]"#, false).expect("JSON text");
+                    writer.write_json(slot, &item)?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn close(&mut self) -> crate::Result<()> {
+        self.text.clear();
+        Ok(())
+    }
+}
+
+struct Table;
+
+impl DataSourceMetadata for Table {
+    fn buffer_stability(&self) -> BufferStability {
+        BufferStability::UntilNext
+    }
+
+    fn resolve(&self, field: &str) -> Option<ScanSource> {
+        Some(ScanSource::field(field, PhysicalType::Dynamic))
+    }
+
+    fn is_collection(&self) -> bool {
+        true
+    }
+}
+
+struct Names;
+
+impl CompilationCatalog for Names {
+    fn get_table(&self, _path: &[BindingsName<'_>]) -> Option<DataSourceHandle> {
+        Some(DataSourceHandle::new(EntryId::from(0u64), Arc::new(Table)))
+    }
+}
+
+#[derive(Default)]
+struct Sources(FxHashMap<ScanId, ScanLayout>);
+
+impl ExecutionCatalog for Sources {
+    fn prepare(&mut self, scans: &CatalogScans) {
+        for (id, _, layout) in scans.iter() {
+            self.0.insert(id, layout.clone());
+        }
+    }
+
+    fn create(&self, id: ScanId) -> crate::Result<Box<dyn DataSource>> {
+        Ok(Box::new(Rows {
+            layout: self.0[&id].clone(),
+            next: 0,
+            text: vec![],
+        }))
+    }
+}
+
+/// A value as text. `-` is MISSING.
+fn text(view: &mut ValueView<'_>) -> String {
+    match view.get_type() {
+        ValueType::Missing => "-".to_string(),
+        ValueType::Integer => view.get_i64().expect("an integer").to_string(),
+        ValueType::String => view.get_str().expect("a string").to_string(),
+        ValueType::Json => view.get_json().expect("JSON").to_string(),
+        ValueType::List => {
+            view.step_in().expect("a list");
+            let element = text(view);
+            view.step_out().expect("a list");
+            format!("[{element}]")
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// The rows of `query` over the table `t`, each as its columns' texts.
+fn run(query: &str) -> Vec<String> {
+    try_run(query).expect("rows")
+}
+
+fn try_run(query: &str) -> crate::Result<Vec<String>> {
+    let mut catalog = PartiqlCatalog::default();
+    let mut shapes = PartiqlShapeBuilder::default();
+    let open = shapes.new_struct(StructType::new(
+        [StructConstraint::Open(true)].into_iter().collect(),
+    ));
+    catalog
+        .add_type_entry(TypeEnvEntry::new("t", &[], open))
+        .expect("t");
+    let catalog = catalog.to_shared_catalog();
+    let parsed = partiql_parser::Parser::default()
+        .parse(query)
+        .expect("parse");
+    let planner = LogicalPlanner::with_var_resolution(&catalog, VarRefResolution::Static);
+    let logical = planner.lower(&parsed).expect("lower");
+    let mut context = CompilationContext::new();
+    let id = context.add_catalog("default", Arc::new(Names));
+    let compiled = PlanCompiler::new(&context, EvaluationMode::Permissive)
+        .compile(&logical)
+        .expect("compile");
+    let mut sources = Sources::default();
+    sources.prepare(&compiled.scans_for_catalog(id));
+    let mut execution = ExecutionContext::new();
+    execution.add_catalog(id, Box::new(sources));
+    let mut vm = PartiQLVM::new(compiled, &execution).expect("VM");
+    let RowShape::Struct(fields) = vm.shape().row_shape().clone() else {
+        panic!("rows of columns");
+    };
+    let ExecutionResult::Query(rows) = vm.execute().expect("execute");
+    let mut out = vec![];
+    for row in rows {
+        let row = row?;
+        let columns: Vec<String> = fields
+            .iter()
+            .map(|FieldShape { value, .. }| match value {
+                RowShape::Register(r, _) => row
+                    .get_value_view(*r)
+                    .map_or_else(|| "-".to_string(), |mut view| text(&mut view)),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        out.push(columns.join(" "));
+    }
+    Ok(out)
+}
+
+#[test]
+fn an_absent_field_is_missing() {
+    let rows = run("SELECT t.k, t.s, t.n, t.l, t.j FROM t");
+    assert_eq!(
+        rows,
+        [
+            r#"1 s1 7 [l1] $json::["j"]"#,
+            "2 - - - -",
+            "3 s3 - - -",
+            "4 - - - -"
+        ]
+    );
+}
+
+#[test]
+fn a_source_can_not_write_past_its_fields() {
+    let err = try_run("SELECT t.k, t.past FROM t").expect_err("a stray write");
+    assert!(
+        matches!(err, crate::EngineError::SlotOutOfBounds(_)),
+        "{err:?}"
+    );
+}
+
+// Miri needs minutes for these, and the test above reads every kind of value
+#[test]
+#[cfg_attr(miri, ignore)]
+fn an_absent_field_is_missing_where_rows_are_kept() {
+    // A sort and a GROUP BY copy the fields, and a nested loop reads the inner side again
+    assert_eq!(
+        run("SELECT t.k, t.s FROM t ORDER BY t.k DESC"),
+        ["4 -", "3 s3", "2 -", "1 s1"]
+    );
+    assert_eq!(
+        run("SELECT COUNT(*) AS c, COUNT(t.s) AS n FROM t GROUP BY t.s ORDER BY c, n"),
+        ["1 1", "1 1", "2 0"]
+    );
+    assert_eq!(
+        run("SELECT x.k, y.s FROM t AS x LEFT JOIN t AS y ON y.k = x.k + 1"),
+        ["1 -", "2 s3", "3 -", "4 -"]
+    );
+}
