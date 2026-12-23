@@ -48,9 +48,11 @@ impl Debug for SeedHint {
 }
 
 /// A plan's handle on the final seed answer of one of its hints over the graph value it last
-/// saw: the exact index, held weakly, or "scan", for an index that is not exact or a read past
-/// [`MAX_SEED_READS`]. A seed ask over the same graph value then takes no lock. It is
-/// plan-local, as the plan itself is, and keeps neither the graph value nor the index alive.
+/// saw: the exact index, held weakly, or "scan", for an index that is not exact, a read past
+/// [`MAX_SEED_READS`](partiql_graph::seed::MAX_SEED_READS) or a name longer than
+/// [`MAX_SEED_NAME_SIZE`](partiql_graph::seed::MAX_SEED_NAME_SIZE). A seed ask over the same
+/// graph value then takes no lock. It is plan-local, as the plan itself is, and keeps neither
+/// the graph value nor the index alive.
 ///
 /// The `Weak<SimpleGraph>` keeps the `Rc` allocation, though not the graph value, so no other
 /// graph value can take its address while the memo holds it. That is what makes the pointer
