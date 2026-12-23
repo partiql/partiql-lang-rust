@@ -287,11 +287,11 @@ fn nested_tokens(text: &str) -> usize {
             | Token::RightBracketMinus
             | Token::RightBracketTilde
             | Token::BracketRightArrow
-            | Token::BracketTildeRightArrow => {
+            | Token::BracketTildeRightArrow
                 // The last level stays: a text with more closing brackets does not parse
-                if levels.len() > 1 {
-                    nested -= levels.pop().map_or(0, |level| level.tokens);
-                }
+                if levels.len() > 1 =>
+            {
+                nested -= levels.pop().map_or(0, |level| level.tokens);
             }
             _ => {}
         }
