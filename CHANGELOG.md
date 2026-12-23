@@ -231,6 +231,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
+- partiql-eval: SUM, AVG, ANY and EVERY of a value they don't take, such as `SUM(<<'a'>>)`, is MISSING, or an error in strict mode, as in partiql-vm. It could return the value itself.
 - partiql-eval: `CASE WHEN` takes an Ion `true` as true.
 - partiql-vm: a quoted name of a scanned row's field, as in `t."Id"`, matches only its own case. pqlite: an unquoted name reads a field of any case from a JSON or Ion file, where it read only the exact name.
 - partiql-vm: in strict mode, a path step that finds no value is an error, as in partiql-eval, a field of a scanned row included. A quoted name in a nested step matches only its own case.

@@ -1,4 +1,4 @@
-use crate::eval::evaluable::SetQuantifier;
+use crate::eval::evaluable::{SetQuantifier, Takes};
 
 use crate::eval::expr::{refuse_json, BindError, BindEvalExpr, EvalExpr};
 use partiql_json::feature;
@@ -45,6 +45,7 @@ impl BindEvalExpr for EvalCollFn {
             types: [PartiqlShape; 1],
             args: Vec<Box<dyn EvalExpr>>,
             compares: Compares,
+            takes: Takes,
             f: F,
         ) -> Result<Box<dyn EvalExpr>, BindError>
         where
@@ -59,6 +60,16 @@ impl BindEvalExpr for EvalCollFn {
                         .is_some_and(|items| compares.refuses(items))
                     {
                         refuse_json(ctx, feature::COMPARISON);
+                        return Missing;
+                    }
+                    // The result can't depend on where in the collection the wrong value is, so look first
+                    let refusal = value
+                        .sequence_iter()
+                        .and_then(|mut items| items.find_map(|item| takes.refusal(item)));
+                    if let Some(error) = refusal {
+                        if STRICT {
+                            ctx.add_error(error);
+                        }
                         return Missing;
                     }
                     value.sequence_iter().map_or(Missing, &f)
@@ -84,43 +95,53 @@ impl BindEvalExpr for EvalCollFn {
         let any_elems = [bld.new_array_of_dyn(), bld.new_bag_of_dyn()].into_any_of(&mut bld);
 
         match self {
-            EvalCollFn::Count(setq) => {
-                create::<{ STRICT }, _>([any_elems], args, Compares::of(setq, false), move |it| {
-                    it.coll_count(setq)
-                })
-            }
+            EvalCollFn::Count(setq) => create::<{ STRICT }, _>(
+                [any_elems],
+                args,
+                Compares::of(setq, false),
+                Takes::Any,
+                move |it| it.coll_count(setq),
+            ),
             EvalCollFn::Avg(setq) => create::<{ STRICT }, _>(
                 [numeric_elems],
                 args,
                 Compares::of(setq, false),
+                Takes::Numbers("COLL_AVG"),
                 move |it| it.coll_avg(setq),
             ),
-            EvalCollFn::Max(setq) => {
-                create::<{ STRICT }, _>([any_elems], args, Compares::of(setq, true), move |it| {
-                    it.coll_max(setq)
-                })
-            }
-            EvalCollFn::Min(setq) => {
-                create::<{ STRICT }, _>([any_elems], args, Compares::of(setq, true), move |it| {
-                    it.coll_min(setq)
-                })
-            }
+            EvalCollFn::Max(setq) => create::<{ STRICT }, _>(
+                [any_elems],
+                args,
+                Compares::of(setq, true),
+                Takes::Any,
+                move |it| it.coll_max(setq),
+            ),
+            EvalCollFn::Min(setq) => create::<{ STRICT }, _>(
+                [any_elems],
+                args,
+                Compares::of(setq, true),
+                Takes::Any,
+                move |it| it.coll_min(setq),
+            ),
             EvalCollFn::Sum(setq) => create::<{ STRICT }, _>(
                 [numeric_elems],
                 args,
                 Compares::of(setq, false),
+                Takes::Numbers("COLL_SUM"),
                 move |it| it.coll_sum(setq),
             ),
             EvalCollFn::Any(setq) => create::<{ STRICT }, _>(
                 [boolean_elems],
                 args,
                 Compares::of(setq, false),
+                Takes::Booleans("COLL_ANY"),
                 move |it| it.coll_any(setq),
             ),
             EvalCollFn::Every(setq) => create::<{ STRICT }, _>(
                 [boolean_elems],
                 args,
                 Compares::of(setq, false),
+                Takes::Booleans("COLL_EVERY"),
                 move |it| it.coll_every(setq),
             ),
         }
