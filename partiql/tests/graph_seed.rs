@@ -5,7 +5,7 @@ use partiql_catalog::catalog::PartiqlCatalog;
 use partiql_eval::eval::EvalPlan;
 use partiql_eval::graph_test_support::{kernel_proof_passes, seed_index_builds};
 use partiql_eval::plan::EvaluationMode;
-use partiql_value::{tuple, EdgeDirection, Graph, GraphBuilder, Value};
+use partiql_value::{tuple, EdgeDirection, Graph, GraphBuilder, SimpleGraph, Value};
 
 use crate::common::{compile, lower, parse, CountingContext};
 
@@ -298,4 +298,102 @@ fn a_new_plan_reuses_the_kernel_proofs_of_the_graph_value() {
     let (fresh, _) = plan(&query, false);
     assert_eq!(run(&fresh, &clean_graph(), usize::MAX), (expected, used));
     assert_eq!(kernel_proof_passes() - before, 2);
+}
+
+/// `graph` with the topology of `like`, shared and not copied, and `payload(i)` on node `i`.
+/// The edges keep `like`'s payloads.
+fn same_topology(like: &Value, payload: impl Fn(i64) -> Option<Value>) -> Value {
+    let Value::Graph(graph) = like else {
+        panic!("not a graph: {like:?}");
+    };
+    let Graph::Simple(like) = graph.as_ref() else {
+        panic!("not a simple graph");
+    };
+    let nodes = like.topology().node_count();
+    let payloads: Vec<Option<Value>> = (0..nodes as i64)
+        .map(payload)
+        .chain(like.payloads()[nodes..].iter().cloned())
+        .collect();
+    let graph = SimpleGraph::try_from_parts(like.topology().clone(), payloads.into_boxed_slice())
+        .expect("graph");
+    Value::from(Graph::from(graph))
+}
+
+#[test]
+fn a_plan_over_several_graph_values_never_reuses_the_others_seeds_or_proofs() {
+    // Each case: the query, whether it is seeded, and how many node labels its kernels test,
+    // each one pass over a graph's nodes. The seed's equality `a.id = 3` is a kernel too.
+    for (query, seeded, labels) in [
+        (
+            count("(a WHERE a.id = 3) -[:E]-> (m) -[:E]-> (b)", "1 AS k"),
+            true,
+            1,
+        ),
+        (
+            count("(a) -[:E]-> (m:A WHERE m.w < 50) -[:E]-> (b)", "1 AS k"),
+            false,
+            1,
+        ),
+        (
+            count(
+                "(a WHERE a.id = 3) -[:E]-> (m:A WHERE m.w < 50) -[:E]-> (b)",
+                "1 AS k",
+            ),
+            true,
+            2,
+        ),
+    ] {
+        for strict in [false, true] {
+            // New graph values for each case, so the counts below start from nothing.
+            let g = clean_graph();
+            // The same topology with other payloads: another node has `id` 3, and `w` differs.
+            let h = same_topology(&g, |i| {
+                Some(Value::from(tuple![
+                    ("id", (i + 5) % 40),
+                    ("w", (i * 53) % 100)
+                ]))
+            });
+            // An equal topology of its own, with `g`'s payloads but one A node whose `w` is a
+            // string, so the kernel's proof fails over it.
+            let k = graph(40, |i| {
+                let w = if i == 4 {
+                    Value::from("x")
+                } else {
+                    Value::from((i * 37) % 100)
+                };
+                Some(Value::from(tuple![("id", i), ("w", w)]))
+            });
+            // String and decimal ids and a node with no payload: the seed index is not exact,
+            // so a reused plan keeps "scan" for it, and the kernel's proof fails.
+            let m = mixed_graph();
+            let graphs = [&g, &h, &k, &m];
+            let (reused, has_seed) = plan(&query, strict);
+            assert_eq!(has_seed, seeded, "{query}");
+            let (builds, passes) = (seed_index_builds(), kernel_proof_passes());
+            // What a fresh plan gives over each graph value, on its first run.
+            let fresh = |graph: &Value| run(&plan(&query, strict).0, graph, usize::MAX);
+            let expected: Vec<Outcome> = graphs.iter().map(|g| fresh(g)).collect();
+            assert_ne!(expected[0].0, expected[1].0, "{query}: g and h must differ");
+            // One plan, alternating between the graph values, with indexes and proofs built
+            // along the way, gives what a fresh plan gives each time.
+            for round in 0..3 {
+                for (graph, want) in graphs.iter().zip(&expected) {
+                    assert_eq!(
+                        &run(&reused, graph, usize::MAX),
+                        want,
+                        "{query}, strict {strict}, round {round}"
+                    );
+                }
+            }
+            // Each graph value built its own seed index once, exact or not, and proved its
+            // kernel facts once per label: nothing was shared between them.
+            let seeds = if seeded { graphs.len() } else { 0 };
+            assert_eq!(seed_index_builds() - builds, seeds, "{query}, {strict}");
+            assert_eq!(
+                kernel_proof_passes() - passes,
+                labels * graphs.len(),
+                "{query}, {strict}"
+            );
+        }
+    }
 }

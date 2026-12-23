@@ -327,10 +327,10 @@ fn exec_ctas(
     crate::row_codec::serialize_name_row(&[&key], &mut tables_value)
         .map_err(|e| format!("Error: {}", e))?;
 
-    let (rows, compile_time, exec_start, graph_schema) =
+    let (rows, compile_time, exec_start, schema) =
         planner::drain_source_rows(&query, ctx.debug, ctx.graphs, db, ctx.capture)?;
-    if graph_schema > 0 {
-        crate::session::bootstrap::require_schema(db, graph_schema)?;
+    if schema > 0 {
+        crate::session::bootstrap::require_schema(db, schema)?;
     }
 
     let n = {
@@ -375,10 +375,10 @@ fn exec_insert(
         .db
         .ok_or("Error: The `--db <PATH>` option is required for INSERT.")?;
 
-    let (rows, compile_time, exec_start, graph_schema) =
+    let (rows, compile_time, exec_start, schema) =
         planner::drain_source_rows(&query, ctx.debug, ctx.graphs, db, ctx.capture)?;
-    if graph_schema > 0 {
-        crate::session::bootstrap::require_schema(db, graph_schema)?;
+    if schema > 0 {
+        crate::session::bootstrap::require_schema(db, schema)?;
     }
 
     // Row count is tallied here, not from commit(): open_table_for_append seeds

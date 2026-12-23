@@ -1,0 +1,261 @@
+//! The graph matches of `partiql-vm` against those of `partiql-eval`: MISSING, LIMIT and the
+//! graph work budget, in both modes. Each case runs on both engines, which must
+//! give the same rows and spend the same work, or fail with the same graph error.
+
+use partiql_catalog::catalog::PartiqlCatalog;
+use partiql_eval::eval::DEFAULT_MAX_GRAPH_BINDINGS;
+use partiql_eval::plan::EvaluationMode;
+use partiql_extension_ion::decode::{IonDecoderBuilder, IonDecoderConfig};
+use partiql_extension_ion::Encoding;
+use partiql_value::{tuple, Value};
+
+use crate::common::{compile, lower, parse, CountingContext};
+
+mod common;
+mod vm_runner;
+
+/// Two accounts that transfer to each other, one with a payload that lacks `owner`, one with a
+/// NULL `owner`, a node with no payload, an edge with a NULL `w` and one with a MISSING
+/// attribute.
+const GRAPH: &str = r#"$graph::{
+    nodes: [ { id: a, labels: ["Account"], payload: { owner: "Ann", n: 1 } },
+             { id: b, labels: ["Account"], payload: { n: 2 } },
+             { id: c, labels: ["Account"], payload: { owner: null, n: 3 } },
+             { id: d, labels: ["Phone"] } ],
+    edges: [ { id: e1, labels: ["T"], payload: { w: 10, z: $missing::null }, ends: (a -> b) },
+             { id: e2, labels: ["T"], payload: { w: 20 }, ends: (b -> c) },
+             { id: e3, labels: ["T"], payload: { w: null }, ends: (c -> a) },
+             { id: e4, labels: ["Has"], ends: (a -> d) } ] }"#;
+
+fn graph() -> Value {
+    let reader = ion_rs_old::ReaderBuilder::new()
+        .build(GRAPH)
+        .expect("an Ion reader");
+    IonDecoderBuilder::new(IonDecoderConfig::default().with_mode(Encoding::PartiqlEncodedAsIon))
+        .build(reader)
+        .expect("a decoder")
+        .next()
+        .expect("a value")
+        .expect("a graph")
+}
+
+/// What one engine gave: its rows or its first error, and its graph work.
+type Outcome = (Result<Value, String>, usize);
+
+fn eval(graph: &Value, strict: bool, limit: usize, query: &str) -> Outcome {
+    let mode = match strict {
+        true => EvaluationMode::Strict,
+        false => EvaluationMode::Permissive,
+    };
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let parsed = parse(query).expect("parse");
+    let lowered = lower(&catalog, &parsed).expect("lower");
+    let plan = compile(mode, &catalog, lowered).expect("compile");
+    let ctx = CountingContext::new(tuple![("g", graph.clone())].into(), limit);
+    let result = plan
+        .execute(&ctx)
+        .map(|r| r.result)
+        .map_err(|e| e.errors[0].to_string());
+    (result, ctx.used())
+}
+
+fn vm(graph: &Value, strict: bool, limit: usize, query: &str) -> Outcome {
+    let run = vm_runner::run_vm(graph, strict, limit, query);
+    (run.result, run.used)
+}
+
+/// Runs `query` on both engines and checks they agree; gives `partiql-eval`'s outcome.
+#[track_caller]
+fn both(strict: bool, limit: usize, query: &str) -> Outcome {
+    let g = graph();
+    let (e, v) = (eval(&g, strict, limit, query), vm(&g, strict, limit, query));
+    match (&e.0, &v.0) {
+        (Ok(rows), Ok(vm_rows)) => {
+            assert_eq!(
+                rows, vm_rows,
+                "rows of `{query}` (strict: {strict}, limit {limit})"
+            );
+            assert_eq!(
+                e.1, v.1,
+                "work of `{query}` (strict: {strict}, limit {limit})"
+            );
+        }
+        (Err(error), Err(vm_error)) => assert!(
+            vm_error.ends_with(error.trim_start_matches("Illegal State: ")),
+            "first error of `{query}` (strict: {strict}, limit {limit}): {error} / {vm_error}"
+        ),
+        _ => panic!("`{query}` (strict: {strict}, limit {limit}): eval {e:?}, VM {v:?}"),
+    }
+    e
+}
+
+/// `text`, a PartiQL literal.
+fn value(text: &str) -> Value {
+    let (result, _) = eval(&graph(), false, DEFAULT_MAX_GRAPH_BINDINGS, text);
+    result.expect("a literal")
+}
+
+#[track_caller]
+fn rows(strict: bool, query: &str, expected: &str) {
+    let (result, _) = both(strict, DEFAULT_MAX_GRAPH_BINDINGS, query);
+    assert_eq!(result, Ok(value(expected)), "`{query}` (strict: {strict})");
+}
+
+/// The error of a strict path step that finds no value.
+const NO_VALUE: &str = "found no value in a value of type";
+
+#[track_caller]
+fn fails(strict: bool, query: &str, error: &str) {
+    let (result, _) = both(strict, DEFAULT_MAX_GRAPH_BINDINGS, query);
+    assert!(
+        matches!(&result, Err(e) if e.contains(error)),
+        "`{query}` (strict: {strict}) gave {result:?}, not an error with `{error}`"
+    );
+}
+
+#[test]
+fn missing_reads_the_same_in_both_engines() {
+    // An element with no payload has no properties: `x.n` of `d` is MISSING in permissive
+    // mode and an error in strict mode
+    let no_payload =
+        "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (x:Phone) COLUMNS (ELEMENT_ID(x) AS i, x.n AS n)) AS r";
+    rows(false, no_payload, "<<{'i': 'd'}>>");
+    fails(true, no_payload, NO_VALUE);
+    for strict in [false, true] {
+        // A NULL property is NULL
+        rows(
+            strict,
+            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (x:Account WHERE x.n = 3) COLUMNS (x.owner AS o)) AS r",
+            "<<{'o': NULL}>>",
+        );
+        // An attribute whose value is MISSING exists
+        rows(
+            strict,
+            "SELECT VALUE r.p FROM GRAPH_TABLE (g MATCH () -[e:T WHERE e.w = 10]-> () \
+             COLUMNS (PROPERTY_EXISTS(e, z) AS p)) AS r",
+            "<<true>>",
+        );
+        // An aggregate skips a NULL
+        rows(
+            strict,
+            "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (x:Account WHERE x.n = 1) -[e:T]->{3} (y) \
+             COLUMNS (COUNT(e.w) AS n, SUM(e.w) AS s)) AS r",
+            "<<{'n': 2, 's': 30}>>",
+        );
+    }
+    // An absent property is MISSING in permissive mode, which IS MISSING tells apart from NULL,
+    // and an error in strict mode
+    let is_missing =
+        "SELECT VALUE r.i FROM GRAPH_TABLE (g MATCH (x:Account WHERE x.owner IS NOT MISSING) \
+                      COLUMNS (ELEMENT_ID(x) AS i)) AS r";
+    rows(false, is_missing, "<<'a', 'c'>>");
+    fails(true, is_missing, NO_VALUE);
+    // A WHERE that is NULL or MISSING is false
+    rows(
+        false,
+        "SELECT VALUE r.i FROM GRAPH_TABLE (g MATCH (x:Account WHERE x.owner = 'Ann') \
+         COLUMNS (ELEMENT_ID(x) AS i)) AS r",
+        "<<'a'>>",
+    );
+    rows(
+        false,
+        "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (x:Account WHERE x.n = 2) COLUMNS (x.owner AS o, x.n AS n)) AS r",
+        "<<{'n': 2}>>",
+    );
+    fails(
+        true,
+        "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (x:Account WHERE x.n = 2) COLUMNS (x.owner AS o, x.n AS n)) AS r",
+        NO_VALUE,
+    );
+}
+
+/// One match's work does not depend on a LIMIT above it: both engines match eagerly.
+#[test]
+fn a_limit_does_not_change_one_match_s_work() {
+    let query = "SELECT r.s FROM GRAPH_TABLE (g MATCH (x) -[e:T]->{1,3} (y) \
+                 COLUMNS (SUM(e.w) AS s)) AS r";
+    let count = |rows: &Result<Value, String>| match rows {
+        Ok(Value::Bag(b)) => b.len(),
+        other => panic!("not a bag of rows: {other:?}"),
+    };
+    for strict in [false, true] {
+        let (all_rows, all) = both(strict, DEFAULT_MAX_GRAPH_BINDINGS, query);
+        let (one_row, one) = both(
+            strict,
+            DEFAULT_MAX_GRAPH_BINDINGS,
+            &format!("{query} LIMIT 1"),
+        );
+        assert!(count(&all_rows) > 1, "strict: {strict}");
+        assert_eq!(count(&one_row), 1, "strict: {strict}");
+        assert_eq!(all, one, "strict: {strict}");
+    }
+}
+
+/// At every limit up to twice the work a query does, both engines fail with the same error or
+/// both succeed with the same rows and work. Below the first limit that is enough, the error is
+/// the budget's; that limit is exactly the work its run does, and every larger one is enough
+/// and gives the unlimited rows.
+#[test]
+fn both_engines_stop_at_the_same_limit() {
+    let queries = [
+        "SELECT r.s FROM GRAPH_TABLE (g MATCH (x) -[e:T]->{1,3} (y) COLUMNS (SUM(e.w) AS s)) AS r",
+        "SELECT COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (x) -> (y) -> (z) COLUMNS (1 AS k)) AS r",
+        "SELECT r.i FROM GRAPH_TABLE (g MATCH (x:Account WHERE x.n > 1) -[e]-> (y), (y) -> (z) \
+         COLUMNS (ELEMENT_ID(z) AS i)) AS r",
+        "SELECT * FROM (g MATCH (x WHERE x.n < 3) -[e]-> (y))",
+    ];
+    for query in queries {
+        for strict in [false, true] {
+            let (unlimited, work) = both(strict, usize::MAX, query);
+            assert!(work > 0, "`{query}` does work");
+            let mut enough = false;
+            for limit in 0..=work.saturating_mul(2) {
+                let (result, used) = both(strict, limit, query);
+                let ok = result.is_ok();
+                assert!(
+                    ok || !enough,
+                    "`{query}` fails at {limit} after an earlier success"
+                );
+                match &result {
+                    Ok(_) => {
+                        assert_eq!(result, unlimited, "`{query}` rows at {limit}");
+                        assert!(used <= limit, "`{query}` spends {used} at {limit}");
+                        if !enough {
+                            assert_eq!(used, limit, "`{query}` first fits at {limit}");
+                        }
+                    }
+                    Err(e) if unlimited.is_ok() => assert!(
+                        e.contains("max_graph_bindings"),
+                        "`{query}` at {limit}: {e}"
+                    ),
+                    Err(_) => {}
+                }
+                enough |= ok;
+            }
+            // A query that fails for another reason, such as a STRICT error, fails at every limit
+            assert_eq!(
+                enough,
+                unlimited.is_ok(),
+                "`{query}` (strict: {strict}) runs within twice its work"
+            );
+        }
+    }
+}
+
+/// The VM shares the graph value's topology, so matching builds no index, in either engine.
+#[test]
+fn matching_builds_no_index() {
+    use partiql_value::graph_test_support::index_builds;
+    let g = graph();
+    let before = index_builds();
+    let query =
+        "SELECT r.i FROM GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (ELEMENT_ID(x) AS i)) AS r";
+    for _ in 0..2 {
+        let (e, v) = (
+            eval(&g, false, DEFAULT_MAX_GRAPH_BINDINGS, query),
+            vm(&g, false, DEFAULT_MAX_GRAPH_BINDINGS, query),
+        );
+        assert_eq!(e, v);
+    }
+    assert_eq!(index_builds(), before);
+}

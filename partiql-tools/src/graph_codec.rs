@@ -25,8 +25,8 @@
 
 use crate::graph_cache::{CachedGraph, GraphKey};
 use crate::row_codec::{
-    check_encode_depth, decode_scalar_payload, location, take_array, take_byte, take_str,
-    write_value_from_view, DeserializeError, GraphRead, GraphWrite, RowOrigin, Scalar,
+    check_encode_depth, decode_scalar_payload, location, needs_schema, take_array, take_byte,
+    take_str, write_value_from_view, DeserializeError, GraphRead, GraphWrite, RowOrigin, Scalar,
     SerializeError, MAX_CONTAINER_ELEMENTS, MAX_FIELDS_PER_ROW, MAX_NAME_LEN_BYTES,
     MAX_RECURSION_DEPTH, MAX_STRING_LEN, TAG_BAG, TAG_GRAPH, TAG_LIST, TAG_TUPLE,
     V2_MAX_GRAPH_ELEMENTS,
@@ -49,13 +49,9 @@ pub(crate) const GRAPHS_SCHEMA_VERSION: u32 = 2;
 pub(crate) const LARGE_GRAPHS_SCHEMA_VERSION: u32 = 3;
 
 thread_local! {
-    /// The schema version the graphs this thread encoded since [`take_graph_schema`] last read
-    /// it need, or 0 for no graph. The encoder is a set of free functions over a byte buffer,
-    /// so this records what one statement wrote without threading it through every one of them.
-    static GRAPH_SCHEMA: Cell<u32> = const { Cell::new(0) };
     /// The decode units this thread has encoded: one per value through `write_value_from_view`
     /// and one per graph element. Its change while a graph is written is what decoding that
-    /// graph charges. A counter, not an argument, for the same reason as `GRAPH_SCHEMA`.
+    /// graph charges. A counter, not an argument, for the same reason as `row_codec`'s `SCHEMA`.
     static UNITS_WRITTEN: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -71,17 +67,6 @@ pub(crate) fn value_written() {
 
 fn units_so_far() -> usize {
     UNITS_WRITTEN.with(|v| v.get())
-}
-
-/// The schema version the graphs this thread encoded since the last call need (0 for none),
-/// and resets it.
-pub(crate) fn take_graph_schema() -> u32 {
-    GRAPH_SCHEMA.with(|w| w.replace(0))
-}
-
-/// Records that a graph written needs schema `version`.
-fn needs_schema(version: u32) {
-    GRAPH_SCHEMA.with(|w| w.set(w.get().max(version)));
 }
 
 const DIRECTED: u8 = 0;
@@ -554,6 +539,7 @@ fn read_payload(
                 Scalar::Timestamp(t) => {
                     Value::from(timestamp_to_value(t).ok_or_else(out_of_range)?)
                 }
+                Scalar::Json(item) => Value::from(item),
             }
         }
     })
@@ -563,7 +549,7 @@ fn read_payload(
 mod tests {
     use super::*;
     use crate::graph_cache::GraphCache;
-    use crate::row_codec::{GraphLimits, DEFAULT_STORED_GRAPH_BINDINGS};
+    use crate::row_codec::{take_schema, GraphLimits, DEFAULT_STORED_GRAPH_BINDINGS};
     use partiql_value::{bag, list, tuple, DateTime};
 
     fn vm(g: &SimpleGraph) -> Arc<VmGraph> {
@@ -711,14 +697,14 @@ mod tests {
     /// one needs 2.
     #[test]
     fn graphs_past_65536_elements_round_trip() {
-        take_graph_schema();
+        take_schema();
         let small = vm(&ring(V2_MAX_GRAPH_ELEMENTS));
         assert_eq!(*decode(&encode(&small)).expect("decodes"), *small);
-        assert_eq!(take_graph_schema(), GRAPHS_SCHEMA_VERSION);
+        assert_eq!(take_schema(), GRAPHS_SCHEMA_VERSION);
         let large = vm(&ring(V2_MAX_GRAPH_ELEMENTS + 1));
         assert_eq!(*decode(&encode(&large)).expect("decodes"), *large);
-        assert_eq!(take_graph_schema(), LARGE_GRAPHS_SCHEMA_VERSION);
-        assert_eq!(take_graph_schema(), 0, "taking resets it");
+        assert_eq!(take_schema(), LARGE_GRAPHS_SCHEMA_VERSION);
+        assert_eq!(take_schema(), 0, "taking resets it");
     }
 
     /// The node, edge and byte caps hold on write at their boundaries, and the error names the

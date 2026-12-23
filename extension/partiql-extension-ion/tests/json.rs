@@ -3,10 +3,10 @@
 //! expected values copied.
 
 use ion_rs_old::element::writer::TextKind;
-use ion_rs_old::{Int, IonWriter};
+use ion_rs_old::{Int, IonReader, IonType, IonWriter, StreamItem};
 use num_bigint::{BigInt, BigUint};
 use partiql_extension_ion::decode::{
-    IonDecodeError, IonDecodeResult, IonDecoderBuilder, IonDecoderConfig,
+    decode_json, is_json, IonDecodeError, IonDecodeResult, IonDecoderBuilder, IonDecoderConfig,
 };
 use partiql_extension_ion::encode::{IonEncodeError, IonEncoderBuilder, IonEncoderConfig};
 use partiql_extension_ion::Encoding;
@@ -533,4 +533,41 @@ fn mixed_nesting_at_the_cap_fits_a_small_stack() {
         .join()
         .expect("no panic");
     assert_eq!(kind, JsonKind::Object);
+}
+
+/// `is_json` and `decode_json` read a `$json` value inside plain Ion, with the decoder's rules.
+#[test]
+fn a_json_value_reads_on_its_own_inside_plain_ion() {
+    let mut reader = ion_rs_old::ReaderBuilder::new()
+        .build("{a: 1, j: $json::{k: [1, null]}, d: $date::$json::1}")
+        .expect("reader");
+    assert_eq!(
+        reader.next().expect("row"),
+        StreamItem::Value(IonType::Struct)
+    );
+    reader.step_in().expect("step in");
+    reader.next().expect("a");
+    assert!(!is_json(&reader).expect("plain int"));
+    let err = decode_json(&mut reader).expect_err("not $json");
+    assert_eq!(
+        err.to_string(),
+        "Invalid $json value: the value is not annotated $json"
+    );
+    reader.next().expect("j");
+    assert!(is_json(&reader).expect("annotated"));
+    let item = decode_json(&mut reader).expect("an item");
+    assert_eq!(item, read("$json::{k: [1, null]}"));
+    reader.next().expect("d");
+    let err = is_json(&reader).expect_err("$json is not first");
+    assert!(
+        err.to_string()
+            .contains("$json must be the outermost annotation"),
+        "{err}"
+    );
+    let err = decode_json(&mut reader).expect_err("$json is not first");
+    assert!(
+        err.to_string()
+            .contains("$json must be the outermost annotation"),
+        "{err}"
+    );
 }
