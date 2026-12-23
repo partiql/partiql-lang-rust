@@ -2,6 +2,7 @@ use super::datetime::{Date, Time, Timestamp};
 use super::graph::GraphRef;
 use super::value_owned::{TupleFieldOwned, TupleOwned, ValueOwned};
 use crate::arena::Arena;
+use crate::compare::type_name;
 use crate::error::{EngineError, Result};
 use ordered_float::OrderedFloat;
 use rust_decimal::Decimal as RustDecimal;
@@ -112,8 +113,8 @@ impl<'a> ValueRef<'a> {
         match *self {
             ValueRef::I64(v) => Ok(v),
             _ => Err(EngineError::TypeError(format!(
-                "expected i64, but received {:?}",
-                *self
+                "expected i64, but received a value of type {}",
+                type_name(self)
             ))),
         }
     }
@@ -121,8 +122,8 @@ impl<'a> ValueRef<'a> {
         match *self {
             ValueRef::F64(v) => Ok(v),
             _ => Err(EngineError::TypeError(format!(
-                "expected f64, but received {:?}",
-                *self
+                "expected f64, but received a value of type {}",
+                type_name(self)
             ))),
         }
     }
@@ -131,8 +132,8 @@ impl<'a> ValueRef<'a> {
         match *self {
             ValueRef::Decimal(d) => Ok(d),
             _ => Err(EngineError::TypeError(format!(
-                "expected decimal, but received {:?}",
-                *self
+                "expected decimal, but received a value of type {}",
+                type_name(self)
             ))),
         }
     }

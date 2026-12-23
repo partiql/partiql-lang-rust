@@ -1,6 +1,7 @@
-//! The evaluator's differential tests: 20,000 random paths over random documents (`data/eval_golden.tsv`), and
-//! 20,000 random item method paths (`data/methods_golden.tsv`), each with PLK 1.9.0's answer. The answer is the rendered sequence, the SQLSTATE of a status, the code and LIMIT of a
-//! fatal error, or `COMPILE` for a path PLK's reader refuses. `plk-oracle/README.md` says how the file is made. The
+//! The evaluator's differential tests: 20,000 random paths over random documents (`data/eval_golden.tsv`), 20,000
+//! random item method paths (`data/methods_golden.tsv`), and 3,000 paths over strings the path computes
+//! (`data/computed_golden.tsv`), each with PLK 1.9.0's answer. The answer is the rendered sequence, the SQLSTATE of a
+//! status, the code and LIMIT of a fatal error, or `COMPILE` for a path PLK's reader refuses. `plk-oracle/README.md` says how the file is made. The
 //! expected value of a mismatch is PLK's.
 
 mod common;
@@ -90,4 +91,11 @@ fn the_evaluator_matches_plk() {
 #[test]
 fn the_item_methods_match_plk() {
     check(include_str!("data/methods_golden.tsv"), 20_000);
+}
+
+/// `starts with`, comparisons and item methods on strings the path computes: a `.keyvalue()` key, a `.type()` name and a
+/// `.string()` result.
+#[test]
+fn computed_strings() {
+    check(include_str!("data/computed_golden.tsv"), 3_000);
 }
