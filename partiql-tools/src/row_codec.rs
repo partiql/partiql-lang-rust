@@ -139,10 +139,16 @@ impl GraphRead {
     /// Adds what one decode charged to the statement's work.
     pub(crate) fn spent(&self, work: &GraphWork) {
         let ordering = std::sync::atomic::Ordering::Relaxed;
-        // One atomic step, so concurrent scans lose no addition
-        let _ = self.used.fetch_update(ordering, ordering, |used| {
-            Some(used.saturating_add(work.used()))
-        });
+        // Compare and swap, so concurrent scans lose no addition
+        let mut used = self.used.load(ordering);
+        while let Err(now) = self.used.compare_exchange_weak(
+            used,
+            used.saturating_add(work.used()),
+            ordering,
+            ordering,
+        ) {
+            used = now;
+        }
     }
 }
 
