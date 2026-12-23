@@ -1,4 +1,5 @@
 use crate::{BindingsName, Value};
+use partiql_graph_store::{Elem, GraphStoreHandle};
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
@@ -7,13 +8,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
 
 pub use canonical::GraphPayload;
-pub use index::{Adjacent, EdgeEnds, GraphIndex, Step};
+pub use index::{EdgeEnds, GraphIndex, Step};
+pub use partiql_graph_store::{Adjacent, EdgeDirection};
 pub use topology::GraphTopology;
 
 mod canonical;
 mod index;
 #[cfg(feature = "serde")]
 mod serde_impl;
+mod store;
 #[cfg(test)]
 mod tests;
 mod topology;
@@ -30,10 +33,10 @@ pub mod graph_test_support {
 
 /// A graph value.
 ///
-/// Equality, hashing and ordering are structural; they do not depend on the order in which
+/// Equality, hashing and ordering of a [`Graph::Simple`] are structural; they do not depend on the order in which
 /// elements or labels were added. See [`SimpleGraph`] for the rules.
 ///
-/// With the `serde` feature, a graph serializes in the shape of the Ion `$graph::` literal:
+/// With the `serde` feature, a [`Graph::Simple`] serializes in the shape of the Ion `$graph::` literal:
 ///
 /// ```json
 /// {"nodes": [{"id": "n1", "labels": ["A"], "payload": 1}],
@@ -50,12 +53,24 @@ pub mod graph_test_support {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Graph {
+    /// A graph in memory.
     Simple(Rc<SimpleGraph>),
+    /// A graph in a store of another kind, which graph patterns read as they match.
+    ///
+    /// It equals only the same store: two stores are compared by identity, never by what they
+    /// hold. It has no literal form, so it does not serialize.
+    Store(GraphStoreHandle),
 }
 
 impl From<SimpleGraph> for Graph {
     fn from(graph: SimpleGraph) -> Self {
         Graph::Simple(Rc::new(graph))
+    }
+}
+
+impl From<GraphStoreHandle> for Graph {
+    fn from(store: GraphStoreHandle) -> Self {
+        Graph::Store(store)
     }
 }
 
@@ -115,15 +130,9 @@ impl GLabelId {
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GraphVarIndex(pub usize);
 
-/// A node or an edge of a graph. Nodes order before edges.
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
-#[non_exhaustive]
-pub enum GElemRef {
-    /// A node, by its position among the graph's nodes.
-    Node(GNodeId),
-    /// An edge, by its position among the graph's edges.
-    Edge(GEdgeId),
-}
+/// A node or an edge of a [`GraphTopology`], by its position among the graph's nodes or edges.
+/// Nodes order before edges.
+pub type GElemRef = Elem<GNodeId, GEdgeId>;
 
 /// What an element variable is bound to in one match of a graph pattern: an element of a
 /// graph, or nothing. It borrows the graph, and only lives while an expression is evaluated.
@@ -235,16 +244,6 @@ impl Debug for GElemBinding<'_> {
             .field("id", &self.id())
             .finish()
     }
-}
-
-/// Whether an edge is directed or undirected.
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
-#[non_exhaustive]
-pub enum EdgeDirection {
-    /// The edge goes from its first endpoint (the source) to its second (the destination).
-    Directed,
-    /// The edge connects its two endpoints with no direction; their order does not matter.
-    Undirected,
 }
 
 /// A 'simple' graph of nodes and edges in both directed and undirected graphs: a shared
@@ -661,7 +660,7 @@ impl<P> GraphBuilder<P> {
             ends.iter()
                 .zip(&self.edges)
                 .fold((0u64, 0u64), |(entries, labeled), (ends, edge)| {
-                    let n = ends.entries();
+                    let n = index::entries(ends);
                     let labels = count(edge.labels.len());
                     (
                         entries.saturating_add(n),

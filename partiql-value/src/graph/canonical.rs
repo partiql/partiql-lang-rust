@@ -253,6 +253,9 @@ impl Ord for Graph {
                 a.topology()
                     .cmp_with_payloads(a.payloads(), b.topology(), b.payloads())
             }
+            (Graph::Store(a), Graph::Store(b)) => a.cmp(b),
+            (Graph::Simple(_), Graph::Store(_)) => Ordering::Less,
+            (Graph::Store(_), Graph::Simple(_)) => Ordering::Greater,
         }
     }
 }
@@ -261,6 +264,7 @@ impl Hash for Graph {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self {
             Graph::Simple(g) => g.topology().hash_with_payloads(g.payloads(), state),
+            Graph::Store(store) => store.hash(state),
         }
     }
 }

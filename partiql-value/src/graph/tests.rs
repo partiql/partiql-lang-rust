@@ -881,7 +881,9 @@ fn bag_tree(depth: usize, last: i64) -> Value {
 
 /// Takes a one-node graph apart without recursion: `Value`'s own `Drop` recurses.
 fn dismantle(g: Graph) {
-    let Graph::Simple(g) = g;
+    let Graph::Simple(g) = g else {
+        panic!("a graph in memory")
+    };
     let mut stack: Vec<Value> = match Rc::try_unwrap(g) {
         Ok(g) => g.payloads.into_vec().into_iter().flatten().collect(),
         Err(_) => panic!("the graph is shared"),

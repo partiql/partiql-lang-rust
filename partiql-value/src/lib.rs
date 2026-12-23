@@ -35,6 +35,7 @@ pub use datetime::*;
 pub use graph::*;
 pub use interval::*;
 pub use list::*;
+pub use partiql_graph_store::{ElemKey, GraphStoreHandle};
 pub use sort::*;
 pub use tuple::*;
 pub use value::*;

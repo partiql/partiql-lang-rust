@@ -25,6 +25,7 @@ members = [
     "partiql-logical",
     "partiql-eval",
     "partiql-graph",
+    "partiql-graph-store",
     "partiql-ir",
     "partiql-irgen",
     "partiql-json",
