@@ -888,3 +888,33 @@ fn a_commit_by_another_process_drops_cached_graphs() {
     );
     assert_eq!(cache.len(), 2, "only the newer snapshot's graphs are kept");
 }
+
+/// A graph read from a row matches per row, laterally, and the `(g MATCH ...)` form reads it
+/// too.
+#[test]
+fn graphs_from_rows_match_laterally() {
+    let input = br#"{name: "one", g: $graph::{nodes: [{id: a, payload: {w: 1}}, {id: b}], edges: [{id: e, labels: ["K"], ends: (a -> b)}]}}
+{name: "two", g: $graph::{nodes: [{id: x}], edges: []}}
+{name: "none", g: 5}
+"#;
+    let (ok, stdout, stderr) = run_ion_with_stdin(
+        &[],
+        "SELECT t.name, r.s, r.w FROM stdin() t, \
+         GRAPH_TABLE (t.g MATCH (s) -[:K]-> (d) COLUMNS (ELEMENT_ID(s) AS s, s.w AS w)) AS r",
+        input,
+    );
+    assert!(ok, "stderr: {stderr}");
+    // A value that is no graph matches as MISSING, which FROM reads as one row of MISSING
+    assert_eq!(
+        stdout.trim(),
+        "{rows: $bag::[{name: \"one\", s: \"a\", w: 1}, {name: \"none\"}]}"
+    );
+    let (ok, stdout, stderr) = run_ion_with_stdin(
+        &[],
+        "SELECT VALUE COUNT(*) FROM stdin() t, (t.g MATCH (n)) AS m",
+        input,
+    );
+    assert!(ok, "stderr: {stderr}");
+    // Three nodes, and the non-graph `5` scanned as one row of MISSING
+    assert_eq!(stdout.trim(), "{rows: $bag::[4]}");
+}
