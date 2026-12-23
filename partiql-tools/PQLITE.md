@@ -180,9 +180,9 @@ A struct annotated `$graph` in a field is a graph value, in the shape of the Ion
 literal (see `docs/graph-queries.md`). Its payloads are always PartiQL-encoded Ion, so
 `$bag::`, `$missing::null` and datetimes keep their meaning. Every value in a graph, its own
 lists and structs included, nests at most 128 levels deep, so a payload has 3 fewer levels
-than a plain field. A payload cannot hold an `$ion::` or `$json::` value, or a time or
-timestamp with more than 6 fractional digits (`node 0's payload has a time with 9 fractional
-digits; the VM keeps 6`). A graph cannot be a top-level value of `read()` and friends.
+than a plain field. A payload may hold a `$json::` value, kept exactly, nanoseconds included.
+It cannot hold an `$ion::` value, or a time or timestamp outside `$json` with more than 6
+fractional digits (`node 0's payload has a time with 9 fractional digits; the VM keeps 6`). A graph cannot be a top-level value of `read()` and friends.
 
 Graph queries (`GRAPH_TABLE` and `(g MATCH ...)`) run on the bytecode engine. Their matching
 has the engine's default budget of 1,000,000 units of graph work per query, apart from
@@ -286,7 +286,8 @@ Text output prints a value of type JSON as PartiQL that reads back as it:
 | A datetime | `JSON_QUERY(JSON('{}'), 'lax $d' PASSING DATE '2024-01-01' AS d)` |
 | An array or object that holds a datetime | its `$json` Ion form between backticks, `` `$json::{d: $date::{year: 2024, month: 1, day: 1}}` ``, which `read()` and friends read back |
 
-The VM keeps times to the microsecond, so a datetime item with nanoseconds reads back rounded.
+A datetime with digits past microseconds prints in its Ion form too, since the VM keeps a
+`PASSING` datetime to the microsecond and an item keeps nanoseconds.
 `--format ion` writes `$json::` values.
 
 Tables store values of type JSON, as fields, in containers and as whole rows. A stored item

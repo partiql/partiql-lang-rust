@@ -7,7 +7,9 @@
 //!   reads back as the same kind. Each `'` in the text is doubled. SQL:2023 leaves the text of a
 //!   serialized item to the implementation (UV097); this is PLK's, so outputs compare.
 //! - A datetime scalar prints as `JSON_QUERY(JSON('{}'), 'lax $d' PASSING DATE '2024-01-01' AS d)`.
-//!   PLK prints `JSON_SCALAR(...)`, which 1.9.0 can't read back (PLK #2071).
+//!   PLK prints `JSON_SCALAR(...)`, which 1.9.0 can't read back (PLK #2071). A time with digits
+//!   past microseconds prints in its Ion form, as below: the VM keeps a `PASSING` datetime to
+//!   the microsecond, and the item keeps nanoseconds, as PLK's does.
 //! - An array or object that holds a datetime has no query form in 1.9.0, since the
 //!   constructors PLK prints don't exist yet (PLK #2071). It prints in its `$json` Ion form
 //!   between backticks, as PartiQL marks Ion: `` `$json::{d:$date::{year:2024,month:1,day:1}}` ``.
@@ -84,7 +86,11 @@ pub(crate) fn json_text_form(item: &JsonItem) -> Result<String, RowConvertError>
         let text = json_text(view)?;
         return Ok(format!("JSON('{}')", text.replace('\'', "''")));
     }
-    if let Some(literal) = view.scalar().and_then(datetime_literal) {
+    if let Some(literal) = view
+        .scalar()
+        .filter(|s| !below_microseconds(*s))
+        .and_then(datetime_literal)
+    {
         return Ok(format!(
             "JSON_QUERY(JSON('{{}}'), 'lax $d' PASSING {literal} AS d)"
         ));
@@ -296,6 +302,20 @@ fn datetime_literal(s: JsonScalar<'_>) -> Option<String> {
         ),
         _ => return None,
     })
+}
+
+/// Whether a datetime scalar has a fraction of a second finer than microseconds. An item keeps
+/// nanoseconds, as PLK's does (`LocalTime`), but the VM keeps a `PASSING` datetime to the
+/// microsecond, so the `JSON_QUERY` form would read back rounded. Such a scalar prints in its
+/// Ion form, which reads back exactly.
+fn below_microseconds(s: JsonScalar<'_>) -> bool {
+    match s {
+        JsonScalar::Time(t)
+        | JsonScalar::TimeTz(t, _)
+        | JsonScalar::Timestamp(_, t)
+        | JsonScalar::TimestampTz(_, t, _) => t.nanosecond % 1_000 != 0,
+        _ => false,
+    }
 }
 
 fn date_text(d: JsonDate) -> String {

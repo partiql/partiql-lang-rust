@@ -367,3 +367,42 @@ fn stored_json_values_have_smaller_caps() {
         "{rows: $bag::[2]}"
     );
 }
+
+/// An item keeps nanoseconds, as PLK's does, and the VM keeps a `PASSING` datetime to the
+/// microsecond, so a datetime with digits past microseconds prints in its Ion form, which reads
+/// back exactly.
+#[test]
+fn a_datetime_past_microseconds_prints_in_its_ion_form() {
+    let item = "$json::$time::{hour: 1, minute: 2, second: 3.123456789, offset: null}";
+    let row = format!("{{j: {item}}}");
+    assert_eq!(printed(&row), format!("`{item}`"));
+    assert_eq!(
+        ion(&[], "SELECT VALUE t.j FROM stdin() t", row.as_bytes()),
+        format!("{{rows: $bag::[{item}]}}")
+    );
+    // Whole microseconds still print as a query
+    let micros = "{j: $json::$time::{hour: 1, minute: 2, second: 3.123456, offset: null}}";
+    assert_eq!(
+        printed(micros),
+        "JSON_QUERY(JSON('{}'), 'lax $d' PASSING TIME '01:02:03.123456' AS d)"
+    );
+}
+
+/// A graph payload holds a value of type JSON, and a table stores and reads it back exactly.
+#[test]
+fn graph_payloads_hold_json_values_through_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("g.pqlite");
+    let db = db.to_str().unwrap();
+    let row = br#"{g: $graph::{nodes: [{id: a, payload: {x: $json::[$time::{hour: 1, minute: 2, second: 3.123456789, offset: null}, {k: 2.50}]}}], edges: []}}"#;
+    ion(
+        &["--db", db],
+        "CREATE TABLE t AS (SELECT * FROM stdin() s)",
+        row,
+    );
+    assert_eq!(schema_version(db), 4);
+    assert_eq!(
+        ion(&["--db", db], "SELECT * FROM t", b""),
+        ion(&[], "SELECT * FROM stdin() s", row)
+    );
+}
