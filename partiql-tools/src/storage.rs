@@ -160,6 +160,9 @@ fn normalize_db_path(path: &Path) -> PathBuf {
     }
 }
 
+/// How many times `read_txn_at` opens a txn to learn its snapshot's commit id.
+const READ_TXN_ID_TRIES: usize = 3;
+
 /// The named-database handles are valid only while the env is alive, so they
 /// live together with it.
 #[derive(Debug)]
@@ -303,6 +306,20 @@ impl HeedDB {
     /// Drop the returned txn to release the read snapshot.
     pub fn read_txn(&self) -> Result<heed::RoTxn<'_>, StorageError> {
         Ok(self.env.read_txn()?)
+    }
+
+    /// A read txn and the id of the commit its snapshot holds, or `None` for the id if commits
+    /// kept landing while it opened. The id is the last committed transaction's both before and
+    /// after the txn opens, so the snapshot is that commit's: ids only grow.
+    pub fn read_txn_at(&self) -> Result<(heed::RoTxn<'_>, Option<u64>), StorageError> {
+        for _ in 0..READ_TXN_ID_TRIES {
+            let before = self.env.info().last_txn_id;
+            let txn = self.env.read_txn()?;
+            if self.env.info().last_txn_id == before {
+                return Ok((txn, Some(before as u64)));
+            }
+        }
+        Ok((self.env.read_txn()?, None))
     }
 
     /// Open the named table for read. Returns `TableMissing` if no named

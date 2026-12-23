@@ -135,7 +135,7 @@ A single statement prints only the `Total Timing:` line.
 
 ```
 .help
-.budget [N]   show the graph work budget, or set it up to --max-query-budget
+.budget [N]   show the graph work budget per statement, or set it up to --max-query-budget
 .quit    (alias .exit)
 ```
 
@@ -207,17 +207,16 @@ million elements: about 1.8 GiB at the peak and 1.1 GiB kept. 128 MiB is also an
 database's 1 GiB map. Other shapes cost more memory per byte: a NULL in a payload list takes 1
 byte in its row and a 16-byte value once decoded, before the second copy, so a 128 MiB graph of
 them is about 2 GiB. A file from someone you do not trust can hold such a graph, so lower
-`--max-graph-bindings` before you read one. The budget bounds each stored graph on its own. It
-does not bound a row that holds many graphs, and an id costs one unit at any length up to 1 MiB,
-so it does not bound the bytes a graph's ids copy either.
+`--max-graph-bindings` before you read one. An id costs one unit at any length up to 1 MiB, so
+the budget does not bound the bytes a graph's ids copy.
 
 Reading a stored graph charges one unit of graph work per node, edge and payload value it
-decodes, nested values and graphs included, before it reads each one. Each stored graph must
-fit the budget on its own: a scan of many rows, or a join that reads a table again for each
-outer row, needs only its largest graph's units. This is for now: once pqlite keeps decoded
-graphs between scans of a statement, the budget will bound the statement's whole decode. Past
-the budget, the query fails with `reading a stored graph passed the limit of N units of graph
-work (--max-graph-bindings)`, at the same point every time. Writing counts the same units, and refuses a graph that needs more than the
+decodes, nested values and graphs included, before it reads each one. A statement's reads must
+fit the budget together, and a statement charges each stored graph once: a join that reads a
+table again for each outer row charges each of its graphs once, not once per outer row. Past the
+budget, the query fails with `reading a stored graph passed the limit of N units of graph work
+(--max-graph-bindings)`, at the same point every time. Writing counts the same units, and
+refuses a graph that needs more than the
 budget: raise `--max-graph-bindings` together with `--max-graph-bytes`. So a graph stored with
 some settings reads back with the same ones.
 
@@ -225,7 +224,7 @@ pqlite declares a default budget and a hard cap, as a graph store does:
 
 | Option | Default | Sets |
 |---|---|---|
-| `--max-graph-bindings` | 134,217,728 | the budget |
+| `--max-graph-bindings` | 134,217,728 | the budget of each statement |
 | `--max-query-budget` | 536,870,912 (4 times the default) | the most the budget may be raised to |
 
 The default budget equals the byte cap: every unit reads at least one byte, so a graph within
@@ -245,6 +244,14 @@ version 3 reads every graph a version 2 file holds. The stamp is permanent: drop
 does not make the file readable by an older pqlite again. An older pqlite that already has the
 file open when the stamp happens still fails on each row with a graph it cannot read (`stored
 graph is corrupt: it has 70000 nodes; the limit is 65536`).
+
+pqlite keeps decoded stored graphs between statements, so a graph read again is not decoded
+again. `--graph-cache-bytes` caps the memory they keep (default 1,073,741,824, 1 GiB; 0 keeps
+none), and the least recently used go first. A graph counts as whichever is larger of 9 bytes per
+byte in its row and 48 bytes per unit, an estimate from the measured decode: a 1M-edge graph
+of small tuple payloads counts about 490 MB. A graph larger than the cap is not kept. Any commit,
+by this pqlite or another process, drops every kept graph. A kept graph charges the units its
+decode charged, so the budget and the point a query fails at are the same with or without it.
 
 `--format ion` writes a graph back in the `$graph::` shape, which reads back equal. Text output
 prints a graph in its debug form, as `Simple(SimpleGraph { ... })`, so use `--format ion` to

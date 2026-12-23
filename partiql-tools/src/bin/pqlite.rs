@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::io::Write;
 
+use partiql_tools::graph_cache::DEFAULT_GRAPH_CACHE_BYTES;
 use partiql_tools::highlight::{color_enabled, PqliteHighlighter};
 use partiql_tools::row_codec::{
     GraphLimits, DEFAULT_MAX_GRAPH_BYTES, DEFAULT_MAX_GRAPH_EDGES, DEFAULT_MAX_GRAPH_NODES,
@@ -54,15 +55,21 @@ struct Cli {
     max_graph_bytes: u32,
 
     /// The graph work budget, at most --max-query-budget. Reading a stored graph charges one unit
-    /// per node, edge and payload value, and each stored graph must fit it; a graph that needs
+    /// per node, edge and payload value, and a statement's reads must fit it together, each stored
+    /// graph charged once; a graph that needs
     /// more is not stored. Raise it when a query fails reading a stored graph. In the REPL,
     /// `.budget N` changes it. It will also bound GRAPH_TABLE matching when that runs in pqlite.
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_STORED_GRAPH_BINDINGS)]
     max_graph_bindings: usize,
 
-    /// The most the graph work budget, per stored graph, may be raised to.
+    /// The most the graph work budget, per statement, may be raised to.
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_QUERY_BUDGET)]
     max_query_budget: usize,
+
+    /// The most memory, in bytes, that decoded stored graphs may keep between statements, so a
+    /// graph read again is not decoded again. 0 keeps none. A commit drops them.
+    #[arg(long, global = true, value_name = "BYTES", default_value_t = DEFAULT_GRAPH_CACHE_BYTES)]
+    graph_cache_bytes: usize,
 
     #[command(subcommand)]
     command: CliCommand,
@@ -76,6 +83,7 @@ impl Cli {
             bytes: self.max_graph_bytes,
         };
         GraphSettings::new(limits, self.max_graph_bindings, self.max_query_budget)
+            .map(|g| g.with_graph_cache_bytes(self.graph_cache_bytes))
             .map_err(|e| format!("Error: --max-graph-bindings: {e}"))
     }
 }
@@ -350,7 +358,7 @@ fn home_dir() -> Option<std::path::PathBuf> {
 fn print_help() {
     println!("PartiQL REPL — available commands:");
     println!("  .help     Show this help message");
-    println!("  .budget   Show the graph work budget per stored graph; `.budget N` sets it,");
+    println!("  .budget   Show the graph work budget per statement; `.budget N` sets it,");
     println!("            up to the cap (--max-query-budget)");
     println!("  .quit     Exit the REPL (alias: .exit)");
     println!("  .exit     Exit the REPL (alias: .quit)");
@@ -404,7 +412,7 @@ fn handle_meta_command(
                     let g = session.graph_settings();
                     let _ = writeln!(
                         stdout,
-                        "graph work budget: {} units per stored graph (cap {})",
+                        "graph work budget: {} units per statement (cap {})",
                         g.max_graph_bindings(),
                         g.max_query_budget()
                     );
@@ -545,7 +553,7 @@ mod tests {
     fn budget_meta_command_lowers_and_raises_up_to_the_cap() {
         let mut session = PqliteSession::open_without_db(DebugFlags::default());
         let shown =
-            |n: usize| format!("graph work budget: {n} units per stored graph (cap 536870912)\n");
+            |n: usize| format!("graph work budget: {n} units per statement (cap 536870912)\n");
         assert_eq!(entry_in(&mut session, ".budget").0, shown(134_217_728));
         assert_eq!(entry_in(&mut session, ".budget 10").0, shown(10));
         assert_eq!(

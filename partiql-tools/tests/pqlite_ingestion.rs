@@ -711,10 +711,10 @@ fn tables_store_graphs_past_65536_elements() {
     assert_eq!(low, stored);
 }
 
-/// Reading a stored graph charges one unit per node, edge and payload value, and each stored
-/// graph must fit the budget: GRAPH_ROWS' graph has 3 nodes, 1 edge and 5 payload values. Each
-/// graph has the whole budget, so a scan of many rows, or a join that reads a table again for
-/// each outer row, needs only the largest graph's units.
+/// Reading a stored graph charges one unit per node, edge and payload value, and a statement's
+/// reads must fit the budget together: GRAPH_ROWS' graph has 3 nodes, 1 edge and 5 payload values.
+/// A statement charges each stored graph once, so a join that reads a table again for each outer
+/// row charges each graph once, not once per outer row. The cache does not change the charge.
 #[test]
 fn reading_stored_graphs_charges_the_work_budget() {
     let dir = tempfile::tempdir().unwrap();
@@ -725,25 +725,51 @@ fn reading_stored_graphs_charges_the_work_budget() {
         all.extend_from_slice(args);
         run_ion_with_stdin(&all, query, input)
     };
-    let three = [GRAPH_ROWS, GRAPH_ROWS, GRAPH_ROWS].concat();
-    let (ok, _, err) = run(
-        &[],
-        "CREATE TABLE t; INSERT INTO t SELECT t.g FROM stdin() t",
-        &three,
-    );
+    let (ok, _, err) = run(&[], "CREATE TABLE t", b"");
     assert!(ok, "{err}");
-    for (query, rows) in [("SELECT t.g FROM t", 3), ("SELECT a.g FROM t a, t b", 9)] {
-        let (ok, out, err) = run(&["--max-graph-bindings", "9"], query, b"");
-        assert!(ok, "exactly enough for each graph: {query}: {err}");
-        assert_eq!(out.matches("$graph::").count(), rows, "{query}");
-        let (ok, _, err) = run(&["--max-graph-bindings", "8"], query, b"");
-        assert!(
-            !ok && err.contains(
-                "reading a stored graph passed the limit of 8 units of graph work \
-                 (--max-graph-bindings)"
-            ),
-            "{query}: {err}"
-        );
+    let mut rows = 0;
+    for added in [1, 2, 3] {
+        // Each row has one 9-unit graph
+        let input = GRAPH_ROWS.repeat(added);
+        let (ok, _, err) = run(&[], "INSERT INTO t SELECT t.g FROM stdin() t", &input);
+        assert!(ok, "{err}");
+        rows += added;
+        let need = 9 * rows;
+        for (query, out_rows) in [
+            ("SELECT t.g FROM t", rows),
+            ("SELECT a.g FROM t a, t b", rows * rows),
+            ("SELECT a.g FROM t a, t b, t c", rows * rows * rows),
+        ] {
+            for cache in ["1073741824", "0"] {
+                let budget = need.to_string();
+                let args = [
+                    "--graph-cache-bytes",
+                    cache,
+                    "--max-graph-bindings",
+                    &budget,
+                ];
+                let (ok, out, err) = run(&args, query, b"");
+                assert!(ok, "exactly enough, cache {cache}: {query}: {err}");
+                assert_eq!(out.matches("$graph::").count(), out_rows, "{query}");
+                let budget = (need - 1).to_string();
+                let args = [
+                    "--graph-cache-bytes",
+                    cache,
+                    "--max-graph-bindings",
+                    &budget,
+                ];
+                let (ok, _, err) = run(&args, query, b"");
+                let message = format!(
+                    "reading a stored graph passed the limit of {} units of graph work \
+                     (--max-graph-bindings)",
+                    need - 1
+                );
+                assert!(
+                    !ok && err.contains(&message),
+                    "cache {cache}: {query}: {err}"
+                );
+            }
+        }
     }
 }
 

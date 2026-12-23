@@ -344,6 +344,8 @@ fn exec_ctas(
         }
         writer.commit().map_err(|e| format!("Error: {}", e))?
     };
+    // A commit drops the cached graphs: their snapshot is gone
+    ctx.graphs.graph_cache().clear();
     let exec_time = exec_start.elapsed();
 
     Ok(StatementOutcome::CreateTableAs {
@@ -393,6 +395,8 @@ fn exec_insert(
         }
         writer.commit().map_err(|e| format!("Error: {}", e))?;
     }
+    // A commit drops the cached graphs: their snapshot is gone
+    ctx.graphs.graph_cache().clear();
     let exec_time = exec_start.elapsed();
 
     Ok(StatementOutcome::InsertInto {
@@ -419,6 +423,7 @@ fn exec_create_table(
     crate::row_codec::serialize_name_row(&[&key], &mut tables_value)?;
     let exec_start = Instant::now();
     db.create_table(&key, &tables_value)?.commit()?;
+    ctx.graphs.graph_cache().clear();
     let exec_time = exec_start.elapsed();
 
     Ok(StatementOutcome::CreateTable {

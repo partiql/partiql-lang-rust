@@ -101,54 +101,125 @@ impl Default for GraphWrite {
     }
 }
 
-/// How one statement reads stored graphs. Decoding a stored graph charges one unit per node,
-/// edge and payload value, before it reads each one, and must fit the budget. Each stored graph
-/// has the whole budget, so a scan that reads many rows, or a join that reads a table again for
-/// each outer row, fails only on a graph that alone is too large.
+/// How one statement reads stored graphs: its graph work budget, the work it has charged, and the
+/// session's cache of decoded graphs.
+///
+/// Decoding a stored graph charges one unit per node, edge and payload value, before it reads each
+/// one, and the statement's sum must fit the budget. A statement charges each stored graph once:
+/// a scan that reads a table again, such as a join's inner side for each outer row, charges
+/// nothing new for a graph it has already read. A stored graph is known by its table, row, place
+/// in the row and snapshot, so a graph whose place is not known (see [`RowOrigin`]) is charged
+/// each time it is read.
+///
+/// A cache hit charges the units the graph's decode charged, as a decode would, so `used()` is
+/// the same with and without the cache. A hit whose units are more than the budget left is
+/// treated as a miss: the decode then stops at the same unit it would without the cache.
 #[derive(Debug)]
 pub struct GraphRead {
     budget: usize,
     // The catalog that hands this to every scan is `Sync`
-    used: std::sync::atomic::AtomicUsize,
+    state: std::sync::Mutex<ReadState>,
+    cache: Option<std::sync::Arc<crate::graph_cache::GraphCache>>,
+}
+
+#[derive(Debug, Default)]
+struct ReadState {
+    used: usize,
+    /// The stored graphs this statement has charged.
+    charged: std::collections::HashSet<crate::graph_cache::GraphKey>,
 }
 
 impl GraphRead {
-    /// Reads graphs whose decode charges at most `budget` units each.
+    /// Reads graphs whose decodes charge at most `budget` units in all, with no cache.
     pub fn new(budget: usize) -> Self {
         GraphRead {
             budget,
-            used: std::sync::atomic::AtomicUsize::new(0),
+            state: std::sync::Mutex::default(),
+            cache: None,
         }
     }
 
-    /// The most units one graph's decode may charge.
+    /// The same, finding and keeping decoded graphs in `cache`.
+    pub fn with_cache(mut self, cache: std::sync::Arc<crate::graph_cache::GraphCache>) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    /// The most units the statement's decodes may charge in all.
     pub fn budget(&self) -> usize {
         self.budget
     }
 
-    /// The units every decode so far charged, summed: the statement's graph work.
+    /// The units the statement's decodes and cache hits have charged: its graph work.
     pub fn used(&self) -> usize {
-        self.used.load(std::sync::atomic::Ordering::Relaxed)
+        self.lock().used
     }
 
-    /// A budget for one stored graph's decode.
-    pub(crate) fn work(&self) -> GraphWork {
-        GraphWork::new(self.budget)
+    pub(crate) fn cache(&self) -> Option<&crate::graph_cache::GraphCache> {
+        self.cache.as_deref()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ReadState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether the statement has charged the graph at `key`.
+    pub(crate) fn charged(&self, key: &crate::graph_cache::GraphKey) -> bool {
+        self.lock().charged.contains(key)
+    }
+
+    /// A budget for one decode: what the statement has left, or no limit for a graph it has
+    /// already charged.
+    pub(crate) fn work(&self, charged: bool) -> GraphWork {
+        match charged {
+            true => GraphWork::new(usize::MAX),
+            false => GraphWork::new(self.budget.saturating_sub(self.used())),
+        }
+    }
+
+    /// Charges a hit of `units` for the graph at `key`, if they fit what is left, and returns
+    /// whether they did. If not, nothing is charged.
+    pub(crate) fn charge_hit(&self, key: &crate::graph_cache::GraphKey, units: usize) -> bool {
+        let mut state = self.lock();
+        let fits = units <= self.budget.saturating_sub(state.used);
+        if fits {
+            state.used += units;
+            state.charged.insert(key.clone());
+        }
+        fits
     }
 
     /// Adds what one decode charged to the statement's work.
     pub(crate) fn spent(&self, work: &GraphWork) {
-        let ordering = std::sync::atomic::Ordering::Relaxed;
-        // Compare and swap, so concurrent scans lose no addition
-        let mut used = self.used.load(ordering);
-        while let Err(now) = self.used.compare_exchange_weak(
-            used,
-            used.saturating_add(work.used()),
-            ordering,
-            ordering,
-        ) {
-            used = now;
-        }
+        let mut state = self.lock();
+        state.used = state.used.saturating_add(work.used());
+    }
+
+    /// Records that the statement charged the graph at `key`.
+    pub(crate) fn mark_charged(&self, key: crate::graph_cache::GraphKey) {
+        self.lock().charged.insert(key);
+    }
+}
+
+/// Where a row being decoded is stored: its table, its row id, and the transaction whose snapshot
+/// it was read from. With it, a stored graph in the row is charged once per statement and can be
+/// cached.
+#[derive(Debug, Clone, Copy)]
+pub struct RowOrigin<'a> {
+    pub table: &'a std::sync::Arc<str>,
+    pub row: u64,
+    pub txn: u64,
+}
+
+impl RowOrigin<'_> {
+    /// The key of the graph that starts at byte `offset` of this row.
+    pub(crate) fn key(&self, offset: usize) -> crate::graph_cache::GraphKey {
+        crate::graph_cache::GraphKey::new(
+            std::sync::Arc::clone(self.table),
+            self.row,
+            offset,
+            self.txn,
+        )
     }
 }
 
@@ -748,12 +819,14 @@ unsafe fn decode_top_scalar_into(
 /// String UTF-8 validity is checked inline by `take_str` as each
 /// string is read; no pre-pass is required.
 ///
-/// Decoding a stored graph charges `graphs`' budget.
+/// Decoding a stored graph charges `graphs`' budget. `origin` is where the row is stored, if
+/// known, so that its graphs are charged once per statement and can be cached.
 pub unsafe fn deserialize_row_into(
     bytes: &[u8],
     writer: &mut partiql_vm::source::RegisterWriter<'_, '_>,
     target_slot: u16,
     graphs: &GraphRead,
+    origin: Option<RowOrigin<'_>>,
 ) -> Result<(), DeserializeError> {
     if bytes.is_empty() {
         return Err(DeserializeError::Truncated);
@@ -763,7 +836,7 @@ pub unsafe fn deserialize_row_into(
     // ValueWriter::put_*).
     if bytes[0] == TAG_GRAPH {
         let mut cursor = 1usize;
-        let graph = crate::graph_codec::read_graph(bytes, &mut cursor, 0, graphs)?;
+        let graph = crate::graph_codec::read_graph(bytes, &mut cursor, 0, graphs, origin)?;
         if cursor != bytes.len() {
             return Err(DeserializeError::Unsupported(format!(
                 "trailing bytes after row decode: {} of {} consumed",
@@ -779,7 +852,7 @@ pub unsafe fn deserialize_row_into(
         let mut vw = writer.value_writer(target_slot).map_err(|e| {
             DeserializeError::Unsupported(format!("value_writer({target_slot}): {e}"))
         })?;
-        decode_tagged_into(&mut vw, bytes, &mut cursor, 0, graphs)?;
+        decode_tagged_into(&mut vw, bytes, &mut cursor, 0, graphs, origin)?;
         if cursor != bytes.len() {
             return Err(DeserializeError::Unsupported(format!(
                 "trailing bytes after row decode: {} of {} consumed",
@@ -919,6 +992,7 @@ fn decode_tagged_into(
     cursor: &mut usize,
     depth: u32,
     graphs: &GraphRead,
+    origin: Option<RowOrigin<'_>>,
 ) -> Result<(), DeserializeError> {
     if depth > MAX_RECURSION_DEPTH {
         return Err(DeserializeError::DepthExceeded(depth));
@@ -940,7 +1014,7 @@ fn decode_tagged_into(
                 // Safety: see `deserialize_row_into`'s # Safety block.
                 let name_ext: &str = unsafe { extend_to_arena_lifetime(name) };
                 vw.put_field_name(name_ext).map_err(io_err)?;
-                decode_tagged_into(vw, bytes, cursor, depth + 1, graphs)?;
+                decode_tagged_into(vw, bytes, cursor, depth + 1, graphs, origin)?;
             }
             vw.step_out().map_err(io_err)?;
         }
@@ -958,12 +1032,12 @@ fn decode_tagged_into(
                 vw.step_in_bag().map_err(io_err)?;
             }
             for _ in 0..count {
-                decode_tagged_into(vw, bytes, cursor, depth + 1, graphs)?;
+                decode_tagged_into(vw, bytes, cursor, depth + 1, graphs, origin)?;
             }
             vw.step_out().map_err(io_err)?;
         }
         TAG_GRAPH => {
-            let graph = crate::graph_codec::read_graph(bytes, cursor, depth, graphs)?;
+            let graph = crate::graph_codec::read_graph(bytes, cursor, depth, graphs, origin)?;
             vw.put_graph(graph).map_err(io_err)?;
         }
         _ => {
