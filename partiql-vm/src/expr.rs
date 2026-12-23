@@ -96,6 +96,8 @@ pub enum Expr {
     /// matches by its case rule, and in strict mode a step that finds no value in anything but
     /// NULL is an error.
     PropertyStep(Box<Expr>, BindingsName<'static>),
+    /// `JSON(...)`, `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS` (EXPERIMENTAL; see `json`).
+    Json(Box<crate::json::JsonCall>),
 }
 
 impl Expr {
@@ -162,6 +164,10 @@ impl Expr {
                     .iter()
                     .chain(values)
                     .for_each(|e| e.for_each_subquery(f));
+            }
+            Expr::Json(call) => {
+                call.input.for_each_subquery(f);
+                call.passing.iter().for_each(|e| e.for_each_subquery(f));
             }
         }
     }
@@ -770,6 +776,16 @@ pub enum Inst {
     /// End a routine that a graph instruction runs.
     GraphYield,
     /// Copy the value in `src` to `dst`.
+    /// A JSON operator call: site `site` of `Program::json_sites` on the input in `input` and the `n` `PASSING`
+    /// arguments in the registers from `passing` on, into `dst`. Handled in the VM loop, which holds each site's
+    /// buffers.
+    Json {
+        site: u16,
+        input: u16,
+        passing: u16,
+        n: u16,
+        dst: u16,
+    },
     Copy {
         dst: u16,
         src: u16,
@@ -922,6 +938,8 @@ pub struct Program {
     pub slot_count: u16,
     /// The graph matches, group aggregates and graph functions the program runs.
     pub(crate) graph: GraphCode,
+    /// The JSON operator calls, by the `site` of `Inst::Json`.
+    pub(crate) json_sites: Vec<crate::json::JsonOp>,
 }
 
 // Safety: Program is Sync despite containing an Arena because:
@@ -957,6 +975,7 @@ impl Clone for Program {
             reg_count: self.reg_count,
             slot_count: self.slot_count,
             graph: self.graph.clone(),
+            json_sites: self.json_sites.clone(),
         }
     }
 }
@@ -973,6 +992,7 @@ impl Program {
             reg_count: 0,
             slot_count: 0,
             graph: GraphCode::default(),
+            json_sites: Vec::new(),
         }
     }
 
@@ -1975,6 +1995,7 @@ impl Program {
             | Inst::Gosub { .. }
             | Inst::Return { .. }
             | Inst::Copy { .. }
+            | Inst::Json { .. }
             | Inst::SorterNewGroup { .. }
             | Inst::SorterGroupBag { .. }
             | Inst::GraphMatch { .. }
@@ -2055,6 +2076,8 @@ pub struct ProgramBuilder {
     pub(crate) strict: bool,
     /// The graph matches, group aggregates and graph functions the program runs.
     pub(crate) graph: GraphCode,
+    /// The JSON operator calls, by the `site` of `Inst::Json`.
+    json_sites: Vec<crate::json::JsonOp>,
 }
 
 impl ProgramBuilder {
@@ -2070,6 +2093,7 @@ impl ProgramBuilder {
             subqueries_run: false,
             strict: false,
             graph: GraphCode::default(),
+            json_sites: Vec::new(),
         }
     }
 
@@ -2123,6 +2147,7 @@ impl ProgramBuilder {
             reg_count: self.reg_count.max(self.next_reg),
             slot_count: self.slot_count,
             graph: self.graph,
+            json_sites: self.json_sites,
         }
     }
 
@@ -2605,6 +2630,7 @@ impl ExprCompiler<'_> {
                 self.builder.insts.push(Inst::CollToScalar { dst, src });
                 Ok(dst)
             }
+            Expr::Json(call) => self.compile_json(call),
             Expr::Overlaps(lhs, rhs) => {
                 let lhs = self.compile_expr(lhs)?;
                 let rhs = self.compile_expr(rhs)?;
@@ -2625,6 +2651,33 @@ impl ExprCompiler<'_> {
                 Ok(dst)
             }
         }
+    }
+
+    /// A JSON operator call. Its `PASSING` arguments are copied into contiguous registers.
+    fn compile_json(&mut self, call: &crate::json::JsonCall) -> Result<u16> {
+        let input = self.compile_expr(&call.input)?;
+        let srcs = call
+            .passing
+            .iter()
+            .map(|p| self.compile_expr(p))
+            .collect::<Result<Vec<_>>>()?;
+        let n = count_u16(srcs.len(), "PASSING arguments")?;
+        let passing = self.builder.next_reg;
+        for src in srcs {
+            let dst = self.builder.alloc_reg()?;
+            self.builder.insts.push(Inst::Copy { dst, src });
+        }
+        let site = count_u16(self.builder.json_sites.len(), "JSON operator calls")?;
+        self.builder.json_sites.push(call.op.clone());
+        let dst = self.builder.alloc_reg()?;
+        self.builder.insts.push(Inst::Json {
+            site,
+            input,
+            passing,
+            n,
+            dst,
+        });
+        Ok(dst)
     }
 
     fn compile_to_slot(&mut self, expr: &Expr, slot: SlotId) -> Result<()> {
@@ -3087,8 +3140,7 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                     EngineError::UnsupportedExpr("an aggregate over a group variable".to_string())
                 }),
             ValueExpr::GraphElementCall(call) => self.lower_graph_call(call),
-            // TODO: when this lowers `ValueExpr::Json`, call `JsonExpr::validate` on a plan that partiql-logical-planner
-            // didn't build, as for the legacy engine.
+            ValueExpr::Json(json) => crate::json::lower_call(json, |e| self.lower_expr(e)),
             _ => Err(EngineError::UnsupportedExpr(format!("{:?}", *expr))),
         }
     }

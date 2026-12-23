@@ -57,7 +57,9 @@ impl JsonOpSite {
         passing: Vec<PassingSpec>,
     ) -> Result<Self, JsonError> {
         if names.len() != passing.len() {
-            return Err(internal("a site has a flag for each PASSING name"));
+            return Err(JsonError::internal(
+                "a site has a flag for each PASSING name",
+            ));
         }
         let bound = path.bind(names).map_err(|e: PathError| {
             JsonError::internal(format!(
@@ -297,10 +299,6 @@ const MORE_THAN_ONE_ITEM: &str = "22034";
 /// 22032, invalid JSON text.
 const INVALID_JSON_TEXT: &str = "22032";
 
-fn internal(detail: &str) -> JsonError {
-    JsonError::internal(detail)
-}
-
 fn not_supported(feature: &'static str) -> Fail {
     Fail::Raise(JsonError::FeatureNotSupported { feature })
 }
@@ -380,9 +378,9 @@ impl<'a> Seq<'_, 'a> {
     }
 
     fn first(&self) -> R<ItemRef<'_>> {
-        self.result
-            .get(0)
-            .ok_or_else(|| Fail::Raise(internal("a path result shorter than its length")))
+        self.result.get(0).ok_or_else(|| {
+            Fail::Raise(JsonError::internal("a path result shorter than its length"))
+        })
     }
 
     /// One item as a value of type JSON, shared with the buffer it is in when the engine holds that buffer.
@@ -433,7 +431,7 @@ fn push(b: &mut JsonBuilder, item: ItemRef<'_>) -> R<()> {
 fn push_key_value(b: &mut JsonBuilder, kv: &KeyValue<'_>) -> R<()> {
     let value = kv
         .value()
-        .ok_or_else(|| Fail::Raise(internal("a .keyvalue() item with no value")))?;
+        .ok_or_else(|| Fail::Raise(JsonError::internal("a .keyvalue() item with no value")))?;
     b.begin_object().map_err(build_error)?;
     b.key("key")
         .and_then(|()| b.string(kv.key()))
@@ -550,7 +548,7 @@ fn run<'a, T>(
     then: impl FnOnce(&Seq<'_, 'a>) -> R<T>,
 ) -> R<T> {
     if passing.len() != site.passing.len() {
-        return Err(Fail::Raise(internal(
+        return Err(Fail::Raise(JsonError::internal(
             "a call has a value for each PASSING argument of its site",
         )));
     }
@@ -588,7 +586,7 @@ fn run<'a, T>(
                 if let SqlIn::Null = v {
                     scalars.null().map_err(build_error)?;
                 } else if !push_scalar(&mut scalars, v, spec.int_width)? {
-                    return Err(Fail::Raise(internal("a PASSING scalar with no SQL/JSON scalar")));
+                    return Err(Fail::Raise(JsonError::internal("a PASSING scalar with no SQL/JSON scalar")));
                 }
                 scalar_count = scalar_count.saturating_add(1);
                 Arg::Scalar(scalar_count.saturating_sub(1))
@@ -606,7 +604,11 @@ fn run<'a, T>(
 
     let mut variables: Vec<PassingValue<'_>> = Vec::with_capacity(site.bound.slot_count());
     for &i in site.bound.passing_indexes() {
-        let missing = || Fail::Raise(internal("a variable slot with no PASSING argument"));
+        let missing = || {
+            Fail::Raise(JsonError::internal(
+                "a variable slot with no PASSING argument",
+            ))
+        };
         variables.push(match args.get(i).ok_or_else(missing)? {
             Arg::Json(v) => PassingValue::Json(*v),
             Arg::Empty => PassingValue::Empty,
@@ -620,7 +622,11 @@ fn run<'a, T>(
     let context = match (&parsed_input, input_json) {
         (Some(item), _) => item.view(),
         (None, Some(v)) => v,
-        (None, None) => return Err(Fail::Raise(internal("a call with no context item"))),
+        (None, None) => {
+            return Err(Fail::Raise(JsonError::internal(
+                "a call with no context item",
+            )))
+        }
     };
     let result = site
         .path
@@ -721,7 +727,9 @@ fn cast(item: ItemRef<'_>, ty: &SqlJsonType, today: JsonDate) -> R<ValueOutcome>
         JsonKind::Array | JsonKind::Object => Err(Fail::Status(SCALAR_REQUIRED)),
         _ => match view.scalar() {
             Some(s) => cast_scalar(&s),
-            None => Err(Fail::Raise(internal("a scalar node with no scalar"))),
+            None => Err(Fail::Raise(JsonError::internal(
+                "a scalar node with no scalar",
+            ))),
         },
     }
 }
@@ -778,7 +786,9 @@ pub fn json_query<'a>(
                 Ok(Some(v)) => v,
                 Ok(None) => return Ok(QueryOutcome::Null),
                 Err(Fail::Raise(e)) => return Err(e),
-                Err(Fail::Status(_)) => return Err(internal("an empty item failed to build")),
+                Err(Fail::Status(_)) => {
+                    return Err(JsonError::internal("an empty item failed to build"))
+                }
             };
             match text_type {
                 None => Ok(QueryOutcome::Json(JsonOut::Item(v))),
@@ -882,7 +892,7 @@ fn serialize<'a>(
 ) -> R<QueryOutcome<'a>> {
     let as_text = |s: &str| match json_value_cast(&JsonScalar::String(s), ty, today) {
         Ok(CastValue::String(s)) => Ok(QueryOutcome::Text(s.into_owned())),
-        _ => Err(Fail::Raise(internal(
+        _ => Err(Fail::Raise(JsonError::internal(
             "a JSON_QUERY RETURNING type that is not a string type",
         ))),
     };

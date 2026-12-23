@@ -2223,6 +2223,7 @@ fn expr_refs<'e>(expr: &'e ValueExpr, out: &mut ExprRefs<'e>) {
                 }
             }
         }
+        ValueExpr::Json(json) => walk_all(&mut crate::json::operands(json).into_iter()),
         // Expression lowering rejects the rest
         _ => {}
     }

@@ -35,6 +35,11 @@ pub enum EngineError {
     /// the planner never builds. The text is the one `partiql-eval` reports.
     #[error("{0}")]
     Graph(partiql_graph::GraphError),
+    /// An error of `JSON(...)`, `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS` (EXPERIMENTAL), with its code. One that
+    /// [`JsonError::is_fatal`](partiql_json::JsonError::is_fatal) is an error in both modes. The others are
+    /// errors in strict mode only.
+    #[error("{0}")]
+    Json(partiql_json::JsonError),
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;

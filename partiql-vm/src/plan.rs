@@ -9,6 +9,7 @@ use crate::catalog::ExecutionContext;
 use crate::error::{EngineError, Result};
 use crate::expr::{AggFunc, Coercion, Inst, Program};
 use crate::hash_table::HashTable;
+use crate::json::SiteScratch;
 use crate::source::RegisterWriter;
 use crate::source::{BorrowedSource, DataSourceImpl, InlineDataSource, ScanLayout};
 use crate::value::{value_ref_to_owned, variant, RegisterReader, Shape, ValueOwned, ValueRef};
@@ -25,6 +26,10 @@ pub(super) enum Exit {
     /// At the `GraphYield` that ends a graph routine.
     Yield,
 }
+use partiql_json::ops::OpCx;
+use partiql_json::path::PathLimits;
+use partiql_json::JsonError;
+use partiql_json_item::JsonDate;
 
 /// Unique identifier for a scan operation within a compiled plan.
 ///
@@ -422,6 +427,14 @@ pub struct PartiQLVM {
     /// The first of the banks of graph matches (one each, for its rows), then of group
     /// aggregates (one each, for its lists).
     graph_banks: usize,
+    /// The buffers of each JSON operator call, by its site.
+    json_scratch: Vec<SiteScratch>,
+    /// The query clock from the execution context, or `None` for the system clock.
+    json_clock: Option<partiql_value::DateTime>,
+    /// Today's date in UTC for this execution, read once, if a JSON operator call needs it.
+    json_today: Option<std::result::Result<JsonDate, JsonError>>,
+    /// The work budget of one SQL/JSON path call.
+    max_json_steps: u64,
 }
 
 impl PartiQLVM {
@@ -487,7 +500,18 @@ impl PartiQLVM {
             graph_work: Rc::new(GraphWork::new(max_graph_bindings)),
             max_graph_bindings,
             graph_banks,
+            json_scratch: Vec::new(),
+            json_clock: exec_context.now().cloned(),
+            json_today: None,
+            max_json_steps: exec_context.max_json_steps(),
         };
+        vm.json_scratch = vm
+            .compiled
+            .program
+            .json_sites
+            .iter()
+            .map(SiteScratch::new)
+            .collect();
         vm.reset_cursor_state();
 
         // Pre-create data sources from catalog
@@ -564,6 +588,7 @@ impl PartiQLVM {
             })
             .collect();
         self.scratch_floors.clear();
+        self.json_today = None;
     }
 
     /// Get the result shape for this VM's query.
@@ -623,6 +648,8 @@ impl PartiQLVM {
         }
         self.table_functions = exec_context.table_functions().clone();
         self.max_graph_bindings = exec_context.max_graph_bindings();
+        self.json_clock = exec_context.now().cloned();
+        self.max_json_steps = exec_context.max_json_steps();
         self.bind_cursors(exec_context)?;
         self.reset_cursor_state();
         self.ip = 0;
@@ -1291,6 +1318,60 @@ impl<'vm> QueryIterator<'vm> {
                     regs[*dst as usize] = regs[*src as usize];
                 }
 
+                Inst::Json {
+                    site,
+                    input,
+                    passing,
+                    n,
+                    dst,
+                } => {
+                    let s = *site as usize;
+                    let (Some(op), Some(scratch)) =
+                        (program.json_sites.get(s), self.vm.json_scratch.get_mut(s))
+                    else {
+                        return Some(Err(EngineError::IllegalState(format!(
+                            "JSON operator site {site} not bound"
+                        ))));
+                    };
+                    let today = match op.reads_today() {
+                        true => {
+                            let clock = &self.vm.json_clock;
+                            match self.vm.json_today.get_or_insert_with(|| match clock {
+                                Some(now) => crate::json::today(now),
+                                None => crate::json::today(
+                                    &partiql_value::DateTime::from_system_now_utc(),
+                                ),
+                            }) {
+                                Ok(today) => Ok(*today),
+                                Err(e) => Err(e.clone()),
+                            }
+                        }
+                        false => Ok(crate::json::UNUSED_DATE),
+                    };
+                    let first = *passing as usize;
+                    let args = &regs[first..first + *n as usize];
+                    let cx = PathLimits::default().with_max_steps(self.vm.max_json_steps);
+                    let result = today.and_then(|today| {
+                        crate::json::run(
+                            op,
+                            scratch,
+                            regs[*input as usize],
+                            args,
+                            &banks[1],
+                            &OpCx::new(cx, today),
+                        )
+                    });
+                    regs[*dst as usize] = match result {
+                        Ok(value) => value,
+                        Err(e)
+                            if e.is_fatal() || self.vm.compiled.mode == EvaluationMode::Strict =>
+                        {
+                            return Some(Err(EngineError::Json(e)))
+                        }
+                        Err(_) => ValueRef::Missing,
+                    };
+                }
+
                 Inst::SorterGroupBag {
                     sorter_id,
                     field,
@@ -1406,7 +1487,7 @@ fn copy_key(key: &[ValueRef<'_>], bank: &Arena) -> Vec<ValueRef<'static>> {
 /// Copy a ValueRef's data into the given arena bank, returning a new ValueRef
 /// that borrows from that bank. For inline types (I64, F64, Bool, etc.) this is
 /// a no-op copy. For heap types (Str, Bytes), it allocates into the bank.
-fn copy_value_ref_to_bank<'a>(value: ValueRef<'_>, bank: &'a Arena) -> ValueRef<'a> {
+pub(crate) fn copy_value_ref_to_bank<'a>(value: ValueRef<'_>, bank: &'a Arena) -> ValueRef<'a> {
     match value {
         ValueRef::Missing => ValueRef::Missing,
         ValueRef::Null => ValueRef::Null,
@@ -1471,6 +1552,8 @@ fn copy_value_ref_to_bank<'a>(value: ValueRef<'_>, bank: &'a Arena) -> ValueRef<
         }
         // The bank keeps its own `Arc`, so the copy outlives the arena it came from
         ValueRef::Graph(g) => ValueRef::Graph(bank.alloc_graph(g.to_handle())),
+        // A node's offsets are relative to it, so its byte range alone is a valid item
+        ValueRef::Json(node) => ValueRef::Json(bank.alloc_slice(node)),
     }
 }
 

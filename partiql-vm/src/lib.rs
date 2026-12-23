@@ -13,6 +13,7 @@ mod expr;
 mod field_resolver;
 mod graph_match;
 mod hash_table;
+mod json;
 mod lower_ir;
 mod overlaps;
 mod plan;
