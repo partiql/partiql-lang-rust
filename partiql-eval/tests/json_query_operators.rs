@@ -465,6 +465,36 @@ fn a_fatal_error_is_reported_once() {
     }
 }
 
+// An SQL/JSON item keeps an offset in minutes, so one with seconds would lose them. Neither an SQL literal nor Ion can
+// write such an offset, so only a host can bind one.
+#[test]
+fn a_passing_offset_with_seconds_is_not_supported() {
+    let time = time::Time::from_hms(1, 2, 3).expect("a time");
+    let date = time::Date::from_calendar_date(2024, time::Month::January, 27).expect("a date");
+    for (seconds, expected) in [
+        (3_600, "1"),
+        (3_601, "error FEATURE_NOT_SUPPORTED"),
+        (-1, "error FEATURE_NOT_SUPPORTED"),
+    ] {
+        let offset = time::UtcOffset::from_whole_seconds(seconds).expect("an offset");
+        for value in [
+            DateTime::TimeWithTz(time, offset),
+            DateTime::TimestampWithTz(date.with_time(time).assume_offset(offset)),
+        ] {
+            for strict in [false, true] {
+                let mut b = MapBindings::default();
+                b.insert("d", Value::from(value.clone()));
+                let query = "JSON_VALUE('1', 'lax $' PASSING d AS d)";
+                assert_eq!(
+                    show(eval_with(query, strict, b, None)),
+                    expected,
+                    "{value:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_passing_argument_is_evaluated_on_a_null_input() {
     // PLK evaluates every argument before the operator runs, so a failing argument fails in strict mode.
