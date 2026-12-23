@@ -1,9 +1,10 @@
 //! Checks every case of the golden file, `tests/data/plk-golden/text-golden.jsonl`, which PLK 1.9.0's own
-//! `JsonTextParser` produced. See `tests/data/plk-golden/README.md`.
+//! `JsonTextParser` produced. See `tests/data/plk-golden/README.md`. Each text case runs twice: through `parse`,
+//! which takes the fast path when it can, and through the exact path alone, which must match PLK by itself.
 
 mod common;
 
-use partiql_json::{parse, parse_utf8};
+use partiql_json::{parse, parse_utf8, JsonTextParser};
 use serde_json::Value;
 
 const GOLDEN: &str = include_str!("data/plk-golden/text-golden.jsonl");
@@ -23,15 +24,18 @@ fn every_golden_case_matches_plk() {
         let name = case["name"].as_str().unwrap();
         let unique = case["unique"].as_bool().unwrap();
         let parts = case["input"].as_array().unwrap();
-        let got = if case["entry"] == "utf8" {
-            parse_utf8(&common::input_bytes(parts), unique)
-        } else {
-            parse(&common::input_text(parts), unique)
-        };
         let want = case["result"].as_object().unwrap();
         let skip_offset = OFFSET_MISMATCHES.contains(&name);
-        if let Some(f) = common::compare(name, got, want, skip_offset) {
-            failures.push(f);
+        if case["entry"] == "utf8" {
+            let got = parse_utf8(&common::input_bytes(parts), unique);
+            failures.extend(common::compare(name, got, want, skip_offset));
+        } else {
+            let text = common::input_text(parts);
+            let got = parse(&text, unique);
+            failures.extend(common::compare(name, got, want, skip_offset));
+            let exact = JsonTextParser::new().parse_without_fast_path(&text, unique);
+            let exact_name = format!("{name} (exact path)");
+            failures.extend(common::compare(&exact_name, exact, want, skip_offset));
         }
     }
     assert_eq!(count, header["cases"].as_u64().unwrap() as usize);

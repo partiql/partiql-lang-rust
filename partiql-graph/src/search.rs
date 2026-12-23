@@ -12,8 +12,8 @@
 
 use crate::engine::{GraphEngine, Stop};
 use crate::plan::{
-    BindSpec, GraphPlanConvert, LabelFilter, NodeFilter, NodeMatch, PathElement, PathGroup,
-    PathMode, SearchKind, SearchPrefix, TripleFilter, TripleStepFilter, TripleStepMatch,
+    BindSpec, EdgeStep, GraphPlanConvert, LabelFilter, NodeFilter, NodeMatch, PathElement,
+    PathGroup, PathMode, SearchKind, SearchPrefix, TripleFilter, TripleStepFilter, TripleStepMatch,
     ValueFilter,
 };
 use crate::result::{GraphElement, PathPatternBinding, PathPatternNodes, PathSlots};
@@ -292,27 +292,7 @@ impl<GT: GraphTypes> PathProgram<GT> {
                 PathElement::Edge(edge) => {
                     let slot = self.slot(&edge.binder, scope, graph)?;
                     slots.push(slot);
-                    let any = || NodeFilter {
-                        label: LabelFilter::Always,
-                        filter: ValueFilter::Always,
-                    };
-                    self.steps.push(TripleStepMatch {
-                        binders: (
-                            edge.binder.clone(),
-                            edge.binder.clone(),
-                            edge.binder.clone(),
-                        ),
-                        spec: TripleStepFilter {
-                            dir: edge.dir,
-                            triple: TripleFilter {
-                                lhs: any(),
-                                e: edge.edge.clone(),
-                                rhs: any(),
-                            },
-                        },
-                        filter: ValueFilter::Always,
-                        path_mode: PathMode::Walk,
-                    });
+                    self.steps.push(group_edge_step(edge));
                     self.ops.push(Op::Edge {
                         step: self.steps.len() - 1,
                         slot,
@@ -349,6 +329,33 @@ impl<GT: GraphTypes> PathProgram<GT> {
         self.slot_scope.push(scope);
         self.slots.insert(binder.clone(), slot);
         Ok(slot)
+    }
+}
+
+/// The step that matches edge pattern `edge` of a group: its direction and edge filter, with
+/// no test on either node, since the group's node patterns test them in place. The search and
+/// the unrolled count expand this same step.
+pub(crate) fn group_edge_step<GT: GraphTypes>(edge: &EdgeStep<GT>) -> TripleStepMatch<GT> {
+    let any = || NodeFilter {
+        label: LabelFilter::Always,
+        filter: ValueFilter::Always,
+    };
+    TripleStepMatch {
+        binders: (
+            edge.binder.clone(),
+            edge.binder.clone(),
+            edge.binder.clone(),
+        ),
+        spec: TripleStepFilter {
+            dir: edge.dir,
+            triple: TripleFilter {
+                lhs: any(),
+                e: edge.edge.clone(),
+                rhs: any(),
+            },
+        },
+        filter: ValueFilter::Always,
+        path_mode: PathMode::Walk,
     }
 }
 

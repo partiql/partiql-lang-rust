@@ -42,6 +42,10 @@ pub(crate) fn kept_path_cost(edges: usize) -> usize {
     edges.saturating_add(1)
 }
 
+/// The work of looking one edge up in a range of steps sorted by edge, which
+/// [`GraphExpand::count_steps_except`] charges for each edge it takes off.
+pub(crate) const EDGE_LOOKUP_COST: usize = 1;
+
 /// A trait to find path heads and to extend paths one step at a time.
 ///
 /// # Work
@@ -52,8 +56,9 @@ pub(crate) fn kept_path_cost(edges: usize) -> usize {
 /// - one unit per node visited: a node tested as a head or in place, and each node
 ///   [`Self::count_two_steps`] visits;
 /// - one unit per head kept as a path of length 0, in [`Self::heads`];
-/// - one unit per adjacency entry read: each step [`Self::expand`] reads, and each step count
-///   [`Self::count_steps`] and [`Self::count_two_steps`] read from the index;
+/// - one unit per adjacency entry read: each step [`Self::expand`] reads, each step count
+///   [`Self::count_steps`], [`Self::count_steps_except`] and [`Self::count_two_steps`] read
+///   from the index, and each edge [`Self::count_steps_except`] looks up;
 /// - the units of each WHERE it evaluates.
 ///
 /// The caller charges, through [`Self::charge`], each path a later step keeps and each join row
@@ -158,6 +163,27 @@ pub trait GraphExpand<GT: GraphTypes> {
         _head: &NodeMatch<GT>,
         _first: &TripleStepMatch<GT>,
         _second: &TripleStepMatch<GT>,
+    ) -> Option<Result<usize, Stop>> {
+        None
+    }
+
+    /// The number of steps from `from` that [`Self::expand`] returns for `step` and whose edge
+    /// is not one of `except`, when `step` has nothing to test, as for [`Self::count_steps`]:
+    /// no WHERE on its edge, its right-hand node or the triple, no right-hand node label, one
+    /// direction, and a named label or none on the edge. `except` holds distinct edges: the
+    /// edges of a `TRAIL` path that `step` extends.
+    ///
+    /// It charges the work it does, not the work of the steps it counts: one unit for the step
+    /// count it reads, and one for each edge of `except` it looks up. An edge label the graph
+    /// does not have reads nothing and charges nothing, as in [`Self::expand`].
+    ///
+    /// `None`, with nothing charged, when `step` has a test to run. That depends on `step`
+    /// alone, so a caller that expands instead does so for every path of the step.
+    fn count_steps_except(
+        &self,
+        _from: &GT::NodeId,
+        _step: &TripleStepMatch<GT>,
+        _except: &[GT::EdgeId],
     ) -> Option<Result<usize, Stop>> {
         None
     }

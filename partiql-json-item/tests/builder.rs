@@ -289,6 +289,90 @@ fn misuse_is_an_error() {
     misuse(none, |b| b.finish().map(|_| ()), "the item has no value");
 }
 
+/// `string_in` and `key_in` read past their range to copy a short string at a fixed size. They must write what
+/// `string` and `key` write, for every range, near the text's end too.
+#[test]
+fn string_in_and_key_in_write_what_string_and_key_write() {
+    let text = "ab\u{e9}cdefghijklmnopqrstuvwxyz0123456789\u{1F600}";
+    let ends: Vec<usize> = (0..=text.len())
+        .filter(|&i| text.is_char_boundary(i))
+        .collect();
+    for &start in &ends {
+        for &end in ends.iter().filter(|&&e| e >= start) {
+            let v = &text[start..end];
+            assert_eq!(
+                build(|b| b.string(v)),
+                build(|b| b.string_in(text, start..end)),
+                "{v:?}"
+            );
+            let member = |b: &mut JsonBuilder, in_text: bool| {
+                b.begin_object()?;
+                if in_text {
+                    b.key_in(text, start..end)?;
+                } else {
+                    b.key(v)?;
+                }
+                b.null()?;
+                b.end()
+            };
+            assert_eq!(
+                build(|b| member(b, false)),
+                build(|b| member(b, true)),
+                "{v:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_string_range_must_be_in_bounds_and_on_character_boundaries() {
+    let reason = "a string range out of bounds or off a character boundary";
+    let text = "a\u{e9}b";
+    // Past the end, inside `\u{e9}`, backwards, and ending inside `\u{e9}`.
+    for (start, end) in [(0, 5), (2, 3), (3, 2), (0, 2)] {
+        let range = start..end;
+        let mut b = JsonBuilder::new();
+        assert_eq!(
+            Err(BuildError::Misuse(reason)),
+            b.string_in(text, range.clone()),
+            "{range:?}"
+        );
+        b.begin_object().expect("open");
+        assert_eq!(
+            Err(BuildError::Misuse(reason)),
+            b.key_in(text, range.clone()),
+            "{range:?}"
+        );
+        // The refused calls left the builder as it was.
+        b.key("k").expect("a key");
+        b.int(1).expect("a value");
+        b.end().expect("close");
+        assert_eq!(
+            build(|b| {
+                b.begin_object()?;
+                b.key("k")?;
+                b.int(1)?;
+                b.end()
+            }),
+            b.finish().expect("complete")
+        );
+    }
+}
+
+#[test]
+fn a_string_at_the_size_cap_fits_with_text_after_it() {
+    // The version byte, the 5-byte header and 10 bytes make 16. The text after the range doesn't count.
+    let text = "0123456789 and more text after the string";
+    let mut b = JsonBuilder::with_limits(16, MAX_DEPTH);
+    b.string_in(text, 0..10).expect("16 bytes");
+    let item = b.finish().expect("complete");
+    assert_eq!(build(|b| b.string("0123456789")), item);
+    assert_eq!(
+        Err(BuildError::TapeSize { max: 16 }),
+        b.string_in(text, 0..11)
+    );
+}
+
 #[test]
 fn the_builder_is_reused_across_rows() {
     let mut b = JsonBuilder::new();
