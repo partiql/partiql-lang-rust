@@ -36,8 +36,8 @@ struct TestGraph {
 
 /// 40 nodes and 130 edges: labels A and B, node 7 with no payload, node 11 with a string id,
 /// parallel edges, four directed self-loops and one undirected one (edges 0, 31, 62, 93 and
-/// 124), edges labeled E, F or both, and 10 undirected edges (120 to 129). With `clean`, every node has an integer `id` and `w`, so a WHERE raises
-/// no error in strict mode.
+/// 124), edges labeled E, F or both, and 10 undirected edges (120 to 129). With `clean`, every
+/// node has an integer `id` and `w`, so a WHERE raises no error in strict mode.
 fn graph(clean: bool) -> TestGraph {
     let nodes = 40;
     let mut edges = vec![];
@@ -70,8 +70,8 @@ fn graph(clean: bool) -> TestGraph {
 }
 
 /// A dense graph of 6 nodes, so that paths of 4 edges are many: every ordered pair has an edge
-/// E, node 0 has two parallel self-loops, nodes 1 and 2 have an undirected edge E, and node 3 has an
-/// undirected self-loop E.
+/// E, node 0 has two parallel self-loops, nodes 1 and 2 have an undirected edge E, and node 3 has
+/// an undirected self-loop E.
 fn dense() -> TestGraph {
     let mut edges = vec![];
     for src in 0..6 {

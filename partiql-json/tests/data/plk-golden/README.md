@@ -25,7 +25,7 @@ The first line names the generator, the versions and the number of cases. Each o
 - `result`: `{"ok": true, "item": ...}`, with the item rendered as PLK's `JsonTextParserTest.render` does,
   except that a DOUBLE shows its bits; or `{"ok": false, "code": ...}` with PLK's error properties in lower case.
   A result longer than 2,000 characters is stored as its UTF-16 length and an FNV-1a hash of its UTF-8.
-  `written` is `JsonTextWriter.write`'s text, which the writer's tests will check.
+  `written` is `JsonTextWriter.write`'s text, which `tests/writer_golden.rs` checks.
 
 Each case runs on a new thread, so Jackson's thread-local buffer pool starts empty. A text longer than 32,768
 characters is then read in chunks of 4,000 characters, and the `chunked:` cases pin where a number that crosses a

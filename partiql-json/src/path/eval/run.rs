@@ -1,8 +1,8 @@
 //! One path call: the steps, filters, predicates and operators of §9.46, a port of `JsonPathEvaluator.Run`
 //! (`JsonPathEvaluator.kt:168-451`).
 //!
-//! The evaluator walks an accessor chain, and a left-deep chain of binary operators, with a loop over a small array
-//! on the stack. It recurses only into a nested wff, such as a subscript, a filter's predicate or the right operand
+//! The evaluator walks an accessor chain, and a left-deep chain of binary operators, with a loop that
+//! finds each link again from the head. It recurses only into a nested wff, such as a subscript, a filter's predicate or the right operand
 //! of an operator, and into a chain longer than [`CHAIN`]. So its stack depth grows with the path's nesting, which
 //! the reader bounds by [`MAX_NESTING`](crate::path::MAX_NESTING), not with its length.
 
@@ -29,15 +29,13 @@ type Ranges = Vec<(i64, i64)>;
 /// this many links.
 const CHAIN: usize = 32;
 
-/// A pooled buffer with a larger capacity than this, in items, is dropped instead of kept, so one large call
-/// doesn't keep its memory for every later call.
-const POOL_KEEP_ITEMS: usize = 1 << 16;
+/// The most bytes the pools keep between calls, over all their buffers. A buffer that doesn't fit is dropped, so one
+/// large call doesn't keep its memory for every later call. With [`ARENA_KEEP_ENTRIES`], a scratch at rest holds
+/// less than 1 MiB.
+const POOL_KEEP_BYTES: usize = 1 << 19;
 
 /// An arena or id map with a larger capacity than this, in entries, is dropped instead of kept.
-const ARENA_KEEP_ENTRIES: usize = 1 << 16;
-
-/// The most buffers the pool keeps.
-const POOL_KEEP_BUFFERS: usize = 64;
+const ARENA_KEEP_ENTRIES: usize = 1 << 12;
 
 /// The bytes of one subscript range.
 const RANGE_BYTES: usize = mem::size_of::<(i64, i64)>();
@@ -48,7 +46,8 @@ pub(super) const BYTES_PER_STEP: usize = 64;
 /// The bytes an arena entry takes in the arena's buffer.
 const COMPUTED_BYTES: usize = mem::size_of::<Computed>();
 
-/// The bytes one entry of the `.keyvalue()` id map takes, about: a key, an id and a control byte.
+/// The bytes one entry of the `.keyvalue()` id map takes: a key, an id and a control byte. It is a lower bound. The
+/// map keeps up to twice as many buckets as its capacity reports.
 const ID_ENTRY_BYTES: usize = mem::size_of::<(usize, i32)>() + 1;
 
 /// The tapes the items of one call point into: the context item, the path's literals, and the `PASSING` items.
@@ -199,7 +198,12 @@ impl<'a, 'm> Run<'a, 'm> {
 
     pub(super) fn tick(&mut self, n: u64) -> R<()> {
         self.steps = self.steps.saturating_add(n);
-        if self.steps > self.limits.max_steps() {
+        self.within_budget(0)
+    }
+
+    /// Fails when the steps charged so far and `more` pass the budget.
+    fn within_budget(&self, more: u64) -> R<()> {
+        if self.steps.saturating_add(more) > self.limits.max_steps() {
             return Err(EvalError::limit(
                 JsonLimit::PathSteps,
                 self.limits.max_steps(),
@@ -218,11 +222,14 @@ impl<'a, 'm> Run<'a, 'm> {
 
     fn take(&mut self) -> Buf {
         let b = self.sx.pool.pop().unwrap_or_default();
-        self.sx.live_bytes = self
-            .sx
-            .live_bytes
-            .saturating_add(b.capacity().saturating_mul(ITEM_BYTES));
+        self.reused(b.capacity().saturating_mul(ITEM_BYTES));
         b
+    }
+
+    /// Moves `bytes` from the pools to the live buffers.
+    fn reused(&mut self, bytes: usize) {
+        self.sx.pool_bytes = self.sx.pool_bytes.saturating_sub(bytes);
+        self.sx.live_bytes = self.sx.live_bytes.saturating_add(bytes);
     }
 
     fn give(&mut self, b: Buf) {
@@ -316,14 +323,7 @@ impl<'a, 'm> Run<'a, 'm> {
     ) -> R<Buf> {
         let mut out = self.take();
         let r = f(self, &input, &mut out);
-        self.give(input);
-        match r {
-            Ok(()) => Ok(out),
-            Err(e) => {
-                self.give(out);
-                Err(e)
-            }
-        }
+        self.finish(input, out, r)
     }
 
     fn save(&self) -> Saved {
@@ -900,10 +900,7 @@ impl<'a, 'm> Run<'a, 'm> {
     fn take_ranges(&mut self) -> Ranges {
         let mut ranges = self.sx.range_pool.pop().unwrap_or_default();
         ranges.clear();
-        self.sx.live_bytes = self
-            .sx
-            .live_bytes
-            .saturating_add(ranges.capacity().saturating_mul(RANGE_BYTES));
+        self.reused(ranges.capacity().saturating_mul(RANGE_BYTES));
         ranges
     }
 
@@ -932,11 +929,9 @@ impl<'a, 'm> Run<'a, 'm> {
     }
 
     fn give_ranges(&mut self, r: Ranges) {
-        self.sx.live_bytes = self
-            .sx
-            .live_bytes
-            .saturating_sub(r.capacity().saturating_mul(RANGE_BYTES));
-        if r.capacity() <= POOL_KEEP_ITEMS && self.sx.range_pool.len() < POOL_KEEP_BUFFERS {
+        let bytes = r.capacity().saturating_mul(RANGE_BYTES);
+        self.sx.live_bytes = self.sx.live_bytes.saturating_sub(bytes);
+        if self.sx.keeps(bytes) {
             self.sx.range_pool.push(r);
         }
     }
@@ -1159,10 +1154,11 @@ impl<'a, 'm> Run<'a, 'm> {
                     _ => Truth::False,
                 },
             },
-            // `test` takes these, so this only keeps the match whole.
             PathPredicate::Exists(_)
             | PathPredicate::Comparison { .. }
-            | PathPredicate::StartsWith { .. } => self.test(p)?,
+            | PathPredicate::StartsWith { .. } => {
+                return Err(EvalError::internal("a predicate that `test` takes"))
+            }
         })
     }
 
@@ -1285,9 +1281,10 @@ impl<'a, 'm> Run<'a, 'm> {
         })
     }
 
-    /// Compares `x` with each item of `b`. The left item is decoded and charged once, not once per pair. The
-    /// steps go into `used`, which the caller charges, since the decoded item borrows the run. It returns the
-    /// predicate's truth when a pair settles it.
+    /// Compares `x` with each item of `b`. The left item is decoded and charged once, before the first pair's step,
+    /// not once per pair. The steps go into `used`, which the caller charges, since the decoded item borrows the
+    /// run. It returns the predicate's truth when a pair settles it. Reading an item fails only fatally, so the
+    /// steps of a failed read don't matter.
     fn compare_row(
         &self,
         op: crate::path::ir::CompOp,
@@ -1299,13 +1296,7 @@ impl<'a, 'm> Run<'a, 'm> {
     ) -> R<Option<Truth>> {
         let add = |used: &mut u64, n: u64| -> R<()> {
             *used = used.saturating_add(n);
-            if self.steps.saturating_add(*used) > self.limits.max_steps() {
-                return Err(EvalError::limit(
-                    JsonLimit::PathSteps,
-                    self.limits.max_steps(),
-                ));
-            }
-            Ok(())
+            self.within_budget(*used)
         };
         let mut meter = Meter::new();
         let vx = self.val(x, &mut meter)?;
@@ -1400,7 +1391,6 @@ impl<'a, 'm> Run<'a, 'm> {
     }
 }
 
-/// The base of a chain link: an accessor's base, or a binary operator's left operand.
 /// The number of links of the chain `e` heads, at most CHAIN, and the expression below them.
 #[cfg_attr(debug_assertions, inline(never))]
 fn chain_of(e: &PathExpr) -> (usize, &PathExpr) {
@@ -1430,6 +1420,7 @@ fn nth_link(e: &PathExpr, i: usize) -> &PathExpr {
     cur
 }
 
+/// The base of a chain link: an accessor's base, or a binary operator's left operand.
 fn base_of(e: &PathExpr) -> Option<&PathExpr> {
     match e {
         PathExpr::Member { base, .. }
@@ -1478,13 +1469,19 @@ impl PathScratch {
     }
 
     fn recycle(&mut self, mut b: Buf) {
-        if b.capacity() == 0
-            || b.capacity() > POOL_KEEP_ITEMS
-            || self.pool.len() >= POOL_KEEP_BUFFERS
-        {
-            return;
+        if b.capacity() > 0 && self.keeps(b.capacity().saturating_mul(ITEM_BYTES)) {
+            b.clear();
+            self.pool.push(b);
         }
-        b.clear();
-        self.pool.push(b);
+    }
+
+    /// Whether the pools have room for a buffer of `bytes` bytes. If so, it counts them.
+    fn keeps(&mut self, bytes: usize) -> bool {
+        let total = self.pool_bytes.saturating_add(bytes);
+        let fits = total <= POOL_KEEP_BYTES;
+        if fits {
+            self.pool_bytes = total;
+        }
+        fits
     }
 }

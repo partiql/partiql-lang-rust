@@ -385,6 +385,29 @@ fn named_variables_are_bound_from_the_passing_clause() {
         ),
         "()"
     );
+    for (path, passing, expected) in [
+        (
+            "lax $[*] ? ((@ starts with $p) is unknown)",
+            Some(&one),
+            "(\"ab\")",
+        ),
+        // A SQL NULL or MISSING argument is an empty sequence: it compares as False, is Unknown to `starts with`, and
+        // is no number
+        ("lax $[*] ? ((@ == $p) is unknown)", None, "()"),
+        ("lax $[*] ? (!(@ == $p))", None, "(\"ab\")"),
+        (
+            "lax $[*] ? ((@ starts with $p) is unknown)",
+            None,
+            "(\"ab\")",
+        ),
+        ("lax $p + 1", None, "error 22038"),
+    ] {
+        assert_eq!(
+            run_vars(path, &just_ab, &[("p", passing)]),
+            expected,
+            "{path}"
+        );
+    }
     assert_eq!(run_vars("lax $$", &empty, &[("$", Some(&one))]), "(1)");
 }
 
@@ -596,6 +619,17 @@ fn a_path_at_the_nesting_limit_runs_on_a_512_kb_thread_stack() {
             let r = run(p, "[0]");
             assert!(r.starts_with('('), "{p}: {r}");
         }
+    });
+}
+
+/// The run above needs about 312 KB in a debug build. This tighter stack fails when the frames grow, before
+/// the 512 KB one does.
+#[test]
+fn a_filter_at_the_nesting_limit_runs_on_a_384_kb_thread_stack() {
+    on_thread(384 * 1024, || {
+        let half = MAX_NESTING / 2;
+        let path = format!("lax ${}{}", " ? (exists(@".repeat(half), "))".repeat(half));
+        assert_eq!(run(&path, "[0]"), "(0)");
     });
 }
 
@@ -815,10 +849,11 @@ fn a_unary_status_still_charges_its_decodes() {
     assert_eq!(r, "()");
     assert!(large > small, "{large} <= {small}");
     // The same holds when the negation itself fails, with 22003, after the decode.
-    let path = "lax $.xs ? (exists (-$.ys[*]))";
     let doc = |n: &str| json(&format!(r#"{{"xs":[1],"ys":[{n},-2147483648]}}"#));
-    let (_, small) = eval(path, &doc("1.5"), &PathLimits::default()).unwrap();
-    let (_, large) = eval(path, &doc(&big), &PathLimits::default()).unwrap();
+    let (r, small) = eval(path, &doc("1.5"), &PathLimits::default()).unwrap();
+    assert_eq!(r, "()");
+    let (r, large) = eval(path, &doc(&big), &PathLimits::default()).unwrap();
+    assert_eq!(r, "()");
     assert!(large > small, "{large} <= {small}");
 }
 
@@ -929,7 +964,8 @@ fn ordinary_paths_over_large_documents_succeed() {
         &PathLimits::default(),
     )
     .unwrap();
-    assert_eq!(r.len(), 700_000 * 2 - 1 + 2);
+    let ones = r.trim_matches(['(', ')']).split(' ');
+    assert_eq!(ones.filter(|i| *i == "1").count(), 700_000);
     let xs = format!(
         "{{\"xs\":[{}]}}",
         (0..500_000)

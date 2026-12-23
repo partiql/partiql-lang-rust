@@ -158,6 +158,12 @@ pub fn render_outcome_text(outcome: &StatementOutcome, err: &mut dyn Write) -> i
         StatementOutcome::CreateTable { table_name, .. } => {
             writeln!(err, "Created table {}", format_table_name(table_name))?
         }
+        StatementOutcome::CreatePropertyGraph { name, .. } => {
+            writeln!(err, "Created property graph {}", format_table_name(name))?
+        }
+        StatementOutcome::DropPropertyGraph { name, .. } => {
+            writeln!(err, "Dropped property graph {}", format_table_name(name))?
+        }
     }
     err.flush()
 }

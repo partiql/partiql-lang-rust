@@ -272,6 +272,11 @@ fn count_nodes(node: &[u8]) -> usize {
         .count()
 }
 
+const _: () = assert!(
+    crate::MAX_DEPTH <= u8::MAX as usize,
+    "`collect` keeps a depth in a u8"
+);
+
 /// Appends the nodes of one item: their positions, their depths and their parents.
 fn collect(tape: &[u8], r: &mut Ranks<'_>, depth: &mut Vec<u8>, parent: &mut Vec<u32>) {
     let mut open: Vec<u32> = Vec::new();
@@ -287,7 +292,7 @@ fn collect(tape: &[u8], r: &mut Ranks<'_>, depth: &mut Vec<u8>, parent: &mut Vec
         let idx = r.node.len() as u32;
         r.node.push(at);
         r.key.push(key.map_or(at, |k| offset_in(tape, k)));
-        // A walk holds at most MAX_DEPTH = 255 frames.
+        // A walk holds at most MAX_DEPTH frames, which fits.
         depth.push(open.len().min(u8::MAX as usize) as u8);
         parent.push(open.last().copied().unwrap_or(u32::MAX));
         if is_open {
@@ -372,6 +377,12 @@ fn rank_cmp(a: &[u8], b: &[u8], stats: &mut RankStats) -> Ordering {
     drop(depth);
 
     let compares = Cell::new(0u64);
+    // Only a test reads the count.
+    let count = || {
+        if cfg!(test) {
+            compares.set(compares.get() + 1);
+        }
+    };
     for d in (0..=MAX_DEPTH).rev() {
         let level = &mut order[level_start[d] as usize..level_start[d + 1] as usize];
         if level.is_empty() {
@@ -385,7 +396,7 @@ fn rank_cmp(a: &[u8], b: &[u8], stats: &mut RankStats) -> Ordering {
                 let range = r.child_start[i] as usize..r.child_start[i + 1] as usize;
                 if let Some(kids) = children.get_mut(range) {
                     kids.sort_unstable_by(|&x, &y| {
-                        compares.set(compares.get() + 1);
+                        count();
                         r.child_key(x).cmp(&r.child_key(y))
                     });
                 }
@@ -394,13 +405,13 @@ fn rank_cmp(a: &[u8], b: &[u8], stats: &mut RankStats) -> Ordering {
         r.children = children;
 
         level.sort_unstable_by(|&x, &y| {
-            compares.set(compares.get() + 1);
+            count();
             r.node_cmp(x as usize, y as usize)
         });
         let mut next = 0u32;
         for j in 0..level.len() {
             if j > 0 {
-                compares.set(compares.get() + 1);
+                count();
                 if r.node_cmp(level[j - 1] as usize, level[j] as usize) != Ordering::Equal {
                     next += 1;
                 }
@@ -584,6 +595,40 @@ mod tests {
                 b.end()
             }),
         ];
+        let nested = [
+            "[[1], 2]",
+            "[[1, 2]]",
+            "[[1], [2]]",
+            "[[]]",
+            "[[], 1]",
+            "[1]",
+            "[[[1]]]",
+        ]
+        .map(|text| {
+            build(|b| {
+                for c in text.chars() {
+                    match c {
+                        '[' => b.begin_array()?,
+                        ']' => b.end()?,
+                        _ => c.to_digit(10).map_or(Ok(()), |d| b.int(d as i32))?,
+                    }
+                }
+                Ok(())
+            })
+        });
+        let member = [1, 2].map(|n| {
+            build(|b| {
+                b.begin_object()?;
+                b.key("a")?;
+                b.begin_array()?;
+                for _ in 0..n {
+                    b.int(1)?;
+                }
+                b.end()?;
+                b.end()
+            })
+        });
+        let items: Vec<&JsonItem> = items.iter().chain(&nested).chain(&member).collect();
         for x in &items {
             for y in &items {
                 assert_eq!(

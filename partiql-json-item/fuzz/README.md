@@ -1,6 +1,7 @@
 # SQL/JSON item fuzz tests
 
-***Note***: This crate is for testing only and is *not* published. CI does not build it.
+***Note***: This crate is for testing only and is *not* published. CI checks that it compiles, and the nightly fuzz workflow
+(`.github/workflows/fuzz_nightly.yml`) runs each target for 5 minutes.
 
 ## Setup
 

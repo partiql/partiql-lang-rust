@@ -1,0 +1,82 @@
+// Keys of a property graph over tables (SQL/PGQ §9.5), and how its name resolves.
+'''
+CREATE TABLE day AS (SELECT * FROM << {'d': DATE '2024-02-29'}, {'d': DATE '2024-03-01'} >>);
+CREATE TABLE hop AS (SELECT * FROM << {'id': 1, 'a': TIMESTAMP '2024-02-29 00:00:00', 'b': TIMESTAMP '2024-03-01 00:00:00'} >>);
+CREATE PROPERTY GRAPH days
+  VERTEX TABLES (day KEY (d))
+  EDGE TABLES (hop KEY (id) SOURCE KEY (a) REFERENCES day (d) DESTINATION KEY (b) REFERENCES day (d))
+'''
+
+// A date key matches the timestamp at its midnight, where `=` is false.
+{
+  sql: '''SELECT * FROM GRAPH_TABLE (days MATCH (x)->(y) COLUMNS (ELEMENT_ID(x) AS x, ELEMENT_ID(y) AS y))''',
+  expect: $bag::[{ x: "[\"day\",2024-02-29]", y: "[\"day\",2024-03-01]" }]
+}
+{
+  sql: '''SELECT VALUE COUNT(*) FROM hop AS h, day AS s WHERE h.a = s.d''',
+  expect: $bag::[0]
+}
+{
+  sql: '''SELECT VALUE COUNT(*) FROM hop AS h, day AS s WHERE h.a = CAST(s.d AS TIMESTAMP)''',
+  expect: $bag::[1]
+}
+
+// A composite key, whose edges name the columns in another order.
+'''
+CREATE TABLE seat AS (SELECT * FROM << {'num': 1, 'let': 'A', 'name': 'Ana'}, {'num': 2, 'let': 'A', 'name': 'Bo'} >>);
+CREATE TABLE swap AS (SELECT * FROM << {'id': 1, 'l1': 'A', 'n1': 1, 'l2': 'A', 'n2': 2} >>);
+CREATE PROPERTY GRAPH seats
+  VERTEX TABLES (seat KEY (num, let))
+  EDGE TABLES (swap KEY (id)
+    SOURCE KEY (l1, n1) REFERENCES seat (let, num)
+    DESTINATION KEY (l2, n2) REFERENCES seat (let, num))
+'''
+{
+  sql: '''SELECT * FROM GRAPH_TABLE (seats MATCH (x)->(y) COLUMNS (x.name AS x, y.name AS y))''',
+  expect: $bag::[{ x: "Ana", y: "Bo" }]
+}
+
+// A key that is NULL, MISSING or not unique.
+'''
+CREATE TABLE nokey AS (SELECT * FROM << {'id': 1}, {'id': NULL} >>);
+CREATE TABLE twice AS (SELECT * FROM << {'id': 1}, {'id': 1.0} >>);
+CREATE PROPERTY GRAPH null_key VERTEX TABLES (nokey KEY (id));
+CREATE PROPERTY GRAPH missing_key VERTEX TABLES (nokey KEY (other));
+CREATE PROPERTY GRAPH dups VERTEX TABLES (twice KEY (id))
+'''
+{
+  sql: '''SELECT * FROM (null_key MATCH (a)) AS m''',
+  expect: { error: "22004: property graph \"null_key\": row 2 of vertex table \"nokey\" has a NULL or MISSING KEY column \"id\"" }
+}
+{
+  sql: '''SELECT * FROM (missing_key MATCH (a)) AS m''',
+  expect: { error: "22004: property graph \"missing_key\": row 1" }
+}
+{
+  sql: '''SELECT * FROM (dups MATCH (a)) AS m''',
+  expect: { error: "22000: property graph \"dups\": rows 1 and 2 of vertex table \"twice\" have the same KEY" }
+}
+
+// A graph's name hides no attribute and no variable, but it comes first in a match, where `@`
+// names the variable.
+"CREATE PROPERTY GRAPH name"
+{
+  sql: '''SELECT name FROM seat WHERE num = 1''',
+  expect: $bag::[{ name: "Ana" }]
+}
+{
+  sql: '''SELECT name.num FROM seat AS name WHERE name.num = 1''',
+  expect: $bag::[{ num: 1 }]
+}
+'''
+CREATE TABLE graphs;
+INSERT INTO graphs SELECT * FROM exec('echo \'\'{g: $graph::{nodes: [{id: a}, {id: b}], edges: []}}\'\'') AS t
+'''
+{
+  sql: '''SELECT VALUE COUNT(*) FROM graphs AS t, t.g AS name, (name MATCH (a)) AS m''',
+  expect: $bag::[0]
+}
+{
+  sql: '''SELECT VALUE COUNT(*) FROM graphs AS t, t.g AS name, (@name MATCH (a)) AS m''',
+  expect: $bag::[2]
+}

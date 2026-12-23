@@ -212,10 +212,20 @@ fn run_graph_query(
 }
 
 /// Runs `query` with `graph` bound to `g`, in `mode`, on both engines, and checks that they
-/// agree: on the result and the graph work, or on the first error.
-fn run_query_over(graph: Value, mode: EvaluationMode, query: &str) -> Result<Value, Vec<String>> {
-    let strict = mode == EvaluationMode::Strict;
-    let (eval, used) = run_eval(graph.clone(), mode, query);
+/// agree: on the result and the graph work, or on the first error. The work must not depend on
+/// the budget, so a query that succeeds also runs with exactly enough, one more and no limit.
+fn run_query_over(
+    graph: Value,
+    evaluation_mode: EvaluationMode,
+    query: &str,
+) -> Result<Value, Vec<String>> {
+    let strict = evaluation_mode == EvaluationMode::Strict;
+    let (eval, used) = run_eval(
+        graph.clone(),
+        mode(strict),
+        query,
+        DEFAULT_MAX_GRAPH_BINDINGS,
+    );
     let vm = vm_runner::run_vm(&graph, strict, DEFAULT_MAX_GRAPH_BINDINGS, query);
     let vm_result = vm.result.map(sorted);
     match (&eval, &vm_result) {
@@ -228,6 +238,17 @@ fn run_query_over(graph: Value, mode: EvaluationMode, query: &str) -> Result<Val
                 used, vm.used,
                 "the VM's work differs for `{query}` (strict: {strict})"
             );
+            for limit in [used, used + 1, usize::MAX] {
+                let case = format!("`{query}` (strict: {strict}) at limit {limit}");
+                let at_limit = run_eval(graph.clone(), mode(strict), query, limit);
+                assert_eq!(at_limit, (eval.clone(), used), "{case}");
+                let vm = vm_runner::run_vm(&graph, strict, limit, query);
+                assert_eq!(
+                    (vm.result.map(sorted), vm.used),
+                    (vm_result.clone(), used),
+                    "the VM: {case}"
+                );
+            }
         }
         // Both fail; the VM words the error its own way
         (Err(_), Err(_)) if VM_ERROR_TEXT.contains(&query) => {}
@@ -285,6 +306,7 @@ fn run_eval(
     graph: Value,
     mode: EvaluationMode,
     query: &str,
+    limit: usize,
 ) -> (Result<Value, Vec<String>>, usize) {
     let messages = |errors: Vec<String>| (Err(errors), 0);
     let parsed = match parse(query) {
@@ -300,7 +322,7 @@ fn run_eval(
         Ok(plan) => plan,
         Err(e) => return messages(e.errors.iter().map(|e| e.to_string()).collect()),
     };
-    let ctx = CountingContext::new(tuple![("g", graph)].into(), DEFAULT_MAX_GRAPH_BINDINGS);
+    let ctx = CountingContext::new(tuple![("g", graph)].into(), limit);
     let result = plan
         .execute(&ctx)
         .map(|r| sorted(r.result))

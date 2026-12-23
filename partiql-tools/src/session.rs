@@ -12,6 +12,7 @@ mod json_text;
 mod naming;
 mod outcome;
 mod planner;
+mod property_graph;
 mod render;
 mod script;
 pub(crate) mod value;

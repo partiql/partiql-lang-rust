@@ -29,6 +29,7 @@ impl From<Value> for Lit {
             Value::Variant(_) => {
                 todo!("Value to Lit: Variant")
             }
+            // Not a `todo!`: PartiQL has no literal of type JSON
             Value::Json(_) => panic!("Value to Lit: JSON"),
             _ => unimplemented!("Value to Lit: unsupported value variant"),
         }
@@ -141,6 +142,7 @@ impl From<u64> for Lit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use partiql_value::json::JsonBuilder;
     use partiql_value::{DateTime, Interval};
     use std::num::NonZeroU8;
 
@@ -157,5 +159,13 @@ mod tests {
             )]))),
             Lit::List(vec![Lit::Interval(nanos)])
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "Value to Lit: JSON")]
+    fn a_value_of_type_json_is_no_literal() {
+        let mut item = JsonBuilder::new();
+        item.null().unwrap();
+        let _ = Lit::from(Value::from(item.finish().unwrap()));
     }
 }

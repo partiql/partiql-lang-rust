@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use partiql_ast::ast;
-use partiql_logical::{BindingsOp, LogicalPlan, LogicalStatement};
+use partiql_logical::{BindingsOp, LogicalPlan, LogicalStatement, PropertyGraphDef};
 use partiql_vm::value::{RegisterReader, Shape};
 
 use crate::common;
@@ -17,6 +17,7 @@ use crate::session::debug::DebugFlags;
 use crate::session::naming::{canonical_table_key, normalize_query};
 use crate::session::outcome::{DebugCapture, StatementOutcome, StatementTiming};
 use crate::session::planner;
+use crate::session::property_graph;
 use crate::session::GraphSettings;
 use crate::storage::{self, HeedDB};
 
@@ -121,6 +122,8 @@ impl<'vm> Iterator for CountingRows<'vm> {
 }
 
 struct StatementCtx<'a> {
+    /// The statement, as parsed.
+    stmt: &'a ast::AstNode<ast::Statement>,
     debug: &'a DebugFlags,
     graphs: &'a GraphSettings,
     db: Option<&'a Arc<HeedDB>>,
@@ -210,6 +213,7 @@ pub(super) fn execute_statement_silent(
 
     let graphs = GraphSettings::default();
     let mut ctx = StatementCtx {
+        stmt,
         debug,
         graphs: &graphs,
         db: Some(&db),
@@ -249,6 +253,7 @@ fn dispatch(
     let lower_time = lower_start.elapsed();
 
     let mut ctx = StatementCtx {
+        stmt,
         debug,
         graphs,
         db,
@@ -276,6 +281,8 @@ fn dispatch_write(
         LogicalStatement::CreateTableAs { table_name, query } => exec_ctas(table_name, query, ctx),
         LogicalStatement::InsertInto { table_name, query } => exec_insert(table_name, query, ctx),
         LogicalStatement::CreateTable { table_name } => exec_create_table(table_name, ctx),
+        LogicalStatement::CreatePropertyGraph(def) => exec_create_property_graph(&def, ctx),
+        LogicalStatement::DropPropertyGraph { name } => exec_drop_property_graph(name, ctx),
         other => Err(format!("unsupported statement: {other:?}").into()),
     }
 }
@@ -291,7 +298,7 @@ fn compile_query(
     let (compiled, catalog_id) =
         planner::build_compiled(&plan, ctx.debug, ctx.db.cloned(), ctx.capture)?;
     let exec_context =
-        planner::build_exec_context(ctx.db.cloned(), catalog_id, &compiled, ctx.graphs);
+        planner::build_exec_context(ctx.db.cloned(), catalog_id, &compiled, ctx.graphs)?;
     let vm = partiql_vm::PartiQLVM::new(compiled, &exec_context)
         .map_err(|e| format!("Execution setup error: {:?}", e))?;
     let compile_time = compile_start.elapsed();
@@ -366,7 +373,7 @@ fn exec_insert(
     let key = canonical_table_key(&table_name);
 
     if storage::is_system_table(&key) {
-        return Err("Error: cannot INSERT into system table '_tables'".into());
+        return Err(format!("Error: cannot INSERT into system table '{key}'").into());
     }
 
     // Resolve --db before compile + VM setup so a missing flag fails
@@ -429,6 +436,49 @@ fn exec_create_table(
 
     Ok(StatementOutcome::CreateTable {
         table_name,
+        canonical_key: key,
+        timing: ctx.timing(Duration::ZERO, exec_time),
+        debug: std::mem::take(ctx.capture),
+    })
+}
+
+fn exec_create_property_graph(
+    def: &PropertyGraphDef,
+    ctx: &mut StatementCtx<'_>,
+) -> Result<StatementOutcome, Box<dyn std::error::Error>> {
+    let ast::Statement::Ddl(ast::DdlOp::CreatePropertyGraph(create)) = &ctx.stmt.node else {
+        return Err("a property graph from another statement".into());
+    };
+    let db = ctx
+        .db
+        .ok_or("Error: The `--db <PATH>` option is required for CREATE PROPERTY GRAPH.")?;
+    let exec_start = Instant::now();
+    property_graph::create(db, create, def).map_err(|e| format!("Error: {e}"))?;
+    let exec_time = exec_start.elapsed();
+
+    Ok(StatementOutcome::CreatePropertyGraph {
+        canonical_key: canonical_table_key(&def.name),
+        name: def.name.clone(),
+        timing: ctx.timing(Duration::ZERO, exec_time),
+        debug: std::mem::take(ctx.capture),
+    })
+}
+
+fn exec_drop_property_graph(
+    name: partiql_value::BindingsName<'static>,
+    ctx: &mut StatementCtx<'_>,
+) -> Result<StatementOutcome, Box<dyn std::error::Error>> {
+    let key = canonical_table_key(&name);
+    let db = ctx
+        .db
+        .ok_or("Error: The `--db <PATH>` option is required for DROP PROPERTY GRAPH.")?;
+    let exec_start = Instant::now();
+    db.drop_property_graph(&key)
+        .map_err(|e| format!("Error: {e}"))?;
+    let exec_time = exec_start.elapsed();
+
+    Ok(StatementOutcome::DropPropertyGraph {
+        name,
         canonical_key: key,
         timing: ctx.timing(Duration::ZERO, exec_time),
         debug: std::mem::take(ctx.capture),

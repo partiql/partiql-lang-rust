@@ -238,15 +238,15 @@ cannot raise its budget past it:
 | `--max-graph-bindings` | 134,217,728 | the budget of each statement |
 | `--max-query-budget` | 536,870,912 (4 times the default) | the most the budget may be raised to |
 
-The default budget equals the byte cap: every unit reads at least one byte, so a graph within
-the default caps always fits when a statement reads it alone. A 1M-edge graph with 100,000 nodes and small tuple payloads
-charges 3,400,000 units. A graph a pqlite before these settings wrote has at most 65,536 nodes
-and 65,536 edges, but no byte cap, so one over 128 MiB of small values needs a raised budget.
-A budget may be lowered, or raised up to the cap. pqlite refuses to start with
+The default budget equals the byte cap: every unit reads at least one byte, so a graph within the
+default caps always fits when a statement reads it alone. A 1M-edge graph with 100,000 nodes and
+small tuple payloads charges 3,400,000 units. A graph a pqlite before these settings wrote has at
+most 65,536 nodes and 65,536 edges, but no byte cap, so one over 128 MiB of small values needs a
+raised budget. A budget may be lowered, or raised up to the cap. pqlite refuses to start with
 `--max-graph-bindings` above `--max-query-budget`. In the REPL, `.budget` shows the budget and
 `.budget N` sets it for the statements that follow, up to the cap. `--max-graph-bindings` and
-`.budget` bound only the decode of stored graphs, not graph matching, which keeps the default of
-1,000,000.
+`.budget` bound the decode of stored graphs and the building of property graphs, not graph matching,
+which keeps the default of 1,000,000.
 
 The first graph written stamps the file with schema version 2, and the first with more than
 65,536 nodes or edges stamps version 3, so an older pqlite refuses to open it rather than failing
@@ -270,6 +270,93 @@ the budget and the point a query fails at are the same with or without it.
 `--format ion` writes a graph back in the `$graph::` shape, which reads back equal. Text output
 prints a graph in its debug form, as `Simple(SimpleGraph { ... })`, so use `--format ion` to
 read one.
+
+**Property graphs over tables.** `CREATE PROPERTY GRAPH` (SQL/PGQ §11.19) names a graph whose
+vertices and edges are the rows of tables:
+
+```
+CREATE PROPERTY GRAPH social
+  VERTEX TABLES (person KEY (id) LABEL Person PROPERTIES (name, age))
+  EDGE TABLES (
+    knows KEY (id)
+      SOURCE KEY (src) REFERENCES person (id)
+      DESTINATION KEY (dst) REFERENCES person (id)
+      LABEL Knows PROPERTIES ALL COLUMNS EXCEPT (src, dst)
+  );
+
+SELECT * FROM GRAPH_TABLE (social MATCH (a:Person)-[:Knows]->(b)
+  COLUMNS (a.name AS a, b.name AS b));
+
+DROP PROPERTY GRAPH social RESTRICT;
+```
+
+Tables have no declared keys, so each element table needs `KEY (...)`, and each edge end needs
+`KEY (...) REFERENCES <vertex table> (...)` with all the `KEY` columns of that vertex table. An
+element table can also be a query, `(SELECT ...) AS v KEY (id)`. A definition reads tables only.
+It cannot call `read()`, `exec()`, `curl()`, `stdin()` or `mem()`, match a graph or name a system
+table. A table and a property graph cannot share a name.
+
+pqlite stores the definition, not the graph. Each statement that names the graph builds it from
+the rows its tables have then, before the statement runs. The property graphs of one statement
+all see one snapshot of the tables. A table that the statement also reads directly is read later,
+so it can have rows that another process added in between.
+
+The rows must make a graph, and an error names the graph, the table and the row, not its data:
+
+| SQLSTATE | The row |
+|---|---|
+| `22004` | has a NULL or MISSING `KEY` column |
+| `22G0L` | is an edge whose source or destination key matches no vertex, or is NULL or MISSING |
+| `22000` | has the `KEY` of an earlier row of its table, a key of a type other than a number, string, boolean, blob or datetime, or a key that makes an id over 4,096 bytes |
+
+Numbers in keys compare as `=` does: `1`, `1.0` and `1e0` are one key. Datetimes in keys compare by
+their instant, with UTC for a value without a time zone, so a `DATE` key matches the `TIMESTAMP` at
+its midnight. `=` is false for such a pair today, as it is for a value with a time zone and one
+without. A definition's expressions run in permissive mode, so a property is MISSING when its column
+is MISSING or its expression fails, and NULL when it is NULL. `ELEMENT_ID` gives an element table's
+alias and the key as Ion text, such as `["person",1]`.
+
+Labels are case-sensitive in a match, quoted or not: `LABEL Person` matches
+`(a:Person)` and not `(a:person)`. Two element tables can share a label only if both list its
+properties, with the same names. `PROPERTIES ALL COLUMNS`, which is the default, is not a list.
+
+In `GRAPH_TABLE (g MATCH ...)` and `(g MATCH ...)`, `g` is the property graph of that name before it
+is a variable. Write `@g` for the variable. Anywhere else, a graph's name hides nothing.
+
+After a `22G0L`, copy the edges that have both vertices to a new table, and create the graph over
+that one. If the keys are datetimes of different types, `CAST` both sides to one type first, since
+`=` compares them as described above:
+
+```
+CREATE TABLE knows_ok AS (
+  SELECT VALUE k FROM knows AS k, person AS s, person AS d WHERE k.src = s.id AND k.dst = d.id);
+DROP PROPERTY GRAPH social RESTRICT;
+CREATE PROPERTY GRAPH social ...
+```
+
+Building charges the statement's `--max-graph-bindings`, together with its stored graphs: two units
+per vertex and edge, one per property value, nested values included, one per started 4 KiB of each
+table read, one per row each time an element table's query reads it, one per attribute that `EXCEPT`
+leaves out, and one per full 64 bytes of an element's text. Nothing is kept between statements, so
+each statement pays for its own build. A build holds a copy of each table it reads in memory, which
+the budget barely limits. The largest row a definition's expressions could build, by a rough
+estimate from its text and its tables' largest row, must fit 64 bytes for each unit left. The
+estimate leaves out some functions, such as a `JSON_QUERY` whose path repeats a subscript many
+times. The budget does not bound the time or memory that property expressions and element table
+queries use beyond that and the rows they read from tables. For example, a query can join a row's
+nested lists with each other and sort the result. Read `_property_graphs` before you use a graph in
+a file from someone you do not trust.
+
+A definition has at most 1,024 element tables, and each of those at most 1,024 labels, key columns,
+and properties and `EXCEPT` columns of all its labels together. It may nest at most 128 levels.
+Each operator, keyword and bracket counts as a level until its bracket closes or a comma ends its
+list item. From its FROM on, a query counts as one item, so about 40 conditions in one WHERE reach
+the limit.
+
+The definitions are in the read-only system table `_property_graphs`. The first property graph
+stamps the file with schema version 5, so an older pqlite refuses to open it, and the stamp is
+permanent. A file that already has a table named `_property_graphs` cannot have property graphs,
+and that table can be read but not inserted into. Copy it to another name in a new database.
 
 A value annotated `$json`, in a field or a list, is a value of type JSON (EXPERIMENTAL), in the
 shape of PartiQL-encoded Ion: a struct is an object, with its members in order and repeated
@@ -296,9 +383,9 @@ Tables store values of type JSON, as fields, in containers and as whole rows. A 
 nests at most 128 levels, counted from its own root, and takes at most 1 MiB (1,048,576 bytes,
 its version byte included) in its row; an item past either is refused when it is written. These
 are the caps pqlite's other stored values have. Only writing checks them, and reading takes
-items up to their own caps (255 levels and 256 MiB), so a later pqlite can raise them and an
-older one still reads every file. The first value of type JSON written stamps the file with
-schema version 4, so an older pqlite refuses to open it.
+items up to their own caps (255 levels and 256 MiB), so a later pqlite can raise the caps for
+writing, and this version still reads its files. The first value of type JSON written stamps
+the file with schema version 4. A pqlite from before values of type JSON refuses to open it.
 
 `stdin()` reads piped input only (`cat rows.json | pqlite exec "SELECT * FROM stdin()"`); it
 is an error when stdin is a terminal, as in the REPL.
@@ -365,6 +452,7 @@ partiql-tools/
 │   │   ├── bootstrap.rs        # schema versioning, _tables self-registration
 │   │   ├── exec.rs             # dispatch, exec_ctas, exec_create_table
 │   │   ├── planner.rs          # compilation catalog, drain_source_rows
+│   │   ├── property_graph.rs   # CREATE PROPERTY GRAPH storage, and building graphs from tables
 │   │   ├── render.rs           # text / ion output formatting (both query rows and outcomes)
 │   │   ├── outcome.rs          # StatementOutcome, StatementTiming, DebugCapture
 │   │   ├── ion_output.rs       # Ion envelope for non-query outcomes + shared escape helper
@@ -488,7 +576,7 @@ Every test is a  `.test.ion`  file in  `partiql-tools/tests/pqlite/cases`  a
   expect: { affected_rows: 1 }
 }
 ```
-A bare string step is a setup script. In a struct step, `expect: $bag::[...]` is shorthand for `expect: { rows: $bag::[...] }`; the struct form of `expect:` holds either `error: "<substring>"` or one of the success keys `rows` / `affected_rows` / `created_table`. A step can be prefixed with the `skip::` annotation to load but not execute it.
+A bare string step is a setup script. In a struct step, `expect: $bag::[...]` is shorthand for `expect: { rows: $bag::[...] }`; the struct form of `expect:` holds either `error: "<substring>"` or one of the success keys `rows` / `affected_rows` / `created_table` / `created_property_graph` / `dropped_property_graph`. A step can be prefixed with the `skip::` annotation to load but not execute it.
 
 ## Common Issues
 

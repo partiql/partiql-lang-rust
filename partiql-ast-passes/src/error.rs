@@ -74,7 +74,7 @@ pub enum AstTransformError {
     JsonTypeUnexpected {
         operator: &'static str,
         actual: String,
-        expected: Vec<&'static str>,
+        expected: &'static [&'static str],
     },
 
     /// A JSON operator that lowering refuses, with partiql-lang-kotlin's error code (EXPERIMENTAL), such as

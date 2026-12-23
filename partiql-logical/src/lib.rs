@@ -17,6 +17,7 @@ mod util;
 
 pub mod graph;
 mod json;
+mod property_graph;
 
 use ordered_float::OrderedFloat;
 use partiql_common::catalog::ObjectId;
@@ -27,6 +28,7 @@ pub use json::{
     JsonExistsOn, JsonPassingExpr, JsonPath, JsonPathPlan, JsonPlanError, JsonQueryExpr,
     JsonQueryOn, JsonQuotes, JsonValueExpr, JsonValueOn, JsonWrapper, SqlJsonType,
 };
+pub use property_graph::{EdgeEndDef, ElementTableDef, PropertyGraphDef};
 /// # Examples
 /// ```
 /// use partiql_logical::{BinaryOp, BindingsOp, LogicalPlan, PathComponent, ProjectValue, Scan, ValueExpr, VarRefType};
@@ -508,6 +510,10 @@ pub enum LogicalStatement {
         table_name: BindingsName<'static>,
         query: LogicalPlan<BindingsOp>,
     },
+    /// `CREATE PROPERTY GRAPH ...` (SQL/PGQ §11.19), a property graph over tables.
+    CreatePropertyGraph(Box<PropertyGraphDef>),
+    /// `DROP PROPERTY GRAPH <name> RESTRICT` (SQL/PGQ §11.27).
+    DropPropertyGraph { name: BindingsName<'static> },
 }
 
 /// Represents a `PartiQL` value expression. Evaluation of a [`ValueExpr`] leads to a `PartiQL` value as
