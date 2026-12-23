@@ -1150,6 +1150,8 @@ impl<'q> Emitter<'q> {
                 .iter()
                 .map(|reads| reads.clone().map(Vec::into_boxed_slice))
                 .collect(),
+            kernels: site.kernels.clone(),
+            seeds: site.seeds.clone(),
             output,
             declared: site.declared.clone(),
             var_regs,

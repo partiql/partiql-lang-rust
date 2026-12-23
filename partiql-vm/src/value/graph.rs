@@ -20,9 +20,12 @@ use super::value_view::ValueView;
 use crate::arena::Arena;
 use crate::error::{EngineError, Result};
 use ordered_float::OrderedFloat;
+use partiql_graph::kernel::{NodePayloads, NodeProperty};
 use partiql_value::{
-    BindingsName, GElemRef, Graph, GraphPayload, GraphTopology, SimpleGraph, Tuple, Value,
+    BindingsName, Derived, GElemRef, GNodeId, Graph, GraphPayload, GraphTopology, SimpleGraph,
+    Tuple, Value,
 };
+use std::any::Any;
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -30,6 +33,7 @@ use std::marker::PhantomData;
 use std::num::NonZeroU8;
 use std::rc::Rc;
 use std::sync::Arc;
+use unicase::UniCase;
 
 /// A graph value in the VM: a shared topology and one optional payload per element.
 ///
@@ -39,6 +43,8 @@ pub struct VmGraph {
     topology: Arc<GraphTopology>,
     /// One payload per element: the nodes in order, then the edges.
     payloads: Box<[Option<ValueOwned>]>,
+    /// What is derived from this graph value and kept with it, such as seed indexes.
+    derived: Derived,
 }
 
 const _: () = {
@@ -71,6 +77,7 @@ impl VmGraph {
         Ok(Arc::new(VmGraph {
             topology: Arc::clone(topology),
             payloads,
+            derived: Derived::default(),
         }))
     }
 
@@ -141,6 +148,60 @@ fn payload_error(topology: &GraphTopology, i: usize, why: String) -> EngineError
         ("edge", i - nodes)
     };
     EngineError::TypeError(format!("{kind} {pos}'s payload {why}"))
+}
+
+/// A payload's field as a path step on the payload finds it.
+pub(crate) enum NodeField<'a> {
+    /// The element has no payload: the step reads MISSING.
+    NoPayload,
+    /// The payload is NULL.
+    Null,
+    /// The payload is a value of another type than a struct.
+    NotStruct,
+    /// A struct with no such field, or a name this code does not know.
+    Absent,
+    Value(&'a ValueOwned),
+}
+
+impl VmGraph {
+    /// Field `key` of `node`'s payload, matched as `PropertyStep` matches it: a case-sensitive
+    /// name exactly, any other by Unicode case folding, the first field that matches.
+    pub(crate) fn node_field(&self, node: GNodeId, key: &BindingsName<'_>) -> NodeField<'_> {
+        let fields = match self.payload(GElemRef::Node(node)) {
+            None => return NodeField::NoPayload,
+            Some(ValueOwned::Null) => return NodeField::Null,
+            Some(ValueOwned::Tuple(t)) => &t.fields,
+            Some(_) => return NodeField::NotStruct,
+        };
+        let found = match key {
+            BindingsName::CaseSensitive(n) => fields.iter().find(|f| f.name == n.as_ref()),
+            BindingsName::CaseInsensitive(n) => fields
+                .iter()
+                .find(|f| UniCase::new(f.name.as_str()) == UniCase::new(n.as_ref())),
+            // A kind of name this code does not know: a step that finds nothing
+            _ => None,
+        };
+        found.map_or(NodeField::Absent, |f| NodeField::Value(&f.value))
+    }
+}
+
+impl NodePayloads for VmGraph {
+    fn topology(&self) -> &GraphTopology {
+        &self.topology
+    }
+
+    fn node_property(&self, node: GNodeId, key: &BindingsName<'_>) -> Option<NodeProperty<'_>> {
+        match self.node_field(node, key) {
+            NodeField::Value(ValueOwned::I64(i)) => Some(NodeProperty::Int(*i)),
+            NodeField::Value(ValueOwned::String(s)) => Some(NodeProperty::Str(s)),
+            NodeField::Value(_) => Some(NodeProperty::Other),
+            _ => None,
+        }
+    }
+
+    fn derived<T: Any + Default + Send + Sync>(&self) -> Arc<T> {
+        self.derived.get()
+    }
 }
 
 impl PartialEq for VmGraph {
@@ -742,6 +803,7 @@ mod tests {
                 Date::from_ymd(20_000, 1, 1).unwrap(),
             ))]
             .into(),
+            derived: Derived::default(),
         };
         assert_eq!(
             far.to_simple().unwrap_err().to_string(),
@@ -768,10 +830,12 @@ mod tests {
                 Date::from_ymd(20_000, 1, 1).unwrap(),
             ))]
             .into(),
+            derived: Derived::default(),
         });
         let outer = VmGraph {
             topology: Arc::clone(g.topology()),
             payloads: vec![Some(ValueOwned::Graph(GraphHandle::from(far)))].into(),
+            derived: Derived::default(),
         };
         assert_eq!(
             outer.to_simple().unwrap_err().to_string(),

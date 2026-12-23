@@ -161,6 +161,7 @@ pub struct SeedIndex {
 impl SeedIndex {
     /// The nodes whose read equals `key`, in node order, or `None` when the index does not
     /// answer a key of that kind exactly.
+    #[inline]
     pub fn lookup(&self, key: &SeedKey) -> Option<&[GNodeId]> {
         if self.kind.is_some_and(|kind| kind != key.kind()) {
             return None;
@@ -263,7 +264,7 @@ impl SeedIndexes {
         {
             let mut slots = indexes.slots.lock().unwrap_or_else(PoisonError::into_inner);
             let slots = slots.of(strict);
-            match slots.get(&read) {
+            match slots.get(read) {
                 None if slots.len() >= MAX_SEED_READS || !read.fits() => {
                     return SeedAnswer::Final(None)
                 }

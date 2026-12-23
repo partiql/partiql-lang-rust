@@ -51,10 +51,12 @@ pub enum NodeProperty<'a> {
 }
 
 impl NodePayloads for SimpleGraph {
+    #[inline]
     fn topology(&self) -> &GraphTopology {
         SimpleGraph::topology(self)
     }
 
+    #[inline]
     fn node_property(&self, node: GNodeId, key: &BindingsName<'_>) -> Option<NodeProperty<'_>> {
         let Some(Value::Tuple(tuple)) = self.payload(GElemRef::Node(node)) else {
             return None;
@@ -66,6 +68,7 @@ impl NodePayloads for SimpleGraph {
         })
     }
 
+    #[inline]
     fn derived<T: Any + Default + Send + Sync>(&self) -> Arc<T> {
         SimpleGraph::derived(self)
     }
