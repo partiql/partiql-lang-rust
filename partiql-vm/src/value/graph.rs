@@ -683,6 +683,8 @@ mod tests {
     use super::*;
     use crate::arena::Arena;
     use crate::value::{value_ref_to_owned, ValueRef};
+    use partiql_graph_store::testkit::ShardedTestStore;
+    use partiql_graph_store::GraphStore;
     use partiql_value::{bag, list, tuple, DateTime, EdgeDirection, GraphBuilder};
     use rust_decimal::Decimal;
     use std::collections::hash_map::DefaultHasher;
@@ -917,5 +919,25 @@ mod tests {
         );
         drop(owned);
         assert_eq!(Arc::strong_count(&g), 1);
+    }
+
+    /// The same for a store.
+    #[test]
+    fn arenas_own_their_stores() {
+        let store = Arc::new(ShardedTestStore::new(1).node("a", &[], &[]));
+        let handle = || GraphHandle::from(GraphStoreHandle::from(Arc::clone(&store)));
+        let arena = Arena::new(64);
+        let before = arena.mark();
+        let r = arena.alloc_graph(handle());
+        assert!(r.cmp(handle().as_ref()).is_eq());
+        let kept = r.to_handle();
+        arena.rewind(before);
+        assert_eq!(Arc::strong_count(&store), 2, "only the kept handle is left");
+        let GraphHandle::Store(kept_store) = &kept else {
+            panic!("a store");
+        };
+        assert_eq!(kept_store.node_count(), 1);
+        drop(kept);
+        assert_eq!(Arc::strong_count(&store), 1);
     }
 }

@@ -683,15 +683,18 @@ impl<S: GraphStore, H: GraphHost> GraphFilter<StoreTypes<S>> for StoreEngine<'_,
     }
 }
 
+/// The binders of a step: its left node, its edge and its right node.
+type TripleBinders<S> = (
+    BindSpec<StoreTypes<S>>,
+    BindSpec<StoreTypes<S>>,
+    BindSpec<StoreTypes<S>>,
+);
+
 impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
     #[inline]
     fn triple_value_matches(
         &self,
-        binders: &(
-            BindSpec<StoreTypes<S>>,
-            BindSpec<StoreTypes<S>>,
-            BindSpec<StoreTypes<S>>,
-        ),
+        binders: &TripleBinders<S>,
         spec: &ValueFilter,
         triple: &Triple<StoreTypes<S>>,
     ) -> bool {

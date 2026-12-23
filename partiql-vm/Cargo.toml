@@ -48,6 +48,7 @@ indexmap = "2"
 partiql-catalog = { path = "../partiql-catalog" }
 partiql-eval = { path = "../partiql-eval" }
 partiql-extension-ion = { path = "../extension/partiql-extension-ion" }
+partiql-graph-store = { path = "../partiql-graph-store", features = ["testkit"] }
 partiql-logical-planner = { path = "../partiql-logical-planner" }
 partiql-parser = { path = "../partiql-parser" }
 partiql-types = { path = "../partiql-types" }
