@@ -36,6 +36,9 @@ env:
   VM_COMPARISON_REPORT_NAME: vm-cts-comparison-report.md
   RUST_TEST_TIME_UNIT: 150,5000
   RUST_TEST_TIME_INTEGRATION: 150,5000
+  # The tests take longer to run than to compile, and the graph tests most of all. Debug assertions and overflow checks
+  # stay on. `cargo test` inherits this from the dev profile.
+  CARGO_PROFILE_DEV_OPT_LEVEL: 1
 
 permissions:
   contents: read
@@ -213,8 +216,10 @@ jobs:
       - name: Cargo Miri Test
         run: "cargo miri test -p partiql-vm --lib -- value::graph arena:: plan::graph_run"
 
+  # Runs the same tests as the other jobs, so it runs once per merge and not on each push to a PR.
   coverage:
     name: Code Coverage
+    if: github.event_name != 'pull_request'
     runs-on: codebuild-partiql-lang-rust-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Git Checkout
