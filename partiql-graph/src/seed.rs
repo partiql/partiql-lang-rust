@@ -1,7 +1,7 @@
 //! Seed indexes for the head of a path (EXPERIMENTAL).
 //!
 //! A head whose only WHERE is one equality between a read of the head's own variable and an
-//! integer or string literal, as in `(a WHERE a.id = 5)` or `(a WHERE ELEMENT_ID(a) = 'n5')`,
+//! integer or string literal, as in `(a:L WHERE a.id = 5)` or `(a WHERE ELEMENT_ID(a) = 'n5')`,
 //! need not test every node. The second such head over a graph value, in any plan, reads the
 //! value once per node, as the engine evaluates the read with only the head bound, and keeps
 //! the nodes by the value read. Later heads look the literal up. The indexes are kept with the

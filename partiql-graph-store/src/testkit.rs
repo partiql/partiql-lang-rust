@@ -88,12 +88,31 @@ pub struct ShardedTestStore {
     /// Whether [`GraphStore::seed`] answers, and whether it breaks its order.
     seeds: bool,
     seeds_backwards: bool,
+    /// Whether [`GraphStore::for_each_labeled_node`] answers.
+    label_lists: bool,
+    /// How its lists by label break a rule.
+    wrong_lists: Option<WrongList>,
+    /// Whether [`GraphStore::degree`] answers, and whether the store says that it reads each edge
+    /// for it.
+    degrees: bool,
+    degree_reads_edges: bool,
     /// Whether the store counts its elements by label, and whether it counts one too many.
     counts: bool,
     miscounts: Option<ElemKind>,
-    /// Whether the store answers [`GraphStore::degree`], and then whether it says that it reads
-    /// each edge for it.
-    degrees: Option<bool>,
+}
+
+/// How a [`ShardedTestStore`] lists the nodes of a label wrongly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WrongList {
+    /// It leaves out the first node.
+    Short,
+    /// It gives the nodes in the reverse order.
+    Backward,
+    /// It goes on after a break.
+    Unstoppable,
+    /// It has no list for the label `Q`.
+    Partial,
 }
 
 impl ShardedTestStore {
@@ -109,9 +128,12 @@ impl ShardedTestStore {
             all_labeled: false,
             seeds: false,
             seeds_backwards: false,
+            label_lists: false,
+            wrong_lists: None,
+            degrees: false,
+            degree_reads_edges: true,
             counts: false,
             miscounts: None,
-            degrees: None,
         }
     }
 
@@ -127,6 +149,30 @@ impl ShardedTestStore {
         self.with_seeds()
     }
 
+    /// The store with a list of the nodes of each label.
+    pub fn with_label_lists(mut self) -> Self {
+        self.label_lists = true;
+        self
+    }
+
+    /// The store with lists by label that break a rule.
+    pub fn with_wrong_label_lists(mut self, wrong: WrongList) -> Self {
+        self.wrong_lists = Some(wrong);
+        self.with_label_lists()
+    }
+
+    /// The store with the number of edges of each node, which says that it reads each edge for it.
+    pub fn with_degrees(mut self) -> Self {
+        self.degrees = true;
+        self
+    }
+
+    /// The store with the number of edges of each node, which says that it reads no edge for it.
+    pub fn with_kept_degrees(mut self) -> Self {
+        self.degree_reads_edges = false;
+        self.with_degrees()
+    }
+
     /// The store with counts of its elements by label. It gives a group per element, so the same
     /// labels come many times. A real store that could do no better would keep no counts.
     pub fn with_label_counts(mut self) -> Self {
@@ -139,13 +185,6 @@ impl ShardedTestStore {
     pub fn with_wrong_label_counts(mut self, kind: ElemKind) -> Self {
         self.miscounts = Some(kind);
         self.with_label_counts()
-    }
-
-    /// The store with an answer to [`GraphStore::degree`]. `reads_steps` is what it says of
-    /// [`GraphStore::degree_reads_steps`].
-    pub fn with_degrees(mut self, reads_steps: bool) -> Self {
-        self.degrees = Some(reads_steps);
-        self
     }
 
     /// The store, failing every call after the first `calls`.
@@ -327,6 +366,37 @@ impl GraphStore for ShardedTestStore {
         Ok(())
     }
 
+    fn for_each_labeled_node<F>(&self, label: u32, mut f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(u64) -> ControlFlow<()>,
+    {
+        let wrong = self.wrong_lists;
+        let partial = wrong == Some(WrongList::Partial) && self.names[label as usize] == "Q";
+        if !self.label_lists || partial {
+            return None;
+        }
+        // The list is made here, in one call. A store would keep it.
+        let mut nodes = vec![];
+        for shard in 0..self.shards.len() {
+            for (at, node) in self.shard(shard).nodes.iter().enumerate() {
+                if node.labels.contains(&label) {
+                    nodes.push(key(shard, at));
+                }
+            }
+        }
+        match wrong {
+            Some(WrongList::Short) => drop(nodes.drain(..1.min(nodes.len()))),
+            Some(WrongList::Backward) => nodes.reverse(),
+            _ => {}
+        }
+        for node in nodes {
+            if f(node).is_break() && wrong != Some(WrongList::Unstoppable) {
+                break;
+            }
+        }
+        Some(self.call())
+    }
+
     fn for_each_neighbor<F>(
         &self,
         node: u64,
@@ -345,31 +415,20 @@ impl GraphStore for ShardedTestStore {
             Adjacent::In => &shard.nodes[at].into,
             Adjacent::Undirected => return Ok(()),
         };
-        for (edge, has, other) in steps {
-            if label.is_none_or(|label| label == *has) && f(*edge, *other).is_break() {
+        // The edges that end at a node come in another order than those that start there.
+        let last = steps.len().saturating_sub(1);
+        for at in 0..steps.len() {
+            let at = if dir == Adjacent::In { last - at } else { at };
+            let (edge, has, other) = steps[at];
+            if label.is_none_or(|label| label == has) && f(edge, other).is_break() {
                 break;
             }
         }
         Ok(())
     }
 
-    fn degree(
-        &self,
-        node: u64,
-        dir: Adjacent,
-        label: Option<u32>,
-    ) -> Option<Result<u64, StoreError>> {
-        self.degrees?;
-        let mut steps = 0;
-        let read = self.for_each_neighbor(node, dir, label, |_, _| {
-            steps += 1;
-            ControlFlow::Continue(())
-        });
-        Some(read.map(|()| steps))
-    }
-
-    fn degree_reads_steps(&self) -> bool {
-        self.degrees.unwrap_or(true)
+    fn degree_reads_edges(&self) -> bool {
+        self.degree_reads_edges
     }
 
     fn read(&self, elem: ElemKey, prop: u32) -> Result<PropRead<'_, NoNative>, StoreError> {
@@ -398,6 +457,22 @@ impl GraphStore for ShardedTestStore {
             }
         }
         Ok(())
+    }
+
+    fn degree(
+        &self,
+        node: u64,
+        dir: Adjacent,
+        label: Option<u32>,
+    ) -> Option<Result<u64, StoreError>> {
+        self.degrees.then(|| {
+            let mut steps = 0;
+            self.for_each_neighbor(node, dir, label, |_, _| {
+                steps += 1;
+                ControlFlow::Continue(())
+            })?;
+            Ok(steps)
+        })
     }
 
     fn element_id(&self, elem: ElemKey) -> Result<Cow<'_, str>, StoreError> {
@@ -567,6 +642,7 @@ pub fn check_store<S: GraphStore>(
         );
     }
     check_labels(store, &elems, labels)?;
+    check_label_lists(store, &nodes, labels)?;
     check_counts(store, &elems, labels)?;
     check_props(store, &elems, &nodes, values)
 }
@@ -594,6 +670,50 @@ fn check_labels<S: GraphStore>(
             !labeled,
             if labeled { "one" } else { "none" }
         );
+    }
+    Ok(())
+}
+
+fn check_label_lists<S: GraphStore>(
+    store: &S,
+    nodes: &[S::Node],
+    labels: &[&str],
+) -> Result<(), String> {
+    let mut lists = None;
+    for name in labels {
+        let Some(label) = ok(store.label(name, ElemKind::Node))? else {
+            continue;
+        };
+        let mut listed = vec![];
+        let read = store.for_each_labeled_node(label, |n| {
+            listed.push(n);
+            ControlFlow::Continue(())
+        });
+        ensure!(
+            *lists.get_or_insert(read.is_some()) == read.is_some(),
+            "for_each_labeled_node lists the nodes of some labels and not of {name}, or the reverse"
+        );
+        let Some(read) = read else {
+            continue;
+        };
+        ok(read)?;
+        let mut expected = vec![];
+        for node in nodes {
+            if ok(store.has_label(Elem::Node(*node), label))? {
+                expected.push(*node);
+            }
+        }
+        ensure!(
+            listed == expected,
+            "the nodes listed for {name} are {listed:?}, not {expected:?} in node order"
+        );
+        let mut calls = 0;
+        let read = store.for_each_labeled_node(label, |_| {
+            calls += 1;
+            ControlFlow::Break(())
+        });
+        read.map_or(Ok(()), ok)?;
+        ensure!(calls <= 1, "for_each_labeled_node goes on after a break");
     }
     Ok(())
 }
@@ -901,6 +1021,10 @@ mod tests {
     #[test]
     fn the_sharded_store_keeps_the_rules() {
         assert_eq!(check_store(&store(), LABELS, VALUES), Ok(()));
+        let listed = || store().with_label_lists();
+        assert_eq!(check_store(&listed(), LABELS, VALUES), Ok(()));
+        let handle = GraphStoreHandle::new(listed());
+        assert_eq!(check_store(&handle, LABELS, VALUES), Ok(()));
         // And so does a handle to it.
         let handle = GraphStoreHandle::new(store().with_label_counts());
         assert_eq!(check_store(&handle, LABELS, VALUES), Ok(()));
@@ -920,6 +1044,16 @@ mod tests {
                 error.contains(&format!("the counts of {what} by label")),
                 "{error}"
             );
+        }
+        for (wrong, what) in [
+            (WrongList::Short, "the nodes listed for"),
+            (WrongList::Backward, "the nodes listed for"),
+            (WrongList::Unstoppable, "goes on after a break"),
+            (WrongList::Partial, "lists the nodes of some labels"),
+        ] {
+            let store = store().with_wrong_label_lists(wrong);
+            let error = check_store(&store, LABELS, VALUES).expect_err("a broken rule");
+            assert!(error.contains(what), "{wrong:?}: {error}");
         }
         let error = check_store(&store().failing_after(40), LABELS, VALUES);
         assert_eq!(error, Err("the graph store failed".to_string()));

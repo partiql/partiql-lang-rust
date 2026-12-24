@@ -92,6 +92,11 @@ trait DynStore: Send + Sync {
     fn has_any_label(&self, elem: ElemKey) -> Result<bool, StoreError>;
     fn ends(&self, edge: u64) -> Result<EdgeEnds<u64>, StoreError>;
     fn for_each_node(&self, f: &mut dyn FnMut(u64) -> ControlFlow<()>) -> Result<(), StoreError>;
+    fn for_each_labeled_node(
+        &self,
+        label: u64,
+        f: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Option<Result<(), StoreError>>;
     fn for_each_neighbor(
         &self,
         node: u64,
@@ -105,7 +110,7 @@ trait DynStore: Send + Sync {
         dir: Adjacent,
         label: Option<u64>,
     ) -> Option<Result<u64, StoreError>>;
-    fn degree_reads_steps(&self) -> bool;
+    fn degree_reads_edges(&self) -> bool;
     fn read(&self, elem: ElemKey, prop: u64) -> Result<PropRead<'_, NoNative>, StoreError>;
     fn for_each_prop(
         &self,
@@ -183,6 +188,17 @@ impl<S: GraphStore<Native = NoNative> + Send + Sync> DynStore for S {
         GraphStore::for_each_node(self, |n| f(n.to_u64()))
     }
 
+    fn for_each_labeled_node(
+        &self,
+        label: u64,
+        f: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Option<Result<(), StoreError>> {
+        match key(label) {
+            Ok(label) => GraphStore::for_each_labeled_node(self, label, |n| f(n.to_u64())),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
     fn for_each_neighbor(
         &self,
         node: u64,
@@ -209,8 +225,8 @@ impl<S: GraphStore<Native = NoNative> + Send + Sync> DynStore for S {
         }
     }
 
-    fn degree_reads_steps(&self) -> bool {
-        GraphStore::degree_reads_steps(self)
+    fn degree_reads_edges(&self) -> bool {
+        GraphStore::degree_reads_edges(self)
     }
 
     fn read(&self, e: ElemKey, prop: u64) -> Result<PropRead<'_, NoNative>, StoreError> {
@@ -302,6 +318,13 @@ impl GraphStore for GraphStoreHandle {
         self.0.for_each_node(&mut f)
     }
 
+    fn for_each_labeled_node<F>(&self, label: u64, mut f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(u64) -> ControlFlow<()>,
+    {
+        self.0.for_each_labeled_node(label, &mut f)
+    }
+
     fn for_each_neighbor<F>(
         &self,
         node: u64,
@@ -324,8 +347,8 @@ impl GraphStore for GraphStoreHandle {
         self.0.degree(node, dir, label)
     }
 
-    fn degree_reads_steps(&self) -> bool {
-        self.0.degree_reads_steps()
+    fn degree_reads_edges(&self) -> bool {
+        self.0.degree_reads_edges()
     }
 
     fn read(&self, elem: ElemKey, prop: u64) -> Result<PropRead<'_, NoNative>, StoreError> {

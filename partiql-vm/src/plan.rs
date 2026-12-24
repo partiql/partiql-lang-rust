@@ -962,6 +962,63 @@ impl<'vm> QueryIterator<'vm> {
                     }
                 }
 
+                // The two comparisons read Ion variants as the values they hold, in `Comparison::of`
+                Inst::CompareDynamic {
+                    dst,
+                    a,
+                    b,
+                    op,
+                    strict,
+                } => {
+                    let (a, b) = (regs[*a as usize], regs[*b as usize]);
+                    regs[*dst as usize] = match op.of(a, b, *strict, &banks[1]) {
+                        Ok(value) => value,
+                        Err(e) => return Some(Err(e)),
+                    };
+                }
+
+                Inst::FilterCompare {
+                    a,
+                    b,
+                    all,
+                    op,
+                    strict,
+                    first,
+                    last,
+                    target,
+                } => {
+                    let (a, b) = (regs[*a as usize], regs[*b as usize]);
+                    let value = match op.of(a, b, *strict, &banks[1]) {
+                        Ok(value) => value,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    let holds = match value {
+                        ValueRef::Bool(true) => {
+                            *first || matches!(regs[*all as usize], ValueRef::Bool(true))
+                        }
+                        ValueRef::Bool(false) => {
+                            self.vm.ip = *target as usize;
+                            continue;
+                        }
+                        _ => false,
+                    };
+                    if !*last {
+                        regs[*all as usize] = ValueRef::Bool(holds);
+                        continue;
+                    }
+                    if !holds {
+                        self.vm.ip = *target as usize;
+                        continue;
+                    }
+                    // As for `JumpIfNotTrue`. Only a strict query has such checks
+                    if *strict {
+                        match program.check_row_fields(self.vm.ip, regs) {
+                            Ok(next) => self.vm.ip = next,
+                            Err(key) => return Some(Err(program.absent_field(key))),
+                        }
+                    }
+                }
+
                 Inst::EmitRow if nested => {
                     return Some(Err(EngineError::IllegalState(
                         "a row inside a graph routine".to_string(),
@@ -1420,10 +1477,10 @@ impl<'vm> QueryIterator<'vm> {
                     func,
                     accum_reg,
                     input_reg,
-                    scan_of,
+                    sorter_id,
                 } => {
                     let mut input = regs[*input_reg as usize];
-                    if scan_of.is_some() {
+                    if sorter_id.is_some() {
                         input = match variant::lower(input, &banks[1]) {
                             Ok(value) => value,
                             Err(e) => return Some(Err(e)),
@@ -1433,7 +1490,7 @@ impl<'vm> QueryIterator<'vm> {
                     }
                     let strict = self.vm.compiled.mode == EvaluationMode::Strict;
                     let accum = &mut regs[*accum_reg as usize..];
-                    match (aggregate::step(*func, accum, input, strict), scan_of) {
+                    match (aggregate::step(*func, accum, input, strict), sorter_id) {
                         (Ok(()), _) => {}
                         (Err(e), None) => return Some(Err(e)),
                         (Err(e), Some(sorter_id)) => {
@@ -1452,9 +1509,16 @@ impl<'vm> QueryIterator<'vm> {
                 }
 
                 Inst::AggCheck { sorter_id } => {
-                    if let Some(Some(s)) = self.vm.sorters.get_mut(*sorter_id as usize) {
-                        if let Some(e) = s.agg_error.take() {
-                            return Some(Err(e));
+                    match self.vm.sorters.get_mut(*sorter_id as usize) {
+                        Some(Some(s)) => {
+                            if let Some(e) = s.agg_error.take() {
+                                return Some(Err(e));
+                            }
+                        }
+                        _ => {
+                            return Some(Err(EngineError::IllegalState(format!(
+                                "sorter {sorter_id} not bound"
+                            ))))
                         }
                     }
                 }

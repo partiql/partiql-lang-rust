@@ -147,6 +147,12 @@ fn text(view: &mut ValueView<'_>) -> String {
     match view.get_type() {
         ValueType::Missing => "-".to_string(),
         ValueType::Integer => view.get_i64().expect("an integer").to_string(),
+        ValueType::Decimal => view
+            .get_decimal()
+            .expect("a decimal")
+            .normalize()
+            .to_string(),
+        ValueType::Bool => view.get_bool().expect("a boolean").to_string(),
         ValueType::String => view.get_str().expect("a string").to_string(),
         ValueType::Json => view.get_json().expect("JSON").to_string(),
         ValueType::List => {
@@ -261,7 +267,7 @@ fn aggregates_without_group_by_keep_no_rows() {
     let query = "SELECT COUNT(*) AS c, COUNT(t.s) AS s, SUM(t.k) AS k, AVG(t.k) AS a, \
                  ANY(t.s = 's1') AS y, EVERY(t.k > 0) AS e FROM t";
     assert!(!keeps_rows(query));
-    assert_eq!(run(query), ["4 2 10 Decimal Bool Bool"]);
+    assert_eq!(run(query), ["4 2 10 2.5 true true"]);
     for query in [
         "SELECT SUM(t.k) AS s, COUNT(DISTINCT t.s) AS d FROM t",
         "SELECT SUM(t.k) AS s, MAX(t.s) AS m FROM t",
@@ -270,6 +276,8 @@ fn aggregates_without_group_by_keep_no_rows() {
     ] {
         assert!(keeps_rows(query), "{query}");
     }
+    // The largest string is not the last row's, whose text is the only one left
+    assert_eq!(run("SELECT SUM(t.k) AS s, MAX(t.s) AS m FROM t"), ["10 s3"]);
 }
 
 /// Copies of rows keep their values after the next row, and after the VM is dropped.
@@ -396,4 +404,38 @@ fn a_strict_join_finds_a_field_absent_from_any_row() {
         ["1 3", "2 4", "3 -", "4 -"]
     );
     assert!(strict("SELECT x.k, y.s FROM t AS x LEFT JOIN t AS y ON y.k = x.k + 1").is_err());
+}
+
+/// A filter that lets a row through still finds the fields the query reads after it absent from that row.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_strict_filter_does_not_hide_an_absent_field() {
+    // Rows 1 and 3 have `s`; only row 1 has `n`
+    for (query, expected) in [
+        (
+            "SELECT t.s FROM t WHERE t.k <> 2 AND t.k <> 4",
+            Some(&["s1", "s3"][..]),
+        ),
+        (
+            "SELECT t.s FROM t WHERE t.k <> 2 AND t.k < 4",
+            Some(&["s1", "s3"][..]),
+        ),
+        ("SELECT t.s FROM t WHERE t.k = 1", Some(&["s1"][..])),
+        ("SELECT t.s FROM t WHERE t.k >= 1", None),
+        ("SELECT t.s FROM t WHERE t.k = 2", None),
+        ("SELECT t.s, t.n FROM t WHERE t.k = 1", Some(&["s1 7"][..])),
+        ("SELECT t.s, t.n FROM t WHERE t.k = 3", None),
+        ("SELECT t.n, t.s FROM t WHERE t.k > 1 AND t.k < 4", None),
+        // The absent field is read by a comparison: only a row that an earlier one refuses may lack it
+        (
+            "SELECT t.k FROM t WHERE t.k = 1 AND t.n = 7",
+            Some(&["1"][..]),
+        ),
+        ("SELECT t.k FROM t WHERE t.k >= 1 AND t.n = 7", None),
+        ("SELECT t.k FROM t WHERE t.n = 7", None),
+    ] {
+        let rows = try_run(query, EvaluationMode::Strict).ok();
+        let expected = expected.map(|rows| rows.iter().map(ToString::to_string).collect());
+        assert_eq!(rows, expected, "{query}");
+    }
 }

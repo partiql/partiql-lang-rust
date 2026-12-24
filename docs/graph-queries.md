@@ -308,6 +308,9 @@ A query over a store differs from one over a graph value in these ways:
 - A store may answer `property = literal` from an index of its own (`GraphStore::seed`). A query
   asks it only in `Permissive` mode, for a `WHERE` that is that one comparison. The match then
   charges only for the nodes the index gives.
+- A store may keep a list of the nodes of each label (`GraphStore::for_each_labeled_node`). A first
+  node with one label then reads only that list and charges only for its nodes. The match does not test
+  their labels, so the list must be exact and in the order of `for_each_node`. `check_store` checks it.
 - A store that fails stops the query with an error in both modes.
 - A store cannot be written as Ion, and prints as `<graph store>`.
 
@@ -552,7 +555,7 @@ FROM << {'who': 'Alice'}, {'who': 'Bob'} >> AS t,
 
 ### Finding the start of a path
 
-A path whose first node has no label and one `WHERE` of the form `a.key = literal` or
+A path whose first node has one `WHERE` of the form `a.key = literal` or
 `ELEMENT_ID(a) = literal`, with an integer or string literal, can find its start in an index
 instead of testing every node. The equality can also be one conjunct of an `AND`, when every
 other conjunct is a test that cannot raise an error: a boolean, `NULL` or `MISSING` literal, `a IS LABELED L`,
@@ -563,8 +566,10 @@ such as `a.w > 3`, keeps the scan. So does a `WHERE` that compares with a column
 built the second time any plan starts such a path over the same graph value, and the graph value
 keeps it, so a query that runs more than once, a new plan of it, or a query that runs once per row
 of an earlier `FROM` item gains from it. The results, the errors and the work budget are the same
-either way. A graph value keeps the indexes of at most 16 reads per mode, and frees them when the
-value is dropped. A read past that, or of a property name longer than 1,024 bytes, scans.
+either way. The first node may have a label expression, as in `(a:Person WHERE a.id = 4)`: the path
+tests it on the nodes the index gives. A graph value keeps the indexes of at most 16 reads per
+mode, and frees them when the value is dropped. A read past that, or of a property name longer than
+1,024 bytes, scans.
 
 Here the `GRAPH_TABLE` runs once per row of `t`, and from the second row on, its start comes from
 the index of `name`:
@@ -579,9 +584,9 @@ FROM << {'n': 1}, {'n': 2} >> AS t,
 << { 'n': 1, 'knows': 'Bob' }, { 'n': 2, 'knows': 'Bob' } >>
 ```
 
-The index is used only if every node gives the same kind of value as the literal, or `NULL`, or
-no value at all. In `Strict` mode every node must have the property. Otherwise the path tests
-every node, as before.
+The index is used only if every node of the graph, whatever its label, gives the same kind of value
+as the literal, or `NULL`, or no value at all. In `Strict` mode every node must have the property.
+Otherwise the path tests every node, or every node of its label.
 
 ## Element functions and predicates
 
@@ -1182,6 +1187,9 @@ running too long, each query has a work budget for its graph matching, `max_grap
 Work is counted in units: nodes tested, edges read, paths kept, element `WHERE` clauses
 evaluated, join rows built and probed, and the lists that aggregates read. The default is 1,000,000 units
 (`partiql_eval::eval::DEFAULT_MAX_GRAPH_BINDINGS`).
+
+A first node with one label, such as `(t:Table)`, tests only the nodes with that label. One with no
+label, or with a label expression such as `A|B` or `!A`, tests every node.
 
 `BasicContext::with_max_graph_bindings` takes the `BasicContext` by value and returns a
 `GraphLimitContext` that wraps it with the given budget. `GraphLimitContext::inner` returns a
