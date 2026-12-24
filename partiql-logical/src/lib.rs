@@ -582,6 +582,55 @@ impl ValueExpr {
                 ValueExpr::BinaryExpr(op.clone(), Box::new(left), Box::new(right.clone()))
             })
     }
+
+    /// Whether every value of the expression is a boolean, `NULL` or `MISSING`, as a comparison's
+    /// is. The type of a path, a function call or a `CASE` isn't known until it is evaluated, so for
+    /// them it is false.
+    ///
+    /// `AND` and `OR` skip such a right operand when the left one decides the result. Any other
+    /// right operand is evaluated even then, because a value that is present and not a boolean is a
+    /// type mismatch: `MISSING` in permissive mode, an error in strict mode.
+    ///
+    /// An error inside a skipped operand is not raised, in strict mode too:
+    /// `FALSE AND CAST('a' AS INT) = 1` is `FALSE`. This is a deliberate choice, which SQL leaves to
+    /// the implementation (SQL:2023 part 1, 6.3.3.3, UA005).
+    pub fn is_always_boolean(&self) -> bool {
+        match self {
+            ValueExpr::Lit(lit) => matches!(**lit, Lit::Null | Lit::Missing | Lit::Bool(_)),
+            ValueExpr::UnExpr(op, _) => matches!(op, UnaryOp::Not),
+            ValueExpr::BinaryExpr(op, ..) => matches!(
+                op,
+                BinaryOp::And
+                    | BinaryOp::Or
+                    | BinaryOp::Eq
+                    | BinaryOp::Neq
+                    | BinaryOp::Gt
+                    | BinaryOp::Gteq
+                    | BinaryOp::Lt
+                    | BinaryOp::Lteq
+                    | BinaryOp::In
+            ),
+            ValueExpr::BetweenExpr(_)
+            | ValueExpr::OverlapsExpr(_)
+            | ValueExpr::PatternMatchExpr(_)
+            | ValueExpr::IsTypeExpr(_)
+            | ValueExpr::Json(JsonExpr::Exists(_)) => true,
+            ValueExpr::CastExpr(cast) => cast.as_type == Type::BooleanType,
+            ValueExpr::Call(call) => call.name == CallName::Exists,
+            // Listed one by one, so that a function added later is not taken for a predicate
+            ValueExpr::GraphElementCall(call) => matches!(
+                call.func,
+                GraphElementFn::Same
+                    | GraphElementFn::AllDifferent
+                    | GraphElementFn::PropertyExists(_)
+                    | GraphElementFn::IsLabeled(_)
+                    | GraphElementFn::IsDirected
+                    | GraphElementFn::IsSourceOf
+                    | GraphElementFn::IsDestinationOf
+            ),
+            _ => false,
+        }
+    }
 }
 
 /// As derived, but a long chain of operators takes no more stack than a short one.

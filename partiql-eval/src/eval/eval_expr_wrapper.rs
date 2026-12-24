@@ -973,10 +973,18 @@ impl QuaternaryValueExpr {
 
 #[cfg(test)]
 mod tests {
-    use super::TypeSatisfier;
+    use super::{TypeSatisfier, UnaryValueExpr};
+    use crate::env::basic::MapBindings;
+    use crate::error::EvaluationError;
+    use crate::eval::expr::EvalExpr;
+    use crate::eval::{BasicContext, EvalContext};
+    use partiql_catalog::context::SystemContext;
     use partiql_types::{ArrayType, PartiqlShape, Static, StructType, VariantType};
+    use partiql_value::datum::{DatumTupleRef, RefTupleView};
     use partiql_value::json::JsonBuilder;
     use partiql_value::Value;
+    use partiql_value::{DateTime, Tuple};
+    use std::borrow::Cow;
 
     fn json_value() -> Value {
         let mut b = JsonBuilder::new();
@@ -1012,6 +1020,48 @@ mod tests {
             Static::Variant(VariantType::new("json")),
         ] {
             assert!(!ty.satisfies(&json_value()), "{ty}");
+        }
+    }
+
+    /// Records an error, and gives TRUE.
+    #[derive(Debug)]
+    struct Fails;
+
+    impl EvalExpr for Fails {
+        fn evaluate<'a, 'c, 'o>(
+            &'a self,
+            _bindings: &'a dyn RefTupleView<'a, Value>,
+            ctx: &'c dyn EvalContext,
+        ) -> Cow<'o, Value>
+        where
+            'c: 'a,
+            'a: 'o,
+        {
+            ctx.add_error(EvaluationError::IllegalState("fails".into()));
+            Cow::Owned(Value::Boolean(true))
+        }
+    }
+
+    /// In strict mode an operator whose operand failed is MISSING, not a result made from what the
+    /// operand gave.
+    #[test]
+    fn strict_mode_does_not_apply_an_operator_to_an_operand_that_failed() {
+        let same = |v: &Value| v.clone();
+        let args = || vec![Box::new(Fails) as Box<dyn EvalExpr>];
+        let strict = UnaryValueExpr::create_with_any::<true, _>(args(), same).unwrap();
+        let permissive = UnaryValueExpr::create_with_any::<false, _>(args(), same).unwrap();
+        for (expr, expected) in [(strict, Value::Missing), (permissive, Value::Boolean(true))] {
+            let sys = SystemContext {
+                now: DateTime::from_system_now_utc(),
+            };
+            let ctx = BasicContext::new(MapBindings::default(), sys);
+            let row = Tuple::new();
+            assert_eq!(
+                expr.evaluate(&DatumTupleRef::Tuple(&row), &ctx)
+                    .into_owned(),
+                expected
+            );
+            assert_eq!(ctx.errors().len(), 1);
         }
     }
 }

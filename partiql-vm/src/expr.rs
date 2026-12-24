@@ -31,8 +31,14 @@ pub enum Expr {
     /// `<>`: the negation of `=`, NULL and MISSING passed on.
     Neq(Box<Expr>, Box<Expr>),
     Compare(Comparison, Box<Expr>, Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
+    /// `left AND right` (`dominant` false) or `left OR right` (`dominant` true). If `skip`, `right`
+    /// is not evaluated when `left` is `dominant` (see `ValueExpr::is_always_boolean`).
+    Logical {
+        dominant: bool,
+        left: Box<Expr>,
+        right: Box<Expr>,
+        skip: bool,
+    },
     Not(Box<Expr>),
     Neg(Box<Expr>),
     Pos(Box<Expr>),
@@ -128,8 +134,7 @@ impl Expr {
             | Expr::Eq(..)
             | Expr::Neq(..)
             | Expr::Compare(..)
-            | Expr::And(..)
-            | Expr::Or(..)
+            | Expr::Logical { .. }
             | Expr::Concat(..)
             | Expr::In(..)
             | Expr::BitwiseAnd(..) => {
@@ -400,19 +405,24 @@ pub enum Inst {
         collection: u16,
         strict: bool,
     },
+    /// `a AND b`. An operand that is no boolean gives MISSING, or in `strict` mode an error, whatever
+    /// the other is; so do OR and NOT.
     AndBool {
         dst: u16,
         a: u16,
         b: u16,
+        strict: bool,
     },
     OrBool {
         dst: u16,
         a: u16,
         b: u16,
+        strict: bool,
     },
     NotBool {
         dst: u16,
         src: u16,
+        strict: bool,
     },
     /// Copy `src` into `dst`, MISSING becoming NULL.
     MissingToNull {
@@ -432,9 +442,9 @@ pub enum Inst {
         src: u16,
         skip: u32,
     },
-    /// The left operand of AND (`on` false) or OR (`on` true) in strict mode: if `src` is the
-    /// boolean `on`, it decides the result, so set `dst` to it and skip the next `skip`
-    /// instructions (the right operand and the operator). Handled in the VM loop.
+    /// The left operand of AND (`on` false) or OR (`on` true), when it may skip the right one: if
+    /// `src` is the boolean `on`, it decides the result, so set `dst` to it and skip the next
+    /// `skip` instructions (the right operand and the operator). Handled in the VM loop.
     ShortCircuit {
         dst: u16,
         src: u16,
@@ -1611,17 +1621,23 @@ impl Program {
                 }
             }
             // Three-valued logic, as `partiql_value`'s `BinaryAnd`/`BinaryOr`/`Not`: NULL and
-            // MISSING are unknown; any other non-boolean is a type mismatch (MISSING).
-            Inst::AndBool { dst, a, b } => {
-                regs[*dst as usize] = logic(regs[*a as usize], regs[*b as usize], false);
+            // MISSING are unknown; any other non-boolean is a type mismatch.
+            Inst::AndBool { dst, a, b, strict } => {
+                regs[*dst as usize] = logic(regs[*a as usize], regs[*b as usize], false, *strict)?;
             }
-            Inst::OrBool { dst, a, b } => {
-                regs[*dst as usize] = logic(regs[*a as usize], regs[*b as usize], true);
+            Inst::OrBool { dst, a, b, strict } => {
+                regs[*dst as usize] = logic(regs[*a as usize], regs[*b as usize], true, *strict)?;
             }
-            Inst::NotBool { dst, src } => {
+            Inst::NotBool { dst, src, strict } => {
                 regs[*dst as usize] = match regs[*src as usize] {
                     ValueRef::Bool(v) => ValueRef::Bool(!v),
                     ValueRef::Null | ValueRef::Missing => ValueRef::Null,
+                    other if *strict => {
+                        return Err(EngineError::TypeError(format!(
+                            "NOT expects a boolean operand, found {}",
+                            compare::type_name(&other)
+                        )))
+                    }
                     _ => ValueRef::Missing,
                 };
             }
@@ -2301,13 +2317,12 @@ impl ExprCompiler<'_> {
             | Expr::Exp(..)
             | Expr::Eq(..)
             | Expr::Neq(..)
-            | Expr::And(..)
-            | Expr::Or(..)
+            | Expr::Logical { .. }
             | Expr::BitwiseAnd(..)
             | Expr::Concat(..)
             | Expr::In(..)
             | Expr::Overlaps(..) => self.compile_binary(expr),
-            Expr::Not(expr) => self.compile_unary(expr, |dst, src| Inst::NotBool { dst, src }),
+            Expr::Not(expr) => self.compile_unary(expr, |dst, src| Inst::NotBool { dst, src, strict }),
             Expr::Neg(expr) => self.compile_unary(expr, |dst, src| Inst::NegNum { dst, src }),
             // Unary + is a no-op on numeric values
             Expr::Pos(expr) => self.compile_expr(expr),
@@ -2400,8 +2415,9 @@ impl ExprCompiler<'_> {
         let mut left = self.compile_expr(first)?;
         while let Some((op, right)) = chain.pop() {
             left = match op {
-                Expr::And(..) => self.compile_logical(left, right, false)?,
-                Expr::Or(..) => self.compile_logical(left, right, true)?,
+                Expr::Logical { dominant, skip, .. } => {
+                    self.compile_logical(left, right, *dominant, *skip)?
+                }
                 _ => {
                     let right = self.compile_expr(right)?;
                     self.emit_binary(op, left, right)?
@@ -2411,18 +2427,20 @@ impl ExprCompiler<'_> {
         Ok(left)
     }
 
-    /// Compiles `left AND right` (`dominant` false) or `left OR right` (`dominant` true), with
-    /// `left` in register `a`.
-    ///
-    /// In strict mode, `right` is not evaluated when `left` decides the result, as in
-    /// partiql-eval, so an error in it is not raised: `FALSE AND CAST('a' AS INT) = 1` is FALSE.
-    /// SQL leaves that choice to the implementation (SQL:2023 part 1, 6.3.3.3, UA005). A subquery
-    /// in `right` has already run. In permissive mode both operands are evaluated, because `right`
-    /// may be no boolean, which makes the result MISSING.
-    fn compile_logical(&mut self, a: u16, right: &Expr, dominant: bool) -> Result<u16> {
+    /// Compiles an [`Expr::Logical`] whose left operand is in register `a`. A `right` that is
+    /// skipped raises no error, as in partiql-eval: `FALSE AND CAST('a' AS INT) = 1` is FALSE. A
+    /// subquery in `right` has already run.
+    fn compile_logical(
+        &mut self,
+        a: u16,
+        right: &Expr,
+        dominant: bool,
+        may_skip: bool,
+    ) -> Result<u16> {
+        let strict = self.builder.strict;
         let dst = self.builder.alloc_reg()?;
         let check = self.builder.insts.len();
-        if self.builder.strict {
+        if may_skip {
             self.builder.insts.push(Inst::ShortCircuit {
                 dst,
                 src: a,
@@ -2432,8 +2450,8 @@ impl ExprCompiler<'_> {
         }
         let b = self.compile_expr(right)?;
         self.builder.insts.push(match dominant {
-            false => Inst::AndBool { dst, a, b },
-            true => Inst::OrBool { dst, a, b },
+            false => Inst::AndBool { dst, a, b, strict },
+            true => Inst::OrBool { dst, a, b, strict },
         });
         let after = self.builder.insts.len() - check - 1;
         if let Some(Inst::ShortCircuit { skip, .. }) = self.builder.insts.get_mut(check) {
@@ -2656,7 +2674,8 @@ impl ExprCompiler<'_> {
         // is an error
         let a = self.compile_expr(&Expr::Compare(Comparison::GtEq, reg(value), reg(lo)))?;
         let b = self.compile_expr(&Expr::Compare(Comparison::LtEq, reg(value), reg(hi)))?;
-        self.emit(|dst| Inst::AndBool { dst, a, b })
+        let strict = self.builder.strict;
+        self.emit(|dst| Inst::AndBool { dst, a, b, strict })
     }
 
     /// ```text
@@ -3077,7 +3096,8 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
         let (first, chain) = expr.operator_chain();
         let mut left = self.lower_expr(first)?;
         for (op, right) in chain.into_iter().rev() {
-            left = binary_expr(op, left, self.lower_expr(right)?)?;
+            let skip = right.is_always_boolean();
+            left = binary_expr(op, left, self.lower_expr(right)?, skip)?;
         }
         Ok(left)
     }
@@ -3201,8 +3221,7 @@ fn operands(expr: &Expr) -> Option<(&Expr, &Expr)> {
         | Expr::Exp(left, right)
         | Expr::Eq(left, right)
         | Expr::Neq(left, right)
-        | Expr::And(left, right)
-        | Expr::Or(left, right)
+        | Expr::Logical { left, right, .. }
         | Expr::BitwiseAnd(left, right)
         | Expr::Concat(left, right)
         | Expr::In(left, right)
@@ -3218,15 +3237,20 @@ fn path(base: Expr, steps: Vec<PathStep>) -> Expr {
     }
 }
 
-fn binary_expr(op: &BinaryOp, left: Expr, right: Expr) -> Result<Expr> {
+/// The expression of `op`. `skip` is that of an [`Expr::Logical`].
+fn binary_expr(op: &BinaryOp, left: Expr, right: Expr, skip: bool) -> Result<Expr> {
     match op {
         BinaryOp::Add => Ok(Expr::Add(left.into(), right.into())),
         BinaryOp::Sub => Ok(Expr::Sub(left.into(), right.into())),
         BinaryOp::Mod => Ok(Expr::Mod(left.into(), right.into())),
         BinaryOp::Neq => Ok(Expr::Neq(left.into(), right.into())),
         BinaryOp::Eq => Ok(Expr::Eq(left.into(), right.into())),
-        BinaryOp::And => Ok(Expr::And(left.into(), right.into())),
-        BinaryOp::Or => Ok(Expr::Or(left.into(), right.into())),
+        BinaryOp::And | BinaryOp::Or => Ok(Expr::Logical {
+            dominant: *op == BinaryOp::Or,
+            left: left.into(),
+            right: right.into(),
+            skip,
+        }),
         BinaryOp::Concat => Ok(Expr::Concat(left.into(), right.into())),
         BinaryOp::Gt => Ok(compare(Comparison::Gt, left, right)),
         BinaryOp::Gteq => Ok(compare(Comparison::GtEq, left, right)),
@@ -3398,11 +3422,17 @@ fn undefined_on_json<'a>(operator: &'static str, strict: bool) -> Result<ValueRe
 }
 
 /// Three-valued AND (`dominant` false) or OR (`dominant` true). The dominant value decides
-/// the result even next to an unknown; otherwise an unknown makes NULL, a mismatch MISSING.
-fn logic<'a>(a: ValueRef<'a>, b: ValueRef<'a>, dominant: bool) -> ValueRef<'a> {
+/// the result even next to an unknown; otherwise an unknown makes NULL. A mismatch is MISSING, or an
+/// error in `strict` mode.
+fn logic<'a>(
+    a: ValueRef<'a>,
+    b: ValueRef<'a>,
+    dominant: bool,
+    strict: bool,
+) -> Result<ValueRef<'a>> {
     let logical =
         |v: &ValueRef<'_>| matches!(v, ValueRef::Null | ValueRef::Missing | ValueRef::Bool(_));
-    match (a, b) {
+    Ok(match (a, b) {
         (ValueRef::Bool(x), ValueRef::Bool(y)) => {
             ValueRef::Bool(if dominant { x || y } else { x && y })
         }
@@ -3412,8 +3442,16 @@ fn logic<'a>(a: ValueRef<'a>, b: ValueRef<'a>, dominant: bool) -> ValueRef<'a> {
             ValueRef::Bool(dominant)
         }
         (a, b) if logical(&a) && logical(&b) => ValueRef::Null,
+        (a, b) if strict => {
+            return Err(EngineError::TypeError(format!(
+                "{} expects boolean operands, found {} and {}",
+                if dominant { "OR" } else { "AND" },
+                compare::type_name(&a),
+                compare::type_name(&b)
+            )))
+        }
         _ => ValueRef::Missing,
-    }
+    })
 }
 
 fn call_name(call: &CallExpr) -> String {
@@ -3470,8 +3508,8 @@ impl ValueOperands {
             | Inst::CompareDynamic { dst, a, b, .. }
             | Inst::ConcatDynamic { dst, a, b, .. }
             | Inst::BitwiseAnd { dst, a, b, .. }
-            | Inst::AndBool { dst, a, b }
-            | Inst::OrBool { dst, a, b } => ops(Some(dst), &[a, b]),
+            | Inst::AndBool { dst, a, b, .. }
+            | Inst::OrBool { dst, a, b, .. } => ops(Some(dst), &[a, b]),
             Inst::InDynamic {
                 dst,
                 value,
@@ -3479,7 +3517,7 @@ impl ValueOperands {
                 ..
             } => ops(Some(dst), &[value, collection]),
             Inst::RowCount { reg, .. } => ops(Some(reg), &[reg]),
-            Inst::NotBool { dst, src }
+            Inst::NotBool { dst, src, .. }
             | Inst::NegNum { dst, src }
             | Inst::MissingToNull { dst, src }
             | Inst::CollToScalar { dst, src }
