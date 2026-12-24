@@ -236,7 +236,7 @@ impl<'c> EvaluatorPlanner<'c> {
                 seen.insert(*d, node);
                 fused.insert(*s, *d);
             } else if let Some(group) = grouped_graph_match(scan, group, STRICT) {
-                grouped.insert(*s, group.rows);
+                grouped.insert(*s, group.match_group);
                 rewritten.insert(*s, group.scan);
                 rewritten.insert(*d, group.group);
             }

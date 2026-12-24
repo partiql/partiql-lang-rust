@@ -388,8 +388,6 @@ impl<const STRICT: bool> MatchRun for Rows<'_, '_, STRICT> {
                         MatchBindings::new(graph, &of.declared, self.bindings);
                     element_bindings.bind(&group.variable, ElemKey::from(&element));
                     let mut row = column_row(columns, &element_bindings, self.ctx);
-                    // At most 2^32 matches in all.
-                    let matches = i64::try_from(matches).unwrap_or(i64::MAX);
                     row.insert(&group.matches, Value::from(matches));
                     rows.push(Value::from(row));
                 });
