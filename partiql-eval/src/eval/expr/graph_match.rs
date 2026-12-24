@@ -425,7 +425,7 @@ impl<const STRICT: bool> MatchRun for Rows<'_, '_, STRICT> {
 /// The row of `columns` where the match binds `bindings`.
 fn column_row(
     columns: &[(String, Box<dyn EvalExpr>)],
-    bindings: &MatchBindings<'_>,
+    bindings: &MatchBindings<'_, '_>,
     ctx: &dyn EvalContext,
 ) -> Tuple {
     let mut row = Tuple::new();

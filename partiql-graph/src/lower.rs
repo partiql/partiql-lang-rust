@@ -706,13 +706,10 @@ fn columns_read<'e>(
 ) -> bool {
     match key {
         ValueExpr::Lit(_) => true,
-        ValueExpr::Path(base, steps) => match (base.as_ref(), steps.as_slice()) {
-            (
-                ValueExpr::VarRef(name, VarRefType::Local),
-                [PathComponent::Key(column), rest @ ..],
-            ) => {
+        ValueExpr::Path(base, steps) => match steps.as_slice() {
+            [PathComponent::Key(column), rest @ ..] => {
                 columns.push(column);
-                names_variable(name, row)
+                is_row(base, row)
                     && rest
                         .iter()
                         .all(|s| matches!(s, PathComponent::Key(_) | PathComponent::Index(_)))
@@ -725,6 +722,25 @@ fn columns_read<'e>(
         }),
         _ => false,
     }
+}
+
+/// Whether `expr` is the variable `row` of the `FROM`, or a global of its name where `row` is
+/// MISSING.
+fn is_row(expr: &ValueExpr, row: &str) -> bool {
+    let local = match expr {
+        ValueExpr::DynamicLookup(lookups) => match lookups.as_slice() {
+            [first, rest @ ..]
+                if rest
+                    .iter()
+                    .all(|e| matches!(e, ValueExpr::VarRef(_, VarRefType::Global))) =>
+            {
+                first
+            }
+            _ => return false,
+        },
+        expr => expr,
+    };
+    matches!(local, ValueExpr::VarRef(name, VarRefType::Local) if names_variable(name, row))
 }
 
 /// The one element variable that `expr`, a column that cannot fail and is not a literal, reads.
@@ -754,12 +770,12 @@ fn column_variable<'g>(expr: &ValueExpr, graph_match: &'g GraphMatchExpr) -> Opt
 fn payload_columns(pattern: &logical::graph::PathPatternMatch) -> Vec<GraphColumn> {
     pattern_variables(pattern)
         .into_iter()
-        .map(|name| GraphColumn {
-            name: name.to_string(),
-            expr: ValueExpr::VarRef(
+        .map(|name| {
+            let element = ValueExpr::VarRef(
                 BindingsName::CaseSensitive(name.to_string().into()),
                 VarRefType::GraphElement,
-            ),
+            );
+            GraphColumn::new(name.to_string(), element)
         })
         .collect()
 }

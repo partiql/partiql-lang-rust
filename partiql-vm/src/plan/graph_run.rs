@@ -236,7 +236,10 @@ impl QueryIterator<'_> {
                 count.is_some()
             }
             _ => {
-                let mut add = |named: &[_], groups: &[_], lengths: &[_], matches| {
+                let mut add = |named: &[(&str, GraphElement<'_, StoreTypes<S>>)],
+                               groups: &[(&str, Vec<GraphElement<'_, StoreTypes<S>>>)],
+                               lengths: &[Option<usize>],
+                               matches: Option<(&str, usize)>| {
                     if host.failed.get() {
                         return;
                     }

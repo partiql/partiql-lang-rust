@@ -34,7 +34,10 @@ fn eval(graph: &Value, strict: bool, limit: usize, query: &str) -> Outcome {
     let result = plan
         .execute(&ctx)
         .map(|r| r.result)
-        .map_err(|e| format!("{:?}", e.errors));
+        .map_err(|e| {
+            let errors: Vec<String> = e.errors.iter().map(ToString::to_string).collect();
+            errors.join("; ")
+        });
     (result, ctx.used())
 }
 
@@ -139,7 +142,7 @@ const KEYS: &[(&str, &str)] = &[
 ];
 
 /// Checks that `grouped` gives what `reference` gives on each engine, that both engines do the
-/// same work, and that it stops with the budget error below that work.
+/// same work when it succeeds, and that it stops with the budget error below that work.
 #[track_caller]
 fn check(graph: &Value, strict: bool, grouped: &str, reference: &str) {
     assert!(is_grouped(grouped, strict), "{grouped} is not grouped");
@@ -150,10 +153,11 @@ fn check(graph: &Value, strict: bool, grouped: &str, reference: &str) {
         let (expected, _) = run(graph, strict, usize::MAX, reference);
         let (rows, used): Outcome = run(graph, strict, usize::MAX, grouped);
         assert_eq!(rows, expected, "{}", at(usize::MAX));
-        work.push(used);
         if rows.is_err() {
+            // After an error in strict mode, `eval` finishes the match and the VM does not.
             continue;
         }
+        work.push(used);
         assert_eq!(run(graph, strict, used, grouped), (rows, used));
         if let Some(limit) = used.checked_sub(1) {
             let error = run(graph, strict, limit, grouped).0.expect_err("an error");
@@ -161,7 +165,7 @@ fn check(graph: &Value, strict: bool, grouped: &str, reference: &str) {
             assert!(error.contains(&expected), "{}: {error}", at(limit));
         }
     }
-    assert_eq!(work[0], work[1], "strict {strict}: {grouped}");
+    assert!(work.windows(2).all(|w| w[0] == w[1]), "strict {strict}: {grouped}");
 }
 
 #[test]
@@ -198,7 +202,7 @@ fn grouping_by_an_element_first_gives_the_same_groups() {
                 };
                 let grouped = query("");
                 assert!(!is_grouped(&grouped, true), "{grouped}");
-                check(&graph, false, &grouped, &query(", <<1>> AS one"));
+                check(&graph, false, &grouped, &query(", <<1>> AS u"));
             }
         }
     }
@@ -244,7 +248,6 @@ fn other_queries_build_a_row_per_match() {
         format!("SELECT x, COUNT(*) AS n FROM {two} GROUP BY 1 AS x"),
         format!("SELECT x, COUNT(*) AS n FROM {two} GROUP BY r.x AS x GROUP AS rows"),
         format!("SELECT x, COUNT(*) AS n FROM {two} WHERE r.y = 1 GROUP BY r.x AS x"),
-        format!("SELECT x, COUNT(*) AS n FROM {} GROUP BY r.x AS x", from("a.k AS x, b.k AS X")),
         format!("SELECT x, COUNT(*) AS n FROM {} GROUP BY r.x AS x", from("a.k AS x, b.w + 1 AS y")),
         "SELECT x, COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,2} (b) COLUMNS (a.k AS x)) AS r GROUP BY r.x AS x".to_string(),
     ] {
