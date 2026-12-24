@@ -615,7 +615,7 @@ pub fn grouped_graph_match(
     let mut keys = vec![];
     if !exprs
         .values()
-        .all(|key| columns_read(key, as_key, &mut keys))
+        .all(|key| columns_read(key, as_key, strict, &mut keys))
     {
         return None;
     }
@@ -706,10 +706,12 @@ pub fn grouped_graph_match(
 }
 
 /// Whether `key`, a key of a `GROUP BY` over the rows `row`, reads nothing that differs from row
-/// to row but columns by name, which it adds to `columns`, and raises no error of its own.
+/// to row but columns by name, which it adds to `columns`, and raises no error of its own. A step
+/// into the value of a column is an error in strict mode when the value has no such part.
 fn columns_read<'e>(
     key: &'e ValueExpr,
     row: &str,
+    strict: bool,
     columns: &mut Vec<&'e BindingsName<'static>>,
 ) -> bool {
     match key {
@@ -718,6 +720,7 @@ fn columns_read<'e>(
             [PathComponent::Key(column), rest @ ..] => {
                 columns.push(column);
                 is_row(base, row)
+                    && (rest.is_empty() || !strict)
                     && rest
                         .iter()
                         .all(|s| matches!(s, PathComponent::Key(_) | PathComponent::Index(_)))
@@ -726,7 +729,8 @@ fn columns_read<'e>(
         },
         // A name with no qualifier is the first of these that is not MISSING.
         ValueExpr::DynamicLookup(lookups) => lookups.iter().all(|e| {
-            matches!(e, ValueExpr::VarRef(_, VarRefType::Global)) || columns_read(e, row, columns)
+            matches!(e, ValueExpr::VarRef(_, VarRefType::Global))
+                || columns_read(e, row, strict, columns)
         }),
         _ => false,
     }
