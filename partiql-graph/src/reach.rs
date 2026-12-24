@@ -204,70 +204,11 @@ fn named_binders<'a>(group: &'a PathGroup, named: &mut Vec<&'a str>) {
 /// that is not a variable of the match is read from outside it, which is the same for every
 /// row. Any expression this pass does not know reads too much.
 fn reads_only(expr: &ValueExpr, variables: &[String], allowed: &[&str]) -> bool {
-    let each = |exprs: &mut dyn Iterator<Item = &ValueExpr>| {
-        for e in exprs {
-            if !reads_only(e, variables, allowed) {
-                return false;
-            }
-        }
-        true
-    };
     match expr {
-        ValueExpr::Lit(_) => true,
         ValueExpr::VarRef(name, _) => variables
             .iter()
             .filter(|v| names(name, v))
             .all(|v| allowed.contains(&v.as_str())),
-        ValueExpr::Path(base, steps) => {
-            reads_only(base, variables, allowed)
-                && steps.iter().all(|step| match step {
-                    PathComponent::Key(_) | PathComponent::Index(_) => true,
-                    PathComponent::KeyExpr(e) | PathComponent::IndexExpr(e) => {
-                        reads_only(e, variables, allowed)
-                    }
-                    _ => false,
-                })
-        }
-        ValueExpr::UnExpr(_, e) => reads_only(e, variables, allowed),
-        ValueExpr::BinaryExpr(..) => {
-            let (first, chain) = expr.operator_chain();
-            each(&mut std::iter::once(first).chain(chain.into_iter().rev().map(|(_, r)| r)))
-        }
-        ValueExpr::DynamicLookup(lookups) => each(&mut lookups.iter()),
-        ValueExpr::TupleExpr(t) => each(&mut t.attrs.iter().chain(&t.values)),
-        ValueExpr::ListExpr(l) => each(&mut l.elements.iter()),
-        ValueExpr::BagExpr(b) => each(&mut b.elements.iter()),
-        ValueExpr::BetweenExpr(b) => {
-            each(&mut [b.value.as_ref(), b.from.as_ref(), b.to.as_ref()].into_iter())
-        }
-        ValueExpr::OverlapsExpr(o) => each(&mut [o.lhs.as_ref(), o.rhs.as_ref()].into_iter()),
-        ValueExpr::PatternMatchExpr(m) => {
-            reads_only(&m.value, variables, allowed)
-                && match &m.pattern {
-                    Pattern::Like(_) => true,
-                    Pattern::LikeNonStringNonLiteral(p) => {
-                        each(&mut [p.pattern.as_ref(), p.escape.as_ref()].into_iter())
-                    }
-                    _ => false,
-                }
-        }
-        ValueExpr::SimpleCase(c) => each(
-            &mut std::iter::once(c.expr.as_ref())
-                .chain(c.cases.iter().flat_map(|(w, t)| [w.as_ref(), t.as_ref()]))
-                .chain(c.default.as_deref()),
-        ),
-        ValueExpr::SearchedCase(c) => each(
-            &mut c
-                .cases
-                .iter()
-                .flat_map(|(w, t)| [w.as_ref(), t.as_ref()])
-                .chain(c.default.as_deref()),
-        ),
-        ValueExpr::IsTypeExpr(e) => reads_only(&e.expr, variables, allowed),
-        ValueExpr::CastExpr(e) => reads_only(&e.expr, variables, allowed),
-        ValueExpr::NullIfExpr(e) => each(&mut [e.lhs.as_ref(), e.rhs.as_ref()].into_iter()),
-        ValueExpr::CoalesceExpr(e) => each(&mut e.elements.iter()),
-        ValueExpr::Call(call) => each(&mut call.arguments.iter()),
         ValueExpr::GraphElementCall(call) => {
             call.func != logical::GraphElementFn::PathLength
                 && call
@@ -275,12 +216,67 @@ fn reads_only(expr: &ValueExpr, variables: &[String], allowed: &[&str]) -> bool 
                     .iter()
                     .all(|arg| allowed.contains(&arg.name.as_str()))
         }
-        _ => false,
+        _ => children(expr)
+            .is_some_and(|all| all.into_iter().all(|e| reads_only(e, variables, allowed))),
     }
 }
 
+/// The expressions directly inside `expr`, or all the operands of a chain such as `a + b + c`, so
+/// that a long chain takes no more stack than a short one. `None` for a kind of expression this
+/// crate does not look into, such as a subquery.
+pub(crate) fn children(expr: &ValueExpr) -> Option<Vec<&ValueExpr>> {
+    Some(match expr {
+        ValueExpr::Lit(_) => vec![],
+        ValueExpr::Path(base, steps) => {
+            let mut all = vec![base.as_ref()];
+            for step in steps {
+                match step {
+                    PathComponent::Key(_) | PathComponent::Index(_) => {}
+                    PathComponent::KeyExpr(e) | PathComponent::IndexExpr(e) => all.push(e),
+                    _ => return None,
+                }
+            }
+            all
+        }
+        ValueExpr::UnExpr(_, e) => vec![e],
+        ValueExpr::BinaryExpr(..) => {
+            let (first, chain) = expr.operator_chain();
+            std::iter::once(first)
+                .chain(chain.into_iter().rev().map(|(_, right)| right))
+                .collect()
+        }
+        ValueExpr::DynamicLookup(lookups) => lookups.iter().collect(),
+        ValueExpr::TupleExpr(t) => t.attrs.iter().chain(&t.values).collect(),
+        ValueExpr::ListExpr(l) => l.elements.iter().collect(),
+        ValueExpr::BagExpr(b) => b.elements.iter().collect(),
+        ValueExpr::BetweenExpr(b) => vec![&b.value, &b.from, &b.to],
+        ValueExpr::OverlapsExpr(o) => vec![&o.lhs, &o.rhs],
+        ValueExpr::PatternMatchExpr(m) => match &m.pattern {
+            Pattern::Like(_) => vec![&m.value],
+            Pattern::LikeNonStringNonLiteral(p) => vec![&m.value, &p.pattern, &p.escape],
+            _ => return None,
+        },
+        ValueExpr::SimpleCase(c) => std::iter::once(c.expr.as_ref())
+            .chain(c.cases.iter().flat_map(|(w, t)| [w.as_ref(), t.as_ref()]))
+            .chain(c.default.as_deref())
+            .collect(),
+        ValueExpr::SearchedCase(c) => c
+            .cases
+            .iter()
+            .flat_map(|(w, t)| [w.as_ref(), t.as_ref()])
+            .chain(c.default.as_deref())
+            .collect(),
+        ValueExpr::IsTypeExpr(e) => vec![&e.expr],
+        ValueExpr::CastExpr(e) => vec![&e.expr],
+        ValueExpr::NullIfExpr(e) => vec![&e.lhs, &e.rhs],
+        ValueExpr::CoalesceExpr(e) => e.elements.iter().collect(),
+        ValueExpr::Call(call) => call.arguments.iter().collect(),
+        _ => return None,
+    })
+}
+
 /// Whether a reference by `name` can find the variable `variable`, as a tuple lookup does.
-fn names(name: &BindingsName<'_>, variable: &str) -> bool {
+pub(crate) fn names(name: &BindingsName<'_>, variable: &str) -> bool {
     match name {
         BindingsName::CaseSensitive(n) => n.as_ref() == variable,
         BindingsName::CaseInsensitive(n) => UniCase::new(n.as_ref()) == UniCase::new(variable),

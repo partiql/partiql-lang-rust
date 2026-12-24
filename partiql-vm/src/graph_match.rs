@@ -9,6 +9,7 @@ use partiql_graph::element::ElementFn;
 use partiql_graph::kernel::KernelHint;
 use partiql_graph::plan::{FilterId, PathPatternMatch};
 use partiql_graph::seed::{SeedKey, SeedRead};
+use partiql_graph::store_read::StoreReads;
 use partiql_graph::string_graph::StringGraphTypes;
 use partiql_value::BindingsName;
 
@@ -43,6 +44,8 @@ pub(crate) struct GraphSiteCode {
     pub(crate) var_regs: Vec<Option<SlotId>>,
     /// Each path variable's position in `declared`, and its path pattern.
     pub(crate) paths: Vec<(usize, usize)>,
+    /// What the expressions read of each variable, for a graph in a store.
+    pub(crate) reads: StoreReads,
     /// How many graph matches this one is inside: the frame it binds.
     pub(crate) depth: u16,
 }

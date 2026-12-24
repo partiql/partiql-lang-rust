@@ -30,6 +30,7 @@ use partiql_graph::lower::{
     node_only_reads, path_patterns, plan_kernel, seed_conjunct, LowerError, WhereLowering,
     WhereSite,
 };
+use partiql_graph::store_read::StoreReads;
 use partiql_json::ops::{JsonOpSite, JsonQueryOptions, JsonValueOptions, PassingSpec};
 use partiql_logical as logical;
 use partiql_logical::{
@@ -579,7 +580,8 @@ impl<'c> EvaluatorPlanner<'c> {
         self.graph_scopes.pop();
         planned.map(|m| {
             (
-                m.with_seeds(seeds)
+                m.with_reads(StoreReads::of(graph_match))
+                    .with_seeds(seeds)
                     .with_node_wheres(node_wheres)
                     .with_kernels(kernels),
                 args,

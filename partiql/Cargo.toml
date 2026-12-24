@@ -37,6 +37,7 @@ partiql-vm = { path = "../partiql-vm" }
 partiql-types = { path = "../partiql-types" }
 indexmap = "2"
 partiql-graph = { path = "../partiql-graph", features = ["test-support"] }
+partiql-graph-store = { path = "../partiql-graph-store", features = ["testkit"] }
 partiql-extension-value-functions = { path = "../extension/partiql-extension-value-functions" }
 partiql-extension-ion = { path = "../extension/partiql-extension-ion" }
 once_cell = "1"

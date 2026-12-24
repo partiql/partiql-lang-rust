@@ -2,11 +2,12 @@
 
 use crate::plan::FilterId;
 use crate::work::GraphWork;
-use partiql_value::{GElemRef, GNodeId};
+use partiql_graph_store::{ElemKey, StoreError};
+use std::ops::ControlFlow;
 
 /// The engine a graph match runs in: its budget, and the WHERE clauses of the pattern, which
 /// the plan names by [`FilterId`] and only the engine can evaluate. An element reaches the host
-/// as a [`GElemRef`], never as a value: expressions see an element only through its payload, or
+/// as an [`ElemKey`], the 64 bits of its key, never as a value: expressions see an element only through its payload, or
 /// through functions that take the variable.
 pub trait GraphHost {
     /// The number of variables the pattern declares, which every WHERE binds. Each WHERE
@@ -28,13 +29,13 @@ pub trait GraphHost {
     fn filter(
         &self,
         filters: &[FilterId],
-        singles: &[(&str, GElemRef)],
-        groups: &[(&str, &[GElemRef])],
+        singles: &[(&str, ElemKey)],
+        groups: &[(&str, &[ElemKey])],
     ) -> bool;
 
     /// Whether the host has failed, such as on a STRICT error in a WHERE that it must report
     /// rather than read as false. The match then stops at its next charge, as at the budget,
-    /// and [`SimpleGraphEngine::stop_error`](crate::simple_graph::engine::SimpleGraphEngine::stop_error)
+    /// and [`StoreEngine::stop_error`](crate::store_engine::StoreEngine::stop_error)
     /// gives no error: the host has its own. The default never fails, so a host that records
     /// its errors and answers false lets the match go on.
     fn failed(&self) -> bool {
@@ -51,8 +52,25 @@ pub trait GraphHost {
     /// The engine still evaluates `filter` on each node in the list, and charges the work that
     /// testing every node charges, so the results, the errors and the work are those of the
     /// scan. The default has no index.
-    fn seed(&self, variable: &str, filter: FilterId) -> Option<Vec<GNodeId>> {
+    fn seed(&self, variable: &str, filter: FilterId) -> Option<Vec<u64>> {
         let _ = (variable, filter);
+        None
+    }
+
+    /// Calls `each` with every node a path's head can match, from an index of the graph's store,
+    /// under the conditions of [`Self::seed`]. The nodes come in increasing order, and the engine
+    /// stops with an error when they do not. `None`, with `each` not called, when there is no
+    /// such index.
+    ///
+    /// The engine charges for the nodes given and tests each one, its label included. It charges
+    /// nothing for the graph's other nodes, unlike for [`Self::seed`]. The default has no index.
+    fn store_seed(
+        &self,
+        variable: &str,
+        filter: FilterId,
+        each: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Option<Result<(), StoreError>> {
+        let _ = (variable, filter, each);
         None
     }
 
@@ -63,7 +81,7 @@ pub trait GraphHost {
     ///
     /// An engine may then test the node once, where matching would test it once per path that
     /// reaches it, as long as it charges the work it does. The default knows nothing.
-    fn node_where(&self, variable: &str, filters: &[FilterId], node: GNodeId) -> Option<bool> {
+    fn node_where(&self, variable: &str, filters: &[FilterId], node: u64) -> Option<bool> {
         let _ = (variable, filters, node);
         None
     }

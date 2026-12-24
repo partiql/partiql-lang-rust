@@ -1,4 +1,4 @@
-//! The graph element functions and predicates, over a graph's topology: `ELEMENT_ID` (SQL/PGQ
+//! The graph element functions and predicates, over a graph store: `ELEMENT_ID` (SQL/PGQ
 //! §6.6), `IS DIRECTED` (§8.2), `IS LABELED` (§8.3), `IS SOURCE OF` and `IS DESTINATION OF`
 //! (§8.4), `ALL_DIFFERENT` (§8.5), `SAME` (§8.6) and `PROPERTY_EXISTS` (§8.8). Each engine
 //! gathers the arguments' elements and turns the result into its own value, so both compute
@@ -6,8 +6,12 @@
 
 use crate::plan::{label_filter_matches, LabelFilter};
 use crate::string_graph::StringGraphTypes;
-use partiql_value::{EdgeDirection, GElemBinding, GElemRef, GraphTopology};
+use partiql_graph_store::{
+    EdgeDirection, Elem, ElemKey, ElemKind, GraphStore, StoreElem, StoreError,
+};
 use smallvec::SmallVec;
+use std::borrow::Cow;
+use std::cell::Cell;
 
 /// Which element function or predicate a call computes.
 #[derive(Debug, Clone)]
@@ -37,19 +41,19 @@ pub enum ElementFn {
 }
 
 /// What an element function gives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ElementValue<'t> {
     /// The null value, for an unbound argument.
     Null,
     /// A truth value, for a predicate.
     Bool(bool),
-    /// An element's id, from the topology.
-    Id(&'t str),
+    /// An element's id.
+    Id(Cow<'t, str>),
 }
 
-/// Why an element function could not be computed. Only a plan that the graph analysis pass
-/// never builds causes one.
+/// Why an element function could not be computed: the store failed, or the graph analysis pass
+/// never builds such a plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ElementError {
@@ -57,6 +61,14 @@ pub enum ElementError {
     NoArgument(usize),
     /// The argument at this position, from 0, has no element where it needs one.
     Unbound(usize),
+    /// The store could not answer.
+    Store(StoreError),
+}
+
+impl From<StoreError> for ElementError {
+    fn from(e: StoreError) -> Self {
+        ElementError::Store(e)
+    }
 }
 
 /// The number of arguments kept inline, without allocating. Up to this many, comparing every
@@ -64,7 +76,7 @@ pub enum ElementError {
 const INLINE_ARGS: usize = 8;
 
 /// Whether no two of `elems` are the same element.
-fn all_different(elems: &mut [GElemRef]) -> bool {
+fn all_different(elems: &mut [ElemKey]) -> bool {
     if elems.len() <= INLINE_ARGS {
         elems
             .iter()
@@ -76,62 +88,66 @@ fn all_different(elems: &mut [GElemRef]) -> bool {
     }
 }
 
-/// `func` of the elements `args` of the graph with `topology`, each `None` for a variable that
-/// is declared but not bound where the call is evaluated. `has_property` tells whether an
-/// element's payload has the property `PROPERTY_EXISTS` names.
-pub fn call<'t>(
+/// `func` of the elements `args` of `store`, each `None` for a variable that is declared but not
+/// bound where the call is evaluated. `has_property` tells whether an element has the property
+/// `PROPERTY_EXISTS` names.
+pub fn call<'t, S: GraphStore>(
     func: &ElementFn,
-    topology: &'t GraphTopology,
-    args: &[Option<GElemRef>],
-    has_property: impl FnOnce(GElemRef) -> bool,
+    store: &'t S,
+    args: &[Option<ElemKey>],
+    has_property: impl FnOnce(ElemKey) -> bool,
 ) -> Result<ElementValue<'t>, ElementError> {
-    let binding = |elem: Option<GElemRef>| GElemBinding::new(topology, elem, None);
-    let first = binding(*args.first().ok_or(ElementError::NoArgument(0))?);
+    let arg = |i: usize| -> Result<Option<StoreElem<S>>, ElementError> {
+        match args.get(i).ok_or(ElementError::NoArgument(i))? {
+            // A key that does not read back names no element.
+            Some(key) => Ok(Some(Elem::from_key(*key).ok_or(ElementError::Unbound(i))?)),
+            None => Ok(None),
+        }
+    };
+    let first = arg(0)?;
     Ok(match func {
         // An unbound variable gives the null value (§6.6 GR 2)a), §8.3 GR 2)a),
         // §8.8 GR 2)a)).
-        ElementFn::ElementId => match (first.elem(), first.id()) {
-            (Some(_), Some(id)) => ElementValue::Id(id),
-            (Some(_), None) => return Err(ElementError::Unbound(0)),
-            (None, _) => ElementValue::Null,
-        },
-        ElementFn::IsLabeled(label) => match first.elem() {
-            Some(_) => ElementValue::Bool(label_filter_matches(
-                label,
-                first.has_any_label(),
-                &|name: &String| first.has_label(name),
-            )),
+        ElementFn::ElementId => match first {
+            Some(elem) => ElementValue::Id(store.element_id(elem)?),
             None => ElementValue::Null,
         },
-        // An unbound argument gives the null value (§8.2 GR 2)a), §8.4 GR 2)a)). Every edge of
-        // a built graph has ends.
-        ElementFn::IsDirected => match first.edge_ends() {
-            Some(ends) => ElementValue::Bool(ends.direction == EdgeDirection::Directed),
+        ElementFn::IsLabeled(label) => match first {
+            Some(elem) => ElementValue::Bool(is_labeled(store, elem, label)?),
             None => ElementValue::Null,
+        },
+        // An unbound argument gives the null value (§8.2 GR 2)a), §8.4 GR 2)a)).
+        ElementFn::IsDirected => match first {
+            Some(Elem::Edge(edge)) => {
+                ElementValue::Bool(store.ends(edge)?.direction == EdgeDirection::Directed)
+            }
+            _ => ElementValue::Null,
         },
         ElementFn::IsSourceOf | ElementFn::IsDestinationOf => {
             let source = matches!(func, ElementFn::IsSourceOf);
-            let edge = binding(*args.get(1).ok_or(ElementError::NoArgument(1))?);
-            match (first.elem(), edge.edge_ends()) {
-                (Some(GElemRef::Node(node)), Some(ends)) => ElementValue::Bool(
-                    // An undirected edge has no source or destination (§8.4 GR 2)b)i)).
-                    ends.direction == EdgeDirection::Directed
-                        && node == if source { ends.from } else { ends.to },
-                ),
+            match (first, arg(1)?) {
+                (Some(Elem::Node(node)), Some(Elem::Edge(edge))) => {
+                    let ends = store.ends(edge)?;
+                    ElementValue::Bool(
+                        // An undirected edge has no source or destination (§8.4 GR 2)b)i)).
+                        ends.direction == EdgeDirection::Directed
+                            && node == if source { ends.from } else { ends.to },
+                    )
+                }
                 _ => ElementValue::Null,
             }
         }
         // The element has the property, whatever its value (§8.8 GR 2)b)): an attribute whose
         // value is MISSING is present.
-        ElementFn::PropertyExists => match first.elem() {
-            Some(elem) => ElementValue::Bool(has_property(elem)),
-            None => ElementValue::Null,
+        ElementFn::PropertyExists => match args.first() {
+            Some(Some(elem)) => ElementValue::Bool(has_property(*elem)),
+            _ => ElementValue::Null,
         },
         // The arguments are unconditional singletons (§8.5, §8.6 SR 1), so each is bound.
         // Planning rejects `?` and path unions, the only sources of conditional singletons;
         // when they are planned, the graph pass must reject SAME and ALL_DIFFERENT on them.
         ElementFn::Same | ElementFn::AllDifferent => {
-            let mut elems: SmallVec<[GElemRef; INLINE_ARGS]> = SmallVec::new();
+            let mut elems: SmallVec<[ElemKey; INLINE_ARGS]> = SmallVec::new();
             for (i, elem) in args.iter().enumerate() {
                 elems.push(elem.ok_or(ElementError::Unbound(i))?);
             }
@@ -143,10 +159,42 @@ pub fn call<'t>(
     })
 }
 
+/// Whether `elem` satisfies the label expression.
+fn is_labeled<S: GraphStore>(
+    store: &S,
+    elem: StoreElem<S>,
+    label: &LabelFilter<StringGraphTypes>,
+) -> Result<bool, StoreError> {
+    let kind = match elem {
+        Elem::Node(_) => ElemKind::Node,
+        Elem::Edge(_) => ElemKind::Edge,
+    };
+    // The filter takes a test that cannot fail, so a failure is kept here and given after.
+    let failed = Cell::new(None);
+    let answer = |read: Result<bool, StoreError>| {
+        read.unwrap_or_else(|e| {
+            failed.set(Some(e));
+            false
+        })
+    };
+    let has = |name: &String| {
+        answer(match store.label(name, kind) {
+            Ok(Some(label)) => store.has_label(elem, label),
+            Ok(None) => Ok(false),
+            Err(e) => Err(e),
+        })
+    };
+    let holds = label_filter_matches(label, answer(store.has_any_label(elem)), &has);
+    match failed.get() {
+        Some(e) => Err(e),
+        None => Ok(holds),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use partiql_value::{GEdgeId, GNodeId, GraphBuilder};
+    use partiql_value::GraphBuilder;
 
     #[test]
     fn element_functions_read_the_topology() {
@@ -172,18 +220,12 @@ mod tests {
             .build()
             .expect("graph");
         let t = g.topology();
-        let (a, b) = (
-            GElemRef::Node(GNodeId::new(0)),
-            GElemRef::Node(GNodeId::new(1)),
-        );
-        let (e, u) = (
-            GElemRef::Edge(GEdgeId::new(0)),
-            GElemRef::Edge(GEdgeId::new(1)),
-        );
-        let run = |f: &ElementFn, args: &[Option<GElemRef>]| call(f, t, args, |_| true);
+        let (a, b) = (ElemKey::Node(0), ElemKey::Node(1));
+        let (e, u) = (ElemKey::Edge(0), ElemKey::Edge(1));
+        let run = |f: &ElementFn, args: &[Option<ElemKey>]| call(f, &**t, args, |_| true);
         assert_eq!(
             run(&ElementFn::ElementId, &[Some(e)]),
-            Ok(ElementValue::Id("e"))
+            Ok(ElementValue::Id("e".into()))
         );
         assert_eq!(run(&ElementFn::ElementId, &[None]), Ok(ElementValue::Null));
         let labeled = ElementFn::IsLabeled(LabelFilter::Named("A".to_string()));
@@ -220,11 +262,11 @@ mod tests {
         // The caller's test reads the element it is given
         let only_a = |elem| elem == a;
         assert_eq!(
-            call(&ElementFn::PropertyExists, t, &[Some(a)], only_a),
+            call(&ElementFn::PropertyExists, &**t, &[Some(a)], only_a),
             Ok(ElementValue::Bool(true))
         );
         assert_eq!(
-            call(&ElementFn::PropertyExists, t, &[Some(b)], only_a),
+            call(&ElementFn::PropertyExists, &**t, &[Some(b)], only_a),
             Ok(ElementValue::Bool(false))
         );
         assert_eq!(run(&labeled, &[None]), Ok(ElementValue::Null));
@@ -251,7 +293,7 @@ mod tests {
     fn all_different_small_and_large() {
         let nodes = |ids: &[u32]| {
             ids.iter()
-                .map(|i| GElemRef::Node(GNodeId::new(*i)))
+                .map(|i| ElemKey::Node(u64::from(*i)))
                 .collect::<Vec<_>>()
         };
         assert!(all_different(&mut nodes(&[0, 1])));
@@ -261,9 +303,9 @@ mod tests {
         assert!(all_different(&mut nodes(&[0, 1, 2, 3, 4, 5, 6, 7, 8])));
         assert!(!all_different(&mut nodes(&[8, 1, 2, 3, 4, 5, 6, 7, 8])));
         let mut mixed = nodes(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-        mixed.push(GElemRef::Edge(GEdgeId::new(0)));
+        mixed.push(ElemKey::Edge(0));
         assert!(all_different(&mut mixed));
-        mixed.push(GElemRef::Node(GNodeId::new(5)));
+        mixed.push(ElemKey::Node(5));
         assert!(!all_different(&mut mixed));
     }
 }

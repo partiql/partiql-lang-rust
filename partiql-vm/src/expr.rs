@@ -2322,7 +2322,9 @@ impl ExprCompiler<'_> {
             | Expr::Concat(..)
             | Expr::In(..)
             | Expr::Overlaps(..) => self.compile_binary(expr),
-            Expr::Not(expr) => self.compile_unary(expr, |dst, src| Inst::NotBool { dst, src, strict }),
+            Expr::Not(expr) => {
+                self.compile_unary(expr, |dst, src| Inst::NotBool { dst, src, strict })
+            }
             Expr::Neg(expr) => self.compile_unary(expr, |dst, src| Inst::NegNum { dst, src }),
             // Unary + is a no-op on numeric values
             Expr::Pos(expr) => self.compile_expr(expr),

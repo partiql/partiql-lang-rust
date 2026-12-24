@@ -116,7 +116,10 @@ impl PrettyDoc for Graph {
         D::Doc: Clone,
         A: Clone,
     {
-        let Graph::Simple(g) = self;
+        let g = match self {
+            Graph::Simple(g) => g,
+            Graph::Store(_) => return arena.text("<graph store>"),
+        };
         let symbol = |s: &str| format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"));
         let t = g.topology();
         let labels = |e: GElemRef| {

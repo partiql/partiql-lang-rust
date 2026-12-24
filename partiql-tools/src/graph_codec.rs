@@ -211,11 +211,6 @@ pub(crate) fn write_graph(
             buf.push(match ends.direction {
                 EdgeDirection::Directed => DIRECTED,
                 EdgeDirection::Undirected => UNDIRECTED,
-                _ => {
-                    return Err(refuse(
-                        "only directed and undirected graph edges can be stored",
-                    ))
-                }
             });
             for end in [ends.from, ends.to] {
                 buf.extend_from_slice(&(end.index() as u32).to_le_bytes());

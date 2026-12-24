@@ -8,6 +8,8 @@ use partiql_json_item::{JsonDecimal, JsonKind, JsonScalar, JsonView};
 use serde_json::{Map, Value};
 
 pub mod eval;
+pub mod members;
+pub mod mutate;
 
 /// Renders an item as PLK's `JsonTextParserTest.render` does, with each scalar's PartiQL type. A DOUBLE shows
 /// Java's `Double.toString` when `java_doubles` is set, else its bits, as the golden file does.
