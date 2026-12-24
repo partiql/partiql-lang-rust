@@ -7,6 +7,7 @@
 //! fields it loads, every register the query uses (from one allocator), and every
 //! expression, already lowered to register references. Emission only walks the tree.
 
+use crate::aggregate::SUM_REGS;
 use crate::arena::SlotId;
 use crate::catalog::CompilationContext;
 use crate::error::{count_u16, EngineError, Result};
@@ -1707,23 +1708,22 @@ impl<'a> Lowerer<'a> {
                 }),
                 false => None,
             };
-            let accum = self.alloc_reg()?;
-            let (steps, finalize) = match &agg.func {
-                // AVG keeps a sum and a count
-                partiql_logical::AggFunc::AggAvg => (
-                    vec![(AggFunc::Sum, accum), (AggFunc::Count, self.alloc_reg()?)],
-                    AggFunc::Avg,
-                ),
-                other => {
-                    let func = agg_func(other)?;
-                    (vec![(func, accum)], func)
-                }
+            let func = agg_func(&agg.func)?;
+            let regs = match func {
+                AggFunc::Sum | AggFunc::Avg => SUM_REGS,
+                _ => 1,
             };
+            let accum = self.alloc(regs)?.start;
+            let mut steps = vec![(func, accum)];
+            // AVG keeps a count after its sum
+            if let AggFunc::Avg = func {
+                steps.push((AggFunc::Count, self.alloc_reg()?));
+            }
             aggs.push(GroupAgg {
                 input,
                 distinct,
                 steps,
-                finalize,
+                finalize: func,
                 accum,
             });
         }
