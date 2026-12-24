@@ -8,11 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- partiql-eval, partiql-vm (EXPERIMENTAL): a path that starts with a label and an equality, such as `(a:Person WHERE a.id = 4)`, finds its start in the index too.
-- partiql-eval, partiql-vm (EXPERIMENTAL): a node pattern with one label, such as `(t:Table)`, starts from the graph's list of that label's nodes. Nodes without the label are no longer charged, so `used()` drops.
-- *BREAKING* partiql-graph (EXPERIMENTAL): `kernel::NodePayloads` gives a property by its position, and `kernel::property_facts` tells its kind and position over every node of a label.
+- partiql-eval, partiql-vm (EXPERIMENTAL): a path that starts with a label and an equality, such as `(a:Person WHERE a.id = 4)`, finds its start in the index too ([#987](https://github.com/partiql/partiql-lang-rust/pull/987)).
+- partiql-eval, partiql-vm (EXPERIMENTAL): a path whose first node has a WHERE that cannot raise an error, such as `t.w < 100` over integers, tests it with less work per node.
+- partiql-eval, partiql-vm (EXPERIMENTAL): a node pattern with one label, such as `(t:Table)`, starts from the graph's list of that label's nodes. Nodes without the label are no longer charged, so `used()` drops ([#987](https://github.com/partiql/partiql-lang-rust/pull/987)).
 - *BREAKING* partiql-parser: a query that nests more than `MAX_NESTING` (200) levels deep, or has a chain past `MAX_CHAIN` (6,144 operators, 1,024 `UNION`s, or 256 joins, `INTERSECT`s or `EXCEPT`s), is a parse error ([#827](https://github.com/partiql/partiql-lang-rust/issues/827)).
-- *BREAKING* partiql-graph (EXPERIMENTAL): `And` and `Or` of `kernel::Kernel` and `kernel::Proven` hold a list of operands, not two ([#972](https://github.com/partiql/partiql-lang-rust/pull/972)).
+- *BREAKING* partiql-graph (EXPERIMENTAL): `And` and `Or` of `kernel::Kernel` hold a list of operands, not two ([#972](https://github.com/partiql/partiql-lang-rust/pull/972)).
 - *BREAKING* partiql-ast, partiql-logical: `BinOp` and `ValueExpr` implement `Drop`, so their fields cannot be moved out of them. Match them by reference, or clone the fields ([#972](https://github.com/partiql/partiql-lang-rust/pull/972)).
 - *BREAKING* partiql-eval, partiql-vm: SUM and AVG of integers use the exact total, and SUM is a DECIMAL when the total does not fit an INTEGER. A total out of the range of a DECIMAL is an error in both modes, and COLL_AVG of floats is a float ([#982](https://github.com/partiql/partiql-lang-rust/pull/982)).
 - *BREAKING* partiql-logical-planner: a bare variable in brackets, as in `t[v]`, is a list index, where it read the field named `v`. To read a field, write `t.v`, `t['v']` or `t[CAST(v AS STRING)]` ([#975](https://github.com/partiql/partiql-lang-rust/pull/975)).
@@ -138,19 +138,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
-- partiql-graph-store (EXPERIMENTAL): a store that lists the nodes of each label gives them in `GraphStore::for_each_labeled_node`. The default lists none.
-- partiql-value: `Tuple::value_at` and `GraphTopology::labeled_nodes`.
+- partiql-value: `Tuple::attr_position`, `Tuple::value_at` and `GraphTopology::labeled_nodes` ([#987](https://github.com/partiql/partiql-lang-rust/pull/987)).
 - partiql-vm (EXPERIMENTAL): `RegisterReader::to_value` copies a row to a `Value` that outlives it ([#976](https://github.com/partiql/partiql-lang-rust/pull/976)).
 - partiql-vm: `CASE`, searched and simple. A branch runs only when it is taken ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - partiql-logical-planner, partiql-eval, partiql-vm: `<expr> IS [NOT] STRING`, `STRUCT` and `LIST` ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
-- partiql-graph-store (EXPERIMENTAL): a new crate with `GraphStore`, the trait a graph that PartiQL does not own implements. Its `testkit` feature has `check_store`, which checks a store against the trait's rules. A store may also keep counts by label ([#966](https://github.com/partiql/partiql-lang-rust/pull/966), [#979](https://github.com/partiql/partiql-lang-rust/pull/979)).
+- partiql-graph-store (EXPERIMENTAL): a new crate with `GraphStore`, the trait a graph that PartiQL does not own implements. Its `testkit` feature has `check_store`, which checks a store against the trait's rules. A store may also keep counts by label and a list of the nodes of each label ([#966](https://github.com/partiql/partiql-lang-rust/pull/966), [#979](https://github.com/partiql/partiql-lang-rust/pull/979), [#987](https://github.com/partiql/partiql-lang-rust/pull/987)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): graph matching runs over a graph store, bound as `Graph::Store` or `GraphHandle::Store`. A store that fails is a fatal error in both modes ([#966](https://github.com/partiql/partiql-lang-rust/pull/966)).
 - partiql-logical: `ValueExpr::is_boolean_or_unknown` tells whether an expression can only be a boolean, `NULL` or `MISSING` ([#968](https://github.com/partiql/partiql-lang-rust/pull/968)).
 - pqlite (EXPERIMENTAL): `CREATE PROPERTY GRAPH` and `DROP PROPERTY GRAPH` run, and `MATCH` reads the graph by name, built from its tables' rows for each statement. The first one stamps schema version 5.
 - partiql-logical, partiql-logical-planner (EXPERIMENTAL): `LogicalStatement::CreatePropertyGraph` and `DropPropertyGraph` plan the two statements, and `PropertyGraphDef` holds the checked definition.
 - partiql-graph (EXPERIMENTAL): `materialize` builds the graph of a `PropertyGraphDef` from rows, with errors 22004, 22G0L and 22000 for rows that make no graph.
 - partiql-catalog: `ReadOnlyCatalog::is_property_graph` tells the planner which names are property graphs. It defaults to none.
-- partiql-graph (EXPERIMENTAL): `kernel` and `seed` hold the node WHERE kernels and seed indexes both engines use, over any graph that implements `kernel::NodePayloads`. partiql-value's `Derived` keeps them with a graph value.
+- partiql-graph (EXPERIMENTAL): `kernel` and `seed` hold the node WHERE kernels and seed indexes both engines use, over any graph that implements `kernel::NodePayloads`. `GraphHost::proven_where` tests a proven WHERE at every node of a scan. partiql-value's `Derived` keeps them with a graph value.
 - pqlite (EXPERIMENTAL): `read()` and friends read `$json` Ion as a value of type JSON, text output prints it in a form that reads back, and tables store it. The first one stored stamps schema version 4 ([#951](https://github.com/partiql/partiql-lang-rust/pull/951)).
 - partiql-extension-ion (EXPERIMENTAL): new `is_json` and `decode_json` read one `$json` value from any Ion reader ([#951](https://github.com/partiql/partiql-lang-rust/pull/951)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): every comparison that reaches a value of type JSON at any depth is FEATURE_NOT_SUPPORTED, fatal, as RFC 0107 leaves comparison for later: `=`, `<`, `BETWEEN`, `IN`, joins, `DISTINCT`, `GROUP BY`, `ORDER BY`, `MIN`, `MAX` and the matching set operations ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).

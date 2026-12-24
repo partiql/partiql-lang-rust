@@ -962,3 +962,28 @@ fn try_from_parts_shares_the_topology() {
         }
     );
 }
+
+/// Each label's nodes come once, in node order, whatever other labels they have.
+#[test]
+fn labeled_nodes_lists_the_nodes_of_each_label() {
+    let g = GraphBuilder::new()
+        .node("n0", ["B", "A"], None)
+        .node("n1", NO_LABELS, None)
+        .node("n2", ["A"], None)
+        .node("n3", ["B"], None)
+        .edge("e0", "n0", "n1", ["E", "A"], None, D)
+        .build()
+        .expect("graph");
+    let t = g.topology();
+    let listed = |label: &str| -> Vec<usize> {
+        let nodes = t.labeled_nodes(t.label_id(label).expect("a label"));
+        nodes.iter().map(|n| n.index()).collect()
+    };
+    assert_eq!(listed("A"), [0, 2]);
+    assert_eq!(listed("B"), [0, 3]);
+    // Only an edge has it.
+    assert_eq!(listed("E"), [0; 0]);
+    // Not a label of this graph.
+    assert_eq!(t.labeled_nodes(GLabelId::new(3)), []);
+    assert_eq!(t.labeled_nodes(GLabelId::new(u32::MAX)), []);
+}

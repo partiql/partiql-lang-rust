@@ -963,15 +963,25 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
     }
 
     /// How many nodes the scan of `label` reads, and how many of them the label admits. `None` when
-    /// the store has no counts by label.
+    /// the store has no counts by label, or fails.
     fn scan_size(&self, label: &LabelFilter<StoreTypes<S>>) -> Option<(usize, usize)> {
         if let LabelFilter::Always = label {
             return Some((self.node_count(), self.node_count()));
         }
         let admitted = self.nodes_admitted(label)?;
-        let listed = matches!(label, LabelFilter::Named(l)
-            if self.store.for_each_labeled_node(*l, |_| ControlFlow::Break(())).is_some());
-        Some((if listed { admitted } else { self.node_count() }, admitted))
+        let list = match label {
+            LabelFilter::Named(l) => self
+                .store
+                .for_each_labeled_node(*l, |_| ControlFlow::Break(())),
+            _ => None,
+        };
+        let read = match list {
+            None => self.node_count(),
+            Some(Ok(())) => admitted,
+            // The scan reads the list again, and reports the error.
+            Some(Err(_)) => return None,
+        };
+        Some((read, admitted))
     }
 
     #[inline]
@@ -1066,7 +1076,8 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
         };
         // The scan charges one unit per node, one per variable for each WHERE (at least one),
         // and one per node kept, or less when there is a label. Asking for the index only when
-        // that fits keeps a small budget from paying for an index build.
+        // that fits keeps a small budget from paying for an index build. The scan of one label may
+        // cost less than this, and it then runs where the index would have fit too.
         let nodes = self.node_count();
         let per_where = self.where_units();
         let tested = nodes.checked_mul(per_where.checked_add(1)?)?;
@@ -1085,7 +1096,10 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
             return None;
         }
         // The nodes not found cost what they cost the scan: the test of each node it reads, and the
-        // WHERE of each one the label admits. Each node found is tested as the scan tests it.
+        // WHERE of each one the label admits. The nodes found have the label, so only the WHERE is
+        // left to test.
+        // The host has an index only for a graph value, which always counts its nodes by label, so
+        // the counts are not asked for before the index.
         let (read, admitted) = self.scan_size(&spec.label)?;
         let mut found = found;
         found.retain(|n| {
@@ -1100,7 +1114,7 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
         }
         let mut heads = Vec::with_capacity(found.len());
         for node in found.into_iter().filter_map(S::Node::from_u64) {
-            if self.node_matches(binder, spec, &node) {
+            if self.node_value_matches(binder, &spec.filter, &node) {
                 MatchStats::add(&self.stats.paths, 1);
                 if let Err(stop) = self.charge(1) {
                     return Some(Err(stop));

@@ -4,6 +4,7 @@
 //! equal on both engines and in both modes, and the list saves one unit for each other node.
 
 use partiql_catalog::catalog::PartiqlCatalog;
+use partiql_eval::graph_test_support::seed_index_builds;
 use partiql_eval::plan::EvaluationMode;
 use partiql_value::{tuple, EdgeDirection, Graph, GraphBuilder, Tuple, Value};
 use rust_decimal::Decimal;
@@ -213,7 +214,8 @@ fn an_index_and_a_label_give_what_the_scan_gives() {
                     for run in [eval, vm] {
                         let what = format!("{seeded} (kind {kind}, strict: {strict})");
                         let (expected, scan) = run(&graph, strict, usize::MAX, &scanned);
-                        // The first run asks for the index, and the second builds it.
+                        // partiql-eval reads the same graph value in each run: the first asks for
+                        // the index, and the second builds it. The VM makes its own graph each time.
                         for _ in 0..2 {
                             assert_eq!(run(&graph, strict, usize::MAX, &seeded).0, expected);
                         }
@@ -228,6 +230,35 @@ fn an_index_and_a_label_give_what_the_scan_gives() {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Both engines use the index under a label. `MATCH` runs once for each row of `o` over one graph
+/// value, so the second row builds the index, and the third only reads it.
+#[test]
+fn a_labeled_start_builds_one_index_on_each_engine() {
+    for label in ["A", "A|B", "!A", "A&!B"] {
+        let query = |condition: &str| {
+            format!(
+                "SELECT o.k AS k, r.i AS i FROM << {{'k': 1}}, {{'k': 2}}, {{'k': 3}} >> AS o, GRAPH_TABLE (g MATCH (t:{label} WHERE {condition}) COLUMNS (ELEMENT_ID(t) AS i)) AS r"
+            )
+        };
+        for strict in [false, true] {
+            for run in [eval, vm] {
+                let graph = graph(0);
+                let before = seed_index_builds();
+                let scanned = run(&graph, strict, usize::MAX, &query("(t.s = 'x') = TRUE"));
+                assert_eq!(seed_index_builds(), before, "{label} (strict: {strict})");
+                let seeded = run(&graph, strict, usize::MAX, &query("t.s = 'x'"));
+                assert_eq!(
+                    seed_index_builds(),
+                    before + 1,
+                    "{label} (strict: {strict})"
+                );
+                assert_eq!(seeded, scanned, "{label} (strict: {strict})");
+                assert!(seeded.0.is_ok_and(|rows| !rows.is_empty()), "{label}");
             }
         }
     }

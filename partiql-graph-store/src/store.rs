@@ -285,7 +285,9 @@ pub trait GraphStore: 'static {
     /// called, when the store keeps none; matching then reads every node and tests its label.
     ///
     /// Matching does not test the label of a node given here, and charges nothing for the nodes
-    /// not given. A store gives `None` for every call or for none. The default is `None`.
+    /// not given. So a list with a node that does not have the label, that leaves one out, or that
+    /// gives one twice gives wrong rows. `testkit::check_store` finds that. A store gives `None` for
+    /// every call or for none. The default is `None`.
     fn for_each_labeled_node<F>(&self, label: Self::Label, f: F) -> Option<Result<(), StoreError>>
     where
         F: FnMut(Self::Node) -> ControlFlow<()>,

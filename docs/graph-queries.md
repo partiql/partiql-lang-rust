@@ -308,6 +308,9 @@ A query over a store differs from one over a graph value in these ways:
 - A store may answer `property = literal` from an index of its own (`GraphStore::seed`). A query
   asks it only in `Permissive` mode, for a `WHERE` that is that one comparison. The match then
   charges only for the nodes the index gives.
+- A store may keep a list of the nodes of each label (`GraphStore::for_each_labeled_node`). A first
+  node with one label then reads only that list and charges only for its nodes. The match does not test
+  their labels, so the list must be exact and in the order of `for_each_node`. `check_store` checks it.
 - A store that fails stops the query with an error in both modes.
 - A store cannot be written as Ion, and prints as `<graph store>`.
 
@@ -1184,6 +1187,10 @@ running too long, each query has a work budget for its graph matching, `max_grap
 Work is counted in units: nodes tested, edges read, paths kept, element `WHERE` clauses
 evaluated, join rows built and probed, and the lists that aggregates read. The default is 1,000,000 units
 (`partiql_eval::eval::DEFAULT_MAX_GRAPH_BINDINGS`).
+
+A first node with one label, such as `(t:Table)`, tests only the nodes with that label, over a
+graph value or a store that lists its nodes by label. One with no label, or with a label expression
+such as `A|B` or `!A`, tests every node.
 
 `BasicContext::with_max_graph_bindings` takes the `BasicContext` by value and returns a
 `GraphLimitContext` that wraps it with the given budget. `GraphLimitContext::inner` returns a

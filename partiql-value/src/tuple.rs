@@ -67,7 +67,7 @@ impl Tuple {
     #[inline]
     #[must_use]
     pub fn get(&self, attr: &BindingsName<'_>) -> Option<&Value> {
-        self.find_value(attr).map(|i| &self.vals[i])
+        self.attr_position(attr).map(|i| &self.vals[i])
     }
 
     /// The value of the attribute at position `at`, in the order of [`Self::pairs`].
@@ -80,19 +80,21 @@ impl Tuple {
     #[inline]
     #[must_use]
     pub fn take_val(self, attr: &BindingsName<'_>) -> Option<Value> {
-        self.find_value(attr)
+        self.attr_position(attr)
             .and_then(|i| self.vals.into_iter().nth(i))
     }
 
+    /// The position of the first attribute that `attr` names, in the order of [`Self::pairs`].
     #[inline(always)]
-    fn find_value(&self, attr: &BindingsName<'_>) -> Option<usize> {
+    #[must_use]
+    pub fn attr_position(&self, attr: &BindingsName<'_>) -> Option<usize> {
         let matcher = attr.matcher();
         self.attrs.iter().position(|a| matcher.matches(a))
     }
 
     #[inline]
     pub fn remove(&mut self, attr: &BindingsName<'_>) -> Option<Value> {
-        match self.find_value(attr) {
+        match self.attr_position(attr) {
             Some(i) => {
                 self.attrs.remove(i);
                 Some(self.vals.remove(i))
