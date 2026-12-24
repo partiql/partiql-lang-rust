@@ -16,10 +16,10 @@ mod scope;
 mod tests;
 
 use partiql_ast::ast::{
-    self, BagOperator, CaseSensitivity, Expr, FromLet, FromLetKind, FromSource, GroupByExpr,
-    GroupingStrategy, Join, JoinKind, JoinSpec, LimitOffsetClause, NullOrderingSpec, OrderByExpr,
-    OrderingSpec, PathStep, ProjectItem, Projection, ProjectionKind, Query, QuerySet, Select,
-    SetQuantifier, SymbolPrimitive,
+    self, BagOpExpr, BagOperator, CaseSensitivity, Expr, FromLet, FromLetKind, FromSource,
+    GroupByExpr, GroupingStrategy, Join, JoinKind, JoinSpec, LimitOffsetClause, NullOrderingSpec,
+    OrderByExpr, OrderingSpec, PathStep, ProjectItem, Projection, ProjectionKind, Query, QuerySet,
+    Select, SetQuantifier, SymbolPrimitive,
 };
 use partiql_ast_passes::error::{AstTransformError, AstTransformationError};
 use partiql_ast_passes::graph::GraphForm;
@@ -222,35 +222,7 @@ impl<'a> Lowerer<'a> {
     /// Lowers a set operation or an expression query (anything but a SELECT).
     fn lower_query_set(&mut self, set: &QuerySet, outer: Option<&Scope<'_>>) -> Result<OpId> {
         match set {
-            QuerySet::BagOp(bag_op) => {
-                // Lowering does not check that the two sides' schemas are compatible
-                // (`SELECT 1 UNION SELECT DATE '2024-01-01'` is planned and evaluated); the
-                // partiql-tests case `set op static analysis UNION INT and DATE` expects it to
-                // fail when planned.
-                let bag_op = &bag_op.node;
-                let lhs = self.lower_query(&bag_op.lhs.node, outer)?;
-                let rhs = self.lower_query(&bag_op.rhs.node, outer)?;
-                let op = match bag_op.bag_op {
-                    BagOperator::Union => logical::BagOperator::Union,
-                    BagOperator::Except => logical::BagOperator::Except,
-                    BagOperator::Intersect => logical::BagOperator::Intersect,
-                    BagOperator::OuterUnion => logical::BagOperator::OuterUnion,
-                    BagOperator::OuterExcept => logical::BagOperator::OuterExcept,
-                    BagOperator::OuterIntersect => logical::BagOperator::OuterIntersect,
-                    _ => return Err(nyi("Unsupported bag operator")),
-                };
-                let setq = match bag_op.setq {
-                    Some(SetQuantifier::All) => logical::SetQuantifier::All,
-                    Some(SetQuantifier::Distinct) | None => logical::SetQuantifier::Distinct,
-                    Some(_) => return Err(nyi("Unsupported set quantifier")),
-                };
-                let id = self
-                    .plan
-                    .add_operator(BindingsOp::BagOp(logical::BagOp { bag_op: op, setq }));
-                self.plan.add_flow_with_branch_num(lhs, id, 0);
-                self.plan.add_flow_with_branch_num(rhs, id, 1);
-                Ok(id)
-            }
+            QuerySet::BagOp(bag_op) => self.lower_bag_op(&bag_op.node, outer),
             QuerySet::Expr(expr) => {
                 let scope = Scope::new(outer);
                 let expr = self.lower_expr(expr, Cx::new(&scope, Clause::Value))?;
@@ -262,6 +234,47 @@ impl<'a> Lowerer<'a> {
             QuerySet::Table(_) => Err(nyi("QuerySet::Table")),
             _ => Err(nyi("Unsupported query set")),
         }
+    }
+
+    /// Lowers a set operation. A chain such as `a UNION b UNION c` nests to the left, so its
+    /// left operands are lowered in a loop, as in [`Self::lower_bin_op`].
+    fn lower_bag_op(&mut self, bag_op: &BagOpExpr, outer: Option<&Scope<'_>>) -> Result<OpId> {
+        let (mut first, mut chain) = (&bag_op.lhs.node, vec![bag_op]);
+        while let (QuerySet::BagOp(lhs), None, None) =
+            (&first.set.node, &first.order_by, &first.limit_offset)
+        {
+            chain.push(&lhs.node);
+            first = &lhs.node.lhs.node;
+        }
+        let mut lhs = self.lower_query(first, outer)?;
+        while let Some(bag_op) = chain.pop() {
+            // Lowering does not check that the two sides' schemas are compatible
+            // (`SELECT 1 UNION SELECT DATE '2024-01-01'` is planned and evaluated); the
+            // partiql-tests case `set op static analysis UNION INT and DATE` expects it to
+            // fail when planned.
+            let rhs = self.lower_query(&bag_op.rhs.node, outer)?;
+            let op = match bag_op.bag_op {
+                BagOperator::Union => logical::BagOperator::Union,
+                BagOperator::Except => logical::BagOperator::Except,
+                BagOperator::Intersect => logical::BagOperator::Intersect,
+                BagOperator::OuterUnion => logical::BagOperator::OuterUnion,
+                BagOperator::OuterExcept => logical::BagOperator::OuterExcept,
+                BagOperator::OuterIntersect => logical::BagOperator::OuterIntersect,
+                _ => return Err(nyi("Unsupported bag operator")),
+            };
+            let setq = match bag_op.setq {
+                Some(SetQuantifier::All) => logical::SetQuantifier::All,
+                Some(SetQuantifier::Distinct) | None => logical::SetQuantifier::Distinct,
+                Some(_) => return Err(nyi("Unsupported set quantifier")),
+            };
+            let id = self
+                .plan
+                .add_operator(BindingsOp::BagOp(logical::BagOp { bag_op: op, setq }));
+            self.plan.add_flow_with_branch_num(lhs, id, 0);
+            self.plan.add_flow_with_branch_num(rhs, id, 1);
+            lhs = id;
+        }
+        Ok(lhs)
     }
 
     /// Lowers a SELECT query, clause by clause in scoping order.
@@ -283,74 +296,133 @@ impl<'a> Lowerer<'a> {
         }
 
         let outer_aggs = std::mem::take(&mut self.aggs);
+        let mut clauses = Box::default();
+        self.lower_select_clauses(select, order_by, limit_offset, outer, &mut clauses)?;
+        let aggregate_exprs = std::mem::replace(&mut self.aggs, outer_aggs);
+        Ok(self.add_select_operators(select, *clauses, aggregate_exprs))
+    }
+
+    /// Lowers the clauses of a SELECT query into `clauses`, on the heap: a subquery in a clause
+    /// lowers inside this call, once per level of nesting.
+    fn lower_select_clauses(
+        &mut self,
+        select: &Select,
+        order_by: Option<&OrderByExpr>,
+        limit_offset: Option<&LimitOffsetClause>,
+        outer: Option<&Scope<'_>>,
+        clauses: &mut SelectClauses,
+    ) -> Result<()> {
         let mut scope = Scope::new(outer);
-        // Operators in evaluation order; WHERE comes right after FROM.
-        let mut ops = vec![];
 
         // FROM binds its items' names into `scope`.
         let mut project_all_mode = ProjectAllMode::default();
         if let Some(from) = &select.from {
             let (op, mode) = self.lower_from_source(&from.node.source, &mut scope)?;
-            ops.push(op);
+            clauses.ops.push(op);
             project_all_mode = mode;
         }
 
         if let Some(where_clause) = &select.where_clause {
             let cx = Cx::new(&scope, Clause::Where).coerce(true);
-            let expr = self.lower_expr(&where_clause.node.expr, cx)?;
-            ops.push(
-                self.plan
-                    .add_operator(BindingsOp::Filter(logical::Filter { expr })),
-            );
+            let op = self.lower_filter(&where_clause.node.expr, cx)?;
+            clauses.ops.push(op);
         }
 
+        self.lower_clauses_after_where(
+            select,
+            order_by,
+            limit_offset,
+            &mut scope,
+            project_all_mode,
+            clauses,
+        )
+    }
+
+    /// Apart from [`Self::lower_select_clauses`], so that a query nested in FROM or WHERE does
+    /// not hold what these clauses need.
+    fn lower_clauses_after_where(
+        &mut self,
+        select: &Select,
+        order_by: Option<&OrderByExpr>,
+        limit_offset: Option<&LimitOffsetClause>,
+        scope: &mut Scope<'_>,
+        project_all_mode: ProjectAllMode,
+        clauses: &mut SelectClauses,
+    ) -> Result<()> {
         // GROUP BY binds its keys and `GROUP AS` name into `scope`.
         // Aggregate arguments see the names from before GROUP BY.
         let pre_group = scope.prefix(scope.len());
-        let group_by = match &select.group_by {
-            Some(group_by) => Some(self.lower_group_by(&group_by.node, &mut scope)?),
-            None => None,
-        };
+        self.lower_group_and_having(select, scope, &pre_group, clauses)?;
 
-        let having = match &select.having {
-            Some(having) => {
-                let cx = Cx::new(&scope, Clause::Having)
-                    .coerce(true)
-                    .aggregates_over(&pre_group);
-                Some(self.lower_expr(&having.node.expr, cx)?)
-            }
-            None => None,
-        };
-
-        let mut projection =
-            self.lower_projection(&select.project.node, &scope, &pre_group, project_all_mode)?;
-        if let Some(group_by) = &group_by {
-            group_by.substitute_keys(&mut projection);
+        let projection =
+            self.lower_projection(&select.project.node, scope, &pre_group, project_all_mode)?;
+        let projection = clauses.projection.insert(projection);
+        if let Some(group_by) = &clauses.group_by {
+            group_by.substitute_keys(projection);
         }
 
-        let select_aliases = select_aliases(&projection);
-        let order_by = match order_by {
-            Some(order_by) => {
-                let cx = Cx {
-                    select_aliases: Some(&select_aliases),
-                    ..Cx::new(&scope, Clause::OrderBy).aggregates_over(&pre_group)
-                };
-                Some(self.lower_order_by(order_by, cx)?)
-            }
-            None => None,
-        };
-        let limit_offset = match limit_offset {
-            Some(limit_offset) => {
-                let cx = Cx::new(&scope, Clause::Limit);
-                Some(self.lower_limit_offset(limit_offset, cx)?)
-            }
-            None => None,
-        };
+        if let Some(order_by) = order_by {
+            let select_aliases = select_aliases(projection);
+            let cx = Cx {
+                select_aliases: Some(&select_aliases),
+                ..Cx::new(scope, Clause::OrderBy).aggregates_over(&pre_group)
+            };
+            clauses.order_by = Some(self.lower_order_by(order_by, cx)?);
+        }
+        if let Some(limit_offset) = limit_offset {
+            let cx = Cx::new(scope, Clause::Limit);
+            clauses.limit_offset = Some(self.lower_limit_offset(limit_offset, cx)?);
+        }
+        Ok(())
+    }
+
+    fn lower_group_and_having(
+        &mut self,
+        select: &Select,
+        scope: &mut Scope<'_>,
+        pre_group: &Scope<'_>,
+        clauses: &mut SelectClauses,
+    ) -> Result<()> {
+        if let Some(group_by) = &select.group_by {
+            clauses.group_by = Some(self.lower_group_by(&group_by.node, scope)?);
+        }
+
+        if let Some(having) = &select.having {
+            let cx = Cx::new(scope, Clause::Having)
+                .coerce(true)
+                .aggregates_over(pre_group);
+            clauses.having = Some(self.lower_expr(&having.node.expr, cx)?);
+        }
+        Ok(())
+    }
+
+    fn lower_filter(&mut self, expr: &Expr, cx: Cx<'_>) -> Result<OpId> {
+        let expr = self.lower_expr(expr, cx)?;
+        Ok(self
+            .plan
+            .add_operator(BindingsOp::Filter(logical::Filter { expr })))
+    }
+
+    /// Adds the operators of a SELECT query after its WHERE to the plan, in evaluation order,
+    /// and links them all. Returns the last one.
+    fn add_select_operators(
+        &mut self,
+        select: &Select,
+        clauses: SelectClauses,
+        aggregate_exprs: Vec<AggregateExpression>,
+    ) -> OpId {
+        let SelectClauses {
+            mut ops,
+            group_by,
+            having,
+            projection,
+            order_by,
+            limit_offset,
+        } = clauses;
 
         // The GROUP BY operator is built last, once every clause has added its aggregates.
         // Aggregates without a GROUP BY group the whole input into one group, keyed on
         // nothing: it is a group even when the input is empty (`COUNT(*)` of no rows is 0).
-        let aggregate_exprs = std::mem::replace(&mut self.aggs, outer_aggs);
         let group_by = match group_by {
             Some(group_by) => Some(group_by.into_op(aggregate_exprs)),
             None if !aggregate_exprs.is_empty() => Some(BindingsOp::GroupBy(logical::GroupBy {
@@ -374,7 +446,7 @@ impl<'a> Lowerer<'a> {
             having.map(|expr| BindingsOp::Having(logical::Having { expr })),
             order_by,
             limit_before_projection,
-            Some(projection),
+            projection,
             distinct.then_some(BindingsOp::Distinct),
             limit_after_distinct,
         ];
@@ -384,7 +456,7 @@ impl<'a> Lowerer<'a> {
         for pair in ops.windows(2) {
             self.plan.add_flow(pair[0], pair[1]);
         }
-        Ok(*ops.last().expect("a SELECT has a projection"))
+        *ops.last().expect("a SELECT has a projection")
     }
 
     /// Lowers a FROM source, binding each item's names into `scope` right after lowering its
@@ -406,22 +478,33 @@ impl<'a> Lowerer<'a> {
         from_let: &FromLet,
         scope: &mut Scope<'_>,
     ) -> Result<(OpId, ProjectAllMode)> {
+        let expr = self.lower_from_expr(from_let, scope)?;
+        self.scan_from_let(from_let, expr, scope)
+    }
+
+    fn lower_from_expr(&mut self, from_let: &FromLet, scope: &Scope<'_>) -> Result<ValueExpr> {
         // The source sees the items before this one, not this item's own names.
-        let expr = match (&from_let.kind, &*from_let.expr) {
+        match (&from_let.kind, &*from_let.expr) {
             (FromLetKind::GraphTable, Expr::GraphMatch(graph_match)) => self.lower_graph_match(
                 &graph_match.node,
                 Cx::new(scope, Clause::From),
                 GraphForm::GraphTable,
-            )?,
-            (FromLetKind::GraphTable, _) => {
-                return Err(AstTransformError::IllegalState(
-                    "GRAPH_TABLE over an expression that is not a graph match".into(),
-                ))
-            }
-            (_, Expr::Query(query)) => self.lower_subquery(&query.node, scope)?,
-            (_, expr) => self.lower_expr(expr, Cx::new(scope, Clause::From))?,
-        };
+            ),
+            (FromLetKind::GraphTable, _) => Err(AstTransformError::IllegalState(
+                "GRAPH_TABLE over an expression that is not a graph match".into(),
+            )),
+            (_, Expr::Query(query)) => self.lower_subquery(&query.node, scope),
+            (_, expr) => self.lower_expr(expr, Cx::new(scope, Clause::From)),
+        }
+    }
 
+    /// Adds the scan of a FROM item, whose source is lowered, and binds its names.
+    fn scan_from_let(
+        &mut self,
+        from_let: &FromLet,
+        expr: ValueExpr,
+        scope: &mut Scope<'_>,
+    ) -> Result<(OpId, ProjectAllMode)> {
         let (as_key, generated) = match from_let.as_alias.clone().or_else(|| infer_id(&expr)) {
             Some(name) => (name, false),
             None => (self.fresh_name(), true),
@@ -568,39 +651,7 @@ impl<'a> Lowerer<'a> {
         let cx = Cx::new(scope, Clause::Select).aggregates_over(pre_group);
         let op = match &projection.kind {
             ProjectionKind::ProjectStar => BindingsOp::ProjectAll(project_all_mode),
-            ProjectionKind::ProjectList(items) => {
-                let mut exprs = Vec::with_capacity(items.len());
-                for (i, item) in items.iter().enumerate() {
-                    let ProjectItem::ProjectExpr(item) = &item.node else {
-                        return Err(nyi("SELECT <expr>.*"));
-                    };
-                    // A SELECT-list item is a single-value context (spec section 9.1).
-                    let expr = match &*item.expr {
-                        // `SELECT x.*` parses as a path with one `.*` step. On a value lowering knows has
-                        // type JSON it is a compile error, as in PLK 1.9.0 (`PlanTyper.kt:1931`). Any other
-                        // `x.*` has no lowering yet.
-                        Expr::Path(path)
-                            if matches!(path.node.steps.as_slice(), [PathStep::PathUnpivot]) =>
-                        {
-                            let root = self.lower_expr(&path.node.root, cx.coerce(true))?;
-                            if !json::is_known_json(&root) {
-                                return Err(nyi("PathStep::PathUnpivot"));
-                            }
-                            self.errors
-                                .push(json::refuse_known_json("SELECT x.*", feature::SELECT_STAR));
-                            ValueExpr::Lit(Box::new(logical::Lit::Missing))
-                        }
-                        expr => self.lower_expr(expr, cx.coerce(true))?,
-                    };
-                    let alias = item
-                        .as_alias
-                        .clone()
-                        .or_else(|| infer_alias(&item.expr))
-                        .map_or_else(|| format!("_{}", i + 1), |alias| alias.value);
-                    exprs.push((alias, expr));
-                }
-                BindingsOp::Project(logical::Project { exprs })
-            }
+            ProjectionKind::ProjectList(items) => self.lower_project_list(items, cx)?,
             ProjectionKind::ProjectPivot(pivot) => BindingsOp::Pivot(logical::Pivot {
                 key: self.lower_expr(&pivot.key, cx)?,
                 value: self.lower_expr(&pivot.value, cx)?,
@@ -611,6 +662,46 @@ impl<'a> Lowerer<'a> {
             _ => return Err(nyi("Unsupported projection kind")),
         };
         Ok(op)
+    }
+
+    fn lower_project_list(
+        &mut self,
+        items: &[ast::AstNode<ProjectItem>],
+        cx: Cx<'_>,
+    ) -> Result<BindingsOp> {
+        let mut exprs = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            let ProjectItem::ProjectExpr(item) = &item.node else {
+                return Err(nyi("SELECT <expr>.*"));
+            };
+            let expr = self.lower_select_item(&item.expr, cx.coerce(true))?;
+            let alias = item
+                .as_alias
+                .clone()
+                .or_else(|| infer_alias(&item.expr))
+                .map_or_else(|| format!("_{}", i + 1), |alias| alias.value);
+            exprs.push((alias, expr));
+        }
+        Ok(BindingsOp::Project(logical::Project { exprs }))
+    }
+
+    /// Lowers a SELECT-list item, a single-value context (spec section 9.1).
+    fn lower_select_item(&mut self, item: &Expr, cx: Cx<'_>) -> Result<ValueExpr> {
+        match item {
+            // `SELECT x.*` parses as a path with one `.*` step. On a value lowering knows has
+            // type JSON it is a compile error, as in PLK 1.9.0 (`PlanTyper.kt:1931`). Any other
+            // `x.*` has no lowering yet.
+            Expr::Path(path) if matches!(path.node.steps.as_slice(), [PathStep::PathUnpivot]) => {
+                let root = self.lower_expr(&path.node.root, cx)?;
+                if !json::is_known_json(&root) {
+                    return Err(nyi("PathStep::PathUnpivot"));
+                }
+                self.errors
+                    .push(json::refuse_known_json("SELECT x.*", feature::SELECT_STAR));
+                Ok(ValueExpr::Lit(Box::new(logical::Lit::Missing)))
+            }
+            expr => self.lower_expr(expr, cx),
+        }
     }
 
     fn lower_order_by(&mut self, order_by: &OrderByExpr, cx: Cx<'_>) -> Result<BindingsOp> {
@@ -686,6 +777,18 @@ impl<'a> Lowerer<'a> {
         self.agg_ids += 1;
         format!("$__agg_{}", self.agg_ids)
     }
+}
+
+/// The lowered clauses of a SELECT query.
+#[derive(Default)]
+struct SelectClauses {
+    /// The operators of FROM and WHERE, already in the plan, in evaluation order.
+    ops: Vec<OpId>,
+    group_by: Option<GroupKeys>,
+    having: Option<ValueExpr>,
+    projection: Option<BindingsOp>,
+    order_by: Option<BindingsOp>,
+    limit_offset: Option<BindingsOp>,
 }
 
 /// A lowered GROUP BY, waiting for the query's aggregates.

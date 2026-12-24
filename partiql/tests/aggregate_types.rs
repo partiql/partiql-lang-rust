@@ -1,5 +1,5 @@
 //! SUM, AVG, ANY, EVERY and arithmetic over a value they do not take, on both engines: an error in strict mode, and
-//! MISSING in permissive mode.
+//! MISSING in permissive mode. Also the totals of SUM and AVG.
 
 use partiql_catalog::catalog::PartiqlCatalog;
 use partiql_eval::env::basic::MapBindings;
@@ -146,7 +146,6 @@ fn arithmetic_refuses_a_value_that_is_not_a_number() {
 /// last row: an error in reading any row comes first. partiql-eval reports every error, so only the VM's is checked.
 #[test]
 fn an_error_in_a_row_comes_before_an_error_of_an_aggregate() {
-    const MAX: i64 = i64::MAX;
     let not_a_number = "type error: CAST to INT: the text 'x' is not a number";
     let bad_row = "CASE WHEN v = 1 THEN 'a' ELSE CAST('x' AS INT) END";
     let any_first = "type error: ANY cannot aggregate a value of type INT";
@@ -155,32 +154,29 @@ fn an_error_in_a_row_comes_before_an_error_of_an_aggregate() {
         (format!("SUM({bad_row}) AS s FROM [1, 2] AS v"), not_a_number),
         (format!("ANY({bad_row}) AS s FROM [1, 2] AS v"), not_a_number),
         (
-            format!("SUM(CASE WHEN v = 1 THEN CAST('x' AS INT) ELSE v END) AS s FROM [{MAX}, 2, 1] AS v"),
+            "SUM(CASE WHEN v = 2 THEN CAST('x' AS INT) ELSE v END) AS s FROM [1.0, `nan`, 2] AS v".to_string(),
             not_a_number,
         ),
         // Then the first row's error, and in one row the first aggregate's
         ("SUM(v) AS s, ANY(v) AS a FROM [1, true] AS v".to_string(), any_first),
         ("SUM(v) AS s, ANY(v) AS a FROM ['a', 1] AS v".to_string(), sum),
-        (format!("SUM(v) AS s FROM [{MAX}, 1, 'a'] AS v"), "arithmetic error: overflow"),
+        (format!("SUM(v) AS s FROM [{DECIMAL_MAX}, 1, 'a'] AS v"), sum),
         // An aggregate inside a row has errors of its own
         (
             "SUM(v) AS s, COUNT((SELECT SUM(w) AS x FROM <<1>> AS w)) AS c FROM ['a', 1] AS v".to_string(),
             sum,
         ),
         (
-            format!("SUM(v) AS s, COUNT((SELECT SUM(w + v) AS x FROM [{MAX}] AS w)) AS c FROM [-1, true, 1] AS v"),
+            format!("SUM(v) AS s, COUNT((SELECT SUM(w + v) AS x FROM [{INT_MAX}] AS w)) AS c FROM [-1, true, 1] AS v"),
             "type error: arithmetic takes numbers, not INT and BOOL",
         ),
     ] {
         let query = format!("SELECT {query}");
         assert_eq!(vm(&query, true), Err(error.to_string()), "{query}");
     }
-    // An overflow is an error in permissive mode too
-    let query = format!("SELECT AVG(v) AS s, COUNT(*) AS c FROM [{MAX}, 1] AS v");
-    assert_eq!(
-        vm(&query, false),
-        Err("arithmetic error: overflow".to_string())
-    );
+    // A total out of range is an error in permissive mode too
+    let query = format!("SELECT AVG(v) AS s, COUNT(*) AS c FROM [{DECIMAL_MAX}, 1] AS v");
+    assert_eq!(vm(&query, false), Err(TOTAL_OUT_OF_RANGE.to_string()));
 }
 
 #[test]
@@ -226,5 +222,138 @@ fn aggregates_without_group_by() {
             let want = legacy(&expected, false);
             assert_eq!(both(&query, strict), [want.clone(), want], "{query}, strict: {strict}");
         }
+    }
+}
+
+const INT_MAX: &str = "9223372036854775807";
+const INT_MIN: &str = "(-9223372036854775807 - 1)";
+const DECIMAL_MAX: &str = "79228162514264337593543950335.";
+const TOTAL_OUT_OF_RANGE: &str = "arithmetic error: the total is out of range";
+
+#[test]
+fn a_total_out_of_range_is_an_error() {
+    for name in ["SUM", "AVG"] {
+        for rows in [
+            format!("<<{DECIMAL_MAX}, 1.0>>"),
+            format!("<<{DECIMAL_MAX}, 1>>"),
+            format!("<<1, {DECIMAL_MAX}>>"),
+            format!("<<-{DECIMAL_MAX}, -1.0>>"),
+        ] {
+            for query in queries(name, &rows) {
+                for strict in [false, true] {
+                    let [legacy, vm] = both(&query, strict).map(|r| r.expect_err(&query));
+                    assert!(legacy.contains("[TotalOutOfRange]"), "{query}: {legacy}");
+                    assert_eq!(vm, TOTAL_OUT_OF_RANGE, "{query}");
+                }
+            }
+        }
+    }
+}
+
+/// The total doesn't matter then, on either side of the wrong value.
+#[test]
+fn a_value_of_the_wrong_type_decides_before_a_total_out_of_range() {
+    let want = legacy("<<{}>>", false).unwrap();
+    for name in ["SUM", "AVG"] {
+        for rows in [
+            format!("[{DECIMAL_MAX}, 1, 'a']"),
+            format!("['a', {DECIMAL_MAX}, 1]"),
+        ] {
+            for query in queries(name, &rows) {
+                let permissive = [Ok(want.clone()), Ok(want.clone())];
+                assert_eq!(both(&query, false), permissive, "{query}");
+                for error in both(&query, true).map(|r| r.expect_err(&query)) {
+                    assert!(
+                        !error.contains("out of range") && !error.contains("OutOfRange"),
+                        "{query}: {error}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The total of integers is exact in any order, and its type is INTEGER whenever it fits. The average of integers is a
+/// DECIMAL, and of floats a float.
+#[test]
+fn a_total_of_integers_is_exact() {
+    for (name, rows, want) in [
+        ("SUM", format!("<<{INT_MAX}, 0>>"), INT_MAX),
+        (
+            "SUM",
+            format!("<<{INT_MIN}, 1, -1>>"),
+            "-9223372036854775808",
+        ),
+        ("SUM", format!("<<{INT_MAX}, 1>>"), "9223372036854775808."),
+        ("SUM", format!("<<{INT_MIN}, -1>>"), "-9223372036854775809."),
+        (
+            "SUM",
+            format!("<<{INT_MAX}, 1, -2>>"),
+            "9223372036854775806",
+        ),
+        (
+            "SUM",
+            format!("<<{INT_MAX}, -2, 1>>"),
+            "9223372036854775806",
+        ),
+        (
+            "SUM",
+            format!("<<{INT_MIN}, -1, 2>>"),
+            "-9223372036854775807",
+        ),
+        (
+            "SUM",
+            format!("<<{INT_MAX}, 9223372036854775806, 9223372036854775805>>"),
+            "27670116110564327418.",
+        ),
+        // The other type takes the exact total too
+        (
+            "SUM",
+            format!("<<{INT_MAX}, 1, 0.5>>"),
+            "9223372036854775808.5",
+        ),
+        (
+            "SUM",
+            format!("<<{INT_MAX}, 1, 0e0>>"),
+            "9223372036854775808e0",
+        ),
+        ("SUM", format!("<<{DECIMAL_MAX}, 0>>"), DECIMAL_MAX),
+        (
+            "AVG",
+            format!("<<{INT_MAX}, 0, NULL>>"),
+            "4611686018427387903.5",
+        ),
+        ("AVG", format!("<<{INT_MAX}, 1>>"), "4611686018427387904."),
+        ("AVG", format!("<<{INT_MIN}, -2>>"), "-4611686018427387905."),
+        ("AVG", "<<1e0, 2e0>>".to_string(), "1.5e0"),
+        ("COUNT", format!("<<{INT_MAX}, {INT_MIN}, 1>>"), "3"),
+    ] {
+        for query in queries(name, &rows) {
+            let want = legacy(&format!("<<{{'r': {want}}}>>"), false).unwrap();
+            for strict in [false, true] {
+                // An INTEGER and a DECIMAL can be equal
+                let types = |v: &Value| {
+                    let text = format!("{v:?}");
+                    ["Integer(", "Decimal(", "Real("].map(|name| text.contains(name))
+                };
+                for result in both(&query, strict).map(|r| r.expect(&query)) {
+                    assert_eq!(result, want, "strict={strict}: {query}");
+                    assert_eq!(types(&result), types(&want), "{query}: {result:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Each group has its own total.
+#[test]
+fn a_total_starts_again_for_each_group() {
+    let query = format!(
+        "SELECT k, SUM(t.v) AS s, AVG(t.v) AS a FROM <<{{'k': 1, 'v': {INT_MAX}}}, {{'k': 1, 'v': 1}}, {{'k': 2, 'v': 1}}>> AS t GROUP BY t.k AS k ORDER BY k"
+    );
+    let want = "[{'k': 1, 's': 9223372036854775808., 'a': 4611686018427387904.}, {'k': 2, 's': 1, 'a': 1.}]";
+    let want = legacy(want, false).unwrap();
+    for strict in [false, true] {
+        assert_eq!(both(&query, strict), [Ok(want.clone()), Ok(want.clone())]);
     }
 }

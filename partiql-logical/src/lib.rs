@@ -73,6 +73,7 @@ use rustc_hash::FxHashMap;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::fmt::{Debug, Display, Formatter};
+use std::mem::replace;
 
 /// Represents a `PartiQL` logical plan.
 #[derive(Debug, Clone, Eq, PartialEq, Default)]
@@ -518,7 +519,7 @@ pub enum LogicalStatement {
 
 /// Represents a `PartiQL` value expression. Evaluation of a [`ValueExpr`] leads to a `PartiQL` value as
 /// specified by [PartiQL Specification 2019](https://partiql.org/assets/PartiQL-Specification.pdf).
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub enum ValueExpr {
@@ -556,6 +557,34 @@ pub enum ValueExpr {
 }
 
 impl ValueExpr {
+    /// The leftmost operand of a chain such as `a + b + c`, and its operators with their right
+    /// operands, the last one first. Any expression but a binary operator is its own leftmost
+    /// operand.
+    ///
+    /// A chain nests to the left, so a pass that recurses only on what this returns takes no more
+    /// stack for a long chain than for a short one.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn operator_chain(&self) -> (&ValueExpr, Vec<(&BinaryOp, &ValueExpr)>) {
+        let (mut first, mut chain) = (self, vec![]);
+        while let ValueExpr::BinaryExpr(op, left, right) = first {
+            chain.push((op, &**right));
+            first = left;
+        }
+        (first, chain)
+    }
+
+    /// A clone of a binary operator, with its left operands cloned in a loop.
+    fn clone_chain(&self) -> Self {
+        let (first, chain) = self.operator_chain();
+        chain
+            .into_iter()
+            .rev()
+            .fold(first.clone(), |left, (op, right)| {
+                ValueExpr::BinaryExpr(op.clone(), Box::new(left), Box::new(right.clone()))
+            })
+    }
+
     /// Whether every value of the expression is a boolean, `NULL` or `MISSING`, as a comparison's
     /// is. The type of a path, a function call or a `CASE` isn't known until it is evaluated, so for
     /// them it is false.
@@ -602,6 +631,54 @@ impl ValueExpr {
                     | GraphElementFn::IsDestinationOf
             ),
             _ => false,
+        }
+    }
+}
+
+/// Drops a chain such as `a + b + c` in a loop over its left operands, so that a long chain takes
+/// no more stack than a short one.
+impl Drop for ValueExpr {
+    fn drop(&mut self) {
+        let ValueExpr::BinaryExpr(_, left, _) = self else {
+            return;
+        };
+        while let ValueExpr::BinaryExpr(_, next, _) = &mut **left {
+            // Any expression that owns nothing
+            let leaf = ValueExpr::VarRef(BindingsName::CaseSensitive("".into()), VarRefType::Local);
+            **left = replace(&mut **next, leaf);
+        }
+    }
+}
+
+/// As derived, but a long chain of operators takes no more stack than a short one.
+impl Clone for ValueExpr {
+    fn clone(&self) -> Self {
+        match self {
+            ValueExpr::UnExpr(a, b) => ValueExpr::UnExpr(a.clone(), b.clone()),
+            ValueExpr::BinaryExpr(..) => self.clone_chain(),
+            ValueExpr::Lit(a) => ValueExpr::Lit(a.clone()),
+            ValueExpr::DynamicLookup(a) => ValueExpr::DynamicLookup(a.clone()),
+            ValueExpr::Path(a, b) => ValueExpr::Path(a.clone(), b.clone()),
+            ValueExpr::VarRef(a, b) => ValueExpr::VarRef(a.clone(), b.clone()),
+            ValueExpr::DBRef(a) => ValueExpr::DBRef(a.clone()),
+            ValueExpr::TupleExpr(a) => ValueExpr::TupleExpr(a.clone()),
+            ValueExpr::ListExpr(a) => ValueExpr::ListExpr(a.clone()),
+            ValueExpr::BagExpr(a) => ValueExpr::BagExpr(a.clone()),
+            ValueExpr::BetweenExpr(a) => ValueExpr::BetweenExpr(a.clone()),
+            ValueExpr::OverlapsExpr(a) => ValueExpr::OverlapsExpr(a.clone()),
+            ValueExpr::PatternMatchExpr(a) => ValueExpr::PatternMatchExpr(a.clone()),
+            ValueExpr::SubQueryExpr(a) => ValueExpr::SubQueryExpr(a.clone()),
+            ValueExpr::SimpleCase(a) => ValueExpr::SimpleCase(a.clone()),
+            ValueExpr::SearchedCase(a) => ValueExpr::SearchedCase(a.clone()),
+            ValueExpr::IsTypeExpr(a) => ValueExpr::IsTypeExpr(a.clone()),
+            ValueExpr::CastExpr(a) => ValueExpr::CastExpr(a.clone()),
+            ValueExpr::NullIfExpr(a) => ValueExpr::NullIfExpr(a.clone()),
+            ValueExpr::CoalesceExpr(a) => ValueExpr::CoalesceExpr(a.clone()),
+            ValueExpr::Call(a) => ValueExpr::Call(a.clone()),
+            ValueExpr::GraphMatch(a) => ValueExpr::GraphMatch(a.clone()),
+            ValueExpr::GraphElementCall(a) => ValueExpr::GraphElementCall(a.clone()),
+            ValueExpr::GraphGroup(a) => ValueExpr::GraphGroup(a.clone()),
+            ValueExpr::Json(a) => ValueExpr::Json(a.clone()),
         }
     }
 }
@@ -1274,6 +1351,29 @@ pub enum VarRefType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chain of mixed operators drops on a small stack as the left or the right operand.
+    #[test]
+    fn long_chains_drop() {
+        let lit = || ValueExpr::Lit(Box::new(Lit::Null));
+        let binary = |op, left, right| ValueExpr::BinaryExpr(op, Box::new(left), Box::new(right));
+        let chain = move || {
+            (0..50_000).fold(lit(), |left, _| {
+                let sum = binary(BinaryOp::Add, left, lit());
+                binary(
+                    BinaryOp::And,
+                    sum,
+                    ValueExpr::UnExpr(UnaryOp::Not, lit().into()),
+                )
+            })
+        };
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || drop(binary(BinaryOp::Or, chain(), chain())))
+            .expect("a thread")
+            .join()
+            .expect("the chains drop");
+    }
 
     #[test]
     fn test_plan() {
