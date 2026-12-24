@@ -3,7 +3,7 @@ use crate::eval;
 use crate::eval::evaluable::{
     AggregateFunction, Any, Avg, Count, EvalGroupingStrategy, EvalJoinKind, EvalOrderBy,
     EvalOrderBySortCondition, EvalOrderBySortSpec, EvalOuterExcept, EvalOuterIntersect,
-    EvalOuterUnion, EvalSubQueryExpr, Evaluable, Every, GraphCountSource, Max, Min, Sum,
+    EvalOuterUnion, EvalSubQueryExpr, Evaluable, Every, GraphCountSource, Max, Min, Sum, Takes,
 };
 use crate::eval::expr::{
     is_cast_target, BindError, BindEvalExpr, ChainOperand, EvalBagExpr, EvalBetweenExpr,
@@ -389,6 +389,14 @@ impl<'c> EvaluatorPlanner<'c> {
                 let mut aggs = Vec::new();
                 let mut distinct_aggs = Vec::new();
                 for a_e in aggregate_exprs {
+                    let takes = match &a_e.func {
+                        AggFunc::AggMin | AggFunc::AggMax => Takes::Compared,
+                        AggFunc::AggSum => Takes::Numbers("SUM"),
+                        AggFunc::AggAvg => Takes::Numbers("AVG"),
+                        AggFunc::AggAny => Takes::Booleans("ANY"),
+                        AggFunc::AggEvery => Takes::Booleans("EVERY"),
+                        _ => Takes::Any,
+                    };
                     let func = match &a_e.func {
                         AggFunc::AggAvg => Box::new(Avg {}) as Box<dyn AggregateFunction>,
                         AggFunc::AggCount => Box::new(Count {}) as Box<dyn AggregateFunction>,
@@ -403,7 +411,8 @@ impl<'c> EvaluatorPlanner<'c> {
                         name: a_e.name.to_string(),
                         expr: self.plan_value::<{ STRICT }>(&a_e.expr),
                         func,
-                        compares: matches!(a_e.func, AggFunc::AggMin | AggFunc::AggMax),
+                        takes,
+                        strict: STRICT,
                     };
                     match a_e.setq {
                         SetQuantifier::All => aggs.push(agg),

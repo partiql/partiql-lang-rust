@@ -313,13 +313,13 @@ fn sql_in(value: ValueRef<'_>) -> SqlIn<'_> {
             scale: d.scale(),
         },
         ValueRef::Str(s) => SqlIn::String(s),
-        ValueRef::Date(d) => json_date(d).map_or(SqlIn::Other("DATE"), SqlIn::Date),
+        ValueRef::Date(d) => json_date(d).map_or(SqlIn::UnsupportedDatetime("DATE"), SqlIn::Date),
         ValueRef::Time(t) => SqlIn::Time(json_time(t), t.offset().get()),
         ValueRef::Timestamp(ts) => {
             let (date, time) = ts.local();
             match json_date(date) {
                 Some(date) => SqlIn::Timestamp(date, json_time(time), ts.offset().get()),
-                None => SqlIn::Other(type_name(&value)),
+                None => SqlIn::UnsupportedDatetime(type_name(&value)),
             }
         }
         ValueRef::Json(node) => SqlIn::Json(JsonView::from_trusted(node)),

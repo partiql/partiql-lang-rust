@@ -5,7 +5,7 @@ use crate::error::{count_u16, EngineError, Result};
 use crate::graph_match::{GraphCallCode, GraphCode, GraphFunc};
 use crate::json;
 use crate::overlaps;
-use crate::value::{value_get_field_ref, variant, ValueOwned, ValueRef};
+use crate::value::{variant, ValueOwned, ValueRef};
 use partiql_json::{feature, JsonError};
 use partiql_logical::{
     BinaryOp, CallExpr, CallName, DBRef, JsonExpr, Lit, PathComponent, Type, ValueExpr, VarRefType,
@@ -16,6 +16,7 @@ use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 use std::fmt::{self, Write};
+use unicase::UniCase;
 
 #[derive(Clone, Debug)]
 pub enum Expr {
@@ -44,10 +45,10 @@ pub enum Expr {
     Pos(Box<Expr>),
     IsNull(Box<Expr>),
     IsMissing(Box<Expr>),
-    /// `<expr> IS [NOT] DATE | TIME | TIMESTAMP` (`not` for `IS NOT`).
-    IsDatetime {
+    /// `<expr> IS [NOT] DATE | TIME | TIMESTAMP | STRING | STRUCT | LIST` (`not` for `IS NOT`).
+    IsType {
         expr: Box<Expr>,
-        ty: DatetimeType,
+        ty: TestedType,
         not: bool,
     },
     /// `a & b`: the bitwise AND of two integers.
@@ -95,12 +96,27 @@ pub enum Expr {
     /// COALESCE: the first value that is neither NULL nor MISSING, else NULL. Each argument
     /// is evaluated only if those before it are absent.
     Coalesce(Vec<Expr>),
+    /// `CASE [operand] WHEN .. THEN .. [ELSE ..] END`: the first pair whose `WHEN` is true, or equals the
+    /// operand, else the default. The operand is evaluated once, and a `WHEN` or `THEN` only when it is
+    /// reached.
+    Case {
+        operand: Option<Box<Expr>>,
+        pairs: Vec<(Expr, Expr)>,
+        default: Box<Expr>,
+    },
     /// `v BETWEEN lo AND hi`, each evaluated once.
     Between(Box<Expr>, Box<Expr>, Box<Expr>),
     /// `p1 OVERLAPS p2` (see `overlaps`).
     Overlaps(Box<Expr>, Box<Expr>),
     /// A graph function or predicate of the current graph match.
     GraphCall(Box<GraphCallCode>),
+    /// Field `key`, as the query writes it, of a scan's row, which the scan loaded into `slot` by name. In
+    /// strict mode it is an error when the row has no such field: `slot` is MISSING while `row_present` is true.
+    RowField {
+        slot: SlotId,
+        row_present: SlotId,
+        key: String,
+    },
     /// `JSON(...)`, `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS` (EXPERIMENTAL; see `json`).
     Json(Box<crate::json::JsonCall>),
 }
@@ -108,13 +124,11 @@ pub enum Expr {
 /// A step of [`Expr::Path`].
 #[derive(Debug, Clone)]
 pub enum PathStep {
-    Field(String),
+    /// `.name`, as `partiql-eval` takes it: the name matches by its case rule, and in strict mode a
+    /// step that finds no value in anything but NULL is an error.
+    Key(BindingsName<'static>),
     /// `[index]`: the element of a list at a position.
     Index(Expr),
-    /// A step from a graph element's payload, as `partiql-eval` takes it: the name matches by
-    /// its case rule, and in strict mode a step that finds no value in anything but NULL is an
-    /// error.
-    Property(BindingsName<'static>),
 }
 
 // TODO: Implement fully
@@ -358,6 +372,15 @@ pub enum Inst {
         src: u16,
         skip: u32,
     },
+    /// Skip the next `skip` instructions. Relative, as `Coalesce`'s skip. Handled in the VM loop.
+    Skip {
+        skip: u32,
+    },
+    /// Skip the next `skip` instructions unless `src` is true. Handled in the VM loop.
+    SkipIfNotTrue {
+        src: u16,
+        skip: u32,
+    },
     /// The left operand of AND (`on` false) or OR (`on` true), when it may skip the right one: if
     /// `src` is the boolean `on`, it decides the result, so set `dst` to it and skip the next
     /// `skip` instructions (the right operand and the operator). Handled in the VM loop.
@@ -383,10 +406,10 @@ pub enum Inst {
     },
     /// `src IS [NOT] <ty>` (`not` for `IS NOT`): NULL for NULL; for MISSING, MISSING, or NULL
     /// for `IS NOT`, which is `NOT (src IS <ty>)`.
-    IsDatetime {
+    IsType {
         dst: u16,
         src: u16,
-        ty: DatetimeType,
+        ty: TestedType,
         not: bool,
     },
     /// `a & b` of two integers. A value that is no number gives MISSING, or in `strict` mode an
@@ -397,6 +420,11 @@ pub enum Inst {
         a: u16,
         b: u16,
         strict: bool,
+    },
+    /// `+src`: a number unchanged.
+    PosNum {
+        dst: u16,
+        src: u16,
     },
     NegNum {
         dst: u16,
@@ -444,9 +472,11 @@ pub enum Inst {
     AssertOrdered {
         cursor_id: u16,
     },
-    GetField {
-        dst: u16,
-        base: u16,
+    /// Fail if the field of a scan's row in `slot` is absent: MISSING while `row_present` is true. Handled in the
+    /// VM loop, and by `NextRow` and `JumpIfNotTrue` for the checks right after them.
+    RowField {
+        slot: SlotId,
+        row_present: SlotId,
         key_idx: u16,
     },
     /// `dst = base.key`, with `key_idx` matched exactly when `exact`, else ignoring case. In
@@ -755,23 +785,29 @@ pub enum Inst {
     },
 }
 
-/// The type `<expr> IS [NOT] <type>` tests: `DATE`, or `TIME` or `TIMESTAMP`, each with or
-/// without a time zone.
+/// The type `<expr> IS [NOT] <type>` tests: `DATE`, `TIME` or `TIMESTAMP`, the last two with or
+/// without a time zone, `STRING`, `STRUCT` or `LIST`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DatetimeType {
+pub enum TestedType {
     Date,
     Time,
     Timestamp,
+    String,
+    Struct,
+    List,
 }
 
-impl DatetimeType {
+impl TestedType {
     /// Whether `value`, neither NULL nor MISSING, is of the type.
     fn holds(self, value: ValueRef<'_>) -> bool {
         matches!(
             (self, value),
-            (DatetimeType::Date, ValueRef::Date(_))
-                | (DatetimeType::Time, ValueRef::Time(_))
-                | (DatetimeType::Timestamp, ValueRef::Timestamp(_))
+            (TestedType::Date, ValueRef::Date(_))
+                | (TestedType::Time, ValueRef::Time(_))
+                | (TestedType::Timestamp, ValueRef::Timestamp(_))
+                | (TestedType::String, ValueRef::Str(_))
+                | (TestedType::Struct, ValueRef::Tuple(_))
+                | (TestedType::List, ValueRef::List(_))
         )
     }
 }
@@ -903,6 +939,8 @@ pub struct Program {
     pub(crate) graph: GraphCode,
     /// The JSON operator calls, by the `site` of `Inst::Json`.
     pub(crate) json_sites: Vec<crate::json::JsonOp>,
+    /// Strict mode, in which arithmetic on a value that is not a number fails.
+    strict: bool,
 }
 
 // Safety: Program is Sync despite containing an Arena because:
@@ -939,6 +977,7 @@ impl Clone for Program {
             slot_count: self.slot_count,
             graph: self.graph.clone(),
             json_sites: self.json_sites.clone(),
+            strict: self.strict,
         }
     }
 }
@@ -956,6 +995,7 @@ impl Program {
             slot_count: 0,
             graph: GraphCode::default(),
             json_sites: Vec::new(),
+            strict: false,
         }
     }
 
@@ -977,12 +1017,8 @@ impl Program {
     ) -> Result<()> {
         let av = regs[lhs as usize];
         let bv = regs[rhs as usize];
-        // An unknown operand makes the result unknown: MISSING over NULL
         if is_null_or_missing(av) || is_null_or_missing(bv) {
-            regs[dst as usize] = match is_missing(av) || is_missing(bv) {
-                true => ValueRef::Missing,
-                false => ValueRef::Null,
-            };
+            regs[dst as usize] = arithmetic_on_unknown(av, bv, self.strict)?;
             return Ok(());
         }
         // Mixed numbers widen: an int to the other operand's type; a float with a decimal to
@@ -1057,11 +1093,8 @@ impl Program {
                     _ => self.eval_inst(&fn_decimal(dst, lhs, rhs_cast), arena, regs, udf)?,
                 }
             }
-            (_, _) => {
-                return Err(EngineError::IllegalState(
-                    "Type mismatch for add!".to_string(),
-                ));
-            }
+            // As in the tree-walking evaluator: a type mismatch, which is MISSING, or an error in strict mode
+            (_, _) => regs[dst as usize] = arithmetic_mismatch(&[av, bv], self.strict)?,
         }
         Ok(())
     }
@@ -1081,6 +1114,10 @@ impl Program {
     ) -> Result<()> {
         let av = regs[lhs as usize];
         let bv = regs[rhs as usize];
+        if is_null_or_missing(av) || is_null_or_missing(bv) {
+            regs[dst as usize] = arithmetic_on_unknown(av, bv, self.strict)?;
+            return Ok(());
+        }
         // Cast both operands to f64 if needed, then use ExpF64
         let a_reg = match av {
             ValueRef::F64(_) => lhs,
@@ -1094,9 +1131,8 @@ impl Program {
                 lhs_cast
             }
             _ => {
-                return Err(EngineError::IllegalState(
-                    "Type mismatch for exp!".to_string(),
-                ));
+                regs[dst as usize] = arithmetic_mismatch(&[av, bv], self.strict)?;
+                return Ok(());
             }
         };
         let b_reg = match bv {
@@ -1111,9 +1147,8 @@ impl Program {
                 rhs_cast
             }
             _ => {
-                return Err(EngineError::IllegalState(
-                    "Type mismatch for exp!".to_string(),
-                ));
+                regs[dst as usize] = arithmetic_mismatch(&[av, bv], self.strict)?;
+                return Ok(());
             }
         };
         self.eval_inst(&Inst::new_exp_f64(dst, a_reg, b_reg), arena, regs, udf)?;
@@ -1160,6 +1195,45 @@ impl Program {
         };
         regs[dst as usize] = result;
         Ok(())
+    }
+
+    /// Run the [`Inst::RowField`] checks from instruction `ip` on, and return the first instruction after them. A
+    /// strict query has one for each field it reads, so they run here together and not one per turn of the VM
+    /// loop. For an absent field, the error is its key index, for [`Self::absent_field`]: that fits in registers.
+    #[inline(always)]
+    pub(crate) fn check_row_fields(
+        &self,
+        mut ip: usize,
+        regs: &[ValueRef<'_>],
+    ) -> std::result::Result<usize, u16> {
+        for inst in self.insts.get(ip..).unwrap_or_default() {
+            let Inst::RowField {
+                slot,
+                row_present,
+                key_idx,
+            } = inst
+            else {
+                break;
+            };
+            if is_missing(regs[*slot as usize])
+                && matches!(regs[*row_present as usize], ValueRef::Bool(true))
+            {
+                return Err(*key_idx);
+            }
+            ip += 1;
+        }
+        Ok(ip)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn absent_field(&self, key_idx: u16) -> EngineError {
+        match self.keys.get(key_idx as usize) {
+            Some(key) => EngineError::TypeError(format!(
+                "path step `.{key}` found no value in a row of its table"
+            )),
+            None => EngineError::IllegalState("invalid key index".to_string()),
+        }
     }
 
     #[inline]
@@ -1573,10 +1647,13 @@ impl Program {
                     // An unknown count is no count (`LIMIT NULL`), in strict mode too
                     ValueRef::Null | ValueRef::Missing => ValueRef::I64(*otherwise),
                     other if *strict => {
+                        let found = match other {
+                            ValueRef::I64(_) => "a negative INT",
+                            other => compare::type_name(&other),
+                        };
                         return Err(EngineError::StrictModeViolation(format!(
-                            "LIMIT and OFFSET take a non-negative integer, not {}",
-                            compare::type_name(&other)
-                        )))
+                            "LIMIT and OFFSET take a non-negative integer, not {found}"
+                        )));
                     }
                     _ => ValueRef::I64(*otherwise),
                 };
@@ -1606,7 +1683,7 @@ impl Program {
                 regs[*dst as usize] =
                     ValueRef::Bool(matches!(regs[*src as usize], ValueRef::Missing));
             }
-            Inst::IsDatetime { dst, src, ty, not } => {
+            Inst::IsType { dst, src, ty, not } => {
                 regs[*dst as usize] = match regs[*src as usize] {
                     ValueRef::Null => ValueRef::Null,
                     ValueRef::Missing if *not => ValueRef::Null,
@@ -1713,6 +1790,16 @@ impl Program {
                         Err(_) => ValueRef::Missing,
                     };
             }
+            Inst::PosNum { dst, src } => {
+                regs[*dst as usize] = match regs[*src as usize] {
+                    value @ (ValueRef::I64(_)
+                    | ValueRef::F64(_)
+                    | ValueRef::Decimal(_)
+                    | ValueRef::Null
+                    | ValueRef::Missing) => value,
+                    other => arithmetic_mismatch(&[other], self.strict)?,
+                };
+            }
             Inst::NegNum { dst, src } => {
                 regs[*dst as usize] = match regs[*src as usize] {
                     ValueRef::I64(n) => ValueRef::I64(arithmetic(n.checked_neg())?),
@@ -1720,7 +1807,7 @@ impl Program {
                     ValueRef::Decimal(d) => ValueRef::Decimal(-d),
                     ValueRef::Null => ValueRef::Null,
                     ValueRef::Missing => ValueRef::Missing,
-                    _ => ValueRef::Missing,
+                    other => arithmetic_mismatch(&[other], self.strict)?,
                 };
             }
             Inst::LikeMatch {
@@ -1765,20 +1852,6 @@ impl Program {
                     _ => ValueRef::Missing,
                 };
             }
-            Inst::GetField { dst, base, key_idx } => {
-                let key = self
-                    .keys
-                    .get(*key_idx as usize)
-                    .ok_or_else(|| EngineError::IllegalState("invalid key index".to_string()))?;
-                let base = regs[*base as usize];
-                if matches!(base, ValueRef::Json(_)) {
-                    return Err(path_step_on_json());
-                }
-                // TODO: in strict mode, a key step on a value that is not a tuple, such as a string, should be an
-                // error, as it is in partiql-eval and partiql-lang-kotlin. The VM gives MISSING in both modes,
-                // which the JSON conformance baseline's README records.
-                regs[*dst as usize] = value_get_field_ref(base, key);
-            }
             Inst::PropertyStep {
                 dst,
                 base,
@@ -1791,16 +1864,26 @@ impl Program {
                     .get(*key_idx as usize)
                     .ok_or_else(|| EngineError::IllegalState("invalid key index".to_string()))?;
                 let base = regs[*base as usize];
+                if matches!(base, ValueRef::Json(_)) {
+                    return Err(path_step_on_json());
+                }
                 let found = match base {
-                    ValueRef::Tuple(t) => t
-                        .fields
-                        .iter()
-                        .find(|f| match exact {
-                            true => f.name == key,
-                            // As `partiql-eval`'s `BindingsMatcher`, which folds Unicode case
-                            false => unicase::UniCase::new(f.name) == unicase::UniCase::new(key),
-                        })
-                        .map(|f| f.value),
+                    ValueRef::Tuple(t) => {
+                        let key_ascii = key.is_ascii();
+                        t.fields
+                            .iter()
+                            .find(|f| match exact {
+                                true => f.name == key,
+                                // As `partiql-eval`'s `BindingsMatcher`, which folds Unicode case.
+                                // Two ASCII names, the usual case, need only the first test.
+                                false => {
+                                    f.name.eq_ignore_ascii_case(key)
+                                        || !(key_ascii && f.name.is_ascii())
+                                            && UniCase::new(f.name) == UniCase::new(key)
+                                }
+                            })
+                            .map(|f| f.value)
+                    }
                     _ => None,
                 };
                 regs[*dst as usize] = match found {
@@ -1810,7 +1893,7 @@ impl Program {
                             true => format!(".\"{key}\""),
                             false => format!(".{key}"),
                         };
-                        return Err(EngineError::IllegalState(format!(
+                        return Err(EngineError::TypeError(format!(
                             "path step `{step}` found no value in a value of type `{}`",
                             compare::type_name(&base)
                         )));
@@ -1986,7 +2069,10 @@ impl Program {
             | Inst::Halt
             | Inst::DecrOrJump { .. }
             | Inst::SkipRow { .. }
+            | Inst::RowField { .. }
             | Inst::Coalesce { .. }
+            | Inst::Skip { .. }
+            | Inst::SkipIfNotTrue { .. }
             | Inst::ShortCircuit { .. }
             | Inst::MaterializeCursor { .. }
             | Inst::CreateTableFnCursor { .. }
@@ -2065,6 +2151,11 @@ pub trait SlotResolver {
         alias: &BindingsName<'_>,
         field: &BindingsName<'_>,
     ) -> Option<SlotId>;
+    /// For the slot of a field loaded by name in strict mode, the slot that is true while its row
+    /// is not NULL.
+    fn row_present(&self, _field: SlotId) -> Option<SlotId> {
+        None
+    }
     /// Whether `name` resolves to a variable of a graph match, whose payload a path steps
     /// into as `partiql-eval` does.
     fn is_graph_var(&self, _name: &BindingsName<'_>) -> bool {
@@ -2172,6 +2263,22 @@ impl ProgramBuilder {
             slot_count: self.slot_count,
             graph: self.graph,
             json_sites: self.json_sites,
+            strict: self.strict,
+        }
+    }
+
+    /// Makes the skip at instruction `at` end at the next instruction pushed.
+    fn skip_to_here(&mut self, at: usize) -> Result<()> {
+        let distance = u32::try_from(self.insts.len() - at - 1)
+            .map_err(|_| EngineError::TooLarge("instructions"))?;
+        match &mut self.insts[at] {
+            Inst::Coalesce { skip, .. }
+            | Inst::Skip { skip }
+            | Inst::SkipIfNotTrue { skip, .. } => {
+                *skip = distance;
+                Ok(())
+            }
+            _ => Err(EngineError::IllegalState("no skip to patch".to_string())),
         }
     }
 
@@ -2252,20 +2359,17 @@ impl ExprCompiler<'_> {
                 self.compile_unary(expr, |dst, src| Inst::NotBool { dst, src, strict })
             }
             Expr::Neg(expr) => self.compile_unary(expr, |dst, src| Inst::NegNum { dst, src }),
-            // Unary + is a no-op on numeric values
-            Expr::Pos(expr) => self.compile_expr(expr),
+            Expr::Pos(expr) => self.compile_unary(expr, |dst, src| Inst::PosNum { dst, src }),
             Expr::IsNull(expr) => self.compile_unary(expr, |dst, src| Inst::IsNull { dst, src }),
             Expr::IsMissing(expr) => {
                 self.compile_unary(expr, |dst, src| Inst::IsMissing { dst, src })
             }
-            Expr::IsDatetime { expr, ty, not } => {
-                self.compile_unary(expr, |dst, src| Inst::IsDatetime {
-                    dst,
-                    src,
-                    ty: *ty,
-                    not: *not,
-                })
-            }
+            Expr::IsType { expr, ty, not } => self.compile_unary(expr, |dst, src| Inst::IsType {
+                dst,
+                src,
+                ty: *ty,
+                not: *not,
+            }),
             Expr::Cast(expr, to) => self.compile_unary(expr, |dst, src| Inst::CastValue {
                 dst,
                 src,
@@ -2297,6 +2401,16 @@ impl ExprCompiler<'_> {
             Expr::Subquery { id, dst } => Ok(self.compile_subquery(*id, *dst)),
             Expr::NullIf(a, b) => self.compile_null_if(a, b),
             Expr::Coalesce(exprs) => self.compile_coalesce(exprs),
+            Expr::Case {
+                operand,
+                pairs,
+                default,
+            } => self.compile_case(operand.as_deref(), pairs, default),
+            Expr::RowField {
+                slot,
+                row_present,
+                key,
+            } => self.compile_row_field(*slot, *row_present, key),
             Expr::Between(value, lo, hi) => self.compile_between(value, lo, hi),
             Expr::Json(call) => self.compile_json(call),
             Expr::GraphCall(code) => self.compile_graph_call(code),
@@ -2542,10 +2656,6 @@ impl ExprCompiler<'_> {
     fn compile_path(&mut self, base: &Expr, steps: &[PathStep]) -> Result<u16> {
         let base = self.compile_expr(base)?;
         steps.iter().try_fold(base, |base, step| match step {
-            PathStep::Field(key) => {
-                let key_idx = self.builder.intern_key(key.clone())?;
-                self.emit(|dst| Inst::GetField { dst, base, key_idx })
-            }
             PathStep::Index(index) => {
                 let index = self.compile_expr(index)?;
                 let strict = self.builder.strict;
@@ -2556,7 +2666,7 @@ impl ExprCompiler<'_> {
                     strict,
                 })
             }
-            PathStep::Property(name) => self.compile_property(base, name),
+            PathStep::Key(name) => self.compile_key_step(base, name),
         })
     }
 
@@ -2574,7 +2684,7 @@ impl ExprCompiler<'_> {
         dst
     }
 
-    fn compile_property(&mut self, base: u16, name: &BindingsName<'_>) -> Result<u16> {
+    fn compile_key_step(&mut self, base: u16, name: &BindingsName<'_>) -> Result<u16> {
         let (key, exact) = match name {
             BindingsName::CaseSensitive(s) => (s.to_string(), true),
             other => (bindings_name_to_string(other), false),
@@ -2635,14 +2745,67 @@ impl ExprCompiler<'_> {
                 .insts
                 .push(Inst::Coalesce { dst, src, skip: 0 });
         }
-        let end = self.builder.insts.len();
         for at in checks {
-            if let Inst::Coalesce { skip, .. } = &mut self.builder.insts[at] {
-                *skip = u32::try_from(end - at - 1)
-                    .map_err(|_| EngineError::TooLarge("instructions"))?;
-            }
+            self.builder.skip_to_here(at)?;
         }
         Ok(dst)
+    }
+
+    /// ```text
+    ///         <operand>
+    ///         <w1>; unless w1 is true (or equals the operand): skip to 2
+    ///         <t1>; dst = t1; skip to end
+    ///    2:   ..
+    ///         <default>; dst = default
+    ///   end:
+    /// ```
+    fn compile_case(
+        &mut self,
+        operand: Option<&Expr>,
+        pairs: &[(Expr, Expr)],
+        default: &Expr,
+    ) -> Result<u16> {
+        let dst = self.builder.alloc_reg()?;
+        let operand = match operand {
+            Some(operand) => Some(self.compile_expr(operand)?),
+            None => None,
+        };
+        let mut ends = Vec::with_capacity(pairs.len());
+        for (when, then) in pairs {
+            let when = self.compile_expr(when)?;
+            let src = match operand {
+                Some(operand) => self.compile_expr(&Expr::Eq(
+                    Expr::SlotRef(operand).into(),
+                    Expr::SlotRef(when).into(),
+                ))?,
+                None => when,
+            };
+            let test = self.builder.insts.len();
+            self.builder
+                .insts
+                .push(Inst::SkipIfNotTrue { src, skip: 0 });
+            let src = self.compile_expr(then)?;
+            self.builder.insts.push(Inst::StoreSlot { slot: dst, src });
+            ends.push(self.builder.insts.len());
+            self.builder.insts.push(Inst::Skip { skip: 0 });
+            self.builder.skip_to_here(test)?;
+        }
+        let src = self.compile_expr(default)?;
+        self.builder.insts.push(Inst::StoreSlot { slot: dst, src });
+        for end in ends {
+            self.builder.skip_to_here(end)?;
+        }
+        Ok(dst)
+    }
+
+    fn compile_row_field(&mut self, slot: SlotId, row_present: SlotId, key: &str) -> Result<u16> {
+        let key_idx = self.builder.intern_key(key.to_string())?;
+        self.builder.insts.push(Inst::RowField {
+            slot,
+            row_present,
+            key_idx,
+        });
+        Ok(slot)
     }
 
     fn compile_graph_call(&mut self, code: &GraphCallCode) -> Result<u16> {
@@ -2747,6 +2910,29 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
         }
     }
 
+    /// `CASE`, with an implicit `ELSE NULL` (SQL:2023 §6.12, Syntax Rule 4).
+    fn lower_case(
+        &self,
+        operand: Option<&ValueExpr>,
+        cases: &[(Box<ValueExpr>, Box<ValueExpr>)],
+        default: Option<&ValueExpr>,
+    ) -> Result<Expr> {
+        Ok(Expr::Case {
+            operand: match operand {
+                Some(operand) => Some(self.lower_expr(operand)?.into()),
+                None => None,
+            },
+            pairs: cases
+                .iter()
+                .map(|(when, then)| Ok((self.lower_expr(when)?, self.lower_expr(then)?)))
+                .collect::<Result<_>>()?,
+            default: match default {
+                Some(default) => self.lower_expr(default)?.into(),
+                None => Expr::Literal(ValueOwned::Null).into(),
+            },
+        })
+    }
+
     /// A graph function or predicate of the current match.
     fn lower_graph_call(&self, call: &partiql_logical::GraphElementCallExpr) -> Result<Expr> {
         use partiql_graph::element::ElementFn;
@@ -2816,7 +3002,7 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
         let steps = components
             .iter()
             .map(|component| match component {
-                PathComponent::Key(name) => Ok(PathStep::Field(bindings_name_to_string(name))),
+                PathComponent::Key(name) => Ok(PathStep::Key(name.clone())),
                 _ => self.index_step(component),
             })
             .collect::<Result<_>>()?;
@@ -2833,6 +3019,21 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
         }
     }
 
+    /// The field `name` that a scan loaded into `slot`.
+    fn row_field(&self, slot: SlotId, name: &BindingsName<'_>) -> Expr {
+        match self.resolver.row_present(slot) {
+            Some(row_present) => Expr::RowField {
+                slot,
+                row_present,
+                key: match name {
+                    BindingsName::CaseSensitive(name) => format!("\"{name}\""),
+                    name => bindings_name_to_string(name),
+                },
+            },
+            None => Expr::SlotRef(slot),
+        }
+    }
+
     /// Lower `expr`, resolving its names to registers.
     ///
     /// This recurses once per level of the query, so each arm is only a call: what an arm needs
@@ -2844,7 +3045,8 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
             ValueExpr::DBRef(db_ref) => self.lower_db_ref(db_ref),
             ValueExpr::DynamicLookup(lookups) => self.lower_lookup(lookups),
             ValueExpr::Path(base, components) if self.is_graph_element(base) => {
-                self.lower_element_path(base, components)
+                // No scan loads a property of a graph element into a register
+                self.path_tail(self.lower_expr(base)?, components)
             }
             ValueExpr::Path(base, components) => self.lower_path(base, components),
             ValueExpr::BinaryExpr(..) => self.lower_binary(expr),
@@ -2875,7 +3077,12 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
             ValueExpr::SubQueryExpr(sub_query_expr) => self
                 .lowered(std::ptr::from_ref(sub_query_expr).cast())
                 .ok_or_else(|| unsupported(expr)),
-            ValueExpr::SimpleCase(_) | ValueExpr::SearchedCase(_) => Err(unsupported(expr)),
+            ValueExpr::SimpleCase(case) => {
+                self.lower_case(Some(&case.expr), &case.cases, case.default.as_deref())
+            }
+            ValueExpr::SearchedCase(case) => {
+                self.lower_case(None, &case.cases, case.default.as_deref())
+            }
             ValueExpr::IsTypeExpr(is_type_expr) => self.lower_is_type(is_type_expr),
             ValueExpr::CastExpr(cast) => self.lower_cast(cast),
             ValueExpr::NullIfExpr(nullif) => self
@@ -2969,25 +3176,13 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
         Err(EngineError::UnsupportedExpr("dynamic lookup".to_string()))
     }
 
-    /// A property of a graph element: each key step as `partiql-eval` takes it
-    fn lower_element_path(&self, base: &ValueExpr, components: &[PathComponent]) -> Result<Expr> {
-        let steps = components
-            .iter()
-            .map(|component| match component {
-                PathComponent::Key(name) => Ok(PathStep::Property(name.clone())),
-                _ => self.index_step(component),
-            })
-            .collect::<Result<_>>()?;
-        Ok(path(self.lower_expr(base)?, steps))
-    }
-
     fn lower_path(&self, base: &ValueExpr, components: &[PathComponent]) -> Result<Expr> {
         // `alias.field` the scan of `alias` projected into its own slot
         if let (ValueExpr::VarRef(alias, _), Some(PathComponent::Key(field))) =
             (base, components.first())
         {
             if let Some(slot) = self.resolver.resolve_qualified(alias, field) {
-                return self.path_tail(Expr::SlotRef(slot), &components[1..]);
+                return self.path_tail(self.row_field(slot, field), &components[1..]);
             }
         }
 
@@ -3009,7 +3204,7 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                 .then(|| self.resolver.resolve_field(name))
                 .flatten()
             {
-                return self.path_tail(Expr::SlotRef(slot), &components[1..]);
+                return self.path_tail(self.row_field(slot, name), &components[1..]);
             }
         }
 
@@ -3097,14 +3292,17 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
         let inner = self.lower_expr(&is_type_expr.expr)?;
         // NULL and MISSING give NULL or MISSING, not a truth value; the instruction
         // reads `IS NOT` itself.
-        let datetime = match &is_type_expr.is_type {
-            Type::DateType => Some(DatetimeType::Date),
-            Type::TimeType => Some(DatetimeType::Time),
-            Type::TimestampType => Some(DatetimeType::Timestamp),
+        let tested = match &is_type_expr.is_type {
+            Type::DateType => Some(TestedType::Date),
+            Type::TimeType => Some(TestedType::Time),
+            Type::TimestampType => Some(TestedType::Timestamp),
+            Type::StringType => Some(TestedType::String),
+            Type::StructType => Some(TestedType::Struct),
+            Type::ListType => Some(TestedType::List),
             _ => None,
         };
-        if let Some(ty) = datetime {
-            return Ok(Expr::IsDatetime {
+        if let Some(ty) = tested {
+            return Ok(Expr::IsType {
                 expr: inner.into(),
                 ty,
                 not: is_type_expr.not,
@@ -3405,6 +3603,53 @@ fn arithmetic<T>(result: Option<T>) -> Result<T> {
     result.ok_or_else(|| EngineError::Arithmetic("overflow or division by zero".to_string()))
 }
 
+/// The result of arithmetic on `operands`, one of which is not a number: MISSING, or an error in
+/// strict mode, as in the tree-walking evaluator. A datetime or an INTERVAL is an error in both
+/// modes: PartiQL defines arithmetic on them, which the VM doesn't have, so MISSING would be wrong.
+fn arithmetic_mismatch<'a>(operands: &[ValueRef<'_>], strict: bool) -> Result<ValueRef<'a>> {
+    if !strict && !operands.iter().any(is_datetime_or_interval) {
+        return Ok(ValueRef::Missing);
+    }
+    let types: Vec<&str> = operands.iter().map(compare::type_name).collect();
+    Err(EngineError::TypeError(format!(
+        "arithmetic takes numbers, not {}",
+        types.join(" and ")
+    )))
+}
+
+/// The result of arithmetic on two operands, one of which is NULL or MISSING: unknown, MISSING
+/// over NULL. A value of a type that has no arithmetic is a mismatch all the same, as in the
+/// tree-walking evaluator.
+fn arithmetic_on_unknown<'a>(
+    a: ValueRef<'_>,
+    b: ValueRef<'_>,
+    strict: bool,
+) -> Result<ValueRef<'a>> {
+    let has_arithmetic = |v: &ValueRef<'_>| {
+        is_null_or_missing(*v)
+            || matches!(
+                v,
+                ValueRef::I64(_) | ValueRef::F64(_) | ValueRef::Decimal(_)
+            )
+            || is_datetime_or_interval(v)
+    };
+    let operands = [a, b];
+    if !operands.iter().all(has_arithmetic) {
+        return arithmetic_mismatch(&operands, strict);
+    }
+    Ok(match is_missing(a) || is_missing(b) {
+        true => ValueRef::Missing,
+        false => ValueRef::Null,
+    })
+}
+
+fn is_datetime_or_interval(v: &ValueRef<'_>) -> bool {
+    matches!(
+        v,
+        ValueRef::Date(_) | ValueRef::Time(_) | ValueRef::Timestamp(_) | ValueRef::Interval(_)
+    )
+}
+
 fn is_null_or_missing(v: ValueRef<'_>) -> bool {
     matches!(v, ValueRef::Null | ValueRef::Missing)
 }
@@ -3456,17 +3701,16 @@ impl ValueOperands {
             Inst::RowCount { reg, .. } => ops(Some(reg), &[reg]),
             Inst::NotBool { dst, src, .. }
             | Inst::NegNum { dst, src }
+            | Inst::PosNum { dst, src }
             | Inst::MissingToNull { dst, src }
             | Inst::CollToScalar { dst, src }
             | Inst::IsNull { dst, src }
             | Inst::IsMissing { dst, src }
-            | Inst::IsDatetime { dst, src, .. }
+            | Inst::IsType { dst, src, .. }
             | Inst::CastValue { dst, src, .. }
             | Inst::CoerceToTuple { dst, src, .. } => ops(Some(dst), &[src]),
             Inst::Cast { dst, from, .. } => ops(Some(dst), &[from]),
-            Inst::GetField { dst, base, .. } | Inst::PropertyStep { dst, base, .. } => {
-                ops(Some(dst), &[base])
-            }
+            Inst::PropertyStep { dst, base, .. } => ops(Some(dst), &[base]),
             Inst::GetIndex {
                 dst, base, index, ..
             } => ops(Some(dst), &[base, index]),
@@ -3517,7 +3761,7 @@ fn like_to_re_pattern(like_expr: &str, escape: &str) -> String {
     pattern
 }
 
-fn bindings_name_to_string(name: &BindingsName<'_>) -> String {
+pub(crate) fn bindings_name_to_string(name: &BindingsName<'_>) -> String {
     match name {
         BindingsName::CaseSensitive(s) => s.to_string(),
         BindingsName::CaseInsensitive(s) => s.to_string(),

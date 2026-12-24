@@ -55,8 +55,8 @@ use partiql_parser::Parser;
 use partiql_types::{PartiqlShapeBuilder, StructConstraint, StructType};
 use partiql_value::{tuple, Bag, BindingsName, DateTime, Value};
 use partiql_vm::source::{
-    BufferStability, CatalogScans, DataSource, DataSourceHandle, DataSourceMetadata, PhysicalType,
-    RegisterWriter, ScanId, ScanLayout, ScanSource, ScanSourceType,
+    field_matches, BufferStability, CatalogScans, DataSource, DataSourceHandle, DataSourceMetadata,
+    PhysicalType, RegisterWriter, ScanId, ScanLayout, ScanSource, ScanSourceType,
 };
 use partiql_vm::value::{FieldShape, RowShape};
 use partiql_vm::{
@@ -222,10 +222,10 @@ impl DataSourceMetadata for Meta {
         BufferStability::UntilClose
     }
 
-    fn resolve(&self, field: &str) -> Option<ScanSource> {
+    fn resolve(&self, field: &BindingsName<'_>) -> Option<ScanSource> {
         let ty = match field {
-            "s" => PhysicalType::Str,
-            "j" => PhysicalType::Dynamic,
+            f if field_matches(f, "s") => PhysicalType::Str,
+            f if field_matches(f, "j") => PhysicalType::Dynamic,
             _ => return None,
         };
         Some(ScanSource::field(field, ty))
@@ -277,8 +277,12 @@ impl ExecutionCatalog for VmExecutionCatalog {
             .projections
             .iter()
             .map(|p| match &p.source.source_type {
-                ScanSourceType::FieldPath(name) if name == "s" => (p.target_slot, Column::S),
-                ScanSourceType::FieldPath(name) if name == "j" => (p.target_slot, Column::J),
+                ScanSourceType::FieldPath(name) if field_matches(name, "s") => {
+                    (p.target_slot, Column::S)
+                }
+                ScanSourceType::FieldPath(name) if field_matches(name, "j") => {
+                    (p.target_slot, Column::J)
+                }
                 other => panic!("the benches read only s and j, not {other:?}"),
             })
             .collect();

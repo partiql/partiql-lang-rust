@@ -1,4 +1,4 @@
-use crate::eval::evaluable::SetQuantifier;
+use crate::eval::evaluable::{SetQuantifier, Takes};
 
 use crate::eval::expr::{refuse_json, BindError, BindEvalExpr, EvalExpr};
 use partiql_json::feature;
@@ -9,8 +9,9 @@ use partiql_types::{
     type_numeric, PartiqlNoIdShapeBuilder, PartiqlShape, ShapeBuilderExtensions, Static,
 };
 use partiql_value::Value::{Missing, Null};
-use partiql_value::{BinaryAnd, BinaryOr, Value, ValueIter};
+use partiql_value::{BinaryAnd, BinaryOr, List, Value, ValueIter};
 
+use std::borrow::Cow;
 use std::fmt::Debug;
 use std::hash::Hash;
 
@@ -45,6 +46,7 @@ impl BindEvalExpr for EvalCollFn {
             types: [PartiqlShape; 1],
             args: Vec<Box<dyn EvalExpr>>,
             compares: Compares,
+            takes: Takes,
             f: F,
         ) -> Result<Box<dyn EvalExpr>, BindError>
         where
@@ -59,6 +61,27 @@ impl BindEvalExpr for EvalCollFn {
                         .is_some_and(|items| compares.refuses(items))
                     {
                         refuse_json(ctx, feature::COMPARISON);
+                        return Missing;
+                    }
+                    let lowers = matches!(takes, Takes::Numbers(_) | Takes::Booleans(_));
+                    let ion = lowers
+                        && value
+                            .sequence_iter()
+                            .is_some_and(|mut items| items.any(|i| matches!(i, Value::Variant(_))));
+                    let inputs = ion.then(|| {
+                        let items = value.sequence_iter().into_iter().flatten();
+                        let items = items.map(|i| takes.input(Cow::Borrowed(i)).into_owned());
+                        Value::from(items.collect::<List>())
+                    });
+                    let value = inputs.as_ref().unwrap_or(value);
+                    // The result can't depend on where in the collection the wrong value is, so look first
+                    let refusal = value
+                        .sequence_iter()
+                        .and_then(|mut items| items.find_map(|item| takes.refusal(item)));
+                    if let Some(error) = refusal {
+                        if STRICT {
+                            ctx.add_error(error);
+                        }
                         return Missing;
                     }
                     value.sequence_iter().map_or(Missing, &f)
@@ -84,43 +107,53 @@ impl BindEvalExpr for EvalCollFn {
         let any_elems = [bld.new_array_of_dyn(), bld.new_bag_of_dyn()].into_any_of(&mut bld);
 
         match self {
-            EvalCollFn::Count(setq) => {
-                create::<{ STRICT }, _>([any_elems], args, Compares::of(setq, false), move |it| {
-                    it.coll_count(setq)
-                })
-            }
+            EvalCollFn::Count(setq) => create::<{ STRICT }, _>(
+                [any_elems],
+                args,
+                Compares::of(setq, false),
+                Takes::Any,
+                move |it| it.coll_count(setq),
+            ),
             EvalCollFn::Avg(setq) => create::<{ STRICT }, _>(
                 [numeric_elems],
                 args,
                 Compares::of(setq, false),
+                Takes::Numbers("COLL_AVG"),
                 move |it| it.coll_avg(setq),
             ),
-            EvalCollFn::Max(setq) => {
-                create::<{ STRICT }, _>([any_elems], args, Compares::of(setq, true), move |it| {
-                    it.coll_max(setq)
-                })
-            }
-            EvalCollFn::Min(setq) => {
-                create::<{ STRICT }, _>([any_elems], args, Compares::of(setq, true), move |it| {
-                    it.coll_min(setq)
-                })
-            }
+            EvalCollFn::Max(setq) => create::<{ STRICT }, _>(
+                [any_elems],
+                args,
+                Compares::of(setq, true),
+                Takes::Any,
+                move |it| it.coll_max(setq),
+            ),
+            EvalCollFn::Min(setq) => create::<{ STRICT }, _>(
+                [any_elems],
+                args,
+                Compares::of(setq, true),
+                Takes::Any,
+                move |it| it.coll_min(setq),
+            ),
             EvalCollFn::Sum(setq) => create::<{ STRICT }, _>(
                 [numeric_elems],
                 args,
                 Compares::of(setq, false),
+                Takes::Numbers("COLL_SUM"),
                 move |it| it.coll_sum(setq),
             ),
             EvalCollFn::Any(setq) => create::<{ STRICT }, _>(
                 [boolean_elems],
                 args,
                 Compares::of(setq, false),
+                Takes::Booleans("COLL_ANY"),
                 move |it| it.coll_any(setq),
             ),
             EvalCollFn::Every(setq) => create::<{ STRICT }, _>(
                 [boolean_elems],
                 args,
                 Compares::of(setq, false),
+                Takes::Booleans("COLL_EVERY"),
                 move |it| it.coll_every(setq),
             ),
         }

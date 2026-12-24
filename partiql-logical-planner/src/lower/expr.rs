@@ -2,8 +2,9 @@
 
 use ordered_float::OrderedFloat;
 use partiql_ast::ast::{
-    self, Between, BinOp, BinOpKind, Call, CallAgg, CallArg, CallArgNamed, Case, Expr, In, IsType,
-    Like, Lit, Overlaps, Path, PathStep, ProjectionKind, Query, QuerySet, Struct, UniOp, UniOpKind,
+    self, Between, BinOp, BinOpKind, Call, CallAgg, CallArg, CallArgNamed, Case, CaseSensitivity,
+    Expr, In, IsType, Like, Lit, Overlaps, Path, PathStep, ProjectionKind, Query, QuerySet, Struct,
+    UniOp, UniOpKind,
 };
 use partiql_ast_passes::error::AstTransformError;
 use partiql_ast_passes::graph::{analyze_graph_match, element_call_outside_graph_table, GraphForm};
@@ -98,7 +99,14 @@ impl Lowerer<'_> {
             UniOpKind::Not => logical::UnaryOp::Not,
             _ => return Err(nyi("Unsupported unary operator")),
         };
-        let operand = self.lower_expr(&uni_op.expr, cx)?;
+        let mut operand = self.lower_expr(&uni_op.expr, cx)?;
+        // `x IS NOT STRING` parses as `NOT (x IS STRING)`. One node, as for `IS NOT DATE`
+        if let (logical::UnaryOp::Not, ValueExpr::IsTypeExpr(is)) = (&op, &mut operand) {
+            if !is.not && is_named_type(&is.is_type) {
+                is.not = true;
+                return Ok(operand);
+            }
+        }
         Ok(ValueExpr::UnExpr(op, Box::new(operand)))
     }
 
@@ -199,6 +207,14 @@ impl Lowerer<'_> {
         let innermost = chain.last().is_none_or(|op| coerce(op));
         let mut lhs = self.lower_expr(first, cx.coerce(innermost))?;
         while let Some(op) = chain.pop() {
+            if let (BinOpKind::Is, Some(is_type)) = (&op.kind, named_type_test(&op.rhs)) {
+                lhs = ValueExpr::IsTypeExpr(IsTypeExpr {
+                    not: false,
+                    expr: Box::new(lhs),
+                    is_type,
+                });
+                continue;
+            }
             let rhs = self.lower_expr(&op.rhs, cx.coerce(coerce(op)))?;
             lhs = bin_op_expr(&op.kind, lhs, rhs)?;
         }
@@ -310,7 +326,7 @@ impl Lowerer<'_> {
                 logical::Lit::Int32(idx) => PathComponent::Index((*idx).into()),
                 logical::Lit::Int64(idx) => PathComponent::Index(*idx),
                 logical::Lit::String(key) => {
-                    PathComponent::Key(BindingsName::CaseInsensitive(Cow::Owned(key.clone())))
+                    PathComponent::Key(BindingsName::CaseSensitive(Cow::Owned(key.clone())))
                 }
                 _ => PathComponent::IndexExpr(Box::new(index)),
             },
@@ -818,4 +834,30 @@ fn aggregate(name: &str) -> Option<logical::AggFunc> {
         "every" => AggEvery,
         _ => return None,
     })
+}
+
+/// The type that `rhs` names in `<expr> IS <rhs>`, if it is one of [`NAMED_TYPES`]. A quoted name is no
+/// type, and any other name has no plan yet.
+fn named_type_test(rhs: &Expr) -> Option<logical::Type> {
+    let Expr::VarRef(var) = rhs else {
+        return None;
+    };
+    let name = &var.node.name;
+    if name.case != CaseSensitivity::CaseInsensitive {
+        return None;
+    }
+    NAMED_TYPES
+        .iter()
+        .find_map(|(n, ty)| name.value.eq_ignore_ascii_case(n).then(|| ty.clone()))
+}
+
+/// The types an `IS` names that the parser reads as a variable.
+const NAMED_TYPES: [(&str, logical::Type); 3] = [
+    ("STRING", logical::Type::StringType),
+    ("STRUCT", logical::Type::StructType),
+    ("LIST", logical::Type::ListType),
+];
+
+fn is_named_type(ty: &logical::Type) -> bool {
+    NAMED_TYPES.iter().any(|(_, named)| named == ty)
 }

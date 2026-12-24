@@ -1,7 +1,10 @@
 use crate::arena::SlotId;
 use crate::error::Result;
+use crate::expr::bindings_name_to_string;
 use crate::value::RegisterReader;
+use partiql_value::BindingsName;
 use std::sync::Arc;
+use unicase::UniCase;
 
 /// Indicates how long data in a buffer remains valid after a read operation.
 ///
@@ -41,6 +44,32 @@ pub enum PhysicalType {
     Dynamic,
 }
 
+/// Whether a query's name for a field, `name`, is the field `field` of a row. A quoted name (`t."Id"`) matches only its
+/// own case, and an unquoted one any case, which for a name that is not ASCII is Unicode's case folding. Any other kind
+/// of name matches nothing.
+pub fn field_matches(name: &BindingsName<'_>, field: &str) -> bool {
+    match name {
+        BindingsName::CaseSensitive(name) => name == field,
+        // Names that are not ASCII fold as Unicode does, as in `partiql-eval`
+        BindingsName::CaseInsensitive(name) => {
+            name.eq_ignore_ascii_case(field)
+                || !(name.is_ascii() && field.is_ascii())
+                    && UniCase::new(name.as_ref()) == UniCase::new(field)
+        }
+        _ => false,
+    }
+}
+
+/// `name`, borrowing nothing.
+pub(crate) fn owned_name(name: &BindingsName<'_>) -> BindingsName<'static> {
+    let exact = matches!(name, BindingsName::CaseSensitive(_));
+    let name = bindings_name_to_string(name).into();
+    match exact {
+        true => BindingsName::CaseSensitive(name),
+        false => BindingsName::CaseInsensitive(name),
+    }
+}
+
 /// Describes how to access a field from the data source.
 ///
 /// Returned as part of `ScanSource` from `DataSourceMetadata::resolve()` to
@@ -49,13 +78,15 @@ pub enum PhysicalType {
 pub enum ScanSourceType {
     /// Access by column index (zero-based)
     ColumnIndex(usize),
-    /// Access by field path (string key). The VM pushes a key step on a scanned row, such as `t.a` in
-    /// `SELECT t.a FROM tbl AS t`, into the reader, so the reader takes the step. On a row that is not a tuple it
-    /// gives MISSING, as the VM's own key step does. On a row of type JSON it must refuse the step, with
+    /// Access by field name, matched as [`field_matches`] does. The first field of a row that matches is the one
+    /// read. The VM pushes a key step on a scanned row, such as `t.a` in `SELECT t.a FROM tbl AS t`, into the
+    /// reader, so the reader takes the step. A row without the field, or that is no tuple, gives MISSING, as the
+    /// VM's own key step does. For a row that is NULL, the source also calls `RegisterWriter::mark_null_row`. On a
+    /// row of type JSON it must refuse the step, with
     /// `EngineError::Json(JsonError::not_supported(partiql_json::feature::PATH_STEP))`, fatal in both modes, as
     /// the VM's key step and partiql-lang-kotlin 1.9.0 do (EXPERIMENTAL). The VM doesn't check the row itself,
     /// so that a pushed-down field read costs nothing extra.
-    FieldPath(String),
+    FieldPath(BindingsName<'static>),
     /// Return the entire row/value as-is
     WholeValue,
 }
@@ -89,10 +120,10 @@ impl ScanSource {
         }
     }
 
-    /// Create a field path source with the given type.
-    pub fn field(path: impl Into<String>, physical_type: PhysicalType) -> Self {
+    /// Create a source that reads the field `name` by its name, with the given type.
+    pub fn field(name: &BindingsName<'_>, physical_type: PhysicalType) -> Self {
         ScanSource {
-            source_type: ScanSourceType::FieldPath(path.into()),
+            source_type: ScanSourceType::FieldPath(owned_name(name)),
             physical_type,
         }
     }
@@ -226,10 +257,10 @@ pub trait DataSource {
 ///         BufferStability::UntilNext
 ///     }
 ///
-///     fn resolve(&self, field_name: &str) -> Option<ScanSource> {
+///     fn resolve(&self, field: &BindingsName<'_>) -> Option<ScanSource> {
 ///         self.columns
 ///             .iter()
-///             .position(|name| name.eq_ignore_ascii_case(field_name))
+///             .position(|name| field_matches(field, name))
 ///             .map(|index| ScanSource::column(index, PhysicalType::Dynamic))
 ///     }
 /// }
@@ -245,7 +276,7 @@ pub trait DataSourceMetadata: Send + Sync {
     ///
     /// Returns `Some(ScanSource)` if the field can be provided, `None` otherwise.
     /// Used by the compiler to determine how to access each required field.
-    fn resolve(&self, field_name: &str) -> Option<ScanSource>;
+    fn resolve(&self, field: &BindingsName<'_>) -> Option<ScanSource>;
 
     /// Whether the catalog object is a collection of rows (a table), as most are. One that
     /// is not is a single value, read as its one row: its name means that value, not a
@@ -319,7 +350,7 @@ impl TableFunctionHandle {
         self.metadata.buffer_stability()
     }
 
-    pub fn resolve(&self, field_name: &str) -> Option<ScanSource> {
-        self.metadata.resolve(field_name)
+    pub fn resolve(&self, field: &BindingsName<'_>) -> Option<ScanSource> {
+        self.metadata.resolve(field)
     }
 }

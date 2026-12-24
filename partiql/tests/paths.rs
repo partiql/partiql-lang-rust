@@ -62,7 +62,7 @@ fn a_missing_key() {
     );
     assert_strict_path_error(
         "{'a': 1, 'b': 2}['c']",
-        "Illegal State: path step `.c` found no value in a value of type `STRUCT`",
+        "Illegal State: path step `.\"c\"` found no value in a value of type `STRUCT`",
     );
     // A FROM variable's attribute, in a row that lacks it.
     let query = "SELECT t.a, t.b FROM << {'a': 1, 'b': 2}, {'a': 3} >> AS t";

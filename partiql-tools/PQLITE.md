@@ -176,6 +176,9 @@ curl(url)            HTTP GET, read body
 Lines) or a top-level array of them, each object a row. A null holds no row; any other value
 where a row should be is an error. Values nest at most 128 levels deep.
 
+An unquoted name reads a field of any case, so `t.id` reads `Id` or `ID`. A quoted name,
+`t."id"`, reads only `id`. A field that comes twice in a row reads as its first value.
+
 A struct annotated `$graph` in a field is a graph value, in the shape of the Ion `$graph::`
 literal (see `docs/graph-queries.md`). Its payloads are always PartiQL-encoded Ion, so
 `$bag::`, `$missing::null` and datetimes keep their meaning. Every value in a graph, its own

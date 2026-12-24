@@ -13,8 +13,10 @@ use partiql_extension_ion::decode::{
     decode_graph, decode_json, ion_decimal_exponent, is_graph, is_json, IonDecodeError,
 };
 use partiql_json_item::JsonItem;
+use partiql_value::BindingsName;
 use partiql_vm::source::{
-    DataSource, RegisterWriter, ScanLayout, ScanSourceType, TableFunction, ValueWriter,
+    field_matches, DataSource, RegisterWriter, ScanLayout, ScanSourceType, TableFunction,
+    ValueWriter,
 };
 use partiql_vm::value::{Date, Offset, RegisterReader, Timestamp, VmGraph, MAX_PRECISION};
 use partiql_vm::{EngineError, Result};
@@ -25,6 +27,7 @@ use std::io::{BufReader, Cursor, IsTerminal, Read};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
+use unicase::UniCase;
 
 /// The replays of a table function's sources, by argument.
 type Replays = Arc<Mutex<FxHashMap<String, Arc<Replay>>>>;
@@ -520,8 +523,14 @@ impl AsRef<[u8]> for ArcBytes {
 pub struct IonDataSource {
     opener: Opener,
     reader: Option<Box<ion_rs::Reader<'static>>>,
-    /// From the scan layout; kept across close, as the VM may open the source again.
-    field_to_slot: FxHashMap<String, u16>,
+    /// The fields to load, each with its register, from the scan layout. Kept across close, as the VM
+    /// may open the source again.
+    fields: Vec<(BindingsName<'static>, u16)>,
+    /// The index in `fields` of each name, by its [`fold`]ed text. The VM reads the whole row when two names differ
+    /// only in case, so no two fold to the same.
+    by_name: FxHashMap<String, usize>,
+    /// For each of `fields`, whether the current row has given it yet.
+    found: Vec<bool>,
     whole_value_slot: Option<u16>,
     scratch: Scratch,
     in_top_level_array: bool,
@@ -529,21 +538,31 @@ pub struct IonDataSource {
 
 impl IonDataSource {
     pub fn new(opener: Opener, layout: &ScanLayout) -> Self {
-        let mut field_to_slot = FxHashMap::default();
+        let mut fields = vec![];
         let mut whole_value_slot = None;
         for proj in &layout.projections {
             match &proj.source.source_type {
-                ScanSourceType::FieldPath(field_name) => {
-                    field_to_slot.insert(field_name.clone(), proj.target_slot);
-                }
+                ScanSourceType::FieldPath(name) => fields.push((name.clone(), proj.target_slot)),
                 ScanSourceType::WholeValue => whole_value_slot = Some(proj.target_slot),
                 _ => {}
             }
         }
+        let by_name = fields
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (name, _))| match name {
+                BindingsName::CaseSensitive(name) | BindingsName::CaseInsensitive(name) => {
+                    Some((fold(name, String::new()), i))
+                }
+                _ => None,
+            })
+            .collect();
         IonDataSource {
             opener,
             reader: None,
-            field_to_slot,
+            found: vec![false; fields.len()],
+            by_name,
+            fields,
             whole_value_slot,
             scratch: Scratch::default(),
             in_top_level_array: false,
@@ -583,8 +602,11 @@ impl DataSource for IonDataSource {
                     ));
                 }
                 StreamItem::Value(IonType::Struct) => {
+                    self.found.fill(false);
                     let row = RowTarget {
-                        field_to_slot: &self.field_to_slot,
+                        fields: &self.fields,
+                        by_name: &self.by_name,
+                        found: &mut self.found,
                         whole_value_slot: self.whole_value_slot,
                     };
                     read_row(reader, &mut self.scratch, row, writer)?;
@@ -629,10 +651,22 @@ fn type_name(ion_type: IonType) -> String {
     format!("{ion_type:?}").to_lowercase()
 }
 
+/// `name` in lower case, in the memory of `reused`. For a name that is not ASCII, Unicode's case folding.
+fn fold(name: &str, mut reused: String) -> String {
+    if !name.is_ascii() {
+        return UniCase::unicode(name).to_folded_case();
+    }
+    reused.clear();
+    reused.push_str(name);
+    reused.make_ascii_lowercase();
+    reused
+}
+
 /// Where a row's fields go.
-#[derive(Clone, Copy)]
 struct RowTarget<'l> {
-    field_to_slot: &'l FxHashMap<String, u16>,
+    fields: &'l [(BindingsName<'static>, u16)],
+    by_name: &'l FxHashMap<String, usize>,
+    found: &'l mut [bool],
     whole_value_slot: Option<u16>,
 }
 
@@ -650,13 +684,24 @@ fn read_row(
         return vw.finish();
     }
     reader.step_in().map_err(decode_error)?;
+    let mut key = String::new();
     while let Some(ion_type) = next_value(reader)? {
         let field = reader.field_name().map_err(decode_error)?;
         // A field with no name text (an unknown symbol, in Ion binary) can't be named by a
         // query; it is skipped here and in a whole-row read alike
-        let Some(&slot) = field.text().and_then(|name| row.field_to_slot.get(name)) else {
+        // A field that comes again is skipped, as a step on a tuple reads the first
+        let Some(name) = field.text() else { continue };
+        key = fold(name, key);
+        let Some(&i) = row.by_name.get(&key) else {
             continue;
         };
+        if !field_matches(&row.fields[i].0, name) {
+            continue;
+        }
+        if std::mem::replace(&mut row.found[i], true) {
+            continue;
+        }
+        let slot = row.fields[i].1;
         if json_annotated(reader)? {
             writer.write_json(slot, &read_json(reader)?)?;
             continue;
@@ -967,7 +1012,10 @@ mod tests {
     fn field_layout(name: &str) -> ScanLayout {
         ScanLayout {
             projections: vec![ScanProjection {
-                source: ScanSource::field(name, PhysicalType::Dynamic),
+                source: ScanSource::field(
+                    &BindingsName::CaseInsensitive(name.into()),
+                    PhysicalType::Dynamic,
+                ),
                 target_slot: 0,
             }],
         }
@@ -984,7 +1032,10 @@ mod tests {
         for _ in 0..2 {
             source.open().unwrap();
             source.close().unwrap();
-            assert_eq!(source.field_to_slot.get("a"), Some(&0));
+            assert_eq!(
+                source.fields,
+                [(BindingsName::CaseInsensitive("a".into()), 0)]
+            );
         }
     }
 

@@ -1,7 +1,7 @@
 use crate::eval::expr::EvalExpr;
 use crate::eval::EvalContext;
 
-use partiql_value::datum::RefTupleView;
+use partiql_value::datum::{DatumLower, RefTupleView};
 use partiql_value::Value;
 use std::borrow::Cow;
 use std::fmt::Debug;
@@ -25,7 +25,16 @@ impl EvalExpr for EvalSearchedCaseExpr {
     {
         for (when_expr, then_expr) in &self.cases {
             let when_expr_evaluated = when_expr.evaluate(bindings, ctx);
-            if when_expr_evaluated.as_ref() == &Value::Boolean(true) {
+            // An Ion boolean is the boolean it holds, as in a comparison
+            let taken = match when_expr_evaluated.as_ref() {
+                Value::Boolean(b) => *b,
+                Value::Variant(_) => matches!(
+                    when_expr_evaluated.as_ref().lower().as_deref(),
+                    Ok(Value::Boolean(true))
+                ),
+                _ => false,
+            };
+            if taken {
                 return then_expr.evaluate(bindings, ctx);
             }
         }

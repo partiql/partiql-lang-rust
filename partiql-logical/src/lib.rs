@@ -1357,7 +1357,7 @@ mod tests {
     fn long_chains_drop() {
         let lit = || ValueExpr::Lit(Box::new(Lit::Null));
         let binary = |op, left, right| ValueExpr::BinaryExpr(op, Box::new(left), Box::new(right));
-        let chain = || {
+        let chain = move || {
             (0..50_000).fold(lit(), |left, _| {
                 let sum = binary(BinaryOp::Add, left, lit());
                 binary(

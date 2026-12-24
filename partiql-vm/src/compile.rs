@@ -480,6 +480,9 @@ impl<'q> Emitter<'q> {
     ///         Jump head
     ///   done: CloseCursor c
     /// ```
+    ///
+    /// The cursor opens here for each row of the loops around this one. `NextRow` relies on it: in strict mode only
+    /// the first row after `OpenCursor` checks the fields of those rows.
     fn emit_scan(&mut self, scan: &'q ScanLoop, row: Row<'_, 'q>) -> Result<()> {
         let cursor_id = scan.cursor;
         let (head, done) = (self.asm.label(), self.asm.label());
