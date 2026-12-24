@@ -43,6 +43,9 @@ const UNION: usize = 6;
 /// What a level of nesting counts as in a chain, for the same reason.
 const NESTED: usize = 24;
 
+// `error.rs` and the doc of `MAX_CHAIN` name the limits these give
+const _: () = assert!(UNION == 6 && HEAVY == 24);
+
 /// What opened a level of nesting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Level {
@@ -77,6 +80,8 @@ enum Precedence {
     Not,
     And,
     Or,
+    /// `MAP<`, whose arguments are its right operand up to the `>`.
+    MapType,
     Join,
     /// `UNION`, and [`SetOp`](Self::SetOp) for the other set operators, with which it chains.
     Union,
@@ -120,8 +125,18 @@ pub(crate) struct Nesting {
     chain: usize,
     /// The longest chain so far.
     longest: usize,
-    /// Whether the last token ends an operand, so that a `-` after it is binary.
-    after_operand: bool,
+    last: Last,
+}
+
+/// What the last token was, comments aside.
+#[derive(Debug, Clone, Copy, Default)]
+struct Last {
+    /// Whether it ends an operand, so that a `-` after it is binary.
+    operand: bool,
+    /// Whether it is `MAP`, so that a `<` after it opens a type.
+    map: bool,
+    /// Whether it is a `JOIN` or a comma, so that a `LATERAL` after it is of the same join.
+    join: bool,
 }
 
 impl Default for Nesting {
@@ -130,7 +145,7 @@ impl Default for Nesting {
             open: vec![Open::new(Level::Statement)],
             chain: 0,
             longest: 0,
-            after_operand: false,
+            last: Last::default(),
         }
     }
 }
@@ -154,7 +169,7 @@ impl Nesting {
     }
 
     fn record(&mut self, tok: &Token<'_>) {
-        let after_operand = std::mem::replace(&mut self.after_operand, false);
+        let last = std::mem::take(&mut self.last);
         match tok {
             Token::OpenParen => self.open(Level::Paren),
             Token::OpenSquare
@@ -172,6 +187,10 @@ impl Nesting {
             | Token::BracketRightArrow
             | Token::BracketTildeRightArrow => self.close(Level::Square),
             Token::CloseCurly => self.close(Level::Curly),
+            // The end of `MAP<INT, MAP<INT, INT>>`
+            Token::CloseDblAngle if self.end_map_type() => {
+                self.end_map_type();
+            }
             Token::CloseDblAngle => self.close(Level::Bag),
             Token::End => self.close(Level::Case),
             Token::Select | Token::Pivot | Token::Match => {
@@ -205,12 +224,18 @@ impl Nesting {
                 } else {
                     self.end_part(Precedence::Or);
                 }
+                self.last.join = true;
             }
             // What follows is beside what precedes, not in an operand of it
             Token::Colon | Token::When | Token::Then | Token::Else | Token::On => {
                 self.end_part(Precedence::Or);
             }
-            Token::Join => self.chain(Precedence::Join, HEAVY),
+            Token::Join => {
+                self.chain(Precedence::Join, HEAVY);
+                self.last.join = true;
+            }
+            Token::Lateral if last.join => {}
+            Token::Lateral => self.chain(Precedence::Join, HEAVY),
             Token::Union => {
                 let before = self.end_part(Precedence::Join).level;
                 let links = match before {
@@ -219,6 +244,8 @@ impl Nesting {
                 };
                 self.set_operator(Precedence::Union, links);
             }
+            // This counts the `EXCEPT` of `EXPORT ALL SINGLETONS EXCEPT (a)` too, of which a graph
+            // table has only one
             Token::Except | Token::Intersect => self.set_operator(Precedence::SetOp, HEAVY),
             Token::Or => self.chain(Precedence::Or, 1),
             Token::And => {
@@ -230,15 +257,15 @@ impl Nesting {
                 }
             }
             // `x NOT IN y`: the operator is `IN`
-            Token::Not if after_operand => {}
+            Token::Not if last.operand => {}
             Token::Not => self.open_operator(Precedence::Not, 1),
             Token::Is => self.nest(Precedence::Is),
             Token::Equal | Token::EqualEqual | Token::BangEqual | Token::LessGreater => {
                 self.chain(Precedence::Equality, 1);
             }
-            // Not a comparison, as no operand is before it: it ends a type, such as the last `>` of
-            // `MAP<INT, MAP<INT, INT> >`
-            Token::GreaterThan if !after_operand => {}
+            Token::Map => self.last.map = true,
+            Token::LessThan if last.map => self.open_operator(Precedence::MapType, 1),
+            Token::GreaterThan if self.end_map_type() => {}
             Token::LessThan | Token::LessEqual | Token::GreaterThan | Token::GreaterEqual => {
                 self.chain(Precedence::Order, 1);
             }
@@ -248,21 +275,21 @@ impl Nesting {
                 self.innermost().between = true;
             }
             Token::DblPipe | Token::Ampersand => self.chain(Precedence::Concat, 1),
-            Token::Plus | Token::Minus if after_operand => self.chain(Precedence::Sum, 1),
+            Token::Plus | Token::Minus if last.operand => self.chain(Precedence::Sum, 1),
             Token::Plus | Token::Minus => self.open_operator(Precedence::Sign, 1),
             // `SELECT *` and `COUNT(*)`
-            Token::Star if !after_operand => {}
+            Token::Star if !last.operand => {}
             Token::Star | Token::Slash | Token::Percent => self.chain(Precedence::Product, 1),
             Token::Caret => self.chain(Precedence::Power, 1),
-            Token::CommentBlock(_) | Token::CommentLine(_) => self.after_operand = after_operand,
+            Token::CommentBlock(_) | Token::CommentLine(_) => self.last = last,
             // The other names, which the lexer does not need to know as operands
             Token::UnquotedAtIdentifier(_)
             | Token::QuotedAtIdentifier(_)
             | Token::Simple(_)
             | Token::Over(_)
             | Token::Partition(_)
-            | Token::To(_) => self.after_operand = true,
-            _ => self.after_operand = ends_operand(tok),
+            | Token::To(_) => self.last.operand = true,
+            _ => self.last.operand = ends_operand(tok),
         }
     }
 
@@ -287,7 +314,22 @@ impl Nesting {
                 self.end_innermost();
             }
         }
-        self.after_operand = true;
+        self.last.operand = true;
+    }
+
+    /// Ends the innermost open `MAP<` of this level, if there is one.
+    fn end_map_type(&mut self) -> bool {
+        let mut operators = self.open.iter().rev().map_while(|open| match open.level {
+            Level::Operator(precedence) => Some(precedence),
+            _ => None,
+        });
+        if !operators.any(|open| open == Precedence::MapType) {
+            return false;
+        }
+        self.end_part(Precedence::Or);
+        self.end_innermost();
+        self.last.operand = true;
+        true
     }
 
     /// An operator that the passes over a query handle in a loop when it repeats: the right
@@ -414,6 +456,10 @@ mod tests {
             ("[-a, -b, NOT c, NOT d]", 2),
             ("SELECT 1 FROM a JOIN b ON NOT c JOIN d ON NOT e", 2),
             ("a JOIN (b JOIN (c JOIN d))", 5),
+            // Types
+            ("CAST(a AS MAP<INT, MAP<INT, MAP<INT, INT> > >)", 4),
+            ("<<CAST(a AS MAP<INT, MAP<INT, INT>>), 1>>", 4),
+            ("a IS MAP<INT, INT> AND b IS MAP<INT, INT>", 3),
             // The brackets of a string or a comment are not the query's
             ("('((' /* (( */)", 1),
         ] {
@@ -442,7 +488,7 @@ mod tests {
             ("a + (b + c)", 1 + 2 * NESTED),
             ("[a + b, c][1] + d", 1 + NESTED + 1),
             ("CASE WHEN a THEN b ELSE c + d END", 1 + NESTED),
-            ("CAST(a AS MAP<INT, MAP<INT, MAP<INT, INT> > >)", 1 + NESTED),
+            ("CAST(a AS MAP<INT, MAP<INT, INT> >)", 1 + 2 * NESTED),
             // Joins
             ("SELECT * FROM a, b, c", 2 * HEAVY),
             (
@@ -450,6 +496,8 @@ mod tests {
                 3 * HEAVY,
             ),
             ("SELECT * FROM a JOIN f(b, c) ON d", HEAVY),
+            ("SELECT * FROM a, LATERAL b JOIN LATERAL c", 2 * HEAVY),
+            ("SELECT * FROM a CROSS LATERAL b LEFT LATERAL c", 2 * HEAVY),
             (
                 "SELECT * FROM (SELECT b, c FROM d, e) f, a",
                 2 * HEAVY + 2 * NESTED,

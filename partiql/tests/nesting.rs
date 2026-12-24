@@ -260,12 +260,271 @@ fn queries_nest_up_to_the_limit() {
 #[test]
 fn one_level_more_is_a_parse_error() {
     for form in FORMS {
-        assert_too_large(form.query(form.most() + 1), LexicalError::NestingTooDeep);
+        assert_too_large(form.query(form.most() + 1), &[LexicalError::NestingTooDeep]);
     }
 }
 
-/// Checks that every way to parse `query` fails with `expected`.
-fn assert_too_large(query: String, expected: LexicalError<'static>) {
+/// Each rule of the grammar that can contain itself other than in a list, as the rule's name, and
+/// a query's text before, in each repetition before, inside, in each repetition after, and after.
+const RULES: &[(&str, [&str; 5])] = &[
+    // Expressions
+    ("ExprPrecedence13", ["", "NOT ", "a", "", ""]),
+    ("ExprPrecedence04", ["", "+ ", "a", "", ""]),
+    ("ExprPrecedence04", ["", "- ", "a", "", ""]),
+    ("ExprPrecedence12", ["", "", "a", " IS NULL", ""]),
+    ("ExprPrecedence12", ["", "", "a", " IS NOT NULL", ""]),
+    ("ExprPrecedence12", ["", "", "a", " IS DATE", ""]),
+    ("ExprPrecedence12", ["", "", "a", " IS NOT DATE", ""]),
+    ("ExprPrecedence12", ["", "", "a", " IS MAP", ""]),
+    ("ExprPrecedence12", ["", "", "a", " IS NOT MAP", ""]),
+    ("ExprPrecedence12", ["", "", "a", " IS MAP<INT, INT>", ""]),
+    ("ExprPrecedence12", ["", "", "a", " IS LABELED A", ""]),
+    ("ExprPrecedence12", ["", "", "a", " IS NOT LABELED A", ""]),
+    ("ExprPrecedence12", ["", "", "a", " IS DIRECTED", ""]),
+    ("ExprPrecedence12", ["", "", "a", " IS NOT DIRECTED", ""]),
+    ("ExprPrecedence12", ["", "", "a", " IS SOURCE OF b", ""]),
+    ("ExprPrecedence12", ["", "", "a", " IS NOT SOURCE OF b", ""]),
+    (
+        "ExprPrecedence12",
+        ["", "", "a", " IS DESTINATION OF b", ""],
+    ),
+    (
+        "ExprPrecedence12",
+        ["", "", "a", " IS NOT DESTINATION OF b", ""],
+    ),
+    ("ExprPrecedence09", ["", "", "a", " BETWEEN 1 AND 2", ""]),
+    (
+        "ExprPrecedence09",
+        ["", "", "a", " NOT BETWEEN 1 AND 2", ""],
+    ),
+    ("ExprPrecedence09", ["", "", "a", " LIKE 'a'", ""]),
+    (
+        "ExprPrecedence09",
+        ["", "", "a", " LIKE 'a' ESCAPE 'b'", ""],
+    ),
+    ("ExprPrecedence09", ["", "", "a", " NOT LIKE 'a'", ""]),
+    ("ExprPrecedence09", ["", "", "a", " IN b", ""]),
+    ("ExprPrecedence09", ["", "", "a", " NOT IN b", ""]),
+    ("ExprPrecedence09", ["", "", "a", " OVERLAPS b", ""]),
+    ("ExprPrecedence10", ["", "(1 < ", "a", ")", ""]),
+    ("ExprPrecedence10", ["", "(1 > ", "a", ")", ""]),
+    ("ExprPrecedence10", ["", "(1 <= ", "a", ")", ""]),
+    ("ExprPrecedence10", ["", "(1 >= ", "a", ")", ""]),
+    ("CaseExpr", ["", "CASE ", "a", " WHEN 1 THEN 1 END", ""]),
+    (
+        "ExprPairWhenThen",
+        ["", "CASE WHEN ", "a", " THEN 1 END", ""],
+    ),
+    (
+        "ExprPairWhenThen",
+        ["", "CASE WHEN 1 THEN ", "a", " END", ""],
+    ),
+    (
+        "ElseClause",
+        ["", "CASE WHEN 1 THEN 1 ELSE ", "a", " END", ""],
+    ),
+    ("SubQuery", ["", "(", "a", ")", ""]),
+    ("SubQuery", ["", "(SELECT VALUE ", "a", ")", ""]),
+    ("SubQuery", ["", "(PIVOT ", "a", " AT b FROM c)", ""]),
+    ("SubQuery", ["", "(PIVOT b AT ", "a", " FROM c)", ""]),
+    ("SubQuery", ["", "(FROM a SELECT VALUE ", "b", ")", ""]),
+    ("ValueRow", ["", "(VALUES (", "a", "))", ""]),
+    ("ExprTermArrayBrackets", ["", "[", "a", "]", ""]),
+    ("ExprTermArrayParens", ["", "(1, ", "a", ")", ""]),
+    ("ExprTermBag", ["", "<<", "a", " >>", ""]),
+    ("ExprTermTuple", ["", "{'a': ", "a", "}", ""]),
+    ("ExprTermTuple", ["", "{", "a", ": 1}", ""]),
+    ("ExprTermMap", ["", "MAP {1: ", "a", "}", ""]),
+    ("PathStep", ["", "a[", "1", "]", ""]),
+    ("FunctionCall", ["", "f(", "a", ")", ""]),
+    ("FunctionCall", ["", "f(1, ", "a", ")", ""]),
+    ("FunctionArgNamed", ["", "CAST(", "a", " AS INT)", ""]),
+    ("FunctionCallArgs", ["", "f(SELECT VALUE ", "a", ")", ""]),
+    (
+        "WindowNameOrSpec",
+        ["", "LAG(1) OVER (ORDER BY ", "a", ")", ""],
+    ),
+    (
+        "WindowPartitionBy",
+        ["", "LAG(1) OVER (PARTITION BY ", "a", " ORDER BY b)", ""],
+    ),
+    // SQL/JSON
+    ("ExprTerm", ["", "JSON(", "a", ")", ""]),
+    ("ExprTerm", ["", "JSON(", "a", ", 1)", ""]),
+    ("JsonApiCommon", ["", "JSON_VALUE(", "a", ", '$')", ""]),
+    ("JsonApiCommon", ["", "JSON_QUERY(", "a", ", '$')", ""]),
+    ("JsonApiCommon", ["", "JSON_EXISTS(", "a", ", '$')", ""]),
+    (
+        "JsonPassing",
+        ["", "JSON_VALUE(a, '$' PASSING ", "a", " AS b)", ""],
+    ),
+    (
+        "JsonValueBehavior",
+        ["", "JSON_VALUE(a, '$' DEFAULT ", "a", " ON EMPTY)", ""],
+    ),
+    // The clauses of a query
+    (
+        "FromClause",
+        ["SELECT * FROM ", "(SELECT * FROM ", "a", ")", ""],
+    ),
+    (
+        "TableUnpivot",
+        ["SELECT * FROM ", "UNPIVOT (SELECT * FROM ", "a", ")", ""],
+    ),
+    ("WhereClause", ["", "(SELECT * FROM a WHERE ", "b", ")", ""]),
+    ("GroupKey", ["", "(SELECT 1 FROM a GROUP BY ", "b", ")", ""]),
+    (
+        "HavingClause",
+        ["", "(SELECT 1 FROM a GROUP BY b HAVING ", "c", ")", ""],
+    ),
+    (
+        "OrderSortSpec",
+        ["", "(SELECT 1 FROM a ORDER BY ", "b", ")", ""],
+    ),
+    ("LimitClause", ["", "(SELECT 1 FROM a LIMIT ", "b", ")", ""]),
+    (
+        "OffsetByClause",
+        ["", "(SELECT 1 FROM a LIMIT 1 OFFSET ", "b", ")", ""],
+    ),
+    ("QuerySet", ["", "(SELECT 1 UNION ", "SELECT 1", ")", ""]),
+    (
+        "TableJoined",
+        ["SELECT 1 FROM ", "(a CROSS JOIN ", "b", ")", ""],
+    ),
+    (
+        "TableJoined",
+        [
+            "SELECT 1 FROM ",
+            "(",
+            "a CROSS JOIN b",
+            " CROSS JOIN c)",
+            "",
+        ],
+    ),
+    (
+        "JoinSpec",
+        [
+            "SELECT 1 FROM ",
+            "a JOIN b ON EXISTS(SELECT 1 FROM ",
+            "c",
+            ")",
+            "",
+        ],
+    ),
+    // Graph patterns
+    (
+        "ParenGraphMatch",
+        ["", "((g MATCH (a WHERE ", "b", ")))", ""],
+    ),
+    (
+        "GraphTableColumnsClause",
+        [
+            "SELECT * FROM ",
+            "GRAPH_TABLE(g MATCH (a) COLUMNS ((SELECT * FROM ",
+            "b",
+            ") AS c))",
+            "",
+        ],
+    ),
+    (
+        "GraphParenthesizedPathPatternExpr",
+        ["(g MATCH ", "(", "(a)", ")", ")"],
+    ),
+    (
+        "GraphPathFactor",
+        ["(g MATCH ", "(", "(a) -> (b)", "){1, 2}", ")"],
+    ),
+    (
+        "GraphParenthesizedPathPatternWhereClause",
+        ["", "(g MATCH ((a) WHERE ", "b", "))", ""],
+    ),
+    (
+        "GraphVertexPattern",
+        ["", "(g MATCH (a WHERE ", "b", "))", ""],
+    ),
+    (
+        "GraphFullEdgePattern",
+        ["", "(g MATCH <-[a WHERE ", "b", "]-)", ""],
+    ),
+    (
+        "GraphFullEdgePattern",
+        ["", "(g MATCH ~[a WHERE ", "b", "]~)", ""],
+    ),
+    (
+        "GraphFullEdgePattern",
+        ["", "(g MATCH -[a WHERE ", "b", "]->)", ""],
+    ),
+    (
+        "GraphFullEdgePattern",
+        ["", "(g MATCH <~[a WHERE ", "b", "]~)", ""],
+    ),
+    (
+        "GraphFullEdgePattern",
+        ["", "(g MATCH ~[a WHERE ", "b", "]~>)", ""],
+    ),
+    (
+        "GraphFullEdgePattern",
+        ["", "(g MATCH <-[a WHERE ", "b", "]->)", ""],
+    ),
+    (
+        "GraphFullEdgePattern",
+        ["", "(g MATCH -[a WHERE ", "b", "]-)", ""],
+    ),
+    (
+        "GraphLabelPrimary",
+        ["(g MATCH (a:", "(A | ", "B", ")", "))"],
+    ),
+    (
+        "GraphLabelPrimary",
+        ["(g MATCH (a:", "!(A & ", "B", ")", "))"],
+    ),
+    (
+        "GraphSimplifiedPrimary",
+        ["(g MATCH -/", "(A | ", "B", ")", "/->)"],
+    ),
+    (
+        "GraphSimplifiedPrimary",
+        ["(g MATCH -/", "~(A & ", "B", ")>", "/->)"],
+    ),
+    ("ExprTerm", ["", "ELEMENT_ID(", "a", ")", ""]),
+    ("ExprTerm", ["", "PATH_LENGTH(", "a", ")", ""]),
+    ("ExprTerm", ["", "SAME(a, ", "a", ")", ""]),
+    // Types
+    ("MapTypeName", ["CAST(a AS ", "MAP<INT, ", "INT", " >", ")"]),
+    ("MapTypeName", ["CAST(a AS ", "MAP<", "INT", ", INT>", ")"]),
+    (
+        "MapTypeName",
+        ["CAST(a AS ", "MAP<INT, MAP<INT, ", "INT", ">>", ")"],
+    ),
+    ("TypeNamePart", ["CAST(a AS ", "TIME(", "DATE", ")", ")"]),
+];
+
+/// Every rule that can contain itself is at least one level each time, whatever it is.
+#[test]
+fn every_rule_that_nests_has_the_limit() {
+    for (rule, [prefix, open, middle, close, suffix]) in RULES {
+        let query = |n| {
+            let (open, close) = (open.repeat(n), close.repeat(n));
+            format!("{prefix}{open}{middle}{close}{suffix}")
+        };
+        let once = query(1);
+        assert!(parse(&once).is_ok(), "{rule}: {once}");
+        let all: Vec<usize> = (0..=MAX_NESTING).collect();
+        let most = all.partition_point(|&n| parse(&query(n)).is_ok()) - 1;
+        let deepest = query(most);
+        on_small_stack(move || run(&deepest));
+        for n in [most + 1, MAX_NESTING + 1, 50 * MAX_NESTING] {
+            // Nested joins are a chain too, and reach that limit first
+            assert_too_large(
+                query(n),
+                &[LexicalError::NestingTooDeep, LexicalError::ChainTooLong],
+            );
+        }
+    }
+}
+
+/// Checks that every way to parse `query` fails with one of `expected`.
+fn assert_too_large(query: String, expected: &'static [LexicalError<'static>]) {
     on_small_stack(move || {
         let parser = Parser::default();
         for errors in [
@@ -275,7 +534,7 @@ fn assert_too_large(query: String, expected: LexicalError<'static>) {
             let [ParseError::LexicalError(error)] = &errors[..] else {
                 panic!("{errors:?}: {query}");
             };
-            assert_eq!(error.inner, expected, "{query}");
+            assert!(expected.contains(&error.inner), "{error}: {query}");
         }
     });
 }
@@ -375,25 +634,44 @@ fn long_chains_run() {
     });
 }
 
-/// Each kind of chain parses at its limit, and is an error with one link more.
+/// Each rule of the grammar that makes a chain parses at its limit, and is an error with one link
+/// more.
 #[test]
 fn chains_end_at_their_limit() {
     const UNIONS: usize = MAX_CHAIN / 6;
     const JOINS: usize = MAX_CHAIN / 24;
     for (first, next, most) in [
-        ("1", " + 1", MAX_CHAIN),
-        ("'a'", " || 'a'", MAX_CHAIN),
+        ("a", " OR a", MAX_CHAIN),
+        ("a", " AND a", MAX_CHAIN),
+        ("a", " = a", MAX_CHAIN),
+        ("a", " != a", MAX_CHAIN),
+        ("a", " <> a", MAX_CHAIN),
+        ("a", " || a", MAX_CHAIN),
+        ("a", " & a", MAX_CHAIN),
+        ("a", " + a", MAX_CHAIN),
+        ("a", " - a", MAX_CHAIN),
+        ("a", " * a", MAX_CHAIN),
+        ("a", " / a", MAX_CHAIN),
+        ("a", " % a", MAX_CHAIN),
+        ("a", " ^ a", MAX_CHAIN),
         ("SELECT 1", " UNION SELECT 1", UNIONS),
         ("SELECT 1", " OUTER UNION ALL SELECT 1", UNIONS),
         ("SELECT 1", " EXCEPT SELECT 1", JOINS),
         ("SELECT 1", " INTERSECT SELECT 1", JOINS),
         ("SELECT 1 FROM g", ", g", JOINS),
+        ("SELECT 1 FROM g", ", LATERAL g", JOINS),
+        ("SELECT 1 FROM g", " CROSS JOIN g", JOINS),
+        ("SELECT 1 FROM g", " CROSS LATERAL g", JOINS),
+        ("SELECT 1 FROM g", " NATURAL JOIN g", JOINS),
         ("SELECT 1 FROM g", " JOIN g ON true", JOINS),
+        ("SELECT 1 FROM g", " LEFT LATERAL g ON true", JOINS),
+        ("SELECT 1 FROM g", " JOIN LATERAL g ON true", JOINS),
+        ("SELECT 1 FROM g", " JOIN g USING (g.a)", JOINS),
     ] {
         let query = |links| format!("{first}{}", next.repeat(links));
         let longest = query(most);
         on_small_stack(move || drop(parse(&longest).expect("at the limit")));
-        assert_too_large(query(most + 1), LexicalError::ChainTooLong);
+        assert_too_large(query(most + 1), &[LexicalError::ChainTooLong]);
     }
 }
 
@@ -402,7 +680,7 @@ fn longer_chains_are_a_parse_error() {
     for links in [MAX_CHAIN + 1, 10_000, 100_000] {
         for (first, next, _) in expression_chains(links) {
             let query = format!("SELECT VALUE {first}{} FROM g AS x", next.repeat(links));
-            assert_too_large(query, LexicalError::ChainTooLong);
+            assert_too_large(query, &[LexicalError::ChainTooLong]);
         }
         for next in [
             ", g AS y",
@@ -412,7 +690,7 @@ fn longer_chains_are_a_parse_error() {
             " EXCEPT SELECT VALUE x FROM g AS x",
         ] {
             let query = format!("SELECT VALUE x FROM g AS x{}", next.repeat(links));
-            assert_too_large(query, LexicalError::ChainTooLong);
+            assert_too_large(query, &[LexicalError::ChainTooLong]);
         }
     }
 }

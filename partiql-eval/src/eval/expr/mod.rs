@@ -52,7 +52,8 @@ pub trait EvalExpr: Debug {
         'a: 'o;
 
     /// Evaluates this expression with `first` as the value of its first operand, which is then not
-    /// evaluated. An expression without operands ignores it.
+    /// evaluated. An expression without operands ignores it. Only a chain of operators calls this.
+    #[doc(hidden)]
     fn evaluate_with_first<'a, 'c>(
         &'a self,
         _first: Cow<'a, Value>,
