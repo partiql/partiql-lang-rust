@@ -136,6 +136,7 @@ const KEYS: &[(&str, &str)] = &[
     ),
     ("b IS LABELED A AS x", "r.x AS x"),
     ("ELEMENT_ID(e) AS x", "x AS x"),
+    ("ELEMENT_ID(a) AS x", "r.x.z AS x"),
     // The rewritten rows hold their number of matches as `$matches`.
     ("a.k AS \"$Matches\"", "r.$matches AS x"),
     ("a.k AS \"$matche\u{17f}\"", "r.$matches AS x"),
@@ -194,8 +195,8 @@ fn grouping_by_an_element_first_gives_the_same_groups() {
                 let grouped = query(columns);
                 let reference = query(&format!("{columns}, ELEMENT_ID(a) || '' AS reference"));
                 check(&graph, false, &grouped, &reference);
-                // In strict mode, only a key that every element has is grouped first.
-                if columns.contains(".k") {
+                // In strict mode, only a key that cannot fail is grouped first.
+                if columns.contains(".k") || keys.contains(".z") {
                     assert!(!is_grouped(&grouped, true), "{grouped}");
                 } else {
                     check(&graph, true, &grouped, &reference);

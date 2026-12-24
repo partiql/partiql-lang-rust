@@ -93,6 +93,46 @@ where
     }
 }
 
+/// Visits a chain such as `a + b + c`, which nests to the left, with a loop over its left
+/// operands.
+impl Visit for ast::BinOp {
+    fn visit<'ast, V>(&'ast self, v: &mut V) -> Traverse
+    where
+        V: Visitor<'ast>,
+    {
+        if v.enter_bin_op(self) == Traverse::Stop {
+            return Traverse::Stop;
+        }
+        let (mut first, mut chain) = (&*self.lhs, vec![]);
+        while let ast::Expr::BinOp(link) = first {
+            if v.enter_expr(first) == Traverse::Stop
+                || v.enter_ast_node(link.id) == Traverse::Stop
+                || v.enter_bin_op(&link.node) == Traverse::Stop
+            {
+                return Traverse::Stop;
+            }
+            chain.push((first, link));
+            first = &link.node.lhs;
+        }
+        if first.visit(v) == Traverse::Stop {
+            return Traverse::Stop;
+        }
+        for (expr, link) in chain.into_iter().rev() {
+            if link.node.rhs.visit(v) == Traverse::Stop
+                || v.exit_bin_op(&link.node) == Traverse::Stop
+                || v.exit_ast_node(link.id) == Traverse::Stop
+                || v.exit_expr(expr) == Traverse::Stop
+            {
+                return Traverse::Stop;
+            }
+        }
+        if self.rhs.visit(v) == Traverse::Stop {
+            return Traverse::Stop;
+        }
+        v.exit_bin_op(self)
+    }
+}
+
 /// Visits the expressions of a `COLUMNS` clause. The rows and export clauses hold only names.
 impl Visit for ast::GraphTableShape {
     fn visit<'ast, V>(&'ast self, v: &mut V) -> Traverse
@@ -835,10 +875,68 @@ pub trait Visitor<'ast> {
 #[cfg(test)]
 mod tests {
     use crate::ast;
-    use crate::visit::{Traverse, Visitor};
+    use crate::visit::{Traverse, Visit, Visitor};
     use ast::{AstNode, BinOp, BinOpKind, Expr, Lit};
     use partiql_common::node::NodeId;
     use std::ops::AddAssign;
+
+    /// A chain is visited with a loop, in the same order as any other tree.
+    #[test]
+    fn visit_chain() {
+        #[derive(Default)]
+        struct Order(Vec<String>);
+
+        impl<'ast> Visitor<'ast> for Order {
+            fn enter_ast_node(&mut self, id: NodeId) -> Traverse {
+                self.0.push(format!("+{}", id.0));
+                Traverse::Continue
+            }
+            fn exit_ast_node(&mut self, id: NodeId) -> Traverse {
+                self.0.push(format!("-{}", id.0));
+                Traverse::Continue
+            }
+            fn enter_expr(&mut self, _: &'ast Expr) -> Traverse {
+                self.0.push("(".into());
+                Traverse::Continue
+            }
+            fn exit_expr(&mut self, _: &'ast Expr) -> Traverse {
+                self.0.push(")".into());
+                Traverse::Continue
+            }
+            fn enter_bin_op(&mut self, op: &'ast BinOp) -> Traverse {
+                self.0.push(format!("{:?}", op.kind));
+                Traverse::Continue
+            }
+            fn exit_bin_op(&mut self, op: &'ast BinOp) -> Traverse {
+                self.0.push(format!("/{:?}", op.kind));
+                Traverse::Continue
+            }
+        }
+
+        let lit = |id| {
+            Box::new(Expr::Lit(AstNode {
+                id: NodeId(id),
+                node: Lit::Null,
+            }))
+        };
+        let op = |id, kind, lhs, rhs| {
+            Box::new(Expr::BinOp(AstNode {
+                id: NodeId(id),
+                node: BinOp { kind, lhs, rhs },
+            }))
+        };
+        // ((1 + 2) - 3) * 4
+        let chain = op(5, BinOpKind::Add, lit(1), lit(2));
+        let chain = op(6, BinOpKind::Sub, chain, lit(3));
+        let chain = op(7, BinOpKind::Mul, chain, lit(4));
+        let mut order = Order::default();
+        assert_eq!(chain.visit(&mut order), Traverse::Continue);
+        assert_eq!(
+            order.0.join(" "),
+            "( +7 Mul ( +6 Sub ( +5 Add ( +1 -1 ) ( +2 -2 ) /Add -5 ) ( +3 -3 ) /Sub -6 ) \
+             ( +4 -4 ) /Mul -7 )"
+        );
+    }
 
     #[test]
     fn visit_accum() {

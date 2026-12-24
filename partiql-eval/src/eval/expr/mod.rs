@@ -50,6 +50,21 @@ pub trait EvalExpr: Debug {
     where
         'c: 'a,
         'a: 'o;
+
+    /// Evaluates this expression with `first` as the value of its first operand, which is then not
+    /// evaluated. An expression without operands ignores it. Only a chain of operators calls this.
+    #[doc(hidden)]
+    fn evaluate_with_first<'a, 'c>(
+        &'a self,
+        _first: Cow<'a, Value>,
+        bindings: &'a dyn RefTupleView<'a, Value>,
+        ctx: &'c dyn EvalContext,
+    ) -> Cow<'a, Value>
+    where
+        'c: 'a,
+    {
+        self.evaluate(bindings, ctx)
+    }
 }
 
 #[derive(Error, Debug)]
