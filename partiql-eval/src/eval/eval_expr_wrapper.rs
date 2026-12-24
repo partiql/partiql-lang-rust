@@ -1071,7 +1071,7 @@ mod tests {
     #[test]
     fn a_strict_mismatch_names_the_type_it_found() {
         let lit = |v: Value| Box::new(EvalLitExpr::new(v)) as Box<dyn EvalExpr>;
-        // Two argument checkers: that of AND and OR, and the default one
+        // `And` checks its arguments with `LogicalArgChecker`, and `Add` with `DefaultArgChecker`
         for (op, args, found) in [
             (
                 EvalOpBinary::And { skip: false },

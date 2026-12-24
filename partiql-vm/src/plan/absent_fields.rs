@@ -225,6 +225,15 @@ fn an_absent_field_is_missing() {
     );
 }
 
+/// The row's text is freed before the next row, so a column that copies it must be written again for each row.
+#[test]
+fn a_column_copies_the_text_of_its_own_row_or_a_constant() {
+    assert_eq!(
+        run("SELECT CASE WHEN t.k <> 3 THEN t.s ELSE 'none' END AS c, t.s FROM t"),
+        ["s1 s1", "- -", "none s3", "- -"]
+    );
+}
+
 /// Copies of rows keep their values after the next row, and after the VM is dropped.
 #[test]
 fn copied_rows_keep_their_values() {
