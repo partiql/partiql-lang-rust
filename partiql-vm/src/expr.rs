@@ -24,9 +24,6 @@ pub enum Expr {
     Div(Box<Expr>, Box<Expr>),
     Mod(Box<Expr>, Box<Expr>),
     Exp(Box<Expr>, Box<Expr>),
-    Eq(Box<Expr>, Box<Expr>),
-    /// `<>`: the negation of `=`, NULL and MISSING passed on.
-    Neq(Box<Expr>, Box<Expr>),
     Compare(Comparison, Box<Expr>, Box<Expr>),
     /// `left AND right` (`dominant` false) or `left OR right` (`dominant` true). If `skip`, `right`
     /// is not evaluated when `left` is `dominant` (see `ValueExpr::is_boolean_or_unknown`).
@@ -211,13 +208,6 @@ pub enum Inst {
         b: u16,
         b_cast: u16,
     },
-    /// PartiQL's `=` of any two values (`compare::eq`), or `<>` when `negate`.
-    EqDynamic {
-        dst: u16,
-        a: u16,
-        b: u16,
-        negate: bool,
-    },
     // --- Mul ---
     MulI64 {
         dst: u16,
@@ -277,9 +267,10 @@ pub enum Inst {
         b: u16,
         b_cast: u16,
     },
-    // --- Gt ---
-    /// `a < b`, `a <= b`, `a > b` or `a >= b` of any two values (`compare::order`). Values of
-    /// types that don't compare give MISSING, or in `strict` mode an error.
+    // --- Comparison ---
+    /// `a = b` or `a <> b` (`compare::eq`), or `a < b`, `a <= b`, `a > b` or `a >= b`
+    /// (`compare::order`), of any two values. For the last four, values of types that don't
+    /// compare give MISSING, or in `strict` mode an error.
     CompareDynamic {
         dst: u16,
         a: u16,
@@ -833,9 +824,12 @@ impl TestedType {
     }
 }
 
-/// An ordering comparison.
+/// A comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Comparison {
+    Eq,
+    /// The negation of `=`, NULL and MISSING passed on.
+    NotEq,
     Lt,
     LtEq,
     Gt,
@@ -858,7 +852,7 @@ impl Comparison {
         }
     }
 
-    #[inline(never)]
+    #[inline]
     fn of_any<'a>(
         self,
         a: ValueRef<'a>,
@@ -866,6 +860,12 @@ impl Comparison {
         strict: bool,
         arena: &'a Arena,
     ) -> Result<ValueRef<'a>> {
+        if let Comparison::Eq | Comparison::NotEq = self {
+            return Ok(match compare::eq(a, b, arena)? {
+                ValueRef::Bool(eq) => ValueRef::Bool(eq == (self == Comparison::Eq)),
+                absent => absent,
+            });
+        }
         Ok(match compare::order(a, b, arena)? {
             compare::Order::Missing => ValueRef::Missing,
             compare::Order::Null => ValueRef::Null,
@@ -885,6 +885,8 @@ impl Comparison {
     /// Whether the comparison holds of two values in `order`.
     fn holds(self, order: Ordering) -> bool {
         match self {
+            Comparison::Eq => order.is_eq(),
+            Comparison::NotEq => order.is_ne(),
             Comparison::Lt => order.is_lt(),
             Comparison::LtEq => order.is_le(),
             Comparison::Gt => order.is_gt(),
@@ -1475,13 +1477,6 @@ impl Program {
                     udf,
                 )?;
             }
-            Inst::EqDynamic { dst, a, b, negate } => {
-                regs[*dst as usize] =
-                    match compare::eq(regs[*a as usize], regs[*b as usize], arena)? {
-                        ValueRef::Bool(eq) => ValueRef::Bool(eq != *negate),
-                        absent => absent,
-                    };
-            }
             // --- Mul ---
             Inst::MulI64 { dst, a, b } => {
                 let av = regs[*a as usize].as_i64()?;
@@ -1571,7 +1566,7 @@ impl Program {
             } => {
                 self.eval_exp_dynamic(*dst, *a, *b, *a_cast, *b_cast, arena, regs, udf)?;
             }
-            // --- Gt ---
+            // --- Comparison ---
             Inst::CompareDynamic {
                 dst,
                 a,
@@ -2502,30 +2497,6 @@ impl ExprCompiler<'_> {
                 });
                 Ok(dst)
             }
-            Expr::Eq(left, right) => {
-                let l = self.compile_expr(left)?;
-                let r = self.compile_expr(right)?;
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::EqDynamic {
-                    dst,
-                    a: l,
-                    b: r,
-                    negate: false,
-                });
-                Ok(dst)
-            }
-            Expr::Neq(left, right) => {
-                let l = self.compile_expr(left)?;
-                let r = self.compile_expr(right)?;
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::EqDynamic {
-                    dst,
-                    a: l,
-                    b: r,
-                    negate: true,
-                });
-                Ok(dst)
-            }
             Expr::Logical {
                 dominant,
                 left,
@@ -2838,7 +2809,8 @@ impl ExprCompiler<'_> {
             Expr::NullIf(a, b) => {
                 let value = self.compile_expr(a)?;
                 let other = self.compile_expr(b)?;
-                let eq = self.compile_expr(&Expr::Eq(
+                let eq = self.compile_expr(&Expr::Compare(
+                    Comparison::Eq,
                     Expr::SlotRef(value).into(),
                     Expr::SlotRef(other).into(),
                 ))?;
@@ -2893,7 +2865,8 @@ impl ExprCompiler<'_> {
                 for (when, then) in pairs {
                     let when = self.compile_expr(when)?;
                     let src = match operand {
-                        Some(operand) => self.compile_expr(&Expr::Eq(
+                        Some(operand) => self.compile_expr(&Expr::Compare(
+                            Comparison::Eq,
                             Expr::SlotRef(operand).into(),
                             Expr::SlotRef(when).into(),
                         ))?,
@@ -3009,7 +2982,7 @@ fn conjuncts<'e>(expr: &'e Expr, out: &mut Vec<(Comparison, &'e Expr, &'e Expr)>
             dominant: false,
             left,
             right,
-            ..
+            skip: true,
         } => conjuncts(left, out) && conjuncts(right, out),
         _ => false,
     }
@@ -3305,8 +3278,8 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                     partiql_logical::BinaryOp::Add => Ok(Expr::Add(left.into(), right.into())),
                     partiql_logical::BinaryOp::Sub => Ok(Expr::Sub(left.into(), right.into())),
                     partiql_logical::BinaryOp::Mod => Ok(Expr::Mod(left.into(), right.into())),
-                    partiql_logical::BinaryOp::Neq => Ok(Expr::Neq(left.into(), right.into())),
-                    partiql_logical::BinaryOp::Eq => Ok(Expr::Eq(left.into(), right.into())),
+                    partiql_logical::BinaryOp::Neq => Ok(compare(Comparison::NotEq, left, right)),
+                    partiql_logical::BinaryOp::Eq => Ok(compare(Comparison::Eq, left, right)),
                     partiql_logical::BinaryOp::And | partiql_logical::BinaryOp::Or => {
                         Ok(Expr::Logical {
                             dominant: *op == partiql_logical::BinaryOp::Or,
@@ -3824,7 +3797,6 @@ impl ValueOperands {
             | Inst::MulDynamic { dst, a, b, .. }
             | Inst::DivDynamic { dst, a, b, .. }
             | Inst::ExpDynamic { dst, a, b, .. }
-            | Inst::EqDynamic { dst, a, b, .. }
             | Inst::CompareDynamic { dst, a, b, .. }
             | Inst::ConcatDynamic { dst, a, b, .. }
             | Inst::BitwiseAnd { dst, a, b, .. }

@@ -277,7 +277,7 @@ fn only_an_operand_that_can_be_no_boolean_is_evaluated_after_the_result_is_decid
     both(query, true, None);
 }
 
-/// A comparison with 0 that is true, false, NULL and MISSING, of each of these.
+/// Values, and whether each is positive: true, false or, of NULL and MISSING, unknown.
 const SIGNS: [(&str, Option<bool>); 4] = [
     ("5", Some(true)),
     ("-5", Some(false)),
@@ -307,7 +307,11 @@ fn a_filter_of_comparisons_keeps_a_row_only_when_all_are_true() {
             for (y, second) in SIGNS {
                 let from = format!("FROM <<{x}>> AS x, <<{y}>> AS y");
                 let kept = first == Some(true) && second == Some(true);
-                for filter in ["x >= 0 AND y >= 0", "0 <= x AND 0 <= y"] {
+                for filter in [
+                    "x >= 0 AND y >= 0",
+                    "0 <= x AND 0 <= y",
+                    "x = 5 AND y <> -5",
+                ] {
                     let query = format!("SELECT VALUE 1 {from} WHERE {filter}");
                     keeps(&query, strict, Some(kept));
                 }
@@ -324,7 +328,7 @@ fn a_filter_of_comparisons_keeps_a_row_only_when_all_are_true() {
 
 #[test]
 fn a_filter_of_comparisons_reads_the_next_one_unless_one_is_false() {
-    for fails in ["CAST('a' AS INT) >= 1", "1 < 'a'"] {
+    for fails in [FAILS, "CAST('a' AS INT) >= 1", "1 < 'a'"] {
         for (x, first) in SIGNS {
             let skipped = first == Some(false);
             let query = format!("SELECT VALUE 1 FROM <<{x}>> AS x WHERE x >= 0 AND {fails}");
