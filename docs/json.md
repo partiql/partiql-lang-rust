@@ -103,16 +103,16 @@ These forms are errors. Most of them fail when the query is planned.
 
 A path call may use 100,000,000 steps, roughly one per item it visits. Change it with `BasicContext::with_max_json_steps`
 in `partiql-eval` and `ExecutionContext::with_max_json_steps` in `partiql-vm`. Each call on each row has its own steps,
-and no engine can cancel a running statement. If your users write the paths, set a lower number or a timeout for the
-statement.
+and no engine can cancel a running statement. If your users write the paths, set a lower number, and run a statement
+where you can stop it from outside, such as in its own process.
 
 A path call also stops at 10,000,000 items in one sequence, at 512 MiB of sequences in memory, and at 256 MiB for the
 values it computes: see the `DEFAULT_MAX_PATH_*` constants in
 [`partiql_json::path::eval`](../partiql-json/src/path/eval/mod.rs).
 
-JSON text has a limit on its length, its
-nesting depth, and the length of a string, a key and a number: see the [`partiql-json`](../partiql-json/src/lib.rs)
-constants `MAX_TEXT_LENGTH`, `MAX_DEPTH`, `MAX_STRING_LENGTH`, `MAX_KEY_LENGTH` and `MAX_NUMBER_LENGTH`.
+JSON text has a limit on its length, its nesting depth, and the length of a string, a key and a number: see the
+[`partiql-json`](../partiql-json/src/lib.rs) constants `MAX_TEXT_LENGTH`, `MAX_DEPTH`, `MAX_STRING_LENGTH`,
+`MAX_KEY_LENGTH` and `MAX_NUMBER_LENGTH`.
 
 The two engines keep a different number of fraction digits for a `RETURNING TIME` or `TIMESTAMP` value: `partiql-eval`
 keeps nanoseconds, and `partiql-vm` rounds to microseconds.
