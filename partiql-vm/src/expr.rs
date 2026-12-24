@@ -1276,12 +1276,15 @@ impl Program {
         mut ip: usize,
         regs: &[ValueRef<'_>],
     ) -> std::result::Result<usize, u16> {
-        while let Some(Inst::RowField {
-            slot,
-            row_present,
-            key_idx,
-        }) = self.insts.get(ip)
-        {
+        for inst in self.insts.get(ip..).unwrap_or_default() {
+            let Inst::RowField {
+                slot,
+                row_present,
+                key_idx,
+            } = inst
+            else {
+                break;
+            };
             if is_missing(regs[*slot as usize])
                 && matches!(regs[*row_present as usize], ValueRef::Bool(true))
             {

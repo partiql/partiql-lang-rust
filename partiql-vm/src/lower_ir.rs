@@ -692,7 +692,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Register a cursor reading `scan_id` into the registers of `window`.
-    /// `row_present` is the binding's register of that name.
+    /// `row_present` is the binding's register of that name, the last of them, which no source writes.
     fn add_cursor(
         &mut self,
         scan_id: ScanId,
@@ -706,7 +706,10 @@ impl<'a> Lowerer<'a> {
             slot_base: window.start,
             ordered,
             row_present,
-            width: count_u16(window.len(), "fields of a scan")?,
+            width: count_u16(
+                window.len() - usize::from(row_present.is_some()),
+                "fields of a scan",
+            )?,
         });
         Ok(cursor_id)
     }
