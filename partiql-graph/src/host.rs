@@ -85,4 +85,21 @@ pub trait GraphHost {
         let _ = (variable, filters, node);
         None
     }
+
+    /// A test of whether every WHERE in `filters` is true with only `variable` bound to a node,
+    /// when the host has proven for the whole graph that it records no error and does no work at any
+    /// node the label of the node pattern admits. The test is given only such nodes, and gives
+    /// `None` for one that breaks the proof; the engine then calls [`Self::filter`] for every node.
+    /// `None` when there is no such proof.
+    ///
+    /// The engine charges for each node what it charges for a call of [`Self::filter`]. The
+    /// default has no proof.
+    fn proven_where(
+        &self,
+        variable: &str,
+        filters: &[FilterId],
+    ) -> Option<impl Fn(u64) -> Option<bool>> {
+        let _ = (variable, filters);
+        None::<fn(u64) -> Option<bool>>
+    }
 }

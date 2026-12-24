@@ -2,7 +2,7 @@
 //! [`partiql_graph::kernel`], which `partiql-vm` shares; this module keeps a plan's handle on
 //! the kernels proven over the last graph value a match ran over.
 
-pub(crate) use partiql_graph::kernel::{prove, KernelHint, ProvenKernels};
+pub(crate) use partiql_graph::kernel::{prove, proven_where, KernelHint, ProvenKernels};
 use partiql_value::SimpleGraph;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};

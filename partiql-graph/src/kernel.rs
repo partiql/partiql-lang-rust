@@ -21,8 +21,10 @@ use crate::seed::SeedRead;
 use crate::simple_graph::types::SimpleGraphTypes;
 use crate::string_graph::StringGraphTypes;
 use crate::FilterId;
+use partiql_graph_store::StoreKey;
 use partiql_value::{BindingsName, GElemRef, GNodeId, GraphTopology, SimpleGraph, Value};
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use std::any::Any;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -406,6 +408,28 @@ impl ProvenWhere {
         }
         self.kernel.test(graph, node)
     }
+}
+
+/// A test of whether the WHERE of each of `filters` is true at a node, or `None` when one of them has
+/// no proof in `proven`. The caller tests the label of the node pattern first. The test gives `None`
+/// for a node that breaks the proof.
+pub fn proven_where<'a, G: NodePayloads + ?Sized>(
+    proven: &'a ProvenKernels,
+    graph: &'a G,
+    filters: &[FilterId],
+) -> Option<impl Fn(u64) -> Option<bool> + 'a> {
+    let proof = |id: &FilterId| proven.get(id.0 as usize)?.as_ref();
+    let wheres: SmallVec<[&ProvenWhere; 2]> = filters.iter().map(proof).collect::<Option<_>>()?;
+    Some(move |node| {
+        let node = GNodeId::from_u64(node)?;
+        for w in &wheres {
+            debug_assert!(node_has(&w.label, graph, node));
+            if !w.kernel.test(graph, node)? {
+                return Some(false);
+            }
+        }
+        Some(true)
+    })
 }
 
 /// The kernels of a match whose proof holds over its last graph value, by [`FilterId`].
