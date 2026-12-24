@@ -721,13 +721,13 @@ pub enum Inst {
     /// Update accumulator register with a new input value.
     /// For Count, `input_reg` is ignored (counts rows, not values).
     ///
-    /// With `scan_of`, the input comes straight from a scan's row, for the aggregation of that sorter: an Ion
+    /// `unsorted` is the id of the sorter that this aggregation passes by, when the input comes straight from a scan's row: an Ion
     /// variant is decoded first, and an error of the aggregate waits in the sorter for `AggCheck`.
     AggStep {
         func: AggFunc,
         accum_reg: u16,
         input_reg: u16,
-        scan_of: Option<u16>,
+        unsorted: Option<u16>,
     },
 
     /// Raise the first error that `AggStep` left in the sorter, once every row has been read.

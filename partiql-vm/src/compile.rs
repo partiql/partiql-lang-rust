@@ -951,13 +951,13 @@ impl<'q> Emitter<'q> {
         Ok(())
     }
 
-    fn emit_agg_steps(&mut self, agg: &GroupAgg, scan_of: Option<u16>) {
+    fn emit_agg_steps(&mut self, agg: &GroupAgg, unsorted: Option<u16>) {
         for &(func, accum_reg) in &agg.steps {
             self.asm.push(Inst::AggStep {
                 func,
                 accum_reg,
                 input_reg: agg.input,
-                scan_of,
+                unsorted,
             });
         }
     }

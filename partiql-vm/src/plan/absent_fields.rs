@@ -144,6 +144,12 @@ fn text(view: &mut ValueView<'_>) -> String {
     match view.get_type() {
         ValueType::Missing => "-".to_string(),
         ValueType::Integer => view.get_i64().expect("an integer").to_string(),
+        ValueType::Decimal => view
+            .get_decimal()
+            .expect("a decimal")
+            .normalize()
+            .to_string(),
+        ValueType::Bool => view.get_bool().expect("a boolean").to_string(),
         ValueType::String => view.get_str().expect("a string").to_string(),
         ValueType::Json => view.get_json().expect("JSON").to_string(),
         ValueType::List => {
@@ -258,7 +264,7 @@ fn aggregates_without_group_by_keep_no_rows() {
     let query = "SELECT COUNT(*) AS c, COUNT(t.s) AS s, SUM(t.k) AS k, AVG(t.k) AS a, \
                  ANY(t.s = 's1') AS y, EVERY(t.k > 0) AS e FROM t";
     assert!(!keeps_rows(query));
-    assert_eq!(run(query), ["4 2 10 Decimal Bool Bool"]);
+    assert_eq!(run(query), ["4 2 10 2.5 true true"]);
     for query in [
         "SELECT SUM(t.k) AS s, COUNT(DISTINCT t.s) AS d FROM t",
         "SELECT SUM(t.k) AS s, MAX(t.s) AS m FROM t",
@@ -267,6 +273,8 @@ fn aggregates_without_group_by_keep_no_rows() {
     ] {
         assert!(keeps_rows(query), "{query}");
     }
+    // The largest string is not the last row's, whose text is the only one left
+    assert_eq!(run("SELECT SUM(t.k) AS s, MAX(t.s) AS m FROM t"), ["10 s3"]);
 }
 
 /// Copies of rows keep their values after the next row, and after the VM is dropped.
