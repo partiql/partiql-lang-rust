@@ -600,8 +600,9 @@ mod query_context_tests {
         assert_eq!(ctx.errors().len(), 2);
         assert!(!ctx.has_fatal_error());
 
-        // The public field can change the errors behind the cached position.
+        // The public field can change the errors behind the cached position, here a fatal one that was found.
         ctx.add_error(fatal());
+        assert!(ctx.has_fatal_error());
         ctx.errors.take();
         ctx.errors
             .borrow_mut()

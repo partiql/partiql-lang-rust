@@ -1286,7 +1286,9 @@ impl<const STRICT: bool> WhereLowering for EvalWheres<'_, '_, STRICT> {
             .plan_graph_where::<STRICT>(exprs, site)
             .map_err(|e| match e {
                 PlanningError::NotYetImplemented(what) => LowerError::NotYetImplemented(what),
-                PlanningError::IllegalState(what) => LowerError::IllegalState(what),
+                PlanningError::IllegalState(what) | PlanningError::InvalidPlan(what) => {
+                    LowerError::IllegalState(what)
+                }
             })
     }
 }
@@ -1309,7 +1311,7 @@ fn json_op(
 ) -> Result<(JsonOpKind, JsonOpSite, &logical::JsonApiExpr), PlanningError> {
     use logical::JsonExpr;
     if let Err(e) = json.validate() {
-        return Err(PlanningError::IllegalState(format!(
+        return Err(PlanningError::InvalidPlan(format!(
             "{}: {e}",
             e.code().name()
         )));
@@ -1329,7 +1331,7 @@ fn json_op(
         .collect();
     let site = match JsonOpSite::new(&api.path.path, &names, specs) {
         Ok(site) => site,
-        Err(e) => return Err(PlanningError::IllegalState(e.to_string())),
+        Err(e) => return Err(PlanningError::InvalidPlan(e.to_string())),
     };
     let kind = match json {
         JsonExpr::Value(v) => {
@@ -1340,7 +1342,7 @@ fn json_op(
                     Ok(Value::String(s)) => {
                         match partiql_json::cast::padded_default(*s, &v.returning) {
                             Ok(s) => Ok(Value::from(s)),
-                            Err(e) => Err(PlanningError::IllegalState(e.to_string())),
+                            Err(e) => Err(PlanningError::InvalidPlan(e.to_string())),
                         }
                     }
                     other => other,

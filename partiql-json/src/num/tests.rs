@@ -525,10 +525,7 @@ fn from_scalar_arms() {
 fn meter_charges_bigint_limbs() {
     let mut m = Meter::new();
     Num::binary(Multiply, &lit("1.5"), &lit("2.25"), &mut m).unwrap();
-    m.steps()
-        .eq(&0)
-        .then_some(())
-        .expect("the i128 path is free");
+    assert_eq!(m.steps(), 0, "the i128 path is free");
     let big = lit(&"7".repeat(300));
     Num::binary(Add, &big, &big, &mut m).unwrap_err();
     let one_add = m.steps();
@@ -593,7 +590,21 @@ impl Rng {
         if self.below(2) == 0 {
             u = -u;
         }
-        let scale = *self.pick(&[0i64, 0, 1, 2, 5, n as i64, n as i64 + 2, 38, 40]);
+        // Arithmetic can make a negative scale: 1E+2 has scale -2
+        let scale = *self.pick(&[
+            0i64,
+            0,
+            1,
+            2,
+            5,
+            n as i64,
+            n as i64 + 2,
+            38,
+            40,
+            -1,
+            -5,
+            -40,
+        ]);
         let digits = if u.is_zero() { 1 } else { n as i64 };
         let precision = digits + *self.pick(&[0i64, 0, 1, 3, 10]);
         Dec::from_bigint(u, scale, precision).unwrap()
@@ -767,10 +778,22 @@ fn oracle_dec(op: BinaryOp, a: &Dec, b: &Dec) -> Result<String, &'static str> {
                 num = -num;
                 den = -den;
             }
-            let q = round_half_up(&(num * BigInt::from(10u8).pow(scale as u32)), &den);
-            ((cp, scale), (q, BigInt::from(10u8).pow(scale as u32)))
+            // The scale is negative where an operand's is
+            let shift = BigInt::from(10u8).pow(scale.unsigned_abs() as u32);
+            let one = BigInt::from(1u8);
+            if scale >= 0 {
+                let q = round_half_up(&(num * &shift), &den);
+                ((cp, scale), (q, shift))
+            } else {
+                let q = round_half_up(&num, &(den * &shift));
+                ((cp, scale), (q * shift, one))
+            }
         }
     };
+    // Negative scales can give a type of no digits, which holds no value
+    if p < 1 {
+        return Err("22003");
+    }
     match oracle_fit(&num, &den, p, s) {
         Some((u, s)) => Ok(format!("{u}:{s}:{p}")),
         None => Err("22003"),

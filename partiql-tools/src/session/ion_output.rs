@@ -47,7 +47,22 @@ fn outcome_to_element(outcome: &StatementOutcome) -> io::Result<Element> {
             rows,
             ..
         } => created_table_element(canonical_key, *rows),
+        StatementOutcome::CreatePropertyGraph { canonical_key, .. } => {
+            Ok(name_element("created_property_graph", canonical_key))
+        }
+        StatementOutcome::DropPropertyGraph { canonical_key, .. } => {
+            Ok(name_element("dropped_property_graph", canonical_key))
+        }
     }
+}
+
+/// `{<field>: "<name>"}`.
+fn name_element(field: &str, name: &str) -> Element {
+    Element::from(
+        Struct::builder()
+            .with_field(field, Element::string(name))
+            .build(),
+    )
 }
 
 /// Inside `"..."` string literals and `'...'` symbol literals (both can carry

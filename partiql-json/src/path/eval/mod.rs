@@ -19,16 +19,16 @@
 //!
 //! Every bound is per path call, so the result depends only on the path, the item and the [`PathLimits`]:
 //! - **Work.** Each call has a budget of [`PathLimits::max_steps`] steps, [`DEFAULT_MAX_JSON_STEPS`] by default.
-//!   PLK can cancel a long run with a thread interrupt, and PLR can't, so the budget bounds time, not events. A
+//!   PLK can cancel a long run with a thread interrupt, and this crate can't, so the budget bounds time, not events. A
 //!   step is charged at each place PLK's run checks for an interrupt: each item a member step, an array step or a
 //!   filter visits, each item added to a result, and each pair a comparison tests. Work that grows with the data
 //!   costs more: one step for each member a key lookup examines beyond the first, one per 64 bytes a string
 //!   comparison reads, and the steps [`Meter`](crate::num::Meter) charges for each `BigInt` operation.
 //! - **Sequence length.** A sequence holds at most [`PathLimits::max_sequence_length`] items,
-//!   [`MAX_PATH_SEQUENCE_LENGTH`] by default, as in PLK. The cap is on each sequence, not the call, because a
+//!   [`DEFAULT_MAX_PATH_SEQUENCE_LENGTH`] by default, as in PLK. The cap is on each sequence, not the call, because a
 //!   filter evaluates its operands again for each item.
-//! - **Memory.** The live sequences of a call hold at most [`MAX_PATH_SEQUENCE_BYTES`], counted by capacity, and
-//!   its computed items at most [`MAX_PATH_ARENA_BYTES`], counted by the arena's capacity, the bytes its strings
+//! - **Memory.** The live sequences of a call hold at most [`DEFAULT_MAX_PATH_SEQUENCE_BYTES`], counted by capacity, and
+//!   its computed items at most [`DEFAULT_MAX_PATH_ARENA_BYTES`], counted by the arena's capacity, the bytes its strings
 //!   and big numbers hold, and the `.keyvalue()` id map. Every buffer grows with `try_reserve`, so a large path
 //!   fails with JSON_LIMIT_EXCEEDED instead of aborting the process. PLK has no memory limit of its own.
 //!
@@ -36,7 +36,9 @@
 //!
 //! A [`PathScratch`] holds the buffers of a call: a pool of sequence buffers, and the arena of computed items. The
 //! caller keeps one per path site and passes it to every call, so a warm scratch allocates nothing for an ordinary
-//! path. The [`PathResult`] borrows it, so no item outlives its call.
+//! path. A reused buffer counts with its whole capacity against [`PathLimits::max_sequence_bytes`]. A scratch keeps
+//! less than 1 MiB between calls, so only a caller that sets a byte limit that low can see an earlier call in a
+//! later one's limit. The [`PathResult`] borrows it, so no item outlives its call.
 //!
 //! An item is 12 bytes: a view into the context item, a `PASSING` item or the path's literals, a member's key in one
 //! of those, an INTEGER, BIGINT, DOUBLE PRECISION, BOOLEAN or fixed name, such as a `.type()` result, held inline,
@@ -78,9 +80,9 @@ use item::{Computed, Item, Tag};
 /// `JSON_QUERY` or `JSON_EXISTS` on one row gets its own budget.
 ///
 /// The budget bounds one call, not a statement. A step takes a few nanoseconds, so one call at this default can
-/// run for about half a second, and a query that runs a path over many rows multiplies that. PLR can't cancel a
-/// running statement, so a caller that runs user-supplied paths over many rows needs a statement-level limit or
-/// timeout of its own. Such a caller can also set a lower budget with [`PathLimits::with_max_steps`].
+/// run for about half a second, and a query that runs a path over many rows multiplies that. partiql-lang-rust
+/// can't cancel a running statement, so a caller that runs user-supplied paths over many rows needs a
+/// statement-level limit or timeout of its own.
 ///
 /// This value is a judgment call, not a derived bound. SQL:2023 has no such limit. It is high enough that no PLK
 /// test and no benchmark in this crate comes near it, and low enough to stop a filter that compares two
@@ -90,21 +92,22 @@ pub const DEFAULT_MAX_JSON_STEPS: u64 = 100_000_000;
 /// The most items one SQL/JSON sequence may hold, as in PLK (`JsonPathEvaluator.kt:164`). SQL:2023 sets no such
 /// limit. A subscript list multiplies a sequence at every step, so a short path can ask for an exponential number
 /// of items: `lax $[0,0][0,0]...` with 24 steps asks for 2^24.
-pub const MAX_PATH_SEQUENCE_LENGTH: usize = 10_000_000;
+pub const DEFAULT_MAX_PATH_SEQUENCE_LENGTH: usize = 10_000_000;
 
 /// The most bytes the live SQL/JSON sequences of one path call may hold, counted by capacity.
 ///
 /// This value is a judgment call. It holds two full sequences of 10,000,000 items with room to grow, which is what
 /// `lax $[*] ? (@ > 0)` needs on the largest array a 20,000,000-character text can hold. Past it is
 /// JSON_LIMIT_EXCEEDED, fatal, instead of an allocation failure, which aborts the process.
-pub const MAX_PATH_SEQUENCE_BYTES: usize = 536_870_912; // 512 MiB
+pub const DEFAULT_MAX_PATH_SEQUENCE_BYTES: usize = 536_870_912; // 512 MiB
 
 /// The most bytes the computed items of one path call may hold: the arena's buffer by capacity, the strings and
 /// big numbers its entries own, and the `.keyvalue()` id map. It is the tape cap,
 /// [`MAX_TAPE_BYTES`](partiql_json_item::MAX_TAPE_BYTES), the cap that bounds every item the engine builds.
-pub const MAX_PATH_ARENA_BYTES: usize = partiql_json_item::MAX_TAPE_BYTES;
+pub const DEFAULT_MAX_PATH_ARENA_BYTES: usize = partiql_json_item::MAX_TAPE_BYTES;
 
-/// The resource limits of one path call. EXPERIMENTAL.
+/// The resource limits of one path call. The limits on compiling a path are [`PathLimit`](super::PathLimit).
+/// EXPERIMENTAL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PathLimits {
     max_steps: u64,
@@ -117,9 +120,9 @@ impl Default for PathLimits {
     fn default() -> Self {
         PathLimits {
             max_steps: DEFAULT_MAX_JSON_STEPS,
-            max_sequence_length: MAX_PATH_SEQUENCE_LENGTH,
-            max_sequence_bytes: MAX_PATH_SEQUENCE_BYTES,
-            max_arena_bytes: MAX_PATH_ARENA_BYTES,
+            max_sequence_length: DEFAULT_MAX_PATH_SEQUENCE_LENGTH,
+            max_sequence_bytes: DEFAULT_MAX_PATH_SEQUENCE_BYTES,
+            max_arena_bytes: DEFAULT_MAX_PATH_ARENA_BYTES,
         }
     }
 }
@@ -368,7 +371,7 @@ impl EvalError {
         matches!(self, EvalError::Fatal(_))
     }
 
-    /// The SQLSTATE of a status.
+    /// The exception condition, or `None` for a fatal error.
     pub fn status(&self) -> Option<&PathStatus> {
         match self {
             EvalError::Status(s) => Some(s),
@@ -377,10 +380,7 @@ impl EvalError {
     }
 
     pub(crate) fn limit(limit: JsonLimit, max: u64) -> Self {
-        EvalError::Fatal(JsonError::JsonLimitExceeded {
-            limit,
-            max: Some(max),
-        })
+        EvalError::Fatal(JsonError::JsonLimitExceeded { limit, max })
     }
 
     pub(crate) fn not_supported(feature: &'static str) -> Self {
@@ -428,6 +428,8 @@ pub struct PathScratch {
     /// The `.keyvalue()` id of each object of a tape the call has met, by the address of its node, so an object
     /// gets the same id however the path reaches it.
     ids: HashMap<usize, i32>,
+    /// The bytes the two pools hold, by capacity.
+    pool_bytes: usize,
     /// The bytes the live sequence buffers hold, by capacity.
     live_bytes: usize,
     /// The last call's result.
@@ -669,6 +671,32 @@ mod tests {
         // A computed result stays.
         let s = after("lax -$.xs[*]", r#"{"xs":[1.5,2.5]}"#);
         assert_eq!(s.arena.len(), 2);
+    }
+
+    #[test]
+    fn a_scratch_keeps_less_than_1_mib() {
+        // Nested filters over a long array hold several large sequences at once.
+        let doc = format!("[{}1]", "1,".repeat(200_000));
+        let mut s = after("lax $[*] ? (@ > 0) ? (exists (@ ? (@ == 1)))", &doc);
+        let mut held = s
+            .pool
+            .iter()
+            .map(|b| b.capacity() * ITEM_BYTES)
+            .sum::<usize>();
+        held += s
+            .range_pool
+            .iter()
+            .map(|r| r.capacity() * 16)
+            .sum::<usize>();
+        assert_eq!(s.pool_bytes, held);
+        assert!(held <= 1 << 19, "{held}");
+        // A later small call succeeds under a tight byte limit, as it does with a new scratch.
+        let p = compile("lax $[*] ? (@ > 1)", &[]).unwrap();
+        let b = p.bind(&[]).unwrap();
+        let doc = crate::parse("[1,2,3]", false).unwrap();
+        let limits = PathLimits::new().with_max_sequence_bytes(1 << 20);
+        let r = p.evaluate(&b, &mut s, doc.view(), &[], &limits).unwrap();
+        assert_eq!(r.len(), 2);
     }
 
     #[test]

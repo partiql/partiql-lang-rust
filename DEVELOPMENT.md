@@ -64,6 +64,8 @@ The `ci-check` target runs the essential checks that must pass for CI, equivalen
 cargo build --workspace && cargo test --workspace && cargo fmt --all -- --check && cargo clippy --all-features --workspace -- -D warnings && cargo deny check advisories && cargo deny check bans licenses sources
 ```
 
+CI measures coverage after a merge, not on a pull request. To see the coverage of your change before that, run `make coverage`.
+
 **Note:** The `deny` target requires [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) to be installed:
 
 ```bash

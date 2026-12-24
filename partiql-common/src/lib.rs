@@ -15,6 +15,8 @@ pub const MAX_GRAPH_GROUP_DEPTH: usize = 256;
 pub mod metadata;
 pub mod node;
 pub mod pretty;
+#[doc(hidden)]
+pub mod quote;
 pub mod syntax;
 
 pub mod catalog;

@@ -60,10 +60,14 @@ fn every_golden_success_is_written_as_plk_writes_it() {
         };
         if !same {
             let name = case["name"].as_str().unwrap();
-            failures.push(format!(
-                "{name}: got {got:.200}, want {:.200}",
-                result["written"]
-            ));
+            let want = match result.get("written") {
+                Some(w) => format!("{w:.200}"),
+                None => format!(
+                    "{} units with hash {}",
+                    result["written_len"], result["written_fnv"]
+                ),
+            };
+            failures.push(format!("{name}: got {got:.200}, want {want}"));
         }
     }
     assert!(count >= 100, "{count}");

@@ -218,7 +218,9 @@ pub enum PathPredicate {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum StartsWithInitial {
+    /// A string literal, its escapes decoded.
     Text(Box<str>),
+    /// A named variable, by its slot in the path's variables.
     Variable(VarSlot),
 }
 
@@ -270,9 +272,13 @@ pub enum BinaryOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DatetimeKind {
+    /// `.time()`: TIME WITHOUT TIME ZONE.
     Time,
+    /// `.time_tz()`: TIME WITH TIME ZONE.
     TimeTz,
+    /// `.timestamp()`: TIMESTAMP WITHOUT TIME ZONE.
     Timestamp,
+    /// `.timestamp_tz()`: TIMESTAMP WITH TIME ZONE.
     TimestampTz,
 }
 
@@ -280,6 +286,7 @@ pub enum DatetimeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ItemMethod {
+    // A variant without a comment is the method of the same name in lower case, such as `.type()`
     Type,
     Size,
     Double,

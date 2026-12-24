@@ -24,6 +24,10 @@ pub enum PlanningError {
     /// Internal error that was not due to user input or API violation.
     #[error("Illegal State: {0}")]
     IllegalState(String),
+    /// The plan holds a node that lowering would not build, such as a JSON operator whose path doesn't compile. A
+    /// deserialized plan may, so this is not a bug in this crate.
+    #[error("Invalid plan: {0}")]
+    InvalidPlan(String),
 }
 
 /// All errors that occurred during evaluation.

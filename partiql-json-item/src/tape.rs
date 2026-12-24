@@ -8,6 +8,8 @@
 //! exception: the `u16` precision field of a DECIMAL (`0x06`) or EXACT (`0x07`) node. It holds PLK's declared
 //! precision, which is not part of the value, so `==` and `Hash` skip it (see [`scalar_parts`]).
 
+// The canonical order of kinds is the order of these numbers: null, then the scalars, then arrays, then objects. A
+// new scalar tag goes below `TAG_ARRAY`, and the numbers never change.
 pub(crate) const TAG_NULL: u8 = 0x01;
 pub(crate) const TAG_FALSE: u8 = 0x02;
 pub(crate) const TAG_TRUE: u8 = 0x03;
@@ -24,6 +26,11 @@ pub(crate) const TAG_TIMESTAMP: u8 = 0x0D;
 pub(crate) const TAG_TIMESTAMP_TZ: u8 = 0x0E;
 pub(crate) const TAG_ARRAY: u8 = 0x10;
 pub(crate) const TAG_OBJECT: u8 = 0x11;
+
+const _: () = assert!(
+    TAG_NULL < TAG_FALSE && TAG_TIMESTAMP_TZ < TAG_ARRAY && TAG_ARRAY < TAG_OBJECT,
+    "the order of the tags is the canonical order of kinds"
+);
 
 /// A container's header: the tag, the node length and the count.
 pub(crate) const CONTAINER_HEADER: usize = 9;

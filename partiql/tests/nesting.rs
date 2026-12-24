@@ -220,7 +220,11 @@ fn small_graph() -> Value {
 /// here: a form that an engine does not support is an error, and errors nest as deeply.
 fn run(query: &str) {
     let parsed = parse(query).unwrap_or_else(|e| panic!("{}: {query}", e.errors[0]));
-    drop(format!("{:?}", parsed.statements.clone()));
+    let copy = parsed.statements.clone();
+    // The derived `Debug` takes more stack than any pass, and more than wasmtime gives
+    if !cfg!(target_family = "wasm") {
+        drop(format!("{copy:?}"));
+    }
     for statement in &parsed.statements {
         let _ = statement.to_pretty_string(80);
     }

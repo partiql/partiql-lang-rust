@@ -84,6 +84,18 @@ pub enum StatementOutcome {
         timing: StatementTiming,
         debug: DebugCapture,
     },
+    CreatePropertyGraph {
+        name: BindingsName<'static>,
+        canonical_key: String,
+        timing: StatementTiming,
+        debug: DebugCapture,
+    },
+    DropPropertyGraph {
+        name: BindingsName<'static>,
+        canonical_key: String,
+        timing: StatementTiming,
+        debug: DebugCapture,
+    },
 }
 
 impl StatementOutcome {
@@ -91,16 +103,20 @@ impl StatementOutcome {
         match self {
             StatementOutcome::CreateTableAs { debug, .. }
             | StatementOutcome::InsertInto { debug, .. }
-            | StatementOutcome::CreateTable { debug, .. } => debug,
+            | StatementOutcome::CreateTable { debug, .. }
+            | StatementOutcome::CreatePropertyGraph { debug, .. }
+            | StatementOutcome::DropPropertyGraph { debug, .. } => debug,
         }
     }
 
-    /// Rows written, or `None` for CREATE TABLE (no rows).
+    /// Rows written, or `None` for DDL that writes no rows.
     pub fn rows(&self) -> Option<u64> {
         match self {
             StatementOutcome::CreateTableAs { rows, .. }
             | StatementOutcome::InsertInto { rows, .. } => Some(*rows),
-            StatementOutcome::CreateTable { .. } => None,
+            StatementOutcome::CreateTable { .. }
+            | StatementOutcome::CreatePropertyGraph { .. }
+            | StatementOutcome::DropPropertyGraph { .. } => None,
         }
     }
 
@@ -108,7 +124,9 @@ impl StatementOutcome {
         match self {
             StatementOutcome::CreateTableAs { timing, .. }
             | StatementOutcome::InsertInto { timing, .. }
-            | StatementOutcome::CreateTable { timing, .. } => timing,
+            | StatementOutcome::CreateTable { timing, .. }
+            | StatementOutcome::CreatePropertyGraph { timing, .. }
+            | StatementOutcome::DropPropertyGraph { timing, .. } => timing,
         }
     }
 }

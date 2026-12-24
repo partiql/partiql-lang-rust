@@ -425,6 +425,15 @@ pub enum Inst {
         src: u16,
         skip: u32,
     },
+    /// The left operand of AND (`on` false) or OR (`on` true) in strict mode: if `src` is the
+    /// boolean `on`, it decides the result, so set `dst` to it and skip the next `skip`
+    /// instructions (the right operand and the operator). Handled in the VM loop.
+    ShortCircuit {
+        dst: u16,
+        src: u16,
+        on: bool,
+        skip: u32,
+    },
     /// COLL_TO_SCALAR (spec 9.1): a collection of one tuple with one attribute becomes that
     /// attribute's value; anything else becomes MISSING.
     CollToScalar {
@@ -2039,6 +2048,7 @@ impl Program {
             | Inst::DecrOrJump { .. }
             | Inst::SkipRow { .. }
             | Inst::Coalesce { .. }
+            | Inst::ShortCircuit { .. }
             | Inst::MaterializeCursor { .. }
             | Inst::CreateTableFnCursor { .. }
             | Inst::AssertCollection { .. }
@@ -2382,10 +2392,47 @@ impl ExprCompiler<'_> {
         }
         let mut left = self.compile_expr(first)?;
         while let Some((op, right)) = chain.pop() {
-            let right = self.compile_expr(right)?;
-            left = self.emit_binary(op, left, right)?;
+            left = match op {
+                Expr::And(..) => self.compile_logical(left, right, false)?,
+                Expr::Or(..) => self.compile_logical(left, right, true)?,
+                _ => {
+                    let right = self.compile_expr(right)?;
+                    self.emit_binary(op, left, right)?
+                }
+            };
         }
         Ok(left)
+    }
+
+    /// Compiles `left AND right` (`dominant` false) or `left OR right` (`dominant` true), with
+    /// `left` in register `a`.
+    ///
+    /// In strict mode, `right` is not evaluated when `left` decides the result, as in
+    /// partiql-eval, so an error in it is not raised: `FALSE AND CAST('a' AS INT) = 1` is FALSE.
+    /// SQL leaves that choice to the implementation (SQL:2023 part 1, 6.3.3.3, UA005). A subquery
+    /// in `right` has already run. In permissive mode both operands are evaluated, because `right`
+    /// may be no boolean, which makes the result MISSING.
+    fn compile_logical(&mut self, a: u16, right: &Expr, dominant: bool) -> Result<u16> {
+        let dst = self.builder.alloc_reg()?;
+        let check = self.builder.insts.len();
+        if self.builder.strict {
+            self.builder.insts.push(Inst::ShortCircuit {
+                dst,
+                src: a,
+                on: dominant,
+                skip: 0,
+            });
+        }
+        let b = self.compile_expr(right)?;
+        self.builder.insts.push(match dominant {
+            false => Inst::AndBool { dst, a, b },
+            true => Inst::OrBool { dst, a, b },
+        });
+        let after = self.builder.insts.len() - check - 1;
+        if let Some(Inst::ShortCircuit { skip, .. }) = self.builder.insts.get_mut(check) {
+            *skip = u32::try_from(after).map_err(|_| EngineError::TooLarge("instructions"))?;
+        }
+        Ok(dst)
     }
 
     /// Append the instruction of `op`, an expression with [`operands`], which are in `a` and `b`.
@@ -2453,8 +2500,6 @@ impl ExprCompiler<'_> {
                 op: *op,
                 strict,
             }),
-            Expr::And(..) => self.emit(|dst| Inst::AndBool { dst, a, b }),
-            Expr::Or(..) => self.emit(|dst| Inst::OrBool { dst, a, b }),
             Expr::BitwiseAnd(..) => self.emit(|dst| Inst::BitwiseAnd { dst, a, b, strict }),
             Expr::Concat(..) => self.emit(|dst| Inst::ConcatDynamic { dst, a, b, strict }),
             Expr::In(..) => self.emit(|dst| Inst::InDynamic {
@@ -2600,9 +2645,11 @@ impl ExprCompiler<'_> {
         let value = self.compile_expr(value)?;
         let (lo, hi) = self.compile_pair(lo, hi)?;
         let reg = |r| Box::new(Expr::SlotRef(r));
-        let at_least = Expr::Compare(Comparison::GtEq, reg(value), reg(lo));
-        let at_most = Expr::Compare(Comparison::LtEq, reg(value), reg(hi));
-        self.compile_expr(&Expr::And(at_least.into(), at_most.into()))
+        // Both comparisons run, whatever the first gives: in strict mode a bound of another type
+        // is an error
+        let a = self.compile_expr(&Expr::Compare(Comparison::GtEq, reg(value), reg(lo)))?;
+        let b = self.compile_expr(&Expr::Compare(Comparison::LtEq, reg(value), reg(hi)))?;
+        self.emit(|dst| Inst::AndBool { dst, a, b })
     }
 
     /// ```text

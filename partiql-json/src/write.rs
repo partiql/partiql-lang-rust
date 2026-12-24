@@ -47,8 +47,8 @@ pub fn write(item: JsonView<'_>, max_len: usize) -> Result<Option<String>, JsonE
                     Some(s) => out.scalar(&s)?,
                     None => return Err(internal("a scalar node with no scalar")),
                 },
-                // `Null`, and any kind a later release adds, which can only be a bug here.
                 JsonKind::Null => out.ascii("null"),
+                // A kind a later release adds, which can only be a bug here.
                 _ => return Err(internal("an item of an unknown kind")),
             };
             if !fits {
@@ -59,8 +59,9 @@ pub fn write(item: JsonView<'_>, max_len: usize) -> Result<Option<String>, JsonE
             break;
         };
         next = match frame.next(&mut out) {
-            None => return Ok(None),
-            Some(n) => n,
+            Step::OverLimit => return Ok(None),
+            Step::Item(v) => Some(v),
+            Step::End => None,
         };
         if next.is_none() {
             let close = if matches!(frame, Frame::Object(..)) {
@@ -90,28 +91,40 @@ enum Frame<'a> {
     Object(Members<'a>, bool),
 }
 
+/// What an open array or object gives next.
+enum Step<'a> {
+    /// Its next item, after the separator and, for a member, its key.
+    Item(JsonView<'a>),
+    /// Its end.
+    End,
+    /// The text passed the limit.
+    OverLimit,
+}
+
 impl<'a> Frame<'a> {
-    /// Writes the separator and, for a member, its key. Returns the next item, `Some(None)` at the end, or `None`
-    /// when the text passed the limit.
-    fn next(&mut self, out: &mut Out) -> Option<Option<JsonView<'a>>> {
+    /// Writes the separator and, for a member, its key, and returns the item to write after them.
+    fn next(&mut self, out: &mut Out) -> Step<'a> {
         match self {
             Frame::Array(elements, first) => {
                 let Some(e) = elements.next() else {
-                    return Some(None);
+                    return Step::End;
                 };
                 if !std::mem::replace(first, false) && !out.ascii(",") {
-                    return None;
+                    return Step::OverLimit;
                 }
-                Some(Some(e))
+                Step::Item(e)
             }
             Frame::Object(members, first) => {
                 let Some((k, v)) = members.next() else {
-                    return Some(None);
+                    return Step::End;
                 };
                 if !std::mem::replace(first, false) && !out.ascii(",") {
-                    return None;
+                    return Step::OverLimit;
                 }
-                (out.string(k) && out.ascii(":")).then_some(Some(v))
+                if !out.string(k) || !out.ascii(":") {
+                    return Step::OverLimit;
+                }
+                Step::Item(v)
             }
         }
     }
@@ -299,6 +312,8 @@ pub(crate) fn approximate_literal(x: f64) -> Option<String> {
 /// PLK's digits and decimal exponent for a positive finite double: `(d, e)` means `0.d × 10^(e + 1)`, that is
 /// `d[0].d[1..] × 10^e`. `d` has no trailing zero.
 fn shortest(x: f64) -> Option<(String, i32)> {
+    // This and its caller allocate a few short strings per double. Write the digits into the output
+    // buffer if a query that writes many doubles shows it
     let text = format!("{x:e}");
     let (mantissa, exponent) = text.split_once('e')?;
     let exponent: i32 = exponent.parse().ok()?;

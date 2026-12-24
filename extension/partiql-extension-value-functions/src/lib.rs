@@ -26,7 +26,7 @@ fn require_tuple(func: &str, arg: &Value) -> Result<(), ExtensionResultError> {
         DatumCategoryRef::Sequence(_) => "sequence",
         DatumCategoryRef::Scalar(_) => "scalar",
         DatumCategoryRef::Graph(_) => "graph",
-        DatumCategoryRef::Json(_) => "json",
+        DatumCategoryRef::Json(_) => "a value of type JSON",
         _ => "unknown datum category",
     };
     Err(ExtensionResultError::DataError(
@@ -118,5 +118,23 @@ impl ScalarFnExpr for TupleConcatFnExpr {
             .map(|v| v.into_owned())
             .unwrap_or_default();
         Ok(Cow::Owned(Value::from(result)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use partiql_value::json::JsonBuilder;
+
+    #[test]
+    fn a_tuple_function_names_the_type_json() {
+        let mut item = JsonBuilder::new();
+        item.null().expect("an item");
+        let json = Value::from(item.finish().expect("an item"));
+        let error = require_tuple("tupleunion", &json).expect_err("not a tuple");
+        assert!(
+            format!("{error:?}").contains("found a value of type JSON"),
+            "{error:?}"
+        );
     }
 }

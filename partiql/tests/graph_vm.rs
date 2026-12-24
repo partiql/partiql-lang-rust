@@ -194,7 +194,7 @@ fn a_limit_does_not_change_one_match_s_work() {
 /// At every limit up to twice the work a query does, both engines fail with the same error or
 /// both succeed with the same rows and work. Below the first limit that is enough, the error is
 /// the budget's; that limit is exactly the work its run does, and every larger one is enough
-/// and gives the unlimited rows.
+/// and gives the unlimited rows for the same work.
 #[test]
 fn both_engines_stop_at_the_same_limit() {
     let queries = [
@@ -219,7 +219,7 @@ fn both_engines_stop_at_the_same_limit() {
                 match &result {
                     Ok(_) => {
                         assert_eq!(result, unlimited, "`{query}` rows at {limit}");
-                        assert!(used <= limit, "`{query}` spends {used} at {limit}");
+                        assert_eq!(used, work, "`{query}` work at {limit}");
                         if !enough {
                             assert_eq!(used, limit, "`{query}` first fits at {limit}");
                         }

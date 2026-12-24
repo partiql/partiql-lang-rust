@@ -81,17 +81,20 @@ fn rows(n: usize) -> Vec<String> {
 }
 
 fn row_count() -> usize {
-    std::env::var("PARTIQL_JSON_BENCH_ROWS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_ROWS)
+    match std::env::var("PARTIQL_JSON_BENCH_ROWS") {
+        Ok(n) => match n.parse() {
+            Ok(rows) if rows > 0 => rows,
+            _ => panic!("PARTIQL_JSON_BENCH_ROWS is `{n}`, not a count above 0"),
+        },
+        Err(_) => DEFAULT_ROWS,
+    }
 }
 
 fn bench_rows(c: &mut Criterion) {
     let rows = rows(row_count());
     let bytes: usize = rows.iter().map(String::len).sum();
     // The rows are what the benchmark says they are: JSON text of about 300 bytes on average.
-    let mean = bytes / rows.len().max(1);
+    let mean = bytes / rows.len();
     assert!((250..=350).contains(&mean), "rows of {mean} bytes");
     let mut parser = JsonTextParser::new();
     for r in &rows {
@@ -117,6 +120,18 @@ fn bench_rows(c: &mut Criterion) {
             })
         });
     }
+
+    // The same rows with their last brace gone, so each fails at its end: the fast path reads the row, and the exact
+    // path reads it again for the error
+    let invalid: Vec<&str> = rows.iter().map(|r| &r[..r.len() - 1]).collect();
+    group.bench_function(BenchmarkId::new("parse_invalid", rows.len()), |b| {
+        let mut parser = JsonTextParser::new();
+        b.iter(|| {
+            for r in &invalid {
+                black_box(parser.parse(black_box(r), false).is_err());
+            }
+        })
+    });
 
     if std::env::var_os("PARTIQL_JSON_BENCH_REFS").is_some() {
         group.bench_function(BenchmarkId::new("serde_json_value", rows.len()), |b| {

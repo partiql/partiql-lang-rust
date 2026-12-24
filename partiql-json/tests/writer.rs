@@ -35,6 +35,22 @@ fn date() -> JsonDate {
 
 // ------------------------------------------------------------------------------------- PLK's JsonTextWriterTest
 
+/// A datetime has no JSON text, which is an error of its own with no offset.
+fn assert_no_text(result: Result<Option<String>, JsonError>) {
+    let error = result.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            JsonError::InvalidJsonText {
+                reason: InvalidTextReason::DatetimeHasNoText,
+                offset: None,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
 #[test]
 fn writes_compact_text_in_stored_order_repeated_keys_included() {
     assert_eq!(
@@ -182,11 +198,7 @@ fn the_limit_comes_before_a_later_datetime() {
         assert_eq!(write(item.view(), max).unwrap(), None, "{max}");
     }
     for max in [10, 11, usize::MAX] {
-        assert_eq!(
-            write(item.view(), max).unwrap_err().code(),
-            JsonErrorCode::InvalidJsonText,
-            "{max}"
-        );
+        assert_no_text(write(item.view(), max));
     }
 }
 
@@ -211,10 +223,7 @@ fn a_datetime_at_the_root_and_as_a_member() {
         }),
     ];
     for item in items {
-        assert_eq!(
-            write(item.view(), usize::MAX).unwrap_err().code(),
-            JsonErrorCode::InvalidJsonText
-        );
+        assert_no_text(write(item.view(), usize::MAX));
     }
 }
 

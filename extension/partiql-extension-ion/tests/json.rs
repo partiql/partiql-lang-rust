@@ -11,7 +11,7 @@ use partiql_extension_ion::decode::{
 use partiql_extension_ion::encode::{IonEncodeError, IonEncoderBuilder, IonEncoderConfig};
 use partiql_extension_ion::Encoding;
 use partiql_value::datum::Datum;
-use partiql_value::json::{JsonDecimal, JsonItem, JsonKind, JsonScalar};
+use partiql_value::json::{JsonBuilder, JsonDecimal, JsonItem, JsonKind, JsonScalar};
 use partiql_value::Value;
 use std::time::{Duration, Instant};
 
@@ -359,6 +359,56 @@ fn json_inside_a_partiql_value_is_a_value_of_type_json() {
         t.get(&partiql_value::BindingsName::CaseSensitive("a".into())),
         Some(Value::Json(_))
     ));
+    let c = t.get(&partiql_value::BindingsName::CaseSensitive("c".into()));
+    let Some(Value::Bag(c)) = c else {
+        panic!("{c:?}")
+    };
+    let items: Vec<_> = c.iter().collect();
+    assert!(matches!(items[0], Value::Json(j) if j.kind() == JsonKind::Null));
+    assert_eq!(items[1], &Value::from(2));
+    assert!(error_message("{ a: $json::null.int }").contains("only an untyped null"));
+}
+
+#[test]
+fn a_symbol_with_no_text_is_invalid() {
+    for ion in [
+        "$json::$0::1",
+        "$json::[$0::1]",
+        "$0::$json::1",
+        "$json::{ $0: 1 }",
+        "$json::$time::{ $0: 1 }",
+    ] {
+        assert!(error_message(ion).contains("must have text"), "{ion}");
+    }
+}
+
+#[test]
+fn a_timestamp_with_a_bad_field_is_invalid() {
+    let timestamp = |fields: &str| {
+        error_message(&format!(
+            "$json::$timestamp::{{ year: 2024, month: 1, day: 1, hour: 2, {fields} }}"
+        ))
+    };
+    for (fields, reason) in [
+        (
+            "minute: 30, second: 59., offset: 0, zone: 0",
+            "$timestamp has an unexpected field zone",
+        ),
+        ("minute: 30, second: 59.", "$timestamp has no field offset"),
+        ("second: 59., offset: 0", "$timestamp has no field minute"),
+        (
+            "minute: 60, second: 59., offset: 0",
+            "$timestamp is not a valid",
+        ),
+        (
+            "minute: 30, second: 59, offset: 0",
+            "must be an Ion decimal",
+        ),
+        ("minute: 30, second: 59., $0: 0", "must have text"),
+    ] {
+        let message = timestamp(fields);
+        assert!(message.contains(reason), "{fields}: {message}");
+    }
 }
 
 #[test]
@@ -408,7 +458,8 @@ fn decimals_keep_plk_precision_and_scale() {
     );
 }
 
-/// Fails fast on numbers whose digit work would be large. The budget is generous for a debug build.
+/// Fails fast on numbers whose digit work would be large. Without the checks each takes minutes, so the budget
+/// leaves room for a debug build on a busy machine.
 fn assert_fast(ion: &[u8], reason: &str) {
     let start = Instant::now();
     let result = ion_rs_old::ReaderBuilder::new()
@@ -427,7 +478,7 @@ fn assert_fast(ion: &[u8], reason: &str) {
         Err(e @ IonDecodeError::InvalidJson(_)) => assert!(e.to_string().contains(reason), "{e}"),
         other => panic!("should be an invalid $json value, got {other:?}"),
     }
-    assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(30), "took {elapsed:?}");
 }
 
 /// `$json::` and then a value, as binary Ion. The text reader parses a long number into a big integer before the
@@ -506,6 +557,31 @@ fn every_scalar_round_trips() {
         encode(&v, Encoding::PartiqlEncodedAsIon).unwrap(),
         "$json::$time::{hour: 2, minute: 30, second: 59.5, offset: null}"
     );
+}
+
+/// What Ion doesn't keep: a small BIGINT's type, and a DECIMAL precision below the scale.
+#[test]
+fn an_item_can_read_back_with_another_type_or_precision() {
+    let round_trip = |build: fn(&mut JsonBuilder)| {
+        let mut b = JsonBuilder::new();
+        build(&mut b);
+        let value = Value::from(b.finish().unwrap());
+        read(&encode(&value, Encoding::PartiqlEncodedAsIon).unwrap())
+    };
+    let v = round_trip(|b| b.bigint(5).unwrap());
+    assert_eq!(type_name(&v), "INTEGER");
+    let v = round_trip(|b| b.decimal_i128_with_precision(5, 2, 1).unwrap());
+    assert_eq!(decimal(&v), (2, 2));
+}
+
+/// ion-rs 0.18 writes a control character to text unescaped, and refuses it when it reads.
+#[test]
+fn a_control_character_does_not_read_back_from_text() {
+    let mut b = JsonBuilder::new();
+    b.string("a\u{1}").unwrap();
+    let value = Value::from(b.finish().unwrap());
+    let text = encode(&value, Encoding::PartiqlEncodedAsIon).unwrap();
+    assert!(decode(&text).is_err(), "{text:?}");
 }
 
 /// Objects and arrays in turn, 255 deep, through the decoder's recursion, on a small thread stack. The builder's

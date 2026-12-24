@@ -329,11 +329,47 @@ impl PrettyDoc for Projection {
         D::Doc: Clone,
         A: Clone,
     {
-        if self.setq.is_some() {
-            todo!("project SetQuantifier")
-        }
-        self.kind.pretty_doc(arena)
+        projection_doc(self.setq.as_ref(), &self.kind, arena)
     }
+}
+
+/// `SELECT [DISTINCT | ALL] ...` or `PIVOT ...`.
+fn projection_doc<'b, D, A>(
+    setq: Option<&SetQuantifier>,
+    kind: &'b ProjectionKind,
+    arena: &'b D,
+) -> DocBuilder<'b, D, A>
+where
+    D: DocAllocator<'b, A>,
+    D::Doc: Clone,
+    A: Clone,
+{
+    let (select, select_value) = match setq {
+        None => ("SELECT", "SELECT VALUE"),
+        Some(SetQuantifier::Distinct) => ("SELECT DISTINCT", "SELECT DISTINCT VALUE"),
+        Some(SetQuantifier::All) => ("SELECT ALL", "SELECT ALL VALUE"),
+    };
+    match kind {
+        ProjectionKind::ProjectStar => arena.text(select).append(" *"),
+        ProjectionKind::ProjectList(l) => pretty_prefixed_doc(
+            select,
+            pretty_list(l, PRETTY_INDENT_MINOR_NEST, arena),
+            arena,
+        ),
+        ProjectionKind::ProjectPivot(ProjectPivot { key, value }) => {
+            let parts = [
+                value.pretty_doc(arena),
+                arena.text("AT"),
+                key.pretty_doc(arena),
+            ];
+            let decl = arena.intersperse(parts, arena.space()).group();
+            pretty_prefixed_doc("PIVOT", decl, arena)
+        }
+        ProjectionKind::ProjectValue(ctor) => {
+            pretty_prefixed_expr(select_value, ctor, PRETTY_INDENT_MINOR_NEST, arena)
+        }
+    }
+    .group()
 }
 
 impl PrettyDoc for ProjectionKind {
@@ -343,27 +379,7 @@ impl PrettyDoc for ProjectionKind {
         D::Doc: Clone,
         A: Clone,
     {
-        match self {
-            ProjectionKind::ProjectStar => arena.text("SELECT *"),
-            ProjectionKind::ProjectList(l) => pretty_prefixed_doc(
-                "SELECT",
-                pretty_list(l, PRETTY_INDENT_MINOR_NEST, arena),
-                arena,
-            ),
-            ProjectionKind::ProjectPivot(ProjectPivot { key, value }) => {
-                let parts = [
-                    value.pretty_doc(arena),
-                    arena.text("AT"),
-                    key.pretty_doc(arena),
-                ];
-                let decl = arena.intersperse(parts, arena.space()).group();
-                pretty_prefixed_doc("PIVOT", decl, arena)
-            }
-            ProjectionKind::ProjectValue(ctor) => {
-                pretty_prefixed_expr("SELECT VALUE", ctor, PRETTY_INDENT_MINOR_NEST, arena)
-            }
-        }
-        .group()
+        projection_doc(None, self, arena)
     }
 }
 
