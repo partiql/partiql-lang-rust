@@ -228,3 +228,63 @@ fn compares_json(orders: &[SortOrder], a: &[ValueRef<'_>], b: &[ValueRef<'_>]) -
 fn present(value: &ValueRef<'_>) -> bool {
     !matches!(value, ValueRef::Missing | ValueRef::Null)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two keys and two more fields per record: a group keeps its records' fields as written, in insertion order.
+    #[test]
+    fn groups_read_each_field_of_their_records() {
+        let mut sorter = Sorter::new(0, SortKeys::Group(2));
+        for run in 0..2 {
+            for (i, (x, y)) in [(2, 1), (1, 1), (2, 1), (1, 0), (1, 1)]
+                .into_iter()
+                .enumerate()
+            {
+                // The keys as compared, then the fields: the keys as written, and the record's number
+                for value in [x, y, x * 10, y * 10, i as i64] {
+                    sorter.push(ValueRef::I64(value));
+                }
+                sorter.end_record(3);
+            }
+            assert!(sorter.sort().unwrap(), "run {run}");
+            let mut groups = vec![];
+            loop {
+                let new_group = sorter.new_group();
+                let keys = sorter.current().map(|fields| format!("{:?}", &fields[..2]));
+                let more = sorter.advance();
+                if new_group {
+                    groups.push((keys.unwrap(), vec![]));
+                }
+                let next_is_new = !more || sorter.new_group();
+                if next_is_new {
+                    groups.last_mut().unwrap().1 = sorter.group_field(2);
+                }
+                if !more {
+                    break;
+                }
+            }
+            assert_eq!(
+                format!("{groups:?}"),
+                r#"[("[I64(10), I64(0)]", [I64(3)]), ("[I64(10), I64(10)]", [I64(1), I64(4)]), ("[I64(20), I64(10)]", [I64(0), I64(2)])]"#,
+                "run {run}"
+            );
+            assert!(sorter.current().is_none());
+            sorter.reset();
+        }
+    }
+
+    /// A record with no fields still counts.
+    #[test]
+    fn records_without_fields() {
+        let mut sorter = Sorter::new(0, SortKeys::Group(0));
+        assert!(!sorter.sort().unwrap());
+        sorter.end_record(0);
+        sorter.end_record(0);
+        assert!(sorter.sort().unwrap());
+        assert_eq!(sorter.records().count(), 2);
+        assert!(sorter.current().is_some_and(<[_]>::is_empty));
+        assert!(sorter.advance() && !sorter.advance());
+    }
+}
