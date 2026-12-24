@@ -146,6 +146,94 @@ fn a_subquery_runs_for_the_rows_that_need_it() {
     }
 }
 
+/// An operator that reads an operand more than once runs a subquery in it once. partiql-vm refuses
+/// to compile an expression that runs one twice.
+#[test]
+fn a_subquery_read_twice_runs_once() {
+    // 10, 30 and 60
+    let sum = "(SELECT SUM(u.b) AS s FROM g AS u WHERE u.a <= t.a)";
+    let list = "(SELECT VALUE u.b FROM g AS u WHERE u.a <= t.a)";
+    for (expr, expected) in [
+        (format!("{sum} BETWEEN 20 AND 40"), [false, true, false]),
+        (format!("30 BETWEEN {sum} AND 50"), [true, true, false]),
+        (format!("30 BETWEEN 5 AND {sum}"), [false, true, true]),
+        (format!("{sum} BETWEEN {sum} AND {sum}"), [true, true, true]),
+        (format!("{sum} NOT BETWEEN 20 AND 40"), [true, false, true]),
+        (
+            format!("NULLIF({sum} + 0, 30) IS NULL"),
+            [false, true, false],
+        ),
+        (
+            format!("NULLIF(30, {sum} + 0) IS NULL"),
+            [false, true, false],
+        ),
+        (
+            format!("COALESCE(NULL, {sum} + 0, {sum} + 1) = 30"),
+            [false, true, false],
+        ),
+        (format!("{sum} + 0 IN [10, 60]"), [true, false, true]),
+        (format!("20 IN {list}"), [false, true, true]),
+        (format!("{sum} + 0 IN {list}"), [true, false, false]),
+        (format!("{sum} >= 30"), [false, true, true]),
+        (format!("{sum} <> 30"), [true, false, true]),
+        (
+            "'v' || (SELECT MAX(CAST(u.b AS STRING)) AS s FROM g AS u WHERE u.a = t.a) LIKE 'v2%'"
+                .to_string(),
+            [false, true, false],
+        ),
+    ] {
+        let expected: Bag = expected.into_iter().map(Value::from).collect();
+        for strict in [false, true] {
+            both(
+                &format!("SELECT VALUE {expr} FROM g AS t"),
+                strict,
+                Some(expected.clone()),
+            );
+        }
+    }
+}
+
+/// A subquery that is skipped for a row leaves nothing of the row before it for the row after it.
+#[test]
+fn a_subquery_skipped_for_a_row_keeps_no_earlier_value() {
+    // 20 and 30, then no row
+    let next = "SELECT u.b AS v FROM g AS u WHERE u.a = t.a + 1";
+    for (expr, expected) in [
+        (
+            format!("COALESCE(NULLIF(t.a % 2, 1), ({next}) + 0, -1)"),
+            bag![20, 0, -1],
+        ),
+        (
+            format!("t.a % 2 = 1 AND EXISTS({next})"),
+            bag![true, false, false],
+        ),
+        (
+            format!("t.a % 2 = 0 OR EXISTS({next})"),
+            bag![true, true, false],
+        ),
+        (
+            "COALESCE(NULLIF(t.a % 2, 1), COLL_COUNT(SELECT VALUE u.b FROM g AS u WHERE u.a > t.a))"
+                .to_string(),
+            bag![2, 0, 0],
+        ),
+        // Uncorrelated: run first for the second row, then for the first
+        (
+            "COALESCE(NULLIF(t.a, 2), (SELECT MAX(u.b) AS m FROM g AS u) + 0)".to_string(),
+            bag![1, 30, 3],
+        ),
+        (
+            "COALESCE(NULLIF(t.a % 2, 1), (SELECT MAX(u.b) AS m FROM g AS u) + 0)".to_string(),
+            bag![30, 0, 30],
+        ),
+    ] {
+        both(
+            &format!("SELECT VALUE {expr} FROM g AS t"),
+            false,
+            Some(expected),
+        );
+    }
+}
+
 /// A catalog object read as a value is a subquery too, shared by every place that reads it, at any
 /// depth.
 #[test]
