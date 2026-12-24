@@ -828,6 +828,45 @@ pub enum Comparison {
 }
 
 impl Comparison {
+    /// The comparison of two values: a boolean, NULL or MISSING.
+    #[inline]
+    pub(crate) fn of<'a>(
+        self,
+        a: ValueRef<'a>,
+        b: ValueRef<'a>,
+        strict: bool,
+        arena: &'a Arena,
+    ) -> Result<ValueRef<'a>> {
+        match (a, b) {
+            (ValueRef::I64(a), ValueRef::I64(b)) => Ok(ValueRef::Bool(self.holds(a.cmp(&b)))),
+            (a, b) => self.of_any(a, b, strict, arena),
+        }
+    }
+
+    #[inline(never)]
+    fn of_any<'a>(
+        self,
+        a: ValueRef<'a>,
+        b: ValueRef<'a>,
+        strict: bool,
+        arena: &'a Arena,
+    ) -> Result<ValueRef<'a>> {
+        Ok(match compare::order(a, b, arena)? {
+            compare::Order::Missing => ValueRef::Missing,
+            compare::Order::Null => ValueRef::Null,
+            compare::Order::Ordered(order) => ValueRef::Bool(self.holds(order)),
+            compare::Order::Unordered => ValueRef::Bool(false),
+            compare::Order::Incomparable if strict => {
+                return Err(EngineError::TypeError(format!(
+                    "{self:?} of values that don't compare: {} and {}",
+                    compare::type_name(&a),
+                    compare::type_name(&b)
+                )))
+            }
+            compare::Order::Incomparable => ValueRef::Missing,
+        })
+    }
+
     /// Whether the comparison holds of two values in `order`.
     fn holds(self, order: Ordering) -> bool {
         match self {
@@ -1526,20 +1565,7 @@ impl Program {
                 strict,
             } => {
                 regs[*dst as usize] =
-                    match compare::order(regs[*a as usize], regs[*b as usize], arena)? {
-                        compare::Order::Missing => ValueRef::Missing,
-                        compare::Order::Null => ValueRef::Null,
-                        compare::Order::Ordered(order) => ValueRef::Bool(op.holds(order)),
-                        compare::Order::Unordered => ValueRef::Bool(false),
-                        compare::Order::Incomparable if *strict => {
-                            return Err(EngineError::TypeError(format!(
-                                "{op:?} of values that don't compare: {} and {}",
-                                compare::type_name(&regs[*a as usize]),
-                                compare::type_name(&regs[*b as usize])
-                            )))
-                        }
-                        compare::Order::Incomparable => ValueRef::Missing,
-                    };
+                    op.of(regs[*a as usize], regs[*b as usize], *strict, arena)?;
             }
             // --- Concat ---
             Inst::ConcatStr { dst, a, b } => {
