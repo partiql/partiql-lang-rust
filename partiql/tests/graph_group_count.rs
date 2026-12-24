@@ -150,6 +150,9 @@ fn check(graph: &Value, strict: bool, grouped: &str, reference: &str) {
         let (expected, _) = run(graph, strict, usize::MAX, reference);
         let (rows, used): Outcome = run(graph, strict, usize::MAX, grouped);
         assert_eq!(rows, expected, "{}", at(usize::MAX));
+        // Two bags are equal in any order, and 1 is equal to 1.0 in them. What they print is not.
+        let printed = |rows: &Result<Value, String>| format!("{rows:?}");
+        assert_eq!(printed(&rows), printed(&expected), "{}", at(usize::MAX));
         if rows.is_err() {
             // After an error in strict mode, `eval` finishes the match and the VM does not.
             continue;
