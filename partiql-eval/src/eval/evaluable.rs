@@ -9,6 +9,8 @@ use partiql_value::Value::{Boolean, Missing, Null};
 use partiql_value::{
     bag, list, tuple, Bag, List, NullSortedValue, Tuple, Value, ValueIntoIterator,
 };
+use rust_decimal::prelude::FromPrimitive;
+use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
 use std::borrow::Borrow;
 use std::borrow::Cow;
@@ -583,6 +585,114 @@ pub trait AggregateFunction: Debug {
     fn finalize(&self, state: Option<Value>) -> Result<Value, EvaluationError>;
 }
 
+/// Adds `input`, a number, to `total`, the state of SUM and AVG.
+///
+/// SQL:2023 Part 2, 10.9, leaves the type of SUM of integers to the implementation. Here the total is exact: an
+/// INTEGER if it fits, and a DECIMAL if not. partiql-lang-kotlin 1.9.0 gives the same number, but as a DECIMAL whenever
+/// an input is a BIGINT.
+///
+/// While the total doesn't fit, the state is a list of the two halves of an `i128`, so it doesn't depend on the order
+/// of the inputs. A decimal total out of range leaves an empty list, and [`finish_total`] makes that an error in both
+/// modes, so an input of the wrong type decides first wherever it is.
+///
+/// Only numbers reach this function, since [`Takes::refusal`] stops every other input first. So a list here is always
+/// one of these two states, and never an input.
+pub(crate) fn add_to_total(total: &mut Value, input: &Value) {
+    // In place while it fits
+    match (&mut *total, input) {
+        (Value::Integer(sum), Value::Integer(i)) => {
+            match sum.checked_add(*i) {
+                Some(exact) => *sum = exact,
+                None => *total = integer_total(i128::from(*sum) + i128::from(*i)),
+            }
+            return;
+        }
+        (Value::Decimal(sum), Value::Decimal(d)) => {
+            if let Some(exact) = sum.checked_add(**d) {
+                **sum = exact;
+                return;
+            }
+        }
+        _ => {}
+    }
+    let sum = match (wide_total(total), input) {
+        // No number of inputs that fits in memory or in a count passes an `i128`
+        (Some(wide), Value::Integer(i)) => Ok(integer_total(wide + i128::from(*i))),
+        (Some(wide), Value::Real(f)) => Ok(Value::from(wide as f64 + f.0)),
+        (Some(wide), _) => decimal_total(wide).and_then(|wide| add_decimals(&wide, input)),
+        (None, _) if is_out_of_range(total) => return,
+        (None, _) if matches!(total, Value::Decimal(_)) || matches!(input, Value::Decimal(_)) => {
+            add_decimals(total, input)
+        }
+        // A float, or MISSING after one with no decimal value
+        (None, _) => Ok(&*total + input),
+    };
+    *total = sum.unwrap_or_else(|_| Value::from(list![]));
+}
+
+/// The result of SUM from the state that [`add_to_total`] left.
+pub(crate) fn finish_total(total: &Value) -> Result<Value, EvaluationError> {
+    match wide_total(total) {
+        Some(wide) => decimal_total(wide),
+        None if is_out_of_range(total) => Err(EvaluationError::TotalOutOfRange),
+        None => Ok(total.clone()),
+    }
+}
+
+/// The result of AVG from the state that [`add_to_total`] left. The average of integers is a decimal.
+pub(crate) fn average(total: &Value, count: &Value) -> Result<Value, EvaluationError> {
+    Ok(match finish_total(total)? {
+        Value::Integer(n) => &Value::from(Decimal::from(n)) / count,
+        total => &total / count,
+    })
+}
+
+/// The sum of two numbers as decimals. It is MISSING if one is a float with no decimal value.
+fn add_decimals(total: &Value, input: &Value) -> Result<Value, EvaluationError> {
+    let decimal = |number: &Value| match number {
+        Value::Integer(i) => Some(Decimal::from(*i)),
+        Value::Real(f) => Decimal::from_f64(f.0),
+        Value::Decimal(d) => Some(**d),
+        _ => None,
+    };
+    match (decimal(total), decimal(input)) {
+        (Some(total), Some(input)) => total
+            .checked_add(input)
+            .map(Value::from)
+            .ok_or(EvaluationError::TotalOutOfRange),
+        _ => Ok(Missing),
+    }
+}
+
+fn integer_total(n: i128) -> Value {
+    match i64::try_from(n) {
+        Ok(n) => Value::from(n),
+        Err(_) => Value::from(list![(n >> i64::BITS) as i64, n as i64]),
+    }
+}
+
+fn wide_total(total: &Value) -> Option<i128> {
+    let Value::List(halves) = total else {
+        return None;
+    };
+    match (halves.get(0), halves.get(1)) {
+        (Some(Value::Integer(high)), Some(Value::Integer(low))) => {
+            Some(i128::from(*high) << i64::BITS | i128::from(*low as u64))
+        }
+        _ => None,
+    }
+}
+
+fn is_out_of_range(total: &Value) -> bool {
+    matches!(total, Value::List(halves) if halves.is_empty())
+}
+
+fn decimal_total(n: i128) -> Result<Value, EvaluationError> {
+    Decimal::try_from_i128_with_scale(n, 0)
+        .map(Value::from)
+        .map_err(|_| EvaluationError::TotalOutOfRange)
+}
+
 /// Represents SQL's `AVG` aggregation function
 #[derive(Debug)]
 pub(crate) struct Avg {}
@@ -595,8 +705,8 @@ impl AggregateFunction for Avg {
                 if let Some(count) = list.get_mut(0) {
                     *count += &Value::from(1);
                 }
-                if let Some(sum) = list.get_mut(1) {
-                    *sum += input_value;
+                if let Some(total) = list.get_mut(1) {
+                    add_to_total(total, input_value);
                 }
             }
             _ => unreachable!(),
@@ -608,14 +718,8 @@ impl AggregateFunction for Avg {
             None => Ok(Null),
             Some(Value::List(list)) => {
                 let vals = list.to_vec();
-                if let [count, sum] = &vals[..] {
-                    if let Value::Integer(n) = sum {
-                        // Avg does not do integer division; convert to decimal
-                        let sum = Value::from(rust_decimal::Decimal::from(*n));
-                        Ok(&sum / count)
-                    } else {
-                        Ok(sum / count)
-                    }
+                if let [count, total] = &vals[..] {
+                    average(total, count)
                 } else {
                     Err(EvaluationError::IllegalState(
                         "Bad finalize state for Avg".to_string(),
@@ -697,12 +801,12 @@ impl AggregateFunction for Sum {
     fn next_value(&self, input_value: &Value, state: &mut Option<Value>) {
         match state {
             None => *state = Some(input_value.clone()),
-            Some(ref mut sum) => *sum += input_value,
+            Some(total) => add_to_total(total, input_value),
         };
     }
 
     fn finalize(&self, state: Option<Value>) -> Result<Value, EvaluationError> {
-        Ok(state.unwrap_or(Null))
+        state.map_or(Ok(Null), |total| finish_total(&total))
     }
 }
 
