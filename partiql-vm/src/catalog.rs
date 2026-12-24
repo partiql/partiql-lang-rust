@@ -490,7 +490,7 @@ mod tests {
             self.stability
         }
 
-        fn resolve(&self, _field_name: &str) -> Option<ScanSource> {
+        fn resolve(&self, _field: &BindingsName<'_>) -> Option<ScanSource> {
             Some(ScanSource::column(0, PhysicalType::I64))
         }
     }
@@ -554,7 +554,7 @@ mod tests {
         ));
 
         // Test resolve delegation
-        let resolved = handle.resolve("any_field");
+        let resolved = handle.resolve(&BindingsName::CaseInsensitive("any_field".into()));
         assert!(resolved.is_some());
         let scan_source = resolved.unwrap();
         assert_eq!(scan_source.physical_type, PhysicalType::I64);

@@ -14,7 +14,9 @@ use crate::cast::{json_value_cast, CastError, CastValue, SqlJsonType};
 use crate::error::{JsonError, JsonLimit};
 use crate::num::Dec;
 use crate::parse::{Member, Want};
-use crate::path::eval::{Datetime, EvalError, ItemRef, KeyValue, PassingValue, PathScratch};
+use crate::path::eval::{
+    member_steps_bound, Datetime, EvalError, ItemRef, KeyValue, PassingValue, PathScratch,
+};
 use crate::path::ir::{PathExpr, PathMode};
 use crate::path::{
     Bound, JsonPath, PathError, PathLimits, PathResult, SqlState, DEFAULT_MAX_PATH_SEQUENCE_BYTES,
@@ -135,6 +137,8 @@ pub enum SqlIn<'a> {
     Timestamp(JsonDate, JsonTime, Option<i16>),
     /// A value of type JSON.
     Json(JsonView<'a>),
+    /// A datetime that an SQL/JSON item can't hold, such as one whose time zone offset has seconds, by its type name.
+    UnsupportedDatetime(&'static str),
     /// A value of another type, such as an interval, a tuple or a collection, by its type name.
     Other(&'static str),
 }
@@ -156,7 +160,7 @@ impl SqlIn<'_> {
             SqlIn::Timestamp(_, _, None) => "TIMESTAMP",
             SqlIn::Timestamp(_, _, Some(_)) => "TIMESTAMP WITH TIME ZONE",
             SqlIn::Json(_) => "JSON",
-            SqlIn::Other(name) => name,
+            SqlIn::UnsupportedDatetime(name) | SqlIn::Other(name) => name,
         }
     }
 }
@@ -391,9 +395,12 @@ fn not_supported(feature: &'static str) -> Fail {
     Fail::Raise(JsonError::FeatureNotSupported { feature })
 }
 
+/// A datetime past what an SQL/JSON item holds.
+const DATETIME_RANGE: &str = "a datetime or a time zone offset that an SQL/JSON item can't hold";
+
 /// A builder error for an item this module builds. The tape cap and the depth cap are limits. A DECIMAL past the
-/// tape's 1,000 digits, or a datetime outside the tape's range, such as a time zone offset past 18 hours, is not
-/// supported.
+/// tape's 1,000 digits, or a datetime past its range, such as a time zone offset past 18 hours, is not supported. A
+/// date or a time that is not a real one is a bug of the engine that passed it.
 fn build_error(e: BuildError) -> Fail {
     Fail::Raise(match e {
         BuildError::TapeSize { max } => JsonError::JsonLimitExceeded {
@@ -407,8 +414,8 @@ fn build_error(e: BuildError) -> Fail {
         BuildError::DecimalSize { .. } => JsonError::FeatureNotSupported {
             feature: "a DECIMAL of more than 1,000 digits or scale in an SQL/JSON item",
         },
-        BuildError::Datetime(_) => JsonError::FeatureNotSupported {
-            feature: "a datetime or a time zone offset that an SQL/JSON item can't hold",
+        BuildError::DatetimeRange(_) => JsonError::FeatureNotSupported {
+            feature: DATETIME_RANGE,
         },
         other => JsonError::internal(format!(
             "an SQL/JSON query operator made an invalid builder call: {other}"
@@ -639,6 +646,7 @@ fn push_scalar(b: &mut JsonBuilder, v: &SqlIn<'_>, width: Option<IntWidth>) -> R
         SqlIn::Date(d) => b.date(d),
         SqlIn::Time(t, offset) => b.time(t, offset),
         SqlIn::Timestamp(d, t, offset) => b.timestamp(d, t, offset),
+        SqlIn::UnsupportedDatetime(_) => return Err(not_supported(DATETIME_RANGE)),
         SqlIn::Missing | SqlIn::Null | SqlIn::Json(_) | SqlIn::Other(_) => return Ok(false),
     }
     .map_err(build_error)?;
@@ -670,11 +678,10 @@ fn text_member<'a>(
             return None;
         }
     }
-    // More than the evaluator can charge: two steps for each key, one for each member it examines, which takes at
-    // least 5 bytes of text, and one for each 64 bytes of a key it compares. Its sequences hold one item each, so
-    // they can't reach the default byte limit. Whether they reach a lower one depends on the buffers earlier rows
-    // left in the scratch, so a call with a lower limit runs the evaluator.
-    let steps = (text.len() / 4).saturating_add(keys.len().saturating_mul(2));
+    // The evaluator's sequences hold one item each here, so they can't reach the default byte limit. Whether they reach
+    // a lower one depends on the buffers earlier rows left in the scratch, so a call with a lower limit runs the
+    // evaluator.
+    let steps = member_steps_bound(text.len(), keys.len());
     if u64::try_from(steps).unwrap_or(u64::MAX) > cx.limits.max_steps()
         || cx.limits.max_sequence_length() == 0
         || cx.limits.max_sequence_bytes() < DEFAULT_MAX_PATH_SEQUENCE_BYTES
@@ -1199,6 +1206,7 @@ pub fn json_exists<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::path::compile;
 
     #[test]
     fn offsets_are_inside_or_none() {
@@ -1208,6 +1216,62 @@ mod tests {
         assert_eq!(offset_in(&outer[1..], &outer[..2]), None);
         assert_eq!(offset_in(&outer[..2], &outer[1..3]), None);
         assert_eq!(offset_in(&outer, &outer[2..2]), None);
+    }
+
+    #[test]
+    fn a_site_skips_member_reads_after_a_row_it_gives_up_on() {
+        let path = compile("lax $.a", &[]).expect("a path");
+        let site = JsonOpSite::new(&path, &[], vec![]).expect("a site");
+        let cx = OpCx::new(PathLimits::default(), UNUSED_DATE);
+        let mut scratch = OpScratch::new();
+        let mut read = |input: SqlIn<'_>| {
+            text_member(&site, &input, &[], &mut scratch, &cx, Want::Existence).is_some()
+        };
+        assert!(read(SqlIn::String(r#"{"a":1}"#)));
+        // A lax member step on an array.
+        assert!(!read(SqlIn::String(r#"[{"a":1}]"#)));
+        for _ in 0..SKIP_AFTER_GIVING_UP {
+            // An input that isn't text is not a skipped read.
+            assert!(!read(SqlIn::Null));
+            assert!(!read(SqlIn::String(r#"{"a":1}"#)));
+        }
+        assert!(read(SqlIn::String(r#"{"a":1}"#)));
+    }
+
+    #[test]
+    fn the_evaluator_stays_within_the_member_step_bound() {
+        // The most steps for each byte of text: a member of 5 bytes, the shortest, and keys as long as the one asked
+        // for, which cost steps to compare.
+        for len in [1, 63, 64, 128, 1_000] {
+            let key = "a".repeat(len);
+            let others = format!(r#""{}":0,"#, "b".repeat(len)).repeat(50);
+            let empty = r#""":0,"#.repeat(200);
+            for text in [
+                format!(r#"{{{others}"{key}":1}}"#),
+                format!(r#"{{{empty}"{key}":1}}"#),
+            ] {
+                let path = compile(&format!("lax $.\"{key}\""), &[]).expect("a path");
+                let site = JsonOpSite::new(&path, &[], vec![]).expect("a site");
+                let bound = u64::try_from(member_steps_bound(text.len(), 1)).expect("a u64");
+                let reads = |limit| {
+                    let cx = OpCx::new(PathLimits::default().with_max_steps(limit), UNUSED_DATE);
+                    let mut scratch = OpScratch::new();
+                    let input = SqlIn::String(&text);
+                    text_member(&site, &input, &[], &mut scratch, &cx, Want::Existence).is_some()
+                };
+                assert!(reads(bound) && !reads(bound - 1), "{text}");
+                // So at every limit where the member read answers, the evaluator has enough steps.
+                let found = json_exists(
+                    &site,
+                    JsonExistsOn::Unknown,
+                    SqlIn::String(&text),
+                    &[],
+                    &mut OpScratch::without_member_reads(),
+                    &OpCx::new(PathLimits::default().with_max_steps(bound), UNUSED_DATE),
+                );
+                assert_eq!(found, Ok(ExistsOutcome::Bool(true)), "{text}");
+            }
+        }
     }
 
     #[test]

@@ -10,6 +10,8 @@
 //! 4. Scan nodes populate column_slots in the resolver
 //! 5. Expression compiler uses resolver to emit SlotRef instead of GetField
 
+use crate::expr::bindings_name_to_string;
+use crate::source::owned_name;
 use partiql_logical::{PathComponent, Pattern, ValueExpr};
 use partiql_value::BindingsName;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -22,8 +24,8 @@ type FieldRequestId = u32;
 pub(crate) struct FieldRequest {
     /// The scan alias this field belongs to (e.g. "x", "_1", "data")
     pub alias: String,
-    /// The field name to resolve (e.g. "a", "b")
-    pub field_name: String,
+    /// The name of the field, with its case rule
+    pub field: BindingsName<'static>,
 }
 
 /// Context passed DOWN the DFS tree, accumulating field requests.
@@ -34,7 +36,7 @@ pub(crate) struct CompileContext {
     /// Counter for generating unique FieldRequestIds
     next_id: FieldRequestId,
     /// Deduplication: (alias, field) → existing request ID
-    seen: FxHashMap<(String, String), FieldRequestId>,
+    seen: FxHashMap<(String, BindingsName<'static>), FieldRequestId>,
     /// Aliases whose whole row value is referenced (e.g. a bare `VarRef(alias)`), so their
     /// scans must load the whole value rather than only the requested fields.
     whole_values: FxHashSet<String>,
@@ -50,8 +52,9 @@ impl CompileContext {
 
     /// Request resolution of a field. Deduplicates: same (alias, field) is
     /// only stored once.
-    pub fn request_field(&mut self, alias: &str, field_name: &str) {
-        let key = (alias.to_string(), field_name.to_string());
+    pub fn request_field(&mut self, alias: &str, field: &BindingsName<'_>) {
+        let field = owned_name(field);
+        let key = (alias.to_string(), field.clone());
         if self.seen.contains_key(&key) {
             return;
         }
@@ -59,7 +62,7 @@ impl CompileContext {
         self.next_id += 1;
         self.requests.push(FieldRequest {
             alias: alias.to_string(),
-            field_name: field_name.to_string(),
+            field,
         });
         self.seen.insert(key, id);
     }
@@ -138,10 +141,8 @@ impl<'a> ExprFieldExtractor<'a> {
                     // `alias.field...`: only `field` is needed from the scan; any further
                     // steps navigate within it.
                     (ValueExpr::VarRef(alias, _), Some(PathComponent::Key(field))) => {
-                        self.ctx.request_field(
-                            &bindings_name_to_string(alias),
-                            &bindings_name_to_string(field),
-                        );
+                        self.ctx
+                            .request_field(&bindings_name_to_string(alias), field);
                     }
                     _ => self.walk(base),
                 }
@@ -205,14 +206,6 @@ impl<'a> ExprFieldExtractor<'a> {
     }
 }
 
-fn bindings_name_to_string(name: &BindingsName<'_>) -> String {
-    match name {
-        BindingsName::CaseSensitive(s) => s.as_ref().to_string(),
-        BindingsName::CaseInsensitive(s) => s.as_ref().to_string(),
-        other => format!("{other:?}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,7 +236,7 @@ mod tests {
     fn fields(ctx: &CompileContext, alias: &str) -> Vec<String> {
         ctx.requests_for_alias(alias, None)
             .iter()
-            .map(|r| r.field_name.clone())
+            .map(|r| bindings_name_to_string(&r.field))
             .collect()
     }
 

@@ -35,6 +35,8 @@ use crate::value::{TupleField, TupleRef, ValueRef};
 pub struct RegisterWriter<'w, 'a> {
     pub(crate) regs: &'w mut [ValueRef<'a>],
     pub(crate) arena: &'a Arena,
+    /// See [`RegisterWriter::mark_null_row`].
+    pub(crate) null_row: bool,
 }
 
 impl<'w, 'a> RegisterWriter<'w, 'a> {
@@ -42,7 +44,19 @@ impl<'w, 'a> RegisterWriter<'w, 'a> {
     ///
     /// Internal use only — readers receive RegisterWriter from the VM.
     pub(crate) fn new(regs: &'w mut [ValueRef<'a>], arena: &'a Arena) -> Self {
-        RegisterWriter { regs, arena }
+        RegisterWriter {
+            regs,
+            arena,
+            null_row: false,
+        }
+    }
+
+    /// Say that the row is NULL. A source that loads fields by name (`ScanSourceType::FieldPath`) calls it for
+    /// such a row, and writes MISSING to its fields. In strict mode, a step on NULL is MISSING, while a step on a row
+    /// that lacks the field is an error, so the two must be told apart.
+    /// partiql-lang-kotlin gives NULL for a step on NULL.
+    pub fn mark_null_row(&mut self) {
+        self.null_row = true;
     }
 
     // =========================================================================

@@ -2,9 +2,10 @@
 pub(crate) mod api;
 
 // Re-export public API types from api.rs
+pub(crate) use api::owned_name;
 pub use api::{
-    BufferStability, DataSource, DataSourceMetadata, PhysicalType, ScanLayout, ScanProjection,
-    ScanSource, ScanSourceType, TableFunction, TableFunctionHandle,
+    field_matches, BufferStability, DataSource, DataSourceMetadata, PhysicalType, ScanLayout,
+    ScanProjection, ScanSource, ScanSourceType, TableFunction, TableFunctionHandle,
 };
 
 // Re-export ScanId and CatalogScans for catalog implementations
@@ -19,6 +20,7 @@ use crate::error::{EngineError, Result};
 use crate::value::{ValueOwned, ValueRef};
 use partiql_common::catalog::EntryId;
 use partiql_json_item::JsonView;
+use partiql_value::BindingsName;
 use std::sync::Arc;
 
 /// Internal wrapper for data source implementations.
@@ -194,8 +196,8 @@ impl DataSourceHandle {
     ///
     /// Delegates to the underlying metadata. Returns `Some(ScanSource)` if
     /// the data source can provide the field, `None` otherwise.
-    pub fn resolve(&self, field_name: &str) -> Option<ScanSource> {
-        self.metadata.resolve(field_name)
+    pub fn resolve(&self, field: &BindingsName<'_>) -> Option<ScanSource> {
+        self.metadata.resolve(field)
     }
 
     /// Whether the object is a collection of rows; see [`DataSourceMetadata::is_collection`].

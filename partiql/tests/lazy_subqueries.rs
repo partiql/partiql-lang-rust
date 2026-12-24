@@ -258,3 +258,33 @@ fn a_catalog_object_is_read_from_every_depth() {
     both(query, false, Some(bag![3113, 3223, 3333]));
     both(query, true, Some(bag![3113, 3223, 3333]));
 }
+
+/// A `CASE` runs each `WHEN` up to the first that is true, and only the branch it takes.
+#[test]
+fn case_is_lazy() {
+    for f in FAILS {
+        for (expr, expected) in [
+            (
+                format!("CASE WHEN t.a < 5 THEN t.b WHEN {f} THEN 1 ELSE 2 END"),
+                Some(bag![10, 20, 30]),
+            ),
+            (
+                format!("CASE WHEN t.a > 5 THEN {f} ELSE t.b END"),
+                Some(bag![10, 20, 30]),
+            ),
+            (
+                format!("CASE WHEN t.a < 5 THEN t.b ELSE {f} END"),
+                Some(bag![10, 20, 30]),
+            ),
+            (
+                format!("CASE t.a WHEN t.a THEN t.b WHEN {f} THEN 1 ELSE {f} END"),
+                Some(bag![10, 20, 30]),
+            ),
+            (format!("CASE WHEN {f} THEN 1 ELSE t.b END"), None),
+        ] {
+            both(&format!("SELECT VALUE {expr} FROM g AS t"), true, expected);
+        }
+    }
+    let sum = "(SELECT SUM(u.b) AS s FROM g AS u WHERE u.a <= t.a) + 0";
+    both(&format!("SELECT VALUE t.b * 2 + CASE t.a WHEN 1 THEN 7 WHEN 2 THEN {sum} ELSE {sum} * 2 END FROM g AS t"), false, Some(bag![27, 70, 120]));
+}
