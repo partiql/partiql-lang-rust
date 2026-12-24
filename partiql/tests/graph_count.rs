@@ -7,8 +7,9 @@
 //! so its rows are built. At every budget from 0 to one past the work the reference uses, in
 //! both modes, the results, the recorded errors and the work used must be equal.
 //!
-//! Two counts replace matching, and charge the work they do, not the work of the paths they
-//! count. A last step with nothing to test is counted per path it extends, for one unit each: the
+//! Three counts replace matching, and charge the work they do, not the work of the paths they
+//! count. A node pattern with no WHERE, and one step with nothing tested but its edge's label,
+//! read the graph's counts of its elements by label, for one unit per group. A last step with nothing to test is counted per path it extends, for one unit each: the
 //! step count it reads. A two-step series from every node with nothing tested but the middle
 //! node's label is counted per middle node, for three units per node. For those the results and
 //! errors are the reference's at every budget that fits that work, the work used is that
@@ -16,6 +17,7 @@
 
 use std::any::Any;
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use partiql_catalog::catalog::{PartiqlCatalog, SharedCatalog};
 use partiql_catalog::context::{Bindings, SessionContext, SystemContext};
@@ -451,11 +453,11 @@ const LAST_COUNTED: &[(&str, &str)] = &[
         "(a) -[:E]-> (m) -[:E]-> (b)",
     ),
     ("(a) -[:E|F]-> (m) -[:E]-> (b)", "(a) -[:E|F]-> (m)"),
-    ("(a) -[:E]-> (b)", "(a)"),
-    ("(a) -[:F]-> (b)", "(a)"),
-    ("(a) <-[:E]- (b)", "(a)"),
-    ("(a) ~[e]~ (b)", "(a)"),
-    ("(a) -[e]-> (b)", "(a)"),
+    ("(a:A) -[:E]-> (b)", "(a:A)"),
+    ("(a:A) -[:F]-> (b)", "(a:A)"),
+    ("(a:A) <-[:E]- (b)", "(a:A)"),
+    ("(a:A) ~[e]~ (b)", "(a:A)"),
+    ("(a:A) -[e]-> (b)", "(a:A)"),
     ("(a WHERE a.id < 5) -[:E]-> (b)", "(a WHERE a.id < 5)"),
 ];
 
@@ -468,15 +470,119 @@ fn a_counted_last_step_charges_one_unit_per_path() {
     }
 }
 
+/// A graph with what [`graph`] may lack: a node and an edge with no label, a node with two
+/// labels, and self-loops and parallel edges in both directions. Its nodes have four lists of
+/// labels, and its edges five of labels, direction and whether they are self-loops.
+fn shapes() -> Value {
+    let g = GraphBuilder::new()
+        .node("a", ["A"], None)
+        .node("b", ["B"], None)
+        .node("ab", ["A", "B"], None)
+        .node("none", Vec::<String>::new(), None)
+        .node("a2", ["A"], None);
+    let directed = EdgeDirection::Directed;
+    let undirected = EdgeDirection::Undirected;
+    let edges: &[(&str, &str, &[&str], EdgeDirection)] = &[
+        ("a", "b", &["E"], directed),
+        ("a", "b", &["E"], directed),
+        ("b", "a", &["E"], directed),
+        ("a", "a", &["E"], directed),
+        ("a", "ab", &["E", "F"], undirected),
+        ("ab", "a", &["E", "F"], undirected),
+        ("ab", "ab", &["F"], undirected),
+        ("none", "b", &[], directed),
+    ];
+    let g = edges
+        .iter()
+        .enumerate()
+        .fold(g, |g, (i, (from, to, labels, direction))| {
+            let labels = labels.iter().copied();
+            g.edge(format!("{i}"), *from, *to, labels, None, *direction)
+        });
+    Value::from(Graph::from(g.build().expect("graph")))
+}
+
+/// Every label test and direction, over a graph that keeps counts by label. The reference
+/// matches each path.
+#[test]
+fn elements_counted_by_label_are_the_matches() {
+    let groups: HashSet<_> = edges()
+        .into_iter()
+        .map(|(from, to, labels, direction)| (labels, direction, from == to))
+        .collect();
+    for (g, node_groups, edge_groups) in [(graph(), 2, groups.len()), (shapes(), 4, 5)] {
+        for label in ["", ":A", ":Nope", ":A|B", ":A&B", ":!A", ":%", ":!%"] {
+            let pattern = format!("(a{label})");
+            factored_in(
+                &count(&pattern, "1 AS k"),
+                &count(&pattern, REFERENCE),
+                &g,
+                &[false, true],
+                node_groups,
+            );
+        }
+        for label in ["", ":E", ":Nope", ":E|F", ":E&F", ":!E", ":%", ":!%"] {
+            for (left, right) in [
+                ("-", "->"),
+                ("<-", "-"),
+                ("~", "~"),
+                ("<~", "~"),
+                ("~", "~>"),
+                ("<-", "->"),
+                ("-", "-"),
+            ] {
+                let pattern = format!("(a) {left}[e{label}]{right} (b)");
+                factored_in(
+                    &count(&pattern, "1 AS k"),
+                    &count(&pattern, REFERENCE),
+                    &g,
+                    &[false, true],
+                    edge_groups,
+                );
+            }
+        }
+    }
+}
+
+/// `(g MATCH ...)` and `GRAPH_TABLE` count the same way: their results, errors and work are
+/// equal at every budget.
+#[test]
+fn a_match_expression_is_counted_as_a_graph_table() {
+    let g = graph();
+    let last_counted = LAST_COUNTED.iter().map(|(pattern, _)| pattern);
+    let one = ["(a)", "(a:A)", "(a) -[:E]-> (b)", "(a) -[e]- (b)"];
+    for pattern in PATTERNS
+        .iter()
+        .chain(FACTORED)
+        .chain(last_counted)
+        .chain(&one)
+    {
+        let table = count(pattern, "1 AS k");
+        let expression = format!("SELECT COUNT(*) AS n FROM (g MATCH {pattern}) AS r");
+        for strict in [false, true] {
+            assert!(is_counted_in(&expression, strict), "{expression}");
+            let (_, used) = outcome(&table, strict, &g, usize::MAX);
+            for limit in [0, used / 2, used.saturating_sub(1), used, usize::MAX] {
+                assert_eq!(
+                    outcome(&expression, strict, &g, limit),
+                    outcome(&table, strict, &g, limit),
+                    "strict {strict} at limit {limit}: {expression}"
+                );
+            }
+        }
+    }
+}
+
 /// Patterns that match as building rows does, with the same work.
 const PATTERNS: &[&str] = &[
     "(a) -[:E]-> (m) -[:E]-> (a)",
     // A label the graph does not have matches nothing, and is not factored.
     "(a) -[:Nope]-> (m) -[:E]-> (b)",
     "(a) -[]-> (m) -[:Nope]-> (b)",
-    "(a) -[e]- (b)",
-    "(a) -[:Nope]-> (b)",
-    "(a) -[:E|F]-> (b)",
+    "(a:A) -[e]- (b)",
+    "(a:A) -[:Nope]-> (b)",
+    "(a:A) -[:E|F]-> (b)",
+    "(a) -[:E]-> (b:A)",
     "(a) -[:E]-> (a)",
     "(a) -[e]-> (m) -[e]-> (b)",
     "TRAIL (a) -[:E]-> (m) -[:E]-> (b)",
@@ -488,6 +594,7 @@ const PATTERNS: &[&str] = &[
     "((a) -[:E]-> (m) WHERE a.w < m.w) -[:E]-> (b)",
     "(a) -[:E]-> (m), (m) -[:F]-> (b)",
     "(a WHERE a.id < 5)",
+    "(a:A WHERE a.w < 50)",
 ];
 
 #[test]
@@ -574,7 +681,7 @@ fn columns_that_cannot_fail_are_counted() {
         "ELEMENT_ID(b) AS k, a IS LABELED A AS l, PROPERTY_EXISTS(b, w) AS p",
     ] {
         for (pattern, prefix) in [
-            ("(a) -[:E]-> (b)", "(a)"),
+            ("(a:A) -[:E]-> (b)", "(a:A)"),
             (
                 "(a WHERE a.w > 30) -[:F]-> (m) <-[:E]- (b)",
                 "(a WHERE a.w > 30) -[:F]-> (m)",
@@ -603,19 +710,24 @@ fn a_property_column_is_counted_in_permissive_mode_only() {
     // Node 7 has no payload, so in strict mode `a.id` is an error and the rows are built.
     let g = graph();
     for columns in ["a.id AS k", "a.w AS w, b.id AS i", "a.nope.deeper[0] AS x"] {
-        let counted = count("(a) -[:E]-> (b)", columns);
+        let counted = count("(a:B) -[:E]-> (b)", columns);
         assert!(!is_counted_in(&counted, true), "{counted}");
         let reference = format!("{columns}, {REFERENCE}");
         last_counted(
             &counted,
-            &count("(a) -[:E]-> (b)", &reference),
-            &count("(a)", &reference),
+            &count("(a:B) -[:E]-> (b)", &reference),
+            &count("(a:B)", &reference),
             1,
             &g,
             &[false],
         );
     }
-    let strict = outcome(&count("(a) -[:E]-> (b)", "a.id AS k"), true, &g, usize::MAX);
+    let strict = outcome(
+        &count("(a:B) -[:E]-> (b)", "a.id AS k"),
+        true,
+        &g,
+        usize::MAX,
+    );
     assert!(strict.0.is_err(), "{strict:?}");
 }
 

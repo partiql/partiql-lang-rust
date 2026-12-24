@@ -19,6 +19,7 @@ mod index;
 #[cfg(feature = "serde")]
 mod serde_impl;
 mod store;
+mod tally;
 #[cfg(test)]
 mod tests;
 mod topology;

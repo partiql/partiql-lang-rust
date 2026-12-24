@@ -1,6 +1,6 @@
 use crate::engine::{
-    GraphEngine, GraphExpand, GraphFilter, Stop, EDGE_LOOKUP_COST, STEP_COUNT_COST, STEP_READ_COST,
-    TWO_STEP_COUNT_COST,
+    GraphEngine, GraphExpand, GraphFilter, Stop, EDGE_LOOKUP_COST, GROUP_COUNT_COST,
+    STEP_COUNT_COST, STEP_READ_COST, TWO_STEP_COUNT_COST,
 };
 use crate::error::GraphError;
 use crate::host::GraphHost;
@@ -16,7 +16,8 @@ use crate::work::GraphWork;
 use indexmap::IndexSet;
 use lasso::Rodeo;
 use partiql_graph_store::{
-    Adjacent, EdgeDirection, Elem, ElemKey, ElemKind, GraphStore, StoreElem, StoreError, StoreKey,
+    Adjacent, EdgeDirection, EdgeShape, Elem, ElemKey, ElemKind, GraphStore, StoreElem, StoreError,
+    StoreKey,
 };
 use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
@@ -234,6 +235,35 @@ impl<S: GraphStore, H: GraphHost> GraphPlanConvert<StringGraphTypes, StoreTypes<
     }
 }
 
+/// The adjacency slots that a step in direction `dir` reads: incoming, undirected, outgoing.
+fn slots(dir: &DirectionFilter) -> (bool, bool, bool) {
+    match dir {
+        DirectionFilter::L => (true, false, false),
+        DirectionFilter::U => (false, true, false),
+        DirectionFilter::R => (false, false, true),
+        DirectionFilter::LU => (true, true, false),
+        DirectionFilter::UR => (false, true, true),
+        DirectionFilter::LR => (true, false, true),
+        DirectionFilter::LUR => (true, true, true),
+    }
+}
+
+/// The number of steps in direction `dir` that [`GraphExpand::expand`] gives an edge, over all
+/// the nodes it can start from. A self-loop has one node to start from, and is one step there
+/// even where `dir` goes both ways.
+fn steps_per_edge(dir: &DirectionFilter, shape: EdgeShape) -> u64 {
+    let (in_, undirected, out) = slots(dir);
+    let steps = match shape.direction {
+        EdgeDirection::Directed => u64::from(in_) + u64::from(out),
+        EdgeDirection::Undirected => 2 * u64::from(undirected),
+    };
+    if shape.self_loop {
+        steps.min(1)
+    } else {
+        steps
+    }
+}
+
 /// Whether [`GraphExpand::expand`] evaluates no WHERE for `step` but its right-hand node's:
 /// none on its edge or the triple.
 fn no_where_but_node<S: GraphStore>(step: &TripleStepMatch<StoreTypes<S>>) -> bool {
@@ -285,15 +315,7 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
             filter,
             ..
         } = step;
-        let (in_, undirected, out) = match dir {
-            DirectionFilter::L => (true, false, false),
-            DirectionFilter::U => (false, true, false),
-            DirectionFilter::R => (false, false, true),
-            DirectionFilter::LU => (true, true, false),
-            DirectionFilter::UR => (false, true, true),
-            DirectionFilter::LR => (true, false, true),
-            DirectionFilter::LUR => (true, true, true),
-        };
+        let (in_, undirected, out) = slots(dir);
         let mut result = vec![];
         let directions = [
             (undirected, Adjacent::Undirected),
@@ -418,6 +440,39 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
 
     fn count_join_row_probed(&self) {
         MatchStats::add(&self.stats.join_rows_probed, 1);
+    }
+
+    fn count_nodes(&self, spec: &NodeMatch<StoreTypes<S>>) -> Option<Result<usize, Stop>> {
+        let NodeFilter { label, filter } = &spec.spec;
+        if !matches!(filter, ValueFilter::Always) {
+            return None;
+        }
+        let mut groups = GroupCount::new(self, label);
+        let read = self
+            .store
+            .count_nodes_by_labels(|labels, count| groups.add(labels, count))?;
+        Some(groups.total(read))
+    }
+
+    fn count_edges(
+        &self,
+        head: &NodeMatch<StoreTypes<S>>,
+        step: &TripleStepMatch<StoreTypes<S>>,
+    ) -> Option<Result<usize, Stop>> {
+        let TripleStepFilter { dir, triple } = &step.spec;
+        // As in `count_two_steps`, the left-hand node is tested only as the head.
+        if !matches!(head.spec.label, LabelFilter::Always)
+            || !matches!(head.spec.filter, ValueFilter::Always)
+            || !no_where(step)
+            || !matches!(triple.rhs.label, LabelFilter::Always)
+        {
+            return None;
+        }
+        let mut groups = GroupCount::new(self, &triple.e.label);
+        let read = self.store.count_edges_by_labels(|labels, shape, count| {
+            groups.add(labels, count.saturating_mul(steps_per_edge(dir, shape)))
+        })?;
+        Some(groups.total(read))
     }
 
     fn count_steps(
@@ -613,6 +668,46 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
             Ok(steps) => usize::try_from(steps).map_err(|_| self.too_large()),
             Err(e) => Err(self.store_failed(e)),
         })
+    }
+}
+
+/// The sum of the counts of the groups of elements whose labels pass a filter, and the charge
+/// for reading the groups.
+struct GroupCount<'e, 'o, S: GraphStore, H: GraphHost> {
+    engine: &'e StoreEngine<'o, S, H>,
+    label: &'e LabelFilter<StoreTypes<S>>,
+    /// It saturates, and a count that large is more rows than a match may give.
+    total: u64,
+    charged: Result<(), Stop>,
+}
+
+impl<'e, 'o, S: GraphStore, H: GraphHost> GroupCount<'e, 'o, S, H> {
+    fn new(engine: &'e StoreEngine<'o, S, H>, label: &'e LabelFilter<StoreTypes<S>>) -> Self {
+        Self {
+            engine,
+            label,
+            total: 0,
+            charged: Ok(()),
+        }
+    }
+
+    /// Reads a group with `labels` that gives `count` matches. It does not call the store, so a
+    /// store that is not reentrant may call it.
+    fn add(&mut self, labels: &[S::Label], count: u64) -> ControlFlow<()> {
+        self.charged = self.engine.charge(GROUP_COUNT_COST);
+        if self.charged.is_err() {
+            return ControlFlow::Break(());
+        }
+        if label_filter_matches(self.label, !labels.is_empty(), &|l| labels.contains(l)) {
+            self.total = self.total.saturating_add(count);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn total(self, read: Result<(), StoreError>) -> Result<usize, Stop> {
+        self.charged?;
+        read.map_err(|e| self.engine.store_failed(e))?;
+        usize::try_from(self.total).map_err(|_| self.engine.too_large())
     }
 }
 

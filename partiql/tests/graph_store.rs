@@ -219,13 +219,17 @@ fn queries(query: &str) -> [String; 2] {
 
 #[test]
 fn a_store_gives_what_the_same_graph_in_memory_gives() {
-    let store = graph_value(GraphStoreHandle::new(store()));
+    let counting = handle(store().with_label_counts());
+    let store = handle(store());
     let memory = graph_value(in_memory());
     let whole = "SELECT VALUE r FROM (g MATCH (x:Person) -[e]-> (y)) AS r".to_string();
     for query in QUERIES.iter().flat_map(|q| queries(q)).chain([whole]) {
         for strict in [false, true] {
             let (expected, work) = both(&memory, strict, usize::MAX, &query);
             let (rows, used) = both(&store, strict, usize::MAX, &query);
+            // Which counts a store keeps changes the work of a count, and nothing else.
+            let counted = both(&counting, strict, usize::MAX, &query);
+            assert_eq!(counted.0, rows, "`{query}` (strict: {strict})");
             match (&rows, &expected) {
                 (Ok(rows), Ok(expected)) => {
                     assert_eq!(rows, expected, "`{query}` (strict: {strict})");
@@ -265,6 +269,7 @@ fn every_kind_of_graph_keeps_the_rules_of_a_store() {
     let keys = [SeedKey::Int(25), SeedKey::Int(1), SeedKey::Str("Ann")];
     check_store(&store(), &labels, &keys).expect("the store");
     check_store(&store().with_seeds(), &labels, &keys).expect("the store with an index");
+    check_store(&store().with_label_counts(), &labels, &keys).expect("the store with counts");
     check_store(&GraphStoreHandle::new(store().with_seeds()), &labels, &keys).expect("a handle");
     let broken = check_store(&backward_store(), &labels, &keys);
     assert!(broken.is_err(), "an index in the wrong order");
@@ -312,14 +317,17 @@ fn a_store_failure_is_an_error_at_every_call() {
         rows("MATCH TRAIL (x WHERE x.name = 'Ann') -[e:Knows]->{1,2} (y) COLUMNS (COUNT(e.w) AS c)"),
         "SELECT COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (x) -> (y) -> (z) COLUMNS (1 AS k)) AS r"
             .to_string(),
+        "SELECT COUNT(*) AS n FROM (g MATCH (x:Person)) AS r".to_string(),
+        "SELECT COUNT(*) AS n FROM (g MATCH (x) -[:Knows]-> (y)) AS r".to_string(),
         "SELECT VALUE r FROM (g MATCH (x:Person) -[e]-> (y)) AS r".to_string(),
     ];
+    let store = || store().with_seeds().with_label_counts();
     for text in &texts {
         for strict in [false, true] {
-            let expected = both(&handle(store().with_seeds()), strict, usize::MAX, text).0;
+            let expected = both(&handle(store()), strict, usize::MAX, text).0;
             for vm in [false, true] {
                 let run = |calls| {
-                    let graph = handle(store().with_seeds().failing_after(calls));
+                    let graph = handle(store().failing_after(calls));
                     match vm {
                         false => eval(&graph, strict, usize::MAX, text).0,
                         true => vm_runner::run_vm(&graph, strict, usize::MAX, text).result,

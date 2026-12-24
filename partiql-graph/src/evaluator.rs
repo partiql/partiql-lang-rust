@@ -117,11 +117,16 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// The number of rows [`Self::eval_rows`] returns for `matcher`, for a caller that reads no
     /// column of a row. `None` when matching stopped; the engine has recorded why.
     ///
+    /// A single node pattern counts the nodes that match, from the graph's own counts by label
+    /// when it has no WHERE ([`count_nodes`](crate::engine::GraphExpand::count_nodes)), and one
+    /// step that tests only its edge's label counts edges the same way
+    /// ([`count_edges`](crate::engine::GraphExpand::count_edges)).
+    ///
     /// A series of steps with no filter on the whole path counts its last level instead of
     /// keeping it, since a series yields distinct paths: [`expand`](crate::engine::GraphExpand::expand) returns each
     /// `(edge, node)` step once. Other patterns match as for [`Self::eval_rows`], and only the rows are not
     /// built. Both do the same work, keep the same counts and stop at the same point as
-    /// [`Self::eval_rows`], except where a count replaces matching: a last step that
+    /// [`Self::eval_rows`], except where a count replaces matching: the counts by label above, a last step that
     /// [`count_steps`](crate::engine::GraphExpand::count_steps) counts per path, and a
     /// two-step series that [`count_two_steps`](crate::engine::GraphExpand::count_two_steps)
     /// counts per middle node, and one quantified edge that [`Unrolled`] counts level by level.
@@ -136,6 +141,16 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             self.graph.set_pattern(0, 1);
             let rows = unrolled.count(&self.graph).ok()?;
             return Some(rows);
+        }
+        if let PathPatternMatch::Node(node) = &matcher {
+            self.graph.set_pattern(0, 1);
+            let nodes = match self.graph.count_nodes(node) {
+                Some(nodes) => nodes,
+                None => self.graph.heads(node).map(|heads| heads.len()),
+            };
+            return nodes
+                .and_then(|nodes| add_counted_rows(&self.graph, 0, nodes))
+                .ok();
         }
         if !counts_last_level(&matcher) {
             let matches = self.eval_matches(matcher).ok()?;
@@ -653,12 +668,18 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             })
             .collect();
 
-        // A counted series of two steps from every node, with no variable repeated and no path
-        // mode to check, is counted per middle node when the engine can, with no head scanned
-        // and no path kept. It charges the work it does, which is less than matching charges.
-        if let (Some(count), [first, second]) = (count.as_deref_mut(), steps.as_slice()) {
+        // A counted series of one or two steps from every node, with no variable repeated and
+        // no path mode to check, is counted from the graph's counts of its edges, or per middle
+        // node, when the engine can, with no head scanned and no path kept. It charges the work
+        // it does, not the work of matching.
+        if let Some(count) = count.as_deref_mut() {
             if path_mode == PathMode::Walk && earlier.iter().all(Option::is_none) {
-                if let Some(found) = self.graph.count_two_steps(&head, first, second) {
+                let found = match steps.as_slice() {
+                    [only] => self.graph.count_edges(&head, only),
+                    [first, second] => self.graph.count_two_steps(&head, first, second),
+                    _ => None,
+                };
+                if let Some(found) = found {
                     self.add_count(count, found?)?;
                     return Ok(PathPatternBinding {
                         binders,
@@ -1001,7 +1022,7 @@ pub(crate) mod count_tests {
         repeated.binders.1 = BindSpec("e".to_string());
         let matchers = [
             // A label the graph does not have: the last step reads nothing, counted or not.
-            PathPatternMatch::Match(step(("h", "e", "s"), None, Some("NONE"))),
+            PathPatternMatch::Match(step(("h", "e", "s"), Some("Hub"), Some("NONE"))),
             // Counted, step by step.
             series(vec![step(("h", "e", "s"), None, None), repeated]),
             PathPatternMatch::Concat(
@@ -1012,11 +1033,6 @@ pub(crate) mod count_tests {
                 ValueFilter::Always,
                 PathMode::Trail,
             ),
-            // Not counted: a node pattern.
-            PathPatternMatch::Node(NodeMatch {
-                binder: BindSpec("h".to_string()),
-                spec: node(Some("Hub")),
-            }),
         ];
         for matcher in &matchers {
             let (_, all, _) = run_with_limit(hub(5, 3, 4), matcher.clone(), usize::MAX);
