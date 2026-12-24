@@ -499,10 +499,6 @@ pub enum Inst {
         index: u16,
         strict: bool,
     },
-    StoreSlot {
-        slot: SlotId,
-        src: u16,
-    },
     CallUdf {
         dst: u16,
         func_idx: u16,
@@ -949,7 +945,27 @@ pub struct Program {
 // 2. After construction, the arena is never mutated - it only serves as backing storage
 // 3. All ValueRef references into the arena are read-only
 // 4. The arena and consts are co-owned by Program and dropped together
+// 5. Every other field is Sync, which the check below holds to
 unsafe impl Sync for Program {}
+
+// Does not compile if a field of [`Program`] other than its arena is not `Sync`.
+const _: fn(&Program) = |program| {
+    fn sync<T: Sync>(_: &T) {}
+    let Program {
+        insts,
+        consts,
+        arena: _,
+        const_refs,
+        keys,
+        reg_count,
+        slot_count,
+        graph,
+        json_sites,
+        strict,
+    } = program;
+    sync(&(insts, consts, const_refs, keys));
+    sync(&(reg_count, slot_count, graph, json_sites, strict));
+};
 
 impl Clone for Program {
     fn clone(&self) -> Self {
@@ -1198,6 +1214,12 @@ impl Program {
         Ok(())
     }
 
+    /// The constant of [`Inst::LoadConst`].
+    #[inline]
+    pub(crate) fn constant(&self, const_idx: u16) -> Option<ValueRef<'static>> {
+        self.const_refs.get(const_idx as usize).copied()
+    }
+
     /// Run the [`Inst::RowField`] checks from instruction `ip` on, and return the first instruction after them. A
     /// strict query has one for each field it reads, so they run here together and not one per turn of the VM
     /// loop. For an absent field, the error is its key index, for [`Self::absent_field`]: that fits in registers.
@@ -1277,17 +1299,6 @@ impl Program {
         udf: Option<&dyn UdfRegistry>,
     ) -> Result<()> {
         match inst {
-            Inst::LoadConst { dst, const_idx } => {
-                // Zero-copy: Just index into pre-converted const_refs
-                let value_ref = self
-                    .const_refs
-                    .get(*const_idx as usize)
-                    .ok_or_else(|| EngineError::IllegalState("invalid const index".to_string()))?;
-                // Safety: Extend lifetime from 'static to 'a. This is safe because
-                // Program (which owns the data) outlives the query execution lifetime 'a.
-                let value_ref: ValueRef<'a> = unsafe { std::mem::transmute(*value_ref) };
-                regs[*dst as usize] = value_ref;
-            }
             Inst::AddI64 { dst, a, b } => {
                 let av = regs[*a as usize].as_i64()?;
                 let bv = regs[*b as usize].as_i64()?;
@@ -1956,9 +1967,6 @@ impl Program {
                 let (base, key) = (regs[*base as usize], regs[*key as usize]);
                 regs[*dst as usize] = computed_key(base, key, *strict)?;
             }
-            Inst::StoreSlot { slot, src } => {
-                regs[*slot as usize] = regs[*src as usize];
-            }
             Inst::CallUdf {
                 dst,
                 func_idx,
@@ -2099,6 +2107,7 @@ impl Program {
             | Inst::Gosub { .. }
             | Inst::Return { .. }
             | Inst::Copy { .. }
+            | Inst::LoadConst { .. }
             | Inst::Json { .. }
             | Inst::SorterNewGroup { .. }
             | Inst::SorterGroupBag { .. }
@@ -2831,13 +2840,13 @@ impl ExprCompiler<'_> {
                         .insts
                         .push(Inst::SkipIfNotTrue { src, skip: 0 });
                     let src = self.compile_expr(then)?;
-                    self.builder.insts.push(Inst::StoreSlot { slot: dst, src });
+                    self.builder.insts.push(Inst::Copy { dst, src });
                     ends.push(self.builder.insts.len());
                     self.builder.insts.push(Inst::Skip { skip: 0 });
                     self.builder.skip_to_here(test)?;
                 }
                 let src = self.compile_expr(default)?;
-                self.builder.insts.push(Inst::StoreSlot { slot: dst, src });
+                self.builder.insts.push(Inst::Copy { dst, src });
                 for end in ends {
                     self.builder.skip_to_here(end)?;
                 }
@@ -2917,7 +2926,10 @@ impl ExprCompiler<'_> {
 
     fn compile_to_slot(&mut self, expr: &Expr, slot: SlotId) -> Result<()> {
         let reg = self.compile_expr(expr)?;
-        self.builder.insts.push(Inst::StoreSlot { slot, src: reg });
+        self.builder.insts.push(Inst::Copy {
+            dst: slot,
+            src: reg,
+        });
         Ok(())
     }
 }
@@ -3590,7 +3602,24 @@ fn undefined_on_json<'a>(operator: &'static str, strict: bool) -> Result<ValueRe
 /// Three-valued AND (`dominant` false) or OR (`dominant` true). The dominant value decides
 /// the result even next to an unknown; otherwise an unknown makes NULL. A mismatch is MISSING, or an
 /// error in `strict` mode.
+#[inline]
 fn logic<'a>(
+    a: ValueRef<'a>,
+    b: ValueRef<'a>,
+    dominant: bool,
+    strict: bool,
+) -> Result<ValueRef<'a>> {
+    match (a, b) {
+        (ValueRef::Bool(x), ValueRef::Bool(y)) => {
+            Ok(ValueRef::Bool(if dominant { x || y } else { x && y }))
+        }
+        (a, b) => logic_of_unknowns(a, b, dominant, strict),
+    }
+}
+
+/// [`logic`] when an operand is not a boolean. Kept out of the dispatch loop.
+#[inline(never)]
+fn logic_of_unknowns<'a>(
     a: ValueRef<'a>,
     b: ValueRef<'a>,
     dominant: bool,
@@ -3599,9 +3628,6 @@ fn logic<'a>(
     let logical =
         |v: &ValueRef<'_>| matches!(v, ValueRef::Null | ValueRef::Missing | ValueRef::Bool(_));
     Ok(match (a, b) {
-        (ValueRef::Bool(x), ValueRef::Bool(y)) => {
-            ValueRef::Bool(if dominant { x || y } else { x && y })
-        }
         (ValueRef::Bool(x), other) | (other, ValueRef::Bool(x))
             if x == dominant && matches!(other, ValueRef::Null | ValueRef::Missing) =>
         {

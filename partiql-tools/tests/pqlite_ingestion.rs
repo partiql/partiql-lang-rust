@@ -837,7 +837,7 @@ fn rows_in(session: &PqliteSession, query: &str) -> usize {
             let (n, _) = handle
                 .drain(|rows, _shape| {
                     let mut n = 0;
-                    for row in rows {
+                    while let Some(row) = rows.next() {
                         row.map_err(|e| format!("{e:?}"))?;
                         n += 1;
                     }

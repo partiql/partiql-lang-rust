@@ -5,8 +5,9 @@
 use std::io::{self, Write};
 use std::time::Duration;
 
-use partiql_vm::value::{RegisterReader, Shape};
+use partiql_vm::value::Shape;
 
+use crate::session::exec::CountingRows;
 use crate::session::ion_output::{escape_control_chars_in_strings, write_outcome_ion};
 use crate::session::json_text::value_text;
 use crate::session::naming::format_table_name;
@@ -30,17 +31,12 @@ pub fn flush_debug(debug: &DebugCapture, err: &mut dyn Write) -> io::Result<()> 
 
 /// Text-format streaming query renderer. Emits `<<\n  row,\n  ...\n>>\n` for
 /// Bag, `[...]` for List, a bare value for Single, each value in its debug form with values of
-/// type JSON in their text form (`json_text`). Row count is tracked
-/// by whatever `Iterator` the caller passes (typically session's
-/// `CountingRows` so the row count is authoritative).
-pub fn render_query_text<'vm, I>(
-    iter: I,
+/// type JSON in their text form (`json_text`). `rows` counts the rows.
+pub fn render_query_text(
+    rows: &mut CountingRows<'_>,
     shape: &Shape,
     out: &mut dyn Write,
-) -> Result<(), Box<dyn std::error::Error>>
-where
-    I: Iterator<Item = Result<RegisterReader<'vm>, partiql_vm::EngineError>>,
-{
+) -> Result<(), Box<dyn std::error::Error>> {
     let (prefix, tab, suffix) = match shape {
         Shape::Bag(_) => (Some("<<"), "  ", Some(">>")),
         Shape::List(_) => (Some("["), "  ", Some("]")),
@@ -51,7 +47,7 @@ where
     }
 
     let mut is_first = true;
-    for row_result in iter {
+    while let Some(row_result) = rows.next() {
         let row = row_result.map_err(|e| format!("Execution error: {:?}", e))?;
         let v = row_to_value(&row, shape).map_err(|e| format!("Execution error: {e}"))?;
         if is_first {
@@ -73,14 +69,11 @@ where
 /// PartiQL-encoded-Ion streaming query renderer. Emits `{rows: $bag::[...]}`
 /// (Bag), `{rows: [...]}` (List), or `{rows: v}` (Single). Streams one row at
 /// a time; peak memory is O(1) in row count.
-pub fn render_query_ion<'vm, I>(
-    iter: I,
+pub fn render_query_ion(
+    rows: &mut CountingRows<'_>,
     shape: &Shape,
     out: &mut dyn Write,
-) -> Result<(), Box<dyn std::error::Error>>
-where
-    I: Iterator<Item = Result<RegisterReader<'vm>, partiql_vm::EngineError>>,
-{
+) -> Result<(), Box<dyn std::error::Error>> {
     let (open, close) = match shape {
         Shape::Bag(_) => ("{rows: $bag::[", "]}"),
         Shape::List(_) => ("{rows: [", "]}"),
@@ -89,7 +82,7 @@ where
 
     let mut count: u64 = 0;
     let mut opened = false;
-    for row_result in iter {
+    while let Some(row_result) = rows.next() {
         let row = row_result.map_err(|e| format!("Execution error: {:?}", e))?;
         let value = row_to_value(&row, shape).map_err(|e| format!("Execution error: {e}"))?;
         let element = value_to_element(&value).map_err(|e: RowConvertError| {
