@@ -4,6 +4,7 @@ use crate::compare;
 use crate::error::{count_u16, EngineError, Result};
 use crate::graph_match::{GraphCallCode, GraphCode, GraphFunc};
 use crate::overlaps;
+use crate::source::api::matches_any_case;
 use crate::value::{variant, ValueOwned, ValueRef};
 use partiql_json::{feature, JsonError};
 use partiql_logical::{CallExpr, CallName, DBRef, Lit, PathComponent, Type, ValueExpr, VarRefType};
@@ -12,7 +13,6 @@ use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
-use unicase::UniCase;
 
 #[derive(Clone, Debug)]
 pub enum Expr {
@@ -1863,13 +1863,7 @@ impl Program {
                             .iter()
                             .find(|f| match exact {
                                 true => f.name == key,
-                                // As `partiql-eval`'s `BindingsMatcher`, which folds Unicode case.
-                                // Two ASCII names, the usual case, need only the first test.
-                                false => {
-                                    f.name.eq_ignore_ascii_case(key)
-                                        || !(key_ascii && f.name.is_ascii())
-                                            && UniCase::new(f.name) == UniCase::new(key)
-                                }
+                                false => matches_any_case(key, key_ascii, f.name),
                             })
                             .map(|f| f.value)
                     }
@@ -3528,7 +3522,24 @@ fn undefined_on_json<'a>(operator: &'static str, strict: bool) -> Result<ValueRe
 /// Three-valued AND (`dominant` false) or OR (`dominant` true). The dominant value decides
 /// the result even next to an unknown; otherwise an unknown makes NULL. A mismatch is MISSING, or an
 /// error in `strict` mode.
+#[inline]
 fn logic<'a>(
+    a: ValueRef<'a>,
+    b: ValueRef<'a>,
+    dominant: bool,
+    strict: bool,
+) -> Result<ValueRef<'a>> {
+    match (a, b) {
+        (ValueRef::Bool(x), ValueRef::Bool(y)) => {
+            Ok(ValueRef::Bool(if dominant { x || y } else { x && y }))
+        }
+        (a, b) => logic_of_unknowns(a, b, dominant, strict),
+    }
+}
+
+/// [`logic`] when an operand is not a boolean. Kept out of the dispatch loop.
+#[inline(never)]
+fn logic_of_unknowns<'a>(
     a: ValueRef<'a>,
     b: ValueRef<'a>,
     dominant: bool,
@@ -3537,9 +3548,6 @@ fn logic<'a>(
     let logical =
         |v: &ValueRef<'_>| matches!(v, ValueRef::Null | ValueRef::Missing | ValueRef::Bool(_));
     Ok(match (a, b) {
-        (ValueRef::Bool(x), ValueRef::Bool(y)) => {
-            ValueRef::Bool(if dominant { x || y } else { x && y })
-        }
         (ValueRef::Bool(x), other) | (other, ValueRef::Bool(x))
             if x == dominant && matches!(other, ValueRef::Null | ValueRef::Missing) =>
         {

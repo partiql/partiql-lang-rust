@@ -1442,10 +1442,22 @@ mod tests {
             Box::new(ValueExpr::Lit(Box::new("a".into()))),
         );
         let index = ValueExpr::Path(
-            Box::new(tuple),
+            Box::new(tuple.clone()),
             vec![PathComponent::KeyExpr(Box::new(index_expr))],
         );
         test(index, Value::Integer(10));
+
+        // A computed key matches only its own case: `{'a':10}[''||'A']` -> MISSING
+        let index_expr = ValueExpr::BinaryExpr(
+            BinaryOp::Concat,
+            Box::new(ValueExpr::Lit(Box::new("".into()))),
+            Box::new(ValueExpr::Lit(Box::new("A".into()))),
+        );
+        let index = ValueExpr::Path(
+            Box::new(tuple),
+            vec![PathComponent::KeyExpr(Box::new(index_expr))],
+        );
+        test(index, Value::Missing);
     }
 
     #[test]
