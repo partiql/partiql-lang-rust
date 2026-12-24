@@ -10,6 +10,9 @@
 //! accept. It may give up on a text that the exact path accepts: that only costs time. The golden file,
 //! JSONTestSuite and the `fuzz_json_text` target compare the two paths on every text.
 //!
+//! `member.rs` checks the values it skips by the same rules, in `skip_value` and `skip_number`. When this file gets a
+//! new reason to give up, add it there too, or a member read would accept a text the exact path refuses.
+//!
 //! What makes it fast:
 //!
 //! - A string body is scanned 8 bytes at a time for a quote, a backslash or a control character, with SWAR

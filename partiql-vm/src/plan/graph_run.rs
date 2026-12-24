@@ -982,7 +982,7 @@ mod tests {
             BufferStability::UntilNext
         }
 
-        fn resolve(&self, field: &str) -> Option<ScanSource> {
+        fn resolve(&self, field: &BindingsName<'_>) -> Option<ScanSource> {
             Some(ScanSource::field(field, PhysicalType::Dynamic))
         }
 

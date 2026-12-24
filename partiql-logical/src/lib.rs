@@ -567,7 +567,7 @@ impl ValueExpr {
     /// An error inside a skipped operand is not raised, in strict mode too:
     /// `FALSE AND CAST('a' AS INT) = 1` is `FALSE`. This is a deliberate choice, which SQL leaves to
     /// the implementation (SQL:2023 part 1, 6.3.3.3, UA005).
-    pub fn is_always_boolean(&self) -> bool {
+    pub fn is_boolean_or_unknown(&self) -> bool {
         match self {
             ValueExpr::Lit(lit) => matches!(**lit, Lit::Null | Lit::Missing | Lit::Bool(_)),
             ValueExpr::UnExpr(op, _) => matches!(op, UnaryOp::Not),

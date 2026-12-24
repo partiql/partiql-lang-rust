@@ -184,7 +184,11 @@ fn datetime_checks() {
         },
     ];
     for d in bad_dates {
-        assert!(matches!(b.date(d), Err(BuildError::Datetime(_))), "{d:?}");
+        let error = b.date(d).expect_err("a bad date");
+        match d.year {
+            -9_999..=9_999 => assert!(matches!(error, BuildError::Datetime(_)), "{d:?}"),
+            _ => assert!(matches!(error, BuildError::DatetimeRange(_)), "{d:?}"),
+        }
     }
     for d in [
         JsonDate {
@@ -232,11 +236,11 @@ fn datetime_checks() {
     for o in [1081, -1081, i16::MIN] {
         assert!(matches!(
             b.time(TIME, Some(o)),
-            Err(BuildError::Datetime(_))
+            Err(BuildError::DatetimeRange(_))
         ));
         assert!(matches!(
             b.timestamp(DATE, TIME, Some(o)),
-            Err(BuildError::Datetime(_))
+            Err(BuildError::DatetimeRange(_))
         ));
     }
 }

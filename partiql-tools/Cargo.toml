@@ -24,6 +24,7 @@ bench = false
 [dependencies]
 smallvec = "1.13"
 rustc-hash = "2.0"
+unicase = "2"
 ion-rs = "0.18.1"
 partiql-logical = { path = "../partiql-logical" }
 partiql-ast = { path = "../partiql-ast" }

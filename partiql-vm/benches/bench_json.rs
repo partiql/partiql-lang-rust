@@ -31,10 +31,11 @@
 //! memory latency as well, and its numbers are not comparable with the default's. 1,000,000 rows need about 14 GB
 //! of memory, for both engines' copies of the table.
 //!
-//! The targets. On the VM, B1 and B2, each minus B0, aim for at most about 2,100 ns and 1,150 ns per row at
-//! 1,000,000 rows on a 2.5 GHz Xeon (Platinum 8259CL), single-threaded. At the default 1,000 rows both are below
-//! that. B2 reads a path of member steps over text in one pass, which checks the text and builds only the member's
-//! value.
+//! The targets. On the VM, B1 and B2, each minus B0, aim for at most about 2,100 ns and 1,150 ns per row at 1,000,000
+//! rows on a 2.5 GHz Xeon (Platinum 8259CL), single-threaded. When B2's one-pass read was added (#959), they took
+//! about 1,530 ns and 670 ns there, measured the same way, with `PARTIQL_JSON_BENCH_ROWS=1000000`. At the default
+//! 1,000 rows both are below the targets too. B2 reads a path of member steps over text in one pass, which checks the
+//! text and builds only the member's value.
 
 use std::borrow::Cow;
 use std::hint::black_box;
@@ -54,8 +55,8 @@ use partiql_parser::Parser;
 use partiql_types::{PartiqlShapeBuilder, StructConstraint, StructType};
 use partiql_value::{tuple, Bag, BindingsName, DateTime, Value};
 use partiql_vm::source::{
-    BufferStability, CatalogScans, DataSource, DataSourceHandle, DataSourceMetadata, PhysicalType,
-    RegisterWriter, ScanId, ScanLayout, ScanSource, ScanSourceType,
+    field_matches, BufferStability, CatalogScans, DataSource, DataSourceHandle, DataSourceMetadata,
+    PhysicalType, RegisterWriter, ScanId, ScanLayout, ScanSource, ScanSourceType,
 };
 use partiql_vm::value::{FieldShape, RowShape};
 use partiql_vm::{
@@ -221,10 +222,10 @@ impl DataSourceMetadata for Meta {
         BufferStability::UntilClose
     }
 
-    fn resolve(&self, field: &str) -> Option<ScanSource> {
+    fn resolve(&self, field: &BindingsName<'_>) -> Option<ScanSource> {
         let ty = match field {
-            "s" => PhysicalType::Str,
-            "j" => PhysicalType::Dynamic,
+            f if field_matches(f, "s") => PhysicalType::Str,
+            f if field_matches(f, "j") => PhysicalType::Dynamic,
             _ => return None,
         };
         Some(ScanSource::field(field, ty))
@@ -276,8 +277,12 @@ impl ExecutionCatalog for VmExecutionCatalog {
             .projections
             .iter()
             .map(|p| match &p.source.source_type {
-                ScanSourceType::FieldPath(name) if name == "s" => (p.target_slot, Column::S),
-                ScanSourceType::FieldPath(name) if name == "j" => (p.target_slot, Column::J),
+                ScanSourceType::FieldPath(name) if field_matches(name, "s") => {
+                    (p.target_slot, Column::S)
+                }
+                ScanSourceType::FieldPath(name) if field_matches(name, "j") => {
+                    (p.target_slot, Column::J)
+                }
                 other => panic!("the benches read only s and j, not {other:?}"),
             })
             .collect();

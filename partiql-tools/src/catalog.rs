@@ -70,7 +70,7 @@ impl DataSourceMetadata for HeedTableMetadata {
         BufferStability::UntilNext
     }
 
-    fn resolve(&self, _field_name: &str) -> Option<ScanSource> {
+    fn resolve(&self, _field: &BindingsName<'_>) -> Option<ScanSource> {
         None
     }
 }
@@ -83,7 +83,7 @@ impl DataSourceMetadata for PropertyGraphMetadata {
         BufferStability::UntilNext
     }
 
-    fn resolve(&self, _field_name: &str) -> Option<ScanSource> {
+    fn resolve(&self, _field: &BindingsName<'_>) -> Option<ScanSource> {
         None
     }
 
@@ -662,7 +662,9 @@ mod tests {
     #[test]
     fn metadata_resolve_returns_none() {
         let m = HeedTableMetadata;
-        assert!(m.resolve("anything").is_none());
+        assert!(m
+            .resolve(&BindingsName::CaseInsensitive("anything".into()))
+            .is_none());
         assert!(matches!(m.buffer_stability(), BufferStability::UntilNext));
     }
 

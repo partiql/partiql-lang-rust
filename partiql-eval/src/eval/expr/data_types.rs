@@ -111,18 +111,18 @@ pub(crate) struct EvalIsTypeExpr {
     expr: Box<dyn EvalExpr>,
     is_type: Type,
     invert: bool,
-    /// The datetime test of `is_type`, if it is one, found once when the plan is built.
-    datetime: Option<DatetimeTest>,
+    /// The test of `is_type`, if it is one, found once when the plan is built.
+    test: Option<TypeTest>,
 }
 
 impl EvalIsTypeExpr {
     pub(crate) fn new(expr: Box<dyn EvalExpr>, is_type: Type, invert: bool) -> Self {
-        let datetime = DatetimeTest::of(&is_type);
+        let test = TypeTest::of(&is_type);
         EvalIsTypeExpr {
             expr,
             is_type,
             invert,
-            datetime,
+            test,
         }
     }
 }
@@ -138,27 +138,25 @@ impl EvalExpr for EvalIsTypeExpr {
         'a: 'o,
     {
         let expr = self.expr.evaluate(bindings, ctx);
-        if let Some(datetime) = self.datetime {
+        if let Some(test) = self.test {
             // NULL for NULL, MISSING for MISSING; `IS NOT` is `NOT (.. IS ..)`, so it is NULL for
             // either, as in the reference results.
             return Cow::Owned(match expr.category() {
                 DatumCategoryRef::Null => Value::Null,
                 DatumCategoryRef::Missing if self.invert => Value::Null,
                 DatumCategoryRef::Missing => Value::Missing,
-                // A tuple or collection is no datetime; a scalar Ion value is tested as the
-                // value it decodes to.
-                DatumCategoryRef::Scalar(_) => match expr.as_ref().lower() {
-                    Ok(value) => (datetime.matches(value.as_ref()) != self.invert).into(),
+                // An Ion value is tested as the value it decodes to.
+                _ => match expr.as_ref().lower() {
+                    Ok(value) => (test.matches(value.as_ref()) != self.invert).into(),
                     Err(e) => {
                         // As a CAST of an Ion value that cannot be read reports it.
                         ctx.add_error(EvaluationError::IllegalState(format!(
                             "IS {}: the Ion literal cannot be read: {e:?}",
-                            datetime.name()
+                            test.name()
                         )));
                         Value::Missing
                     }
                 },
-                _ => self.invert.into(),
             });
         }
         let result = match (&self.is_type, expr.category()) {
@@ -179,47 +177,60 @@ impl EvalExpr for EvalIsTypeExpr {
     }
 }
 
-/// The datetime type an `IS` tests: `DATE`, or `TIME` or `TIMESTAMP` with or without a time zone.
+/// The type an `IS` tests: `DATE`, `TIME` or `TIMESTAMP` with or without a time zone, `STRING`, `STRUCT` or `LIST`.
 #[derive(Debug, Clone, Copy)]
-enum DatetimeTest {
+enum TypeTest {
     Date,
     Time,
     Timestamp,
+    String,
+    Struct,
+    List,
 }
 
-impl DatetimeTest {
+impl TypeTest {
     fn of(ty: &Type) -> Option<Self> {
         match ty {
-            Type::DateType => Some(DatetimeTest::Date),
-            Type::TimeType => Some(DatetimeTest::Time),
-            Type::TimestampType => Some(DatetimeTest::Timestamp),
+            Type::DateType => Some(TypeTest::Date),
+            Type::TimeType => Some(TypeTest::Time),
+            Type::TimestampType => Some(TypeTest::Timestamp),
+            Type::StringType => Some(TypeTest::String),
+            Type::StructType => Some(TypeTest::Struct),
+            Type::ListType => Some(TypeTest::List),
             _ => None,
         }
     }
 
     fn name(self) -> &'static str {
         match self {
-            DatetimeTest::Date => "DATE",
-            DatetimeTest::Time => "TIME",
-            DatetimeTest::Timestamp => "TIMESTAMP",
+            TypeTest::Date => "DATE",
+            TypeTest::Time => "TIME",
+            TypeTest::Timestamp => "TIMESTAMP",
+            TypeTest::String => "STRING",
+            TypeTest::Struct => "STRUCT",
+            TypeTest::List => "LIST",
         }
     }
 
     fn matches(self, value: &Value) -> bool {
-        let Value::DateTime(dt) = value else {
-            return false;
-        };
-        matches!(
-            (self, dt.as_ref()),
-            (DatetimeTest::Date, DateTime::Date(_))
-                | (
-                    DatetimeTest::Time,
-                    DateTime::Time(_) | DateTime::TimeWithTz(..)
+        match self {
+            TypeTest::String => matches!(value, Value::String(_)),
+            TypeTest::Struct => matches!(value, Value::Tuple(_)),
+            TypeTest::List => matches!(value, Value::List(_)),
+            TypeTest::Date | TypeTest::Time | TypeTest::Timestamp => {
+                let Value::DateTime(dt) = value else {
+                    return false;
+                };
+                matches!(
+                    (self, dt.as_ref()),
+                    (TypeTest::Date, DateTime::Date(_))
+                        | (TypeTest::Time, DateTime::Time(_) | DateTime::TimeWithTz(..))
+                        | (
+                            TypeTest::Timestamp,
+                            DateTime::Timestamp(_) | DateTime::TimestampWithTz(_)
+                        )
                 )
-                | (
-                    DatetimeTest::Timestamp,
-                    DateTime::Timestamp(_) | DateTime::TimestampWithTz(_)
-                )
-        )
+            }
+        }
     }
 }

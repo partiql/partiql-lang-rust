@@ -1509,7 +1509,7 @@ mod json_clauses {
     }
 
     // `WHERE`, `HAVING` and `ON` take a value of type JSON as not true, and `COUNT` counts an SQL/JSON null.
-    // `IS STRUCT`, `IS LIST` and `IS STRING` have no lowering yet, for any value.
+    // `partiql/tests/is_type.rs` has `IS STRUCT`, `IS LIST` and `IS STRING`.
     #[test]
     fn other_clauses_take_json_as_it_is() {
         both("SELECT VALUE 1 FROM <<1>> AS x WHERE JSON('true')", "<<>>");
@@ -1566,17 +1566,14 @@ mod comparisons {
                 format!("1 IN [{j}]"),
                 format!("{j} IN [1]"),
                 format!("NULLIF({j}, 1)"),
+                format!("CASE {j} WHEN 1 THEN 'a' END"),
+                format!("CASE 1 WHEN {j} THEN 'a' END"),
                 format!("SELECT VALUE 1 FROM <<{j}>> AS a JOIN <<1>> AS b ON a = b"),
                 // partiql-lang-kotlin stops at the first element here and answers false (D-6)
                 format!("[1, {j}] = [2, {j}]"),
                 format!("[NULL] = [{j}]"),
             ] {
                 both(&query, &refused());
-            }
-            // Simple CASE compares with `=`. The VM has no CASE yet.
-            let case = format!("CASE {j} WHEN 1 THEN 'a' END");
-            for strict in [false, true] {
-                assert_eq!(legacy(&case, strict, None), refused(), "{case}");
             }
         }
     }

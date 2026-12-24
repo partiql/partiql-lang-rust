@@ -15,8 +15,8 @@ use partiql_parser::Parser;
 use partiql_types::{PartiqlShapeBuilder, StructConstraint, StructType};
 use partiql_value::{Bag, BindingsName, List, Tuple, Value};
 use partiql_vm::source::{
-    BufferStability, CatalogScans, DataSource, DataSourceHandle, DataSourceMetadata, PhysicalType,
-    RegisterWriter, ScanLayout, ScanSource, ScanSourceType, ValueWriter,
+    field_matches, BufferStability, CatalogScans, DataSource, DataSourceHandle, DataSourceMetadata,
+    PhysicalType, RegisterWriter, ScanLayout, ScanSource, ScanSourceType, ValueWriter,
 };
 use partiql_vm::value::{RegisterReader, RowShape, Shape, ValueType, ValueView, VmGraph};
 use partiql_vm::EvaluationMode;
@@ -63,7 +63,10 @@ fn ion_to_rows(ion_text: &str) -> Vec<Value> {
 
 enum SlotMapping {
     WholeValue(u16),
-    Field { name: String, slot: u16 },
+    Field {
+        name: BindingsName<'static>,
+        slot: u16,
+    },
 }
 
 struct InMemorySource {
@@ -106,6 +109,9 @@ impl DataSource for InMemorySource {
         }
         let row = &self.rows[self.cursor];
         self.cursor += 1;
+        if matches!(row, Value::Null) {
+            writer.mark_null_row();
+        }
 
         for mapping in &self.mappings {
             match mapping {
@@ -116,7 +122,7 @@ impl DataSource for InMemorySource {
                     let field_value = match row {
                         Value::Tuple(t) => t
                             .pairs()
-                            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                            .find(|(k, _)| field_matches(name, k))
                             .map(|(_, v)| v.clone())
                             .unwrap_or(Value::Missing),
                         _ => Value::Missing,
@@ -264,8 +270,8 @@ impl DataSourceMetadata for SchemalessMetadata {
         BufferStability::UntilNext
     }
 
-    fn resolve(&self, field_name: &str) -> Option<ScanSource> {
-        Some(ScanSource::field(field_name, PhysicalType::Dynamic))
+    fn resolve(&self, field: &BindingsName<'_>) -> Option<ScanSource> {
+        Some(ScanSource::field(field, PhysicalType::Dynamic))
     }
 
     fn is_collection(&self) -> bool {
@@ -886,6 +892,159 @@ fn strict_select_star() {
     );
 }
 
+/// In strict mode, a key step that finds no value is an error, unless its base is NULL, as in the
+/// legacy evaluator. That holds for a field of a scanned row too, which permissive mode loads
+/// without the row. An unquoted name matches any case, and a quoted one only its own.
+#[test]
+fn strict_key_steps() {
+    let tables = [
+        ("t", "[{a: 1, Name: \"x\", s: {b: 2}}, {a: null}]"),
+        ("n", "[null, {a: 1}]"),
+        ("v", "[{a: 1}, 5]"),
+    ];
+    let run = |query: &str, mode| {
+        try_eval_vm_mode(query, &tables, &[None], mode)
+            .pop()
+            .expect("one run")
+            .map_err(|e| e.to_string())
+    };
+    let modes = [EvaluationMode::Permissive, EvaluationMode::Strict];
+    for (query, want) in [
+        ("SELECT VALUE t.a FROM t", "$bag::[1, null]"),
+        ("SELECT VALUE t.NAME FROM t WHERE t.a = 1", "$bag::[\"x\"]"),
+        (
+            "SELECT VALUE t.\"Name\" FROM t WHERE t.a = 1",
+            "$bag::[\"x\"]",
+        ),
+        ("SELECT VALUE t.s.b FROM t WHERE t.a = 1", "$bag::[2]"),
+        // A step on NULL is MISSING, not an error
+        (
+            "SELECT VALUE t.a.b IS MISSING FROM t WHERE t.a IS NULL",
+            "$bag::[true]",
+        ),
+        (
+            "SELECT VALUE r.a IS MISSING FROM [NULL] AS r",
+            "$bag::[true]",
+        ),
+        // So is one on the NULL that pads an outer join's row
+        (
+            "SELECT VALUE r.a IS MISSING FROM <<1>> AS x LEFT JOIN t AS r ON x = 2",
+            "$bag::[true]",
+        ),
+    ] {
+        for mode in modes {
+            assert_eq!(run(query, mode), Ok(parse_ion(want)), "{query} ({mode:?})");
+        }
+    }
+    for (query, want) in [
+        ("SELECT VALUE t.s IS MISSING FROM t", "$bag::[false, true]"),
+        ("SELECT VALUE t.s.b FROM t", "$bag::[2, $missing::null]"),
+        (
+            "SELECT VALUE t.a.b FROM t WHERE t.a = 1",
+            "$bag::[$missing::null]",
+        ),
+        ("SELECT t.nope FROM t WHERE t.a = 1", "$bag::[{}]"),
+        ("SELECT VALUE COUNT(t.s) FROM t", "$bag::[1]"),
+        ("SELECT VALUE v.a FROM v", "$bag::[1, $missing::null]"),
+        // The field is read where the row is no longer the scan's current one: after a sort, on the
+        // inner side of a join, in a correlated subquery, and by a function
+        (
+            "SELECT VALUE t.s IS MISSING FROM t ORDER BY t.a NULLS LAST",
+            "[false, true]",
+        ),
+        (
+            "SELECT VALUE t.s IS MISSING FROM <<0>> AS x, t",
+            "$bag::[false, true]",
+        ),
+        (
+            "SELECT VALUE (SELECT VALUE t.s IS MISSING FROM <<0>> AS x) FROM t",
+            "$bag::[$bag::[false], $bag::[true]]",
+        ),
+        (
+            "SELECT VALUE UPPER(t.Name) FROM t",
+            "$bag::[\"X\", $missing::null]",
+        ),
+        (
+            "SELECT VALUE 'abc'.b IS MISSING FROM <<0>> AS x",
+            "$bag::[true]",
+        ),
+        (
+            "SELECT VALUE MISSING.b IS MISSING FROM <<0>> AS x",
+            "$bag::[true]",
+        ),
+    ] {
+        let [permissive, strict] = modes.map(|mode| run(query, mode));
+        assert_eq!(permissive, Ok(parse_ion(want)), "{query}");
+        let error = strict.expect_err(query);
+        assert!(error.contains("found no value"), "{query}: {error}");
+    }
+}
+
+/// Arithmetic on a value that is not a number is MISSING, or an error in strict mode. On a datetime
+/// or an INTERVAL it is an error in both modes, as the VM has no such arithmetic.
+#[test]
+fn arithmetic_on_a_value_that_is_not_a_number() {
+    let run = |expr: &str, mode| {
+        let query = format!("SELECT VALUE {expr} FROM <<0>> AS z");
+        try_eval_vm_mode(&query, &[], &[None], mode)
+            .pop()
+            .expect("one run")
+            .map_err(|e| e.to_string())
+    };
+    let modes = [EvaluationMode::Permissive, EvaluationMode::Strict];
+    for operand in ["'a'", "true", "[1]", "{'a': 1}", "JSON('1')", "`\"a\"`"] {
+        for expr in [
+            format!("{operand} + 1"),
+            format!("1 - {operand}"),
+            format!("{operand} * 2.5"),
+            format!("{operand} / 2e0"),
+            format!("{operand} % 2"),
+            format!("{operand} ^ 2"),
+            format!("2 ^ {operand}"),
+            format!("+({operand})"),
+            format!("-({operand})"),
+            format!("NULL + {operand}"),
+            format!("{operand} * MISSING"),
+            format!("NULL ^ {operand}"),
+        ] {
+            let [permissive, strict] = modes.map(|mode| run(&expr, mode));
+            assert_eq!(
+                permissive,
+                Ok(parse_ion("$bag::[$missing::null]")),
+                "{expr}"
+            );
+            let error = strict.expect_err(&expr);
+            assert!(
+                error.contains("arithmetic takes numbers"),
+                "{expr}: {error}"
+            );
+        }
+    }
+    for mode in modes {
+        for (expr, want) in [
+            ("NULL + 1", "null"),
+            ("NULL - MISSING", "$missing::null"),
+            ("DATE '2024-01-02' + NULL", "null"),
+            ("NULL ^ 2", "null"),
+            ("+NULL", "null"),
+            ("+1.50", "1.50"),
+            ("+`5`", "5"),
+        ] {
+            let want = parse_ion(&format!("$bag::[{want}]"));
+            assert_eq!(run(expr, mode), Ok(want), "{expr} ({mode:?})");
+        }
+        for expr in [
+            "DATE '2024-01-02' + INTERVAL '1' DAY",
+            "INTERVAL '2' DAY / 0",
+            "INTERVAL '2' DAY * 2",
+            "-(INTERVAL '2' DAY)",
+            "DATE '2024-01-02' - DATE '2024-01-01'",
+        ] {
+            assert!(run(expr, mode).is_err(), "{expr} ({mode:?})");
+        }
+    }
+}
+
 /// In strict mode, a LIMIT or OFFSET count that is not a non-negative integer is an error
 /// (permissive mode ignores it).
 #[test]
@@ -905,6 +1064,11 @@ fn strict_limit_offset_counts() {
     ] {
         let err = strict_error(query);
         assert!(err.contains("non-negative integer"), "{query}: {err}");
+        assert_eq!(
+            query.ends_with("1 - 2"),
+            err.contains("not a negative INT"),
+            "{query}: {err}"
+        );
     }
 }
 

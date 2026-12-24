@@ -99,6 +99,9 @@ pub struct CursorInfo {
     /// The source's rows are in an order known when the query compiles (a list), so each
     /// has a position (`AT`). A cursor bound to a value when it opens learns it then.
     pub ordered: bool,
+    /// The register for whether the row is not NULL, if the plan asks (see `Inst::RowField`). It is up to
+    /// date for a row that lacks a field, as it is read for no other.
+    pub(crate) row_present: Option<u16>,
     /// The registers in this cursor's window: one per projection of the scan's layout, or one for
     /// a scan that reads whole values. The source can write no others.
     pub(crate) width: u16,
@@ -221,7 +224,12 @@ impl fmt::Display for CompiledPlan {
                             write!(f, "slot {} ← WholeValue", proj.target_slot)?;
                         }
                         crate::source::ScanSourceType::FieldPath(name) => {
-                            write!(f, "slot {} ← Field(\"{}\")", proj.target_slot, name)?;
+                            write!(
+                                f,
+                                "slot {} ← Field({})",
+                                proj.target_slot,
+                                crate::expr::bindings_name_to_string(name)
+                            )?;
                         }
                         crate::source::ScanSourceType::ColumnIndex(idx) => {
                             write!(f, "slot {} ← Column({})", proj.target_slot, idx)?;
@@ -240,7 +248,12 @@ impl fmt::Display for CompiledPlan {
                             write!(f, "slot {} ← WholeValue", proj.target_slot)?;
                         }
                         crate::source::ScanSourceType::FieldPath(name) => {
-                            write!(f, "slot {} ← Field(\"{}\")", proj.target_slot, name)?;
+                            write!(
+                                f,
+                                "slot {} ← Field({})",
+                                proj.target_slot,
+                                crate::expr::bindings_name_to_string(name)
+                            )?;
                         }
                         crate::source::ScanSourceType::ColumnIndex(idx) => {
                             write!(f, "slot {} ← Column({})", proj.target_slot, idx)?;
@@ -601,6 +614,7 @@ impl PartiQLVM {
             .map(|cursor| Position {
                 ordered: cursor.ordered,
                 row: -1,
+                after_checks: 0,
             })
             .collect();
         self.scratch_floors.clear();
@@ -826,7 +840,7 @@ impl<'vm> QueryIterator<'vm> {
                     let floor = self.vm.scratch_floors.last().copied().unwrap_or_default();
                     banks[1].rewind(floor);
                     banks[bank_id].reset();
-                    let info = &self.vm.compiled.cursors[c];
+                    let info = &compiled.cursors[c];
                     let base = info.slot_base as usize;
                     let Some(window) = regs.get_mut(base..base + info.width as usize) else {
                         return Some(Err(EngineError::IllegalState(format!(
@@ -848,19 +862,44 @@ impl<'vm> QueryIterator<'vm> {
                     };
 
                     // Write next row into registers via RegisterWriter (row bank)
-                    let has_row = {
+                    let (has_row, null_row) = {
                         let mut writer = RegisterWriter::new(window, &banks[bank_id]);
                         match cursor.next_row(&mut writer) {
-                            Ok(has) => has,
+                            Ok(has) => (has, writer.null_row),
                             Err(e) => return Some(Err(e)),
                         }
                     };
 
-                    match has_row {
-                        true => self.vm.positions[c].row += 1,
-                        false => self.vm.ip = *eof_target as usize,
+                    if !has_row {
+                        self.vm.ip = *eof_target as usize;
+                        continue;
+                    }
+                    let position = &mut self.vm.positions[c];
+                    position.row += 1;
+                    // Only a strict query asks if the row is there, for the checks after this. They read
+                    // fields of this row and of the rows it is joined to. Those rows stay the same until
+                    // the cursor opens again, so its first row checks them for all
+                    if let Some(present) = info.row_present {
+                        let all_fields = !window.iter().any(|v| matches!(v, ValueRef::Missing));
+                        if all_fields && position.row > 0 {
+                            self.vm.ip = position.after_checks;
+                        } else {
+                            regs[present as usize] = ValueRef::Bool(!null_row);
+                            match program.check_row_fields(self.vm.ip, regs) {
+                                Ok(next) => {
+                                    self.vm.ip = next;
+                                    position.after_checks = next;
+                                }
+                                Err(key) => return Some(Err(program.absent_field(key))),
+                            }
+                        }
                     }
                 }
+
+                Inst::RowField { .. } => match program.check_row_fields(self.vm.ip - 1, regs) {
+                    Ok(next) => self.vm.ip = next,
+                    Err(key) => return Some(Err(program.absent_field(key))),
+                },
 
                 Inst::Position { cursor_id, dst } => {
                     let position = self.vm.positions[*cursor_id as usize];
@@ -911,6 +950,12 @@ impl<'vm> QueryIterator<'vm> {
                     };
                     if !matches!(val, ValueRef::Bool(true)) {
                         self.vm.ip = *target as usize;
+                        continue;
+                    }
+                    // What a filter lets through often reads more fields first
+                    match program.check_row_fields(self.vm.ip, regs) {
+                        Ok(next) => self.vm.ip = next,
+                        Err(key) => return Some(Err(program.absent_field(key))),
                     }
                 }
 
@@ -978,6 +1023,18 @@ impl<'vm> QueryIterator<'vm> {
                     };
                     if !matches!(value, ValueRef::Null | ValueRef::Missing) {
                         regs[*dst as usize] = regs[*src as usize];
+                        self.vm.ip += *skip as usize;
+                    }
+                }
+
+                Inst::Skip { skip } => self.vm.ip += *skip as usize,
+
+                Inst::SkipIfNotTrue { src, skip } => {
+                    let val = match variant::lower(regs[*src as usize], &banks[1]) {
+                        Ok(val) => val,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    if !matches!(val, ValueRef::Bool(true)) {
                         self.vm.ip += *skip as usize;
                     }
                 }
@@ -1642,4 +1699,6 @@ pub(crate) fn copy_value_ref_to_bank<'a>(value: ValueRef<'_>, bank: &'a Arena) -
 struct Position {
     ordered: bool,
     row: i64,
+    /// The instruction after the [`Inst::RowField`] checks that follow the cursor's `NextRow`.
+    after_checks: usize,
 }

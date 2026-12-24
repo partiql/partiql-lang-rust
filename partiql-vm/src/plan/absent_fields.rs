@@ -1,6 +1,7 @@
 //! A field the source doesn't write reads as MISSING on every row, whatever the row before had. The
 //! source is small enough to run under Miri.
 use crate::catalog::{CatalogScans, CompilationCatalog, ExecutionCatalog};
+use crate::expr::bindings_name_to_string;
 use crate::source::{
     BufferStability, DataSource, DataSourceHandle, DataSourceMetadata, PhysicalType,
     RegisterWriter, ScanId, ScanLayout, ScanSource, ScanSourceType,
@@ -57,6 +58,7 @@ impl DataSource for Rows {
             let ScanSourceType::FieldPath(name) = projection.source.source_type.clone() else {
                 panic!("only fields are read");
             };
+            let name = bindings_name_to_string(&name);
             if name == "past" {
                 writer.write_i64(slot + 1, 0)?;
             }
@@ -100,7 +102,7 @@ impl DataSourceMetadata for Table {
         BufferStability::UntilNext
     }
 
-    fn resolve(&self, field: &str) -> Option<ScanSource> {
+    fn resolve(&self, field: &BindingsName<'_>) -> Option<ScanSource> {
         Some(ScanSource::field(field, PhysicalType::Dynamic))
     }
 
@@ -155,11 +157,11 @@ fn text(view: &mut ValueView<'_>) -> String {
 
 /// The rows of `query` over the table `t`, each as its columns' texts.
 fn run(query: &str) -> Vec<String> {
-    try_run(query).expect("rows")
+    try_run(query, EvaluationMode::Permissive).expect("rows")
 }
 
 /// A VM for `query` over the table `t`.
-fn vm(query: &str) -> PartiQLVM {
+fn vm(query: &str, mode: EvaluationMode) -> PartiQLVM {
     let mut catalog = PartiqlCatalog::default();
     let mut shapes = PartiqlShapeBuilder::default();
     let open = shapes.new_struct(StructType::new(
@@ -176,7 +178,7 @@ fn vm(query: &str) -> PartiQLVM {
     let logical = planner.lower(&parsed).expect("lower");
     let mut context = CompilationContext::new();
     let id = context.add_catalog("default", Arc::new(Names));
-    let compiled = PlanCompiler::new(&context, EvaluationMode::Permissive)
+    let compiled = PlanCompiler::new(&context, mode)
         .compile(&logical)
         .expect("compile");
     let mut sources = Sources::default();
@@ -186,8 +188,8 @@ fn vm(query: &str) -> PartiQLVM {
     PartiQLVM::new(compiled, &execution).expect("VM")
 }
 
-fn try_run(query: &str) -> crate::Result<Vec<String>> {
-    let mut vm = vm(query);
+fn try_run(query: &str, mode: EvaluationMode) -> crate::Result<Vec<String>> {
+    let mut vm = vm(query, mode);
     let RowShape::Struct(fields) = vm.shape().row_shape().clone() else {
         panic!("rows of columns");
     };
@@ -226,7 +228,10 @@ fn an_absent_field_is_missing() {
 /// Copies of rows keep their values after the next row, and after the VM is dropped.
 #[test]
 fn copied_rows_keep_their_values() {
-    let mut vm = vm("SELECT t.k, t.s, t.l, t.j FROM t");
+    let mut vm = vm(
+        "SELECT t.k, t.s, t.l, t.j FROM t",
+        EvaluationMode::Permissive,
+    );
     let shape = vm.shape().row_shape().clone();
     let ExecutionResult::Query(mut rows) = vm.execute().expect("execute");
     let mut copies = vec![];
@@ -262,7 +267,8 @@ fn copied_rows_keep_their_values() {
 
 #[test]
 fn a_source_can_not_write_past_its_fields() {
-    let err = try_run("SELECT t.k, t.past FROM t").expect_err("a stray write");
+    let err = try_run("SELECT t.k, t.past FROM t", EvaluationMode::Permissive)
+        .expect_err("a stray write");
     assert!(
         matches!(err, crate::EngineError::SlotOutOfBounds(_)),
         "{err:?}"
@@ -286,4 +292,30 @@ fn an_absent_field_is_missing_where_rows_are_kept() {
         run("SELECT x.k, y.s FROM t AS x LEFT JOIN t AS y ON y.k = x.k + 1"),
         ["1 -", "2 s3", "3 -", "4 -"]
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_strict_join_finds_a_field_absent_from_any_row() {
+    let strict = |query: &str| try_run(query, EvaluationMode::Strict);
+    // Only the first rows of `t` have all the fields, so a later row of either side is the first to lack one
+    for on in [
+        "x.k = y.k",
+        "x.s = y.k",
+        "x.k = y.s",
+        "x.s = y.s",
+        "z.s = x.k",
+    ] {
+        let query = format!("SELECT x.k, y.k FROM t AS x, t AS y, t AS z WHERE {on} AND z.k = 1");
+        let (left, right) = on.split_once(" = ").expect("two sides");
+        let absent = [left, right].iter().any(|field| field.ends_with(".s"));
+        assert_eq!(strict(&query).is_err(), absent, "{query}");
+    }
+    // A row an outer join makes up has no fields to lack: reading them is no error
+    assert_eq!(
+        strict("SELECT x.k, y.k AS yk FROM t AS x LEFT JOIN t AS y ON y.k = x.k + 2")
+            .expect("rows"),
+        ["1 3", "2 4", "3 -", "4 -"]
+    );
+    assert!(strict("SELECT x.k, y.s FROM t AS x LEFT JOIN t AS y ON y.k = x.k + 1").is_err());
 }

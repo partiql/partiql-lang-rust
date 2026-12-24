@@ -1,12 +1,18 @@
-use serde_json::json;
-use serde_json::{to_string_pretty, Value};
+use serde_json::{json, to_string_pretty};
 use std::env;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::process::exit;
 
+#[path = "../test_run.rs"]
+mod test_run;
+use test_run::read_test_run;
+
 /// Generates a conformance report detailing the passing and failing tests due to a conformance test
 /// run.
+///
+/// If [`read_test_run`] rejects the run as incomplete, it writes nothing and exits non-zero. A report of a partial run
+/// lacks tests, and a comparison with it can miss a regression.
 ///
 /// Requires passing in the following arguments:
 /// 1. Path to source cargo test run as json
@@ -26,36 +32,22 @@ fn main() {
     let output_file_name = &args[3];
 
     let file = File::open(cargo_test_source_file).expect("open");
-    let reader = BufReader::new(file);
-
-    let mut all_passing_test_names: Vec<Value> = Vec::new();
-    let mut all_failing_test_names: Vec<Value> = Vec::new();
-    let mut all_ignored_test_names: Vec<Value> = Vec::new();
-
-    for line in reader.lines() {
-        match line {
-            Ok(line) => {
-                let v: Value = serde_json::from_str(&line).expect("from_str");
-                if v["type"] == "test" {
-                    let event = v["event"].as_str().expect("as_str");
-                    if event == "ok" {
-                        all_passing_test_names.push(v["name"].to_owned());
-                    } else if event == "failed" {
-                        all_failing_test_names.push(v["name"].to_owned());
-                    } else if event == "ignored" {
-                        all_ignored_test_names.push(v["name"].to_owned());
-                    }
-                }
-            }
-            Err(e) => panic!("Error reading line: {e}"),
+    let lines = BufReader::new(file)
+        .lines()
+        .map(|line| line.expect("Error reading line"));
+    let run = match read_test_run(lines) {
+        Ok(run) => run,
+        Err(e) => {
+            eprintln!("Not generating a report for `{cargo_test_source_file}`: {e}");
+            exit(1);
         }
-    }
+    };
 
     let report_as_json = json!({
         "commit_hash": commit_hash,
-        "passing": all_passing_test_names,
-        "failing": all_failing_test_names,
-        "ignored": all_ignored_test_names
+        "passing": run.passing,
+        "failing": run.failing,
+        "ignored": run.ignored
     });
 
     File::create(output_file_name)

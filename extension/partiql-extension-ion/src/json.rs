@@ -559,7 +559,7 @@ where
         (None, None) => return Err(IonDecodeError::Unknown),
     };
     built.map_err(|e| match e {
-        BuildError::Datetime(reason) => {
+        BuildError::Datetime(reason) | BuildError::DatetimeRange(reason) => {
             invalid(format!("{annot} is not a valid {}: {reason}", &annot[1..]))
         }
         e => build_error(e),

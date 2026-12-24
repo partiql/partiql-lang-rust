@@ -275,7 +275,7 @@ fn sql_in(v: &Value) -> SqlIn<'_> {
             scale: d.scale(),
         },
         Value::String(s) => SqlIn::String(s.as_str()),
-        Value::DateTime(dt) => datetime_in(dt).unwrap_or(SqlIn::Other("DATETIME")),
+        Value::DateTime(dt) => datetime_in(dt).unwrap_or(SqlIn::UnsupportedDatetime("DATETIME")),
         Value::Json(item) => SqlIn::Json(item.view()),
         other => SqlIn::Other(value_type_name(other)),
     }
