@@ -250,7 +250,8 @@ fn a_total_out_of_range_is_an_error() {
     }
 }
 
-/// The total of integers is exact in any order, and its type is INTEGER whenever it fits.
+/// The total of integers is exact in any order, and its type is INTEGER whenever it fits. The average of integers is a
+/// DECIMAL, and of floats a float.
 #[test]
 fn a_total_of_integers_is_exact() {
     for (name, rows, want) in [
@@ -301,20 +302,20 @@ fn a_total_of_integers_is_exact() {
         ),
         ("AVG", format!("<<{INT_MAX}, 1>>"), "4611686018427387904."),
         ("AVG", format!("<<{INT_MIN}, -2>>"), "-4611686018427387905."),
+        ("AVG", "<<1e0, 2e0>>".to_string(), "1.5e0"),
         ("COUNT", format!("<<{INT_MAX}, {INT_MIN}, 1>>"), "3"),
     ] {
         for query in queries(name, &rows) {
             let want = legacy(&format!("<<{{'r': {want}}}>>"), false).unwrap();
             for strict in [false, true] {
                 // An INTEGER and a DECIMAL can be equal
-                let is_integer = |v: &Value| format!("{v:?}").contains("Integer(");
+                let types = |v: &Value| {
+                    let text = format!("{v:?}");
+                    ["Integer(", "Decimal(", "Real("].map(|name| text.contains(name))
+                };
                 for result in both(&query, strict).map(|r| r.expect(&query)) {
                     assert_eq!(result, want, "strict={strict}: {query}");
-                    assert_eq!(
-                        is_integer(&result),
-                        is_integer(&want),
-                        "{query}: {result:?}"
-                    );
+                    assert_eq!(types(&result), types(&want), "{query}: {result:?}");
                 }
             }
         }

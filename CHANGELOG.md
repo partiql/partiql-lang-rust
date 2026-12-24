@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- *BREAKING* partiql-eval, partiql-vm: SUM and AVG of integers use the exact total, and SUM is a DECIMAL when the total does not fit an INTEGER. A total out of the range of a DECIMAL is an error in both modes ([#982](https://github.com/partiql/partiql-lang-rust/pull/982)).
+- *BREAKING* partiql-eval, partiql-vm: SUM and AVG of integers use the exact total, and SUM is a DECIMAL when the total does not fit an INTEGER. A total out of the range of a DECIMAL is an error in both modes, and COLL_AVG of floats is a float ([#982](https://github.com/partiql/partiql-lang-rust/pull/982)).
 - *BREAKING* partiql-logical-planner: a bare variable in brackets, as in `t[v]`, is a list index, where it read the field named `v`. To read a field, write `t.v`, `t['v']` or `t[CAST(v AS STRING)]` ([#975](https://github.com/partiql/partiql-lang-rust/pull/975)).
 - *BREAKING* partiql-logical-planner, partiql-ast-passes: `SELECT t[v]` without `AS` names its column `_1`, not `v`. `x[name]` on a graph element variable is an error ([#975](https://github.com/partiql/partiql-lang-rust/pull/975)).
 - *BREAKING* partiql-vm: a row now borrows its `QueryIterator`, so it must be read or copied before the next one. `QueryIterator` is no longer an `Iterator`: replace `for row in rows` with `while let Some(row) = rows.next()` ([#976](https://github.com/partiql/partiql-lang-rust/pull/976)).

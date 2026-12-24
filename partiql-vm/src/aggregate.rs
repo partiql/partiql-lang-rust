@@ -40,8 +40,9 @@ pub(crate) fn step<'a>(
         return Ok(());
     }
     if let AggFunc::Count = func {
+        let too_many = || EngineError::Arithmetic("the count is out of range".to_string());
         accum[0] = match accum[0] {
-            ValueRef::I64(n) => ValueRef::I64(n.checked_add(1).ok_or_else(out_of_range)?),
+            ValueRef::I64(n) => ValueRef::I64(n.checked_add(1).ok_or_else(too_many)?),
             _ => ValueRef::I64(1),
         };
         return Ok(());
@@ -98,8 +99,9 @@ pub(crate) fn step<'a>(
 
 /// The result of an aggregate from its accumulator. AVG keeps its count after its sum.
 ///
-/// SQL:2023 leaves the type of SUM of integers to the implementation. As in Kotlin 1.9.0, it is an INTEGER if the
-/// total fits, and a DECIMAL if not. A total out of the range of a DECIMAL is an error in both modes.
+/// SQL:2023 leaves the type of SUM of integers to the implementation. Here it is an INTEGER if the total fits, and a
+/// DECIMAL if not. Kotlin 1.9.0 gives a DECIMAL whenever an input is a BIGINT. A total out of the range of a DECIMAL
+/// is an error in both modes.
 pub(crate) fn finish<'a>(func: AggFunc, accum: &[ValueRef<'a>]) -> Result<ValueRef<'a>> {
     Ok(match (func, accum[0]) {
         (AggFunc::Count, ValueRef::Missing) => ValueRef::I64(0),
