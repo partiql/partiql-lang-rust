@@ -18,6 +18,6 @@ pub mod testkit;
 
 pub use handle::GraphStoreHandle;
 pub use store::{
-    Adjacent, EdgeDirection, EdgeEnds, Elem, ElemKey, ElemKind, GraphStore, NoNative, PropRead,
-    ScalarRef, SeedKey, StoreElem, StoreError, StoreKey,
+    Adjacent, EdgeDirection, EdgeEnds, EdgeShape, Elem, ElemKey, ElemKind, GraphStore, NoNative,
+    PropRead, ScalarRef, SeedKey, StoreElem, StoreError, StoreKey,
 };

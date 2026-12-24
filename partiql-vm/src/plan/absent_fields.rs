@@ -2,6 +2,7 @@
 //! source is small enough to run under Miri.
 use crate::catalog::{CatalogScans, CompilationCatalog, ExecutionCatalog};
 use crate::expr::bindings_name_to_string;
+use crate::plan::CompiledPlan;
 use crate::source::{
     BufferStability, DataSource, DataSourceHandle, DataSourceMetadata, PhysicalType,
     RegisterWriter, ScanId, ScanLayout, ScanSource, ScanSourceType,
@@ -11,10 +12,10 @@ use crate::{
     CompilationContext, EvaluationMode, ExecutionContext, ExecutionResult, PartiQLVM, PlanCompiler,
 };
 use partiql_catalog::catalog::{MutableCatalog, PartiqlCatalog, TypeEnvEntry};
-use partiql_common::catalog::EntryId;
+use partiql_common::catalog::{CatalogId, EntryId};
 use partiql_logical_planner::{LogicalPlanner, VarRefResolution};
 use partiql_types::{PartiqlShapeBuilder, StructConstraint, StructType};
-use partiql_value::BindingsName;
+use partiql_value::{list, tuple, BindingsName, Value};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
@@ -160,7 +161,7 @@ fn run(query: &str) -> Vec<String> {
     try_run(query, EvaluationMode::Permissive).expect("rows")
 }
 
-fn try_run(query: &str, mode: EvaluationMode) -> crate::Result<Vec<String>> {
+fn compile(query: &str, mode: EvaluationMode) -> (CompiledPlan, CatalogId) {
     let mut catalog = PartiqlCatalog::default();
     let mut shapes = PartiqlShapeBuilder::default();
     let open = shapes.new_struct(StructType::new(
@@ -180,17 +181,27 @@ fn try_run(query: &str, mode: EvaluationMode) -> crate::Result<Vec<String>> {
     let compiled = PlanCompiler::new(&context, mode)
         .compile(&logical)
         .expect("compile");
+    (compiled, id)
+}
+
+/// A VM for `query` over the table `t`.
+fn vm(query: &str, mode: EvaluationMode) -> PartiQLVM {
+    let (compiled, id) = compile(query, mode);
     let mut sources = Sources::default();
     sources.prepare(&compiled.scans_for_catalog(id));
     let mut execution = ExecutionContext::new();
     execution.add_catalog(id, Box::new(sources));
-    let mut vm = PartiQLVM::new(compiled, &execution).expect("VM");
+    PartiQLVM::new(compiled, &execution).expect("VM")
+}
+
+fn try_run(query: &str, mode: EvaluationMode) -> crate::Result<Vec<String>> {
+    let mut vm = vm(query, mode);
     let RowShape::Struct(fields) = vm.shape().row_shape().clone() else {
         panic!("rows of columns");
     };
-    let ExecutionResult::Query(rows) = vm.execute().expect("execute");
+    let ExecutionResult::Query(mut rows) = vm.execute().expect("execute");
     let mut out = vec![];
-    for row in rows {
+    while let Some(row) = rows.next() {
         let row = row?;
         let columns: Vec<String> = fields
             .iter()
@@ -217,6 +228,84 @@ fn an_absent_field_is_missing() {
             "3 s3 - - -",
             "4 - - - -"
         ]
+    );
+}
+
+/// The row's text is freed before the next row, so a column that copies it must be written again for each row.
+#[test]
+fn a_column_copies_the_text_of_its_own_row_or_a_constant() {
+    assert_eq!(
+        run("SELECT CASE WHEN t.k <> 3 THEN t.s ELSE 'none' END AS c, t.s FROM t"),
+        ["s1 s1", "- -", "none s3", "- -"]
+    );
+    // Every row has `t.k`, so strict mode reads all of them, and each needs a text of its own
+    let query = "SELECT t.k, CAST(t.k AS STRING) AS c, CASE WHEN t.k = 3 THEN 'none' ELSE 'some' END AS d FROM t";
+    assert_eq!(
+        try_run(query, EvaluationMode::Strict).expect("rows"),
+        ["1 1 some", "2 2 some", "3 3 none", "4 4 some"]
+    );
+    // Row 2 has no `t.s`
+    assert!(try_run("SELECT t.s FROM t", EvaluationMode::Strict).is_err());
+}
+
+/// With one group and nothing that needs the rows again, each row is aggregated before the next one replaces its text.
+#[test]
+fn aggregates_without_group_by_keep_no_rows() {
+    let keeps_rows = |query: &str| {
+        let (compiled, _) = compile(query, EvaluationMode::Permissive);
+        compiled.to_string().contains("SorterInsert")
+    };
+    let query = "SELECT COUNT(*) AS c, COUNT(t.s) AS s, SUM(t.k) AS k, AVG(t.k) AS a, \
+                 ANY(t.s = 's1') AS y, EVERY(t.k > 0) AS e FROM t";
+    assert!(!keeps_rows(query));
+    assert_eq!(run(query), ["4 2 10 Decimal Bool Bool"]);
+    for query in [
+        "SELECT SUM(t.k) AS s, COUNT(DISTINCT t.s) AS d FROM t",
+        "SELECT SUM(t.k) AS s, MAX(t.s) AS m FROM t",
+        "SELECT SUM(t.k) AS s FROM t GROUP BY t.s",
+        "SELECT SUM(t.k) AS s FROM t GROUP BY t.s GROUP AS g",
+    ] {
+        assert!(keeps_rows(query), "{query}");
+    }
+}
+
+/// Copies of rows keep their values after the next row, and after the VM is dropped.
+#[test]
+fn copied_rows_keep_their_values() {
+    let mut vm = vm(
+        "SELECT t.k, t.s, t.l, t.j FROM t",
+        EvaluationMode::Permissive,
+    );
+    let shape = vm.shape().row_shape().clone();
+    let ExecutionResult::Query(mut rows) = vm.execute().expect("execute");
+    let mut copies = vec![];
+    while let Some(row) = rows.next() {
+        let row = row.expect("a row");
+        copies.push(row.to_value(&shape).expect("a value"));
+        let no_such = RowShape::Register(99, PhysicalType::Dynamic);
+        let err = row.to_value(&no_such).expect_err("no such register");
+        assert!(
+            matches!(err, crate::EngineError::IllegalState(_)),
+            "{err:?}"
+        );
+    }
+    drop(rows);
+    drop(vm);
+    let json = partiql_json::parse(r#"["j"]"#, false).expect("JSON text");
+    assert_eq!(
+        copies,
+        [
+            tuple![
+                ("k", 1),
+                ("s", "s1"),
+                ("l", list!["l1"]),
+                ("j", Value::from(json))
+            ],
+            tuple![("k", 2)],
+            tuple![("k", 3), ("s", "s3")],
+            tuple![("k", 4)],
+        ]
+        .map(Value::from)
     );
 }
 

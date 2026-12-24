@@ -482,10 +482,12 @@ fn function_name(func: &logical::GraphElementFn) -> &'static str {
 
 /// The graph match `scan` scans, and the name of each `COUNT` of `group`, when the rows of
 /// `group` over `scan` are only counted, so an engine may count the matches without building
-/// them: `scan` scans a `GRAPH_TABLE` with no `AT` whose columns cannot fail
-/// ([`column_cannot_fail`]), and `group` has no keys and no `GROUP AS`, and only `COUNT`
+/// them: `scan` scans, with no `AT`, a `(g MATCH ...)` or a `GRAPH_TABLE` whose columns cannot
+/// fail ([`column_cannot_fail`]), and `group` has no keys and no `GROUP AS`, and only `COUNT`
 /// aggregates of literals that are not NULL or MISSING. Such columns raise no error and do no
-/// work, so not building them changes nothing but the time.
+/// work, so not building them changes nothing but the time. A `(g MATCH ...)` row only reads
+/// payloads. The count does not ask a graph store for them, so it gives a number where building
+/// the rows would fail on a payload that the store cannot read.
 pub fn counted_graph_match<'p>(
     scan: &'p BindingsOp,
     group: &BindingsOp,
@@ -499,8 +501,10 @@ pub fn counted_graph_match<'p>(
     else {
         return None;
     };
-    let GraphMatchOutput::Columns(columns) = &graph_match.output else {
-        return None;
+    let columns: &[_] = match &graph_match.output {
+        GraphMatchOutput::Payloads => &[],
+        GraphMatchOutput::Columns(columns) => columns,
+        _ => return None,
     };
     let elements = graph_match
         .variables

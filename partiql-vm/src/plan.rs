@@ -7,7 +7,7 @@ use crate::arena::{Arena, ArenaMark};
 use crate::builtins::BuiltinFunctions;
 use crate::catalog::ExecutionContext;
 use crate::error::{EngineError, Result};
-use crate::expr::{AggFunc, Coercion, Inst, Program};
+use crate::expr::{Coercion, Inst, Program};
 use crate::hash_table::HashTable;
 use crate::json::SiteScratch;
 use crate::source::RegisterWriter;
@@ -174,10 +174,10 @@ pub struct SortOrder {
     pub nulls_first: bool,
 }
 
-// Safety: Program is Send+Sync (verified by its own unsafe impl).
-// All other fields are trivially Send+Sync.
-unsafe impl Send for CompiledPlan {}
-unsafe impl Sync for CompiledPlan {}
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<CompiledPlan>();
+};
 
 impl Clone for CompiledPlan {
     fn clone(&self) -> Self {
@@ -636,10 +636,10 @@ impl PartiQLVM {
     /// ```ignore
     /// let mut vm = PartiQLVM::new(compiled, &exec_context)?;
     /// match vm.execute()? {
-    ///     ExecutionResult::Query(iter) => {
-    ///         for row in iter {
+    ///     ExecutionResult::Query(mut rows) => {
+    ///         while let Some(row) = rows.next() {
     ///             let row = row?;
-    ///             // Process row — valid until next iteration
+    ///             // Read the row, or copy it with `to_value`, before the next one
     ///         }
     ///     }
     /// }
@@ -695,16 +695,42 @@ pub enum ExecutionResult<'vm> {
     Query(QueryIterator<'vm>),
 }
 
-/// Iterator over query result rows, driven by the bytecode dispatch loop.
+/// The rows of a query result, driven by the bytecode dispatch loop.
 ///
-/// Each call to `next()` runs the VM from the current IP until:
+/// Each call to [`next`](QueryIterator::next) runs the VM from the current IP until:
 /// - `EmitRow` → yields a row, saves IP for next resumption
 /// - `Halt` → returns None (query complete)
 /// - Error → returns Some(Err(...))
 ///
 /// Implements RAII: cursors are closed on drop.
 ///
-/// **Note**: Each row is only valid until the next call to `next()`.
+/// A row borrows this iterator, so read it or copy it before the next one. It is not an
+/// [`Iterator`], whose items may outlive the call that gives them.
+///
+/// ```
+/// use partiql_value::Value;
+/// use partiql_vm::{value::Shape, QueryIterator, Result};
+///
+/// fn copy_rows(rows: &mut QueryIterator<'_>, shape: &Shape) -> Result<Vec<Value>> {
+///     let mut copies = vec![];
+///     while let Some(row) = rows.next() {
+///         copies.push(row?.to_value(shape.row_shape())?);
+///     }
+///     Ok(copies)
+/// }
+/// ```
+///
+/// Keeping a row past the next call does not compile:
+///
+/// ```compile_fail,E0499
+/// use partiql_vm::QueryIterator;
+///
+/// fn keep_a_row(rows: &mut QueryIterator<'_>) {
+///     let first = rows.next();
+///     let second = rows.next();
+///     drop(first);
+/// }
+/// ```
 pub struct QueryIterator<'vm> {
     vm: &'vm mut PartiQLVM,
 }
@@ -714,12 +740,17 @@ impl<'vm> QueryIterator<'vm> {
         QueryIterator { vm }
     }
 
-    /// Run the bytecode dispatch loop until EmitRow or Halt.
+    /// The next row, an error, or `None` after the last row or an error. The row borrows the
+    /// iterator. Copy it with [`RegisterReader::to_value`] to keep it.
+    ///
+    /// Runs the bytecode dispatch loop until EmitRow or Halt.
     ///
     /// This is the hot path — a tight loop dispatching relational and scalar
     /// instructions. Relational instructions (OpenCursor, NextRow, etc.) are
     /// handled inline. Scalar instructions delegate to `Program::eval_inst()`.
-    fn next_row_internal(&mut self) -> Option<Result<RegisterReader<'_>>> {
+    // Not `Iterator::next`: the row borrows `self`
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Option<Result<RegisterReader<'_>>> {
         if self.vm.halted {
             return None;
         }
@@ -734,9 +765,8 @@ impl<'vm> QueryIterator<'vm> {
         let error = match exit {
             Ok(Exit::Row) => {
                 self.vm.halted = false;
-                // SAFETY: as above; the row is read before the next call
-                let regs = unsafe { &*registers };
-                return Some(Ok(RegisterReader::new(&regs[0..self.vm.slot_count])));
+                let slots = &self.vm.registers[..self.vm.slot_count];
+                return Some(Ok(RegisterReader::new(slots)));
             }
             Ok(Exit::Yield) => {
                 EngineError::IllegalState("GraphYield outside a graph routine".to_string())
@@ -757,7 +787,7 @@ impl<'vm> QueryIterator<'vm> {
     ) -> Option<Result<Exit>> {
         // Transmute register lifetimes to match arena lifetime.
         // Safety: VM owns both arena and registers; arena is reset per-row,
-        // and callers don't hold row references across next() calls.
+        // and a row borrows the iterator, so none is held across next() calls.
         let regs = unsafe {
             std::mem::transmute::<&mut [ValueRef<'static>], &mut [ValueRef<'_>]>(registers)
         };
@@ -1010,11 +1040,14 @@ impl<'vm> QueryIterator<'vm> {
                 }
 
                 Inst::ShortCircuit { dst, src, on, skip } => {
-                    let value = match variant::lower(regs[*src as usize], &banks[1]) {
-                        Ok(value) => value,
-                        Err(e) => return Some(Err(e)),
+                    let decides = match regs[*src as usize] {
+                        ValueRef::Bool(b) => b == *on,
+                        value => match variant::lower(value, &banks[1]) {
+                            Ok(value) => matches!(value, ValueRef::Bool(b) if b == *on),
+                            Err(e) => return Some(Err(e)),
+                        },
                     };
-                    if matches!(value, ValueRef::Bool(b) if b == *on) {
+                    if decides {
                         regs[*dst as usize] = ValueRef::Bool(*on);
                         self.vm.ip += *skip as usize;
                     }
@@ -1384,14 +1417,43 @@ impl<'vm> QueryIterator<'vm> {
                     func,
                     accum_reg,
                     input_reg,
+                    scan_of,
                 } => {
-                    let accum = regs[*accum_reg as usize];
-                    let input = regs[*input_reg as usize];
+                    let mut input = regs[*input_reg as usize];
+                    if scan_of.is_some() {
+                        input = match variant::lower(input, &banks[1]) {
+                            Ok(value) => value,
+                            Err(e) => return Some(Err(e)),
+                        };
+                        // The next aggregate step of the same input, AVG's count, doesn't decode it again
+                        regs[*input_reg as usize] = input;
+                    }
                     let strict = self.vm.compiled.mode == EvaluationMode::Strict;
-                    regs[*accum_reg as usize] = match aggregate::step(*func, accum, input, strict) {
-                        Ok(value) => value,
-                        Err(e) => return Some(Err(e)),
-                    };
+                    let accum = &mut regs[*accum_reg as usize..];
+                    match (aggregate::step(*func, accum, input, strict), scan_of) {
+                        (Ok(()), _) => {}
+                        (Err(e), None) => return Some(Err(e)),
+                        (Err(e), Some(sorter_id)) => {
+                            match self.vm.sorters.get_mut(*sorter_id as usize) {
+                                Some(Some(s)) => {
+                                    s.agg_error.get_or_insert(e);
+                                }
+                                _ => {
+                                    return Some(Err(EngineError::IllegalState(format!(
+                                        "sorter {sorter_id} not bound"
+                                    ))))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Inst::AggCheck { sorter_id } => {
+                    if let Some(Some(s)) = self.vm.sorters.get_mut(*sorter_id as usize) {
+                        if let Some(e) = s.agg_error.take() {
+                            return Some(Err(e));
+                        }
+                    }
                 }
 
                 Inst::AggFinal {
@@ -1399,13 +1461,8 @@ impl<'vm> QueryIterator<'vm> {
                     accum_reg,
                     dst_reg,
                 } => {
-                    // AVG keeps its count in the register after its sum
-                    let accum = regs[*accum_reg as usize];
-                    let count = match func {
-                        AggFunc::Avg => regs[*accum_reg as usize + 1],
-                        _ => ValueRef::Missing,
-                    };
-                    regs[*dst_reg as usize] = match aggregate::finish(*func, accum, count) {
+                    let accum = &regs[*accum_reg as usize..];
+                    regs[*dst_reg as usize] = match aggregate::finish(*func, accum) {
                         Ok(value) => value,
                         Err(e) => return Some(Err(e)),
                     };
@@ -1438,6 +1495,15 @@ impl<'vm> QueryIterator<'vm> {
 
                 Inst::Copy { dst, src } => {
                     regs[*dst as usize] = regs[*src as usize];
+                }
+
+                Inst::LoadConst { dst, const_idx } => {
+                    let Some(value) = program.constant(*const_idx) else {
+                        return Some(Err(EngineError::IllegalState(
+                            "invalid const index".to_string(),
+                        )));
+                    };
+                    regs[*dst as usize] = value;
                 }
 
                 Inst::Json {
@@ -1545,26 +1611,6 @@ impl<'vm> QueryIterator<'vm> {
                     }
                 }
             }
-        }
-    }
-}
-
-impl<'vm> Iterator for QueryIterator<'vm> {
-    type Item = Result<RegisterReader<'vm>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        // Safety: We extend the lifetime to 'vm. This is safe because:
-        // 1. The VM owns the arena and registers
-        // 2. The iterator has exclusive access to the VM via &mut
-        // 3. Callers must not hold references across next() calls (standard iterator contract)
-        match self.next_row_internal() {
-            Some(Ok(row)) => {
-                let row =
-                    unsafe { std::mem::transmute::<RegisterReader<'_>, RegisterReader<'vm>>(row) };
-                Some(Ok(row))
-            }
-            Some(Err(e)) => Some(Err(e)),
-            None => None,
         }
     }
 }

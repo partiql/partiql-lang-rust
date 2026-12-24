@@ -208,7 +208,7 @@ impl<'c> EvaluatorPlanner<'c> {
         let mut plan_graph: StableGraph<_, _> = Default::default();
         let mut seen = FxHashMap::default();
 
-        // A scan of a `GRAPH_TABLE` whose only reader is a `COUNT(*)` with no keys runs as one
+        // A scan of a graph match whose only reader is a `COUNT(*)` with no keys runs as one
         // operator, which counts the matches instead of building a row for each.
         let mut fused = FxHashMap::default();
         for (s, d, branch_num) in flows {

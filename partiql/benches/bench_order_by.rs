@@ -98,9 +98,9 @@ fn bench_order_by(c: &mut Criterion) {
         let mut vm = PartiQLVM::new(compiled, &context).expect("a VM");
         c.bench_function(&format!("order by {name}, vm"), |b| {
             b.iter(|| {
-                let ExecutionResult::Query(rows) = vm.execute().expect("an execution");
+                let ExecutionResult::Query(mut rows) = vm.execute().expect("an execution");
                 let mut count = 0usize;
-                for row in rows {
+                while let Some(row) = rows.next() {
                     row.expect("a row");
                     count += 1;
                 }

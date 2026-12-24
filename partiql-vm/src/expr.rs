@@ -4,6 +4,7 @@ use crate::compare;
 use crate::error::{count_u16, EngineError, Result};
 use crate::graph_match::{GraphCallCode, GraphCode, GraphFunc};
 use crate::overlaps;
+use crate::source::api::matches_any_case;
 use crate::value::{variant, ValueOwned, ValueRef};
 use partiql_json::{feature, JsonError};
 use partiql_logical::{CallExpr, CallName, DBRef, Lit, PathComponent, Type, ValueExpr, VarRefType};
@@ -12,7 +13,6 @@ use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
-use unicase::UniCase;
 
 #[derive(Clone, Debug)]
 pub enum Expr {
@@ -65,6 +65,8 @@ pub enum Expr {
     },
     /// `base[index]`: the element of a list at a position.
     Index(Box<Expr>, Box<Expr>),
+    /// `base[CAST(key AS STRING)]`: the attribute of a tuple with the name a string gives.
+    ComputedKey(Box<Expr>, Box<Expr>),
     UdfCall {
         name: String,
         args: Vec<Expr>,
@@ -477,6 +479,16 @@ pub enum Inst {
         exact: bool,
         strict: bool,
     },
+    /// `base[key]`: the attribute of the tuple `base` with the name the string `key` gives, in its own case.
+    /// A NULL key of a tuple gives NULL. A step that finds no value is MISSING, or in strict mode an error
+    /// unless `base` is NULL. A NULL `base` is MISSING, as for `PropertyStep`, where partiql-lang-kotlin gives
+    /// NULL for a NULL struct (see #844).
+    GetKey {
+        dst: u16,
+        base: u16,
+        key: u16,
+        strict: bool,
+    },
     /// `base[index]`: element `index` (from 0) of the list `base`. A NULL or MISSING base is
     /// MISSING; otherwise a NULL index is NULL and a MISSING one MISSING. A position outside
     /// the list, an index that is no integer, or a base that is no list (a bag has no
@@ -486,10 +498,6 @@ pub enum Inst {
         base: u16,
         index: u16,
         strict: bool,
-    },
-    StoreSlot {
-        slot: SlotId,
-        src: u16,
     },
     CallUdf {
         dst: u16,
@@ -706,10 +714,19 @@ pub enum Inst {
     // === Aggregation Instructions ===
     /// Update accumulator register with a new input value.
     /// For Count, `input_reg` is ignored (counts rows, not values).
+    ///
+    /// With `scan_of`, the input comes straight from a scan's row, for the aggregation of that sorter: an Ion
+    /// variant is decoded first, and an error of the aggregate waits in the sorter for `AggCheck`.
     AggStep {
         func: AggFunc,
         accum_reg: u16,
         input_reg: u16,
+        scan_of: Option<u16>,
+    },
+
+    /// Raise the first error that `AggStep` left in the sorter, once every row has been read.
+    AggCheck {
+        sorter_id: u16,
     },
 
     /// Finalize the accumulator and write the result to `dst_reg`.
@@ -937,7 +954,27 @@ pub struct Program {
 // 2. After construction, the arena is never mutated - it only serves as backing storage
 // 3. All ValueRef references into the arena are read-only
 // 4. The arena and consts are co-owned by Program and dropped together
+// 5. Every other field is Sync, which the check below holds to
 unsafe impl Sync for Program {}
+
+// Does not compile if a field of [`Program`] other than its arena is not `Sync`.
+const _: fn(&Program) = |program| {
+    fn sync<T: Sync>(_: &T) {}
+    let Program {
+        insts,
+        consts,
+        arena: _,
+        const_refs,
+        keys,
+        reg_count,
+        slot_count,
+        graph,
+        json_sites,
+        strict,
+    } = program;
+    sync(&(insts, consts, const_refs, keys));
+    sync(&(reg_count, slot_count, graph, json_sites, strict));
+};
 
 impl Clone for Program {
     fn clone(&self) -> Self {
@@ -1186,6 +1223,12 @@ impl Program {
         Ok(())
     }
 
+    /// The constant of [`Inst::LoadConst`].
+    #[inline]
+    pub(crate) fn constant(&self, const_idx: u16) -> Option<ValueRef<'static>> {
+        self.const_refs.get(const_idx as usize).copied()
+    }
+
     /// Run the [`Inst::RowField`] checks from instruction `ip` on, and return the first instruction after them. A
     /// strict query has one for each field it reads, so they run here together and not one per turn of the VM
     /// loop. For an absent field, the error is its key index, for [`Self::absent_field`]: that fits in registers.
@@ -1265,17 +1308,6 @@ impl Program {
         udf: Option<&dyn UdfRegistry>,
     ) -> Result<()> {
         match inst {
-            Inst::LoadConst { dst, const_idx } => {
-                // Zero-copy: Just index into pre-converted const_refs
-                let value_ref = self
-                    .const_refs
-                    .get(*const_idx as usize)
-                    .ok_or_else(|| EngineError::IllegalState("invalid const index".to_string()))?;
-                // Safety: Extend lifetime from 'static to 'a. This is safe because
-                // Program (which owns the data) outlives the query execution lifetime 'a.
-                let value_ref: ValueRef<'a> = unsafe { std::mem::transmute(*value_ref) };
-                regs[*dst as usize] = value_ref;
-            }
             Inst::AddI64 { dst, a, b } => {
                 let av = regs[*a as usize].as_i64()?;
                 let bv = regs[*b as usize].as_i64()?;
@@ -1565,14 +1597,18 @@ impl Program {
                 // A value of type JSON on the right is not iterated, as PLK has no overload for it
                 if matches!(coll, ValueRef::Json(_)) {
                     regs[*dst as usize] = undefined_on_json("IN", *strict)?;
-                // Null/Missing propagation for value
+                // A NULL or MISSING value has nothing to be compared with in an empty collection, so
+                // `IN` is false, as `= ANY` over no rows is (SQL:2023 part 2, 8.9 GR 2)
                 } else if matches!(val, ValueRef::Null | ValueRef::Missing) {
-                    regs[*dst as usize] = ValueRef::Null;
+                    regs[*dst as usize] = match coll {
+                        ValueRef::List([]) | ValueRef::Bag([]) => ValueRef::Bool(false),
+                        _ => ValueRef::Null,
+                    };
                 } else {
                     regs[*dst as usize] = match coll {
                         // True if an element `=` the value; else NULL if a comparison was
                         // NULL or MISSING (an element was absent: it might have been equal);
-                        // else false (spec section 8)
+                        // else false (SQL:2023 part 2, 8.4 SR 5 and 8.9 GR 2)
                         ValueRef::List(items) | ValueRef::Bag(items) => {
                             let val = compare::EqOperand::new(val, arena)?;
                             let mut result = ValueRef::Bool(false);
@@ -1863,13 +1899,7 @@ impl Program {
                             .iter()
                             .find(|f| match exact {
                                 true => f.name == key,
-                                // As `partiql-eval`'s `BindingsMatcher`, which folds Unicode case.
-                                // Two ASCII names, the usual case, need only the first test.
-                                false => {
-                                    f.name.eq_ignore_ascii_case(key)
-                                        || !(key_ascii && f.name.is_ascii())
-                                            && UniCase::new(f.name) == UniCase::new(key)
-                                }
+                                false => matches_any_case(key, key_ascii, f.name),
                             })
                             .map(|f| f.value)
                     }
@@ -1941,8 +1971,14 @@ impl Program {
                     }
                 };
             }
-            Inst::StoreSlot { slot, src } => {
-                regs[*slot as usize] = regs[*src as usize];
+            Inst::GetKey {
+                dst,
+                base,
+                key,
+                strict,
+            } => {
+                let (base, key) = (regs[*base as usize], regs[*key as usize]);
+                regs[*dst as usize] = computed_key(base, key, *strict)?;
             }
             Inst::CallUdf {
                 dst,
@@ -2045,8 +2081,7 @@ impl Program {
                 regs[*dst as usize] = ValueRef::Tuple(arena.alloc_tuple(fields));
             }
 
-            // Relational instructions are handled by the VM dispatch loop,
-            // not by eval_inst. If we reach them here, it's a bug.
+            // The interpreter loop runs these itself, so reaching one here is a bug
             Inst::OpenCursor { .. }
             | Inst::NextRow { .. }
             | Inst::Position { .. }
@@ -2079,11 +2114,13 @@ impl Program {
             | Inst::ScratchEnter
             | Inst::ScratchLeave
             | Inst::AggStep { .. }
+            | Inst::AggCheck { .. }
             | Inst::AggFinal { .. }
             | Inst::AggReset { .. }
             | Inst::Gosub { .. }
             | Inst::Return { .. }
             | Inst::Copy { .. }
+            | Inst::LoadConst { .. }
             | Inst::Json { .. }
             | Inst::SorterNewGroup { .. }
             | Inst::SorterGroupBag { .. }
@@ -2092,34 +2129,11 @@ impl Program {
             | Inst::GraphCall { .. }
             | Inst::GraphYield => {
                 return Err(EngineError::IllegalState(
-                    "relational instruction encountered in scalar eval_inst".to_string(),
+                    "an instruction of the interpreter loop reached eval_inst".to_string(),
                 ));
             }
         }
 
-        Ok(())
-    }
-
-    /// Evaluate the program using borrowed registers from the VM
-    ///
-    /// # Arguments
-    /// * `frame` - Row frame with arena for value storage
-    /// * `regs` - Pre-allocated register array from VM (first N are slots, rest are temporaries)
-    /// * `udf` - Optional UDF registry for function calls
-    ///
-    /// The register array is borrowed from PartiQLVM and reused across all rows,
-    /// eliminating heap allocations during expression evaluation.
-    /// The first `slot_count` registers are reserved for slot data.
-    #[allow(dead_code)]
-    pub(crate) fn eval<'a>(
-        &self,
-        arena: &'a Arena,
-        regs: &mut [ValueRef<'a>],
-        udf: Option<&dyn UdfRegistry>,
-    ) -> Result<()> {
-        for inst in &self.insts {
-            self.eval_inst(inst, arena, regs, udf)?
-        }
         Ok(())
     }
 }
@@ -2583,6 +2597,18 @@ impl ExprCompiler<'_> {
                 });
                 Ok(dst)
             }
+            Expr::ComputedKey(base, key) => {
+                let (base, key) = (self.compile_expr(base)?, self.compile_expr(key)?);
+                let dst = self.builder.alloc_reg()?;
+                let strict = self.builder.strict;
+                self.builder.insts.push(Inst::GetKey {
+                    dst,
+                    base,
+                    key,
+                    strict,
+                });
+                Ok(dst)
+            }
             Expr::UdfCall { name, args } => {
                 let mut arg_regs = Vec::with_capacity(args.len());
                 for arg in args {
@@ -2804,13 +2830,13 @@ impl ExprCompiler<'_> {
                         .insts
                         .push(Inst::SkipIfNotTrue { src, skip: 0 });
                     let src = self.compile_expr(then)?;
-                    self.builder.insts.push(Inst::StoreSlot { slot: dst, src });
+                    self.builder.insts.push(Inst::Copy { dst, src });
                     ends.push(self.builder.insts.len());
                     self.builder.insts.push(Inst::Skip { skip: 0 });
                     self.builder.skip_to_here(test)?;
                 }
                 let src = self.compile_expr(default)?;
-                self.builder.insts.push(Inst::StoreSlot { slot: dst, src });
+                self.builder.insts.push(Inst::Copy { dst, src });
                 for end in ends {
                     self.builder.skip_to_here(end)?;
                 }
@@ -2890,7 +2916,10 @@ impl ExprCompiler<'_> {
 
     fn compile_to_slot(&mut self, expr: &Expr, slot: SlotId) -> Result<()> {
         let reg = self.compile_expr(expr)?;
-        self.builder.insts.push(Inst::StoreSlot { slot, src: reg });
+        self.builder.insts.push(Inst::Copy {
+            dst: slot,
+            src: reg,
+        });
         Ok(())
     }
 }
@@ -3041,10 +3070,7 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
     }
 
     /// Apply path `components` to `base`: a key step reads an attribute, an index step an
-    /// element of a list. The planner writes `a['k']` as a key step, so a computed key
-    /// (`KeyExpr`) never reaches the VM. A computed index the VM can't type is read as a list
-    /// index, so `{'a': 1}[CAST('a' AS STRING)]`, which the spec reads as tuple navigation, is
-    /// MISSING here, as in the legacy evaluator (see #750).
+    /// element of a list.
     fn path_tail(&self, base: Expr, components: &[PathComponent]) -> Result<Expr> {
         components
             .iter()
@@ -3057,6 +3083,10 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                 PathComponent::IndexExpr(index) => {
                     Ok(Expr::Index(current.into(), self.lower_expr(index)?.into()))
                 }
+                PathComponent::KeyExpr(key) => Ok(Expr::ComputedKey(
+                    current.into(),
+                    self.lower_expr(key)?.into(),
+                )),
                 _ => Err(EngineError::UnsupportedExpr(format!(
                     "unsupported path component: {component:?}"
                 ))),
@@ -3513,6 +3543,40 @@ fn path_step_on_json() -> EngineError {
     EngineError::Json(JsonError::not_supported(feature::PATH_STEP))
 }
 
+/// The most characters of a computed key that an error shows, as it can be as large as the input.
+const KEY_PREVIEW_CHARS: usize = 32;
+
+/// The attribute of `base` with the name `key` gives (see [`Inst::GetKey`]). It stays out of the interpreter loop.
+#[inline(never)]
+fn computed_key<'a>(base: ValueRef<'a>, key: ValueRef<'a>, strict: bool) -> Result<ValueRef<'a>> {
+    match (base, key) {
+        (ValueRef::Json(_), _) => return Err(path_step_on_json()),
+        (ValueRef::Null, _) => return Ok(ValueRef::Missing),
+        (ValueRef::Tuple(_), ValueRef::Null) => return Ok(ValueRef::Null),
+        (ValueRef::Tuple(tuple), ValueRef::Str(key)) => {
+            if let Some(field) = tuple.fields.iter().find(|f| f.name == key) {
+                return Ok(field.value);
+            }
+        }
+        _ => {}
+    }
+    if !strict {
+        return Ok(ValueRef::Missing);
+    }
+    let step = match key {
+        ValueRef::Str(key) => {
+            let start: String = key.chars().take(KEY_PREVIEW_CHARS).collect();
+            let cut = if start.len() < key.len() { "..." } else { "" };
+            format!("{start:?}{cut}")
+        }
+        key => compare::type_name(&key).to_string(),
+    };
+    Err(EngineError::TypeError(format!(
+        "path step `[{step}]` found no value in a value of type `{}`",
+        compare::type_name(&base)
+    )))
+}
+
 /// `operator`, as written, doesn't take an operand of type JSON: FUNCTION_TYPE_MISMATCH, an error in strict mode and
 /// MISSING in permissive mode, before any NULL or MISSING rule, as partiql-lang-kotlin 1.9.0's dispatch gives.
 fn undefined_on_json<'a>(operator: &'static str, strict: bool) -> Result<ValueRef<'a>> {
@@ -3528,7 +3592,24 @@ fn undefined_on_json<'a>(operator: &'static str, strict: bool) -> Result<ValueRe
 /// Three-valued AND (`dominant` false) or OR (`dominant` true). The dominant value decides
 /// the result even next to an unknown; otherwise an unknown makes NULL. A mismatch is MISSING, or an
 /// error in `strict` mode.
+#[inline]
 fn logic<'a>(
+    a: ValueRef<'a>,
+    b: ValueRef<'a>,
+    dominant: bool,
+    strict: bool,
+) -> Result<ValueRef<'a>> {
+    match (a, b) {
+        (ValueRef::Bool(x), ValueRef::Bool(y)) => {
+            Ok(ValueRef::Bool(if dominant { x || y } else { x && y }))
+        }
+        (a, b) => logic_of_unknowns(a, b, dominant, strict),
+    }
+}
+
+/// [`logic`] when an operand is not a boolean. Kept out of the dispatch loop.
+#[inline(never)]
+fn logic_of_unknowns<'a>(
     a: ValueRef<'a>,
     b: ValueRef<'a>,
     dominant: bool,
@@ -3537,9 +3618,6 @@ fn logic<'a>(
     let logical =
         |v: &ValueRef<'_>| matches!(v, ValueRef::Null | ValueRef::Missing | ValueRef::Bool(_));
     Ok(match (a, b) {
-        (ValueRef::Bool(x), ValueRef::Bool(y)) => {
-            ValueRef::Bool(if dominant { x || y } else { x && y })
-        }
         (ValueRef::Bool(x), other) | (other, ValueRef::Bool(x))
             if x == dominant && matches!(other, ValueRef::Null | ValueRef::Missing) =>
         {
@@ -3683,6 +3761,7 @@ impl ValueOperands {
             Inst::GetIndex {
                 dst, base, index, ..
             } => ops(Some(dst), &[base, index]),
+            Inst::GetKey { dst, base, key, .. } => ops(Some(dst), &[base, key]),
             Inst::LikeMatch { dst, value, .. } => ops(Some(dst), &[value]),
             Inst::Overlaps { dst, lhs, rhs, .. } => ops(Some(dst), &[lhs, rhs]),
             Inst::LikeDynamicMatch {

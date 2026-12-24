@@ -102,11 +102,26 @@ These forms are errors. Most of them fail when the query is planned.
 ## Limits
 
 A path call may use 100,000,000 steps, roughly one per item it visits. Change it with `BasicContext::with_max_json_steps`
-in `partiql-eval` and `ExecutionContext::with_max_json_steps` in `partiql-vm`. JSON text has a limit on its length, its
-nesting depth, and the length of a string, a key and a number: see the [`partiql-json`](../partiql-json/src/lib.rs)
-constants `MAX_TEXT_LENGTH`, `MAX_DEPTH`, `MAX_STRING_LENGTH`, `MAX_KEY_LENGTH` and `MAX_NUMBER_LENGTH`.
+in `partiql-eval` and `ExecutionContext::with_max_json_steps` in `partiql-vm`. Each call on each row has its own steps,
+and no engine can cancel a running statement. If your users write the paths, set a lower number, and run a statement
+where you can stop it from outside, such as in its own process.
+
+A path call also stops at 10,000,000 items in one sequence, at 512 MiB of sequences in memory, and at 256 MiB for the
+values it computes: see the `DEFAULT_MAX_PATH_*` constants in
+[`partiql_json::path::eval`](../partiql-json/src/path/eval/mod.rs).
+
+JSON text has a limit on its length, its nesting depth, and the length of a string, a key and a number: see the
+[`partiql-json`](../partiql-json/src/lib.rs) constants `MAX_TEXT_LENGTH`, `MAX_DEPTH`, `MAX_STRING_LENGTH`,
+`MAX_KEY_LENGTH` and `MAX_NUMBER_LENGTH`.
 
 The two engines keep a different number of fraction digits for a `RETURNING TIME` or `TIMESTAMP` value: `partiql-eval`
 keeps nanoseconds, and `partiql-vm` rounds to microseconds.
+
+When the planner does not know the type of an integer in `PASSING`, the integer is an INT if it fits one, even when the
+data declares a BIGINT. So `$v + 2147483647` with a BIGINT 1 for `$v` overflows. `PASSING CAST(x AS BIGINT)` keeps it a
+BIGINT.
+
+A row that holds a NULL of type JSON is a row that holds NULL. A path step on it, as in `x.a`, gives `MISSING` and not
+the error that a value of type JSON gives.
 
 A string with a control character, in a value of type JSON written as text Ion, does not read back. Binary Ion keeps it.

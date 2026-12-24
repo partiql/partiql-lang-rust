@@ -110,14 +110,24 @@
   ]
 }
 
-// SUM, ABS and MOD overflow are errors, like the operators
+// SUM of integers is exact: a DECIMAL when the total does not fit an INTEGER, and an error past DECIMAL
 {
   sql: '''
     SELECT SUM(x) AS s
     FROM << 9223372036854775807, 1 >> x
   ''',
+  expect: $bag::[{ s: 9223372036854775808. }]
+}
+
+{
+  sql: '''
+    SELECT SUM(x) AS s
+    FROM << 79228162514264337593543950335., 1 >> x
+  ''',
   expect: { error: "Arithmetic" }
 }
+
+// ABS overflow is an error, like the operators
 
 {
   sql: '''

@@ -1,4 +1,5 @@
-use crate::eval::evaluable::{SetQuantifier, Takes};
+use crate::error::EvaluationError;
+use crate::eval::evaluable::{add_to_total, average, finish_total, SetQuantifier, Takes};
 
 use crate::eval::expr::{refuse_json, BindError, BindEvalExpr, EvalExpr};
 use partiql_json::feature;
@@ -50,7 +51,7 @@ impl BindEvalExpr for EvalCollFn {
             f: F,
         ) -> Result<Box<dyn EvalExpr>, BindError>
         where
-            F: Fn(ValueIter<'_>) -> Value + 'static,
+            F: Fn(ValueIter<'_>) -> Result<Value, EvaluationError> + 'static,
         {
             UnaryValueExpr::create_typed_with_ctx::<{ STRICT }, _>(
                 types,
@@ -84,7 +85,13 @@ impl BindEvalExpr for EvalCollFn {
                         }
                         return Missing;
                     }
-                    value.sequence_iter().map_or(Missing, &f)
+                    value
+                        .sequence_iter()
+                        .map_or(Ok(Missing), &f)
+                        .unwrap_or_else(|error| {
+                            ctx.add_error(error);
+                            Missing
+                        })
                 },
             )
         }
@@ -112,7 +119,7 @@ impl BindEvalExpr for EvalCollFn {
                 args,
                 Compares::of(setq, false),
                 Takes::Any,
-                move |it| it.coll_count(setq),
+                move |it| Ok(it.coll_count(setq)),
             ),
             EvalCollFn::Avg(setq) => create::<{ STRICT }, _>(
                 [numeric_elems],
@@ -126,14 +133,14 @@ impl BindEvalExpr for EvalCollFn {
                 args,
                 Compares::of(setq, true),
                 Takes::Any,
-                move |it| it.coll_max(setq),
+                move |it| Ok(it.coll_max(setq)),
             ),
             EvalCollFn::Min(setq) => create::<{ STRICT }, _>(
                 [any_elems],
                 args,
                 Compares::of(setq, true),
                 Takes::Any,
-                move |it| it.coll_min(setq),
+                move |it| Ok(it.coll_min(setq)),
             ),
             EvalCollFn::Sum(setq) => create::<{ STRICT }, _>(
                 [numeric_elems],
@@ -147,14 +154,14 @@ impl BindEvalExpr for EvalCollFn {
                 args,
                 Compares::of(setq, false),
                 Takes::Booleans("COLL_ANY"),
-                move |it| it.coll_any(setq),
+                move |it| Ok(it.coll_any(setq)),
             ),
             EvalCollFn::Every(setq) => create::<{ STRICT }, _>(
                 [boolean_elems],
                 args,
                 Compares::of(setq, false),
                 Takes::Booleans("COLL_EVERY"),
-                move |it| it.coll_every(setq),
+                move |it| Ok(it.coll_every(setq)),
             ),
         }
     }
@@ -253,19 +260,17 @@ impl<T: ?Sized> SetIterator for T where T: Iterator {}
 /// [`Iterator`] methods for performing `COLL_*` operations
 trait CollIterator<'a>: Iterator<Item = &'a Value> {
     #[inline]
-    fn coll_sum(self, setq: SetQuantifier) -> Value
+    fn coll_sum(self, setq: SetQuantifier) -> Result<Value, EvaluationError>
     where
         Self: Sized,
     {
-        self.filter(|e| e.is_present())
-            .set_quantified(setq)
-            .coll_reduce_or(Null, |prev, x| {
-                if x.is_number() {
-                    ControlFlow::Continue(&prev + x)
-                } else {
-                    ControlFlow::Break(Missing)
-                }
-            })
+        let mut numbers = self.filter(|e| e.is_present()).set_quantified(setq);
+        let Some(first) = numbers.next() else {
+            return Ok(Null);
+        };
+        let mut total = first.clone();
+        numbers.for_each(|x| add_to_total(&mut total, x));
+        finish_total(&total)
     }
 
     #[inline]
@@ -304,32 +309,20 @@ trait CollIterator<'a>: Iterator<Item = &'a Value> {
     }
 
     #[inline]
-    fn coll_avg(self, setq: SetQuantifier) -> Value
+    fn coll_avg(self, setq: SetQuantifier) -> Result<Value, EvaluationError>
     where
         Self: Sized,
     {
-        let mut enumerated = self
-            .filter(|e| e.is_present())
-            .set_quantified(setq)
-            .enumerate();
-        if let Some((n, v)) = enumerated.next() {
-            let folded = enumerated.try_fold((n, v.clone()), |(_, sum), (n, v)| {
-                if v.is_number() {
-                    ControlFlow::Continue((n, (&sum + v)))
-                } else {
-                    ControlFlow::Break(Missing)
-                }
-            });
-            match folded {
-                ControlFlow::Continue((enumeration, sum)) => {
-                    let count = enumeration + 1;
-                    &sum / &Value::Decimal(Box::new(rust_decimal::Decimal::from(count)))
-                }
-                ControlFlow::Break(v) => v,
-            }
-        } else {
-            Null
+        let mut numbers = self.filter(|e| e.is_present()).set_quantified(setq);
+        let Some(first) = numbers.next() else {
+            return Ok(Null);
+        };
+        let (mut total, mut count) = (first.clone(), 1_i64);
+        for x in numbers {
+            add_to_total(&mut total, x);
+            count += 1;
         }
+        average(&total, &Value::from(count))
     }
 
     #[inline]
