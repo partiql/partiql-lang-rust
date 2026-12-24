@@ -188,10 +188,8 @@ pub(super) fn drain_source_rows(
     };
     crate::row_codec::take_schema();
     match vm.execute() {
-        Ok(partiql_vm::ExecutionResult::Query(iter)) => {
-            // SAFETY: QueryIterator::next lifetime-extends its RegisterReader;
-            // aliasing across next() is UB. Consume `row` before the next pull.
-            for r in iter {
+        Ok(partiql_vm::ExecutionResult::Query(mut source)) => {
+            while let Some(r) = source.next() {
                 let row = r.map_err(|e| {
                     format!("Error: {}", StorageError::Execution(format!("{:?}", e)))
                 })?;
