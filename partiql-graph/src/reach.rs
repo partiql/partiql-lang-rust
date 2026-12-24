@@ -221,8 +221,9 @@ fn reads_only(expr: &ValueExpr, variables: &[String], allowed: &[&str]) -> bool 
     }
 }
 
-/// The expressions directly inside `expr`. `None` for a kind of expression this crate does not
-/// look into, such as a subquery.
+/// The expressions directly inside `expr`, or all the operands of a chain such as `a + b + c`, so
+/// that a long chain takes no more stack than a short one. `None` for a kind of expression this
+/// crate does not look into, such as a subquery.
 pub(crate) fn children(expr: &ValueExpr) -> Option<Vec<&ValueExpr>> {
     Some(match expr {
         ValueExpr::Lit(_) => vec![],
@@ -238,7 +239,12 @@ pub(crate) fn children(expr: &ValueExpr) -> Option<Vec<&ValueExpr>> {
             all
         }
         ValueExpr::UnExpr(_, e) => vec![e],
-        ValueExpr::BinaryExpr(_, l, r) => vec![l, r],
+        ValueExpr::BinaryExpr(..) => {
+            let (first, chain) = expr.operator_chain();
+            std::iter::once(first)
+                .chain(chain.into_iter().rev().map(|(_, right)| right))
+                .collect()
+        }
         ValueExpr::DynamicLookup(lookups) => lookups.iter().collect(),
         ValueExpr::TupleExpr(t) => t.attrs.iter().chain(&t.values).collect(),
         ValueExpr::ListExpr(l) => l.elements.iter().collect(),
