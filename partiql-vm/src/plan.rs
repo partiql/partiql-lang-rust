@@ -959,6 +959,40 @@ impl<'vm> QueryIterator<'vm> {
                     }
                 }
 
+                Inst::FilterCompare {
+                    a,
+                    b,
+                    all,
+                    op,
+                    strict,
+                    first,
+                    last,
+                    target,
+                } => {
+                    let (a, b) = (regs[*a as usize], regs[*b as usize]);
+                    let value = match op.of(a, b, *strict, &banks[1]) {
+                        Ok(value) => value,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    let holds = match value {
+                        ValueRef::Bool(true) => {
+                            *first || matches!(regs[*all as usize], ValueRef::Bool(true))
+                        }
+                        ValueRef::Bool(false) => {
+                            self.vm.ip = *target as usize;
+                            continue;
+                        }
+                        _ => false,
+                    };
+                    if *last {
+                        if !holds {
+                            self.vm.ip = *target as usize;
+                        }
+                    } else {
+                        regs[*all as usize] = ValueRef::Bool(holds);
+                    }
+                }
+
                 Inst::EmitRow if nested => {
                     return Some(Err(EngineError::IllegalState(
                         "a row inside a graph routine".to_string(),

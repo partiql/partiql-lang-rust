@@ -582,6 +582,21 @@ pub enum Inst {
         target: u32,
     },
 
+    /// One comparison of a filter that is an `AND` of comparisons: jump to `target` if it is false.
+    /// `all` holds whether those so far are true, or unknown: the first (`first`) sets it, and the
+    /// last (`last`) jumps unless it is true. An unknown one doesn't jump before that, because an
+    /// error in those after it is still raised, as by `AndBool`. Handled in the VM loop.
+    FilterCompare {
+        a: u16,
+        b: u16,
+        all: u16,
+        op: Comparison,
+        strict: bool,
+        first: bool,
+        last: bool,
+        target: u32,
+    },
+
     /// Yield the current register state as a result row. The VM pauses here
     /// and returns control to the consumer. Execution resumes at the next
     /// instruction when the consumer requests the next row.
@@ -2115,6 +2130,7 @@ impl Program {
             | Inst::CloseCursor { .. }
             | Inst::Jump { .. }
             | Inst::JumpIfNotTrue { .. }
+            | Inst::FilterCompare { .. }
             | Inst::EmitRow
             | Inst::Halt
             | Inst::DecrOrJump { .. }
@@ -2249,6 +2265,38 @@ impl ProgramBuilder {
         self.reg_count = self.reg_count.max(self.next_reg);
         self.next_reg = scratch;
         Ok(())
+    }
+
+    /// Emit a filter that is an `AND` of comparisons, if `expr` is one, as one [`Inst::FilterCompare`]
+    /// each, with `all` in register `all`. Returns their positions, to fill in the target.
+    pub(crate) fn emit_filter(&mut self, expr: &Expr, all: SlotId) -> Result<Vec<usize>> {
+        let mut comparisons = vec![];
+        if !conjuncts(expr, &mut comparisons) {
+            return Ok(vec![]);
+        }
+        let scratch = self.next_reg;
+        let strict = self.strict;
+        let count = comparisons.len();
+        let mut at = Vec::with_capacity(count);
+        for (i, (op, left, right)) in comparisons.into_iter().enumerate() {
+            let mut compiler = ExprCompiler { builder: self };
+            let a = compiler.compile_expr(left)?;
+            let b = compiler.compile_expr(right)?;
+            at.push(self.insts.len());
+            self.insts.push(Inst::FilterCompare {
+                a,
+                b,
+                all,
+                op,
+                strict,
+                first: i == 0,
+                last: i + 1 == count,
+                target: 0,
+            });
+            self.reg_count = self.reg_count.max(self.next_reg);
+            self.next_reg = scratch;
+        }
+        Ok(at)
     }
 
     /// Push a constant and return its index (public for compiler use).
@@ -2947,6 +2995,23 @@ impl ExprCompiler<'_> {
             src: reg,
         });
         Ok(())
+    }
+}
+
+/// Whether `expr` is a comparison or an `AND` of them, added to `out` in order.
+fn conjuncts<'e>(expr: &'e Expr, out: &mut Vec<(Comparison, &'e Expr, &'e Expr)>) -> bool {
+    match expr {
+        Expr::Compare(op, a, b) => {
+            out.push((*op, a, b));
+            true
+        }
+        Expr::Logical {
+            dominant: false,
+            left,
+            right,
+            ..
+        } => conjuncts(left, out) && conjuncts(right, out),
+        _ => false,
     }
 }
 
