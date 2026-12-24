@@ -673,9 +673,9 @@ fn text_member<'a>(
     // At least what the evaluator can charge in `member_into` (`path/eval/run.rs`), so change the two together. It
     // charges each key's member step 1, and this counts 2. It charges 1 for each member it examines, which takes at
     // least 5 bytes of text, and 1 for each `BYTES_PER_STEP` bytes of a key it compares. One step for each 4 bytes of
-    // text covers both. Its sequences hold one item each, so
-    // they can't reach the default byte limit. Whether they reach a lower one depends on the buffers earlier rows
-    // left in the scratch, so a call with a lower limit runs the evaluator.
+    // text covers both. Its sequences hold one item each, so they can't reach the default byte limit. Whether they
+    // reach a lower one depends on the buffers earlier rows left in the scratch, so a call with a lower limit runs the
+    // evaluator.
     let steps = (text.len() / 4).saturating_add(keys.len().saturating_mul(2));
     if u64::try_from(steps).unwrap_or(u64::MAX) > cx.limits.max_steps()
         || cx.limits.max_sequence_length() == 0
