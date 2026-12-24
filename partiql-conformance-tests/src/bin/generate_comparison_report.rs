@@ -37,6 +37,9 @@ struct CTSReport {
 /// - number of tests that are new in the second report (in none of the first report's sets) and
 ///   fail there
 ///   - also lists out up to [`MAX_LISTED`] of these tests
+/// - number of tests that are new in the second report and do not fail there. When the second commit adds no tests,
+///   the first report is incomplete, and the numbers above say nothing about these tests
+///   - also lists out up to [`MAX_LISTED`] of these tests and gives a warning
 ///
 /// Every list is sorted and shows at most [`MAX_LISTED`] names, then a count of the rest.
 ///
@@ -83,6 +86,13 @@ fn main() {
         missing_tests(&orig_ignored, &new_passing, &new_failing, &new_ignored);
     let new_and_failing =
         new_failing_tests(&orig_passing, &orig_failing, &orig_ignored, &new_failing);
+    let new_and_not_failing = new_not_failing_tests(
+        &orig_passing,
+        &orig_failing,
+        &orig_ignored,
+        &new_passing,
+        &new_ignored,
+    );
 
     let mut comparison_report_file =
         File::create(output_comparison_report_path).expect("File create");
@@ -145,7 +155,8 @@ Number failing in Base ({}) but now pass: {}\n
 Number passing in Base ({}) but now missing: {}\n
 Number failing in Base ({}) but now missing: {}\n
 Number ignored in Base ({}) but now missing: {}\n
-Number new in {} and failing: {}
+Number new in {} and failing: {}\n
+Number new in {} and not failing: {}
 ",
                 passing_in_both.count(),
                 failing_in_both.count(),
@@ -160,7 +171,9 @@ Number new in {} and failing: {}
                 orig_report.commit_hash,
                 ignored_orig_missing_new.len(),
                 new_report.commit_hash,
-                new_and_failing.len()
+                new_and_failing.len(),
+                new_report.commit_hash,
+                new_and_not_failing.len()
             )
             .as_bytes(),
         )
@@ -168,7 +181,9 @@ Number new in {} and failing: {}
 
     // The partiql-vm step of `.github/workflows/ci_build_test.yml` cuts these sections out of the
     // PR comment by matching their headings (":interrobang:", "previously failing but now pass",
-    // "but are missing from", "are new in .. and fail"); keep the two in step.
+    // "but are missing from", "are new in .. and fail"); keep the two in step. "but are missing
+    // from" matches both the `missing_section`s and `unknown_in_base_section`, and cuts everything
+    // after it.
     let mut sections = Vec::new();
     if !passing_orig_failing_new.is_empty() {
         sections.push(listed_section(
@@ -195,6 +210,13 @@ Number new in {} and failing: {}
                 missing,
             ));
         }
+    }
+    if !new_and_not_failing.is_empty() {
+        sections.push(unknown_in_base_section(
+            &orig_report.commit_hash,
+            &new_report.commit_hash,
+            &new_and_not_failing,
+        ));
     }
     for section in &sections {
         comparison_report_file
@@ -236,6 +258,22 @@ fn new_failing_tests<'a>(
     absent_from(new_failing, [orig_passing, orig_failing, orig_ignored])
 }
 
+/// The tests that pass or are ignored in the second run and are in none of the first run's sets,
+/// sorted: tests this run adds, or tests the first run lacks.
+fn new_not_failing_tests<'a>(
+    orig_passing: &HashSet<String>,
+    orig_failing: &HashSet<String>,
+    orig_ignored: &HashSet<String>,
+    new_passing: &'a HashSet<String>,
+    new_ignored: &'a HashSet<String>,
+) -> Vec<&'a String> {
+    let orig = [orig_passing, orig_failing, orig_ignored];
+    let mut tests = absent_from(new_passing, orig);
+    tests.extend(absent_from(new_ignored, orig));
+    tests.sort();
+    tests
+}
+
 /// The names of `names` that are in none of `others`, sorted: the one rule behind the missing and
 /// new-and-failing lists.
 fn absent_from<'a>(names: &'a HashSet<String>, others: [&HashSet<String>; 3]) -> Vec<&'a String> {
@@ -273,6 +311,16 @@ fn missing_section(
     listed_section(
         &format!(":warning: The following test(s) {outcome} in Base ({orig_commit}) but are missing from {new_commit} (removed, renamed, not generated, or not run). Before merging, confirm they are meant to be gone:"),
         missing,
+    )
+}
+
+/// The report section listing tests of `new_commit` that the base report does not have and that do not fail, at most
+/// [`MAX_LISTED`] of them by name. The partiql-vm step of `.github/workflows/ci_build_test.yml` cuts this section out
+/// of the PR comment by matching "but are missing from"; keep the two in step.
+fn unknown_in_base_section(orig_commit: &str, new_commit: &str, new: &[&String]) -> String {
+    listed_section(
+        &format!(":warning: The following test(s) are in {new_commit} but are missing from Base ({orig_commit}). If this change does not add them, the Base report is incomplete and a regression in them does not show here:"),
+        new,
     )
 }
 
@@ -389,6 +437,39 @@ mod tests {
         assert!(section.starts_with("\nThe following test(s) are new in head and fail."));
         assert_eq!(section.matches("\n- t").count(), MAX_LISTED);
         assert!(section.contains("\n- and 2 more (every name is in"));
+    }
+
+    #[test]
+    fn new_not_failing_tests_are_listed() {
+        let (orig_passing, orig_failing, orig_ignored) = (
+            set(&["a::was_passing"]),
+            set(&["a::was_failing"]),
+            set(&["a::was_ignored"]),
+        );
+        let new_passing = set(&["a::b_added_passes", "a::was_passing", "a::was_failing"]);
+        let new_ignored = set(&["a::a_added_ignored", "a::was_ignored"]);
+        let listed = new_not_failing_tests(
+            &orig_passing,
+            &orig_failing,
+            &orig_ignored,
+            &new_passing,
+            &new_ignored,
+        );
+        assert_eq!(listed, vec!["a::a_added_ignored", "a::b_added_passes"]);
+    }
+
+    // The heading must keep matching the workflow's `/but are missing from/` sed.
+    #[test]
+    fn unknown_in_base_section_warns() {
+        let names = [String::from("a::graph")];
+        let section = unknown_in_base_section("base", "head", &names.iter().collect::<Vec<_>>());
+        assert!(
+            section.starts_with(
+                "\n:warning: The following test(s) are in head but are missing from Base (base)."
+            ),
+            "{section}"
+        );
+        assert!(section.contains("\n- a::graph\n"), "{section}");
     }
 
     #[test]
