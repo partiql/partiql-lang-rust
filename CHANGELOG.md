@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-json (EXPERIMENTAL): `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` read a path of member steps, such as `lax $.a.b`, from JSON text in one pass that still checks the whole text. Results and errors are unchanged ([#959](https://github.com/partiql/partiql-lang-rust/pull/959)).
 - pqlite (EXPERIMENTAL): `_property_graphs` is a system table name. A table that already has it can be read but not inserted into, and its file cannot have property graphs.
 - partiql-vm (EXPERIMENTAL): `COUNT`, `SUM`, `AVG`, `ANY` and `EVERY` without `GROUP BY` no longer keep the rows they read, unless the query also has `MIN`, `MAX` or a `DISTINCT` aggregate ([#980](https://github.com/partiql/partiql-lang-rust/pull/980)).
+- partiql-vm (EXPERIMENTAL): a comparison, and a `WHERE` or `ON` that is one comparison or an `AND` of them, runs fewer instructions per row. `WHERE t.a >= 0` on an integer takes about 43% fewer ([#985](https://github.com/partiql/partiql-lang-rust/pull/985)).
 - partiql-vm (EXPERIMENTAL): scans and filters run fewer instructions per row. Reading one integer field of a table takes about 18% fewer ([#977](https://github.com/partiql/partiql-lang-rust/pull/977)).
 - partiql-eval: ORDER BY evaluates each row's sort keys at most once, the first time the sort compares them, where it evaluated them in every comparison ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
 - partiql-vm: a query stops at its first error, so reading on after it gives no more rows ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
@@ -266,6 +267,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
+- partiql-vm (EXPERIMENTAL): an aggregation without `GROUP BY` whose sorter is not bound is an error, where it skipped the aggregate's error ([#985](https://github.com/partiql/partiql-lang-rust/pull/985)).
 - partiql-eval: SUM, AVG, ANY and EVERY of a value they don't take, such as `SUM(<<'a'>>)`, is MISSING, or an error in strict mode, as in partiql-vm. It could return the value itself ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - partiql-vm (EXPERIMENTAL): arithmetic on a value of the wrong type, such as `'a' + 1`, is MISSING in permissive mode, where it was an error. `+'a'`, which gave `'a'`, is MISSING, or an error in strict mode ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - *BREAKING* partiql-eval: a computed key in a logical plan (`PathComponent::KeyExpr`) matches only an attribute of its own case, as `t['Id']` does ([#973](https://github.com/partiql/partiql-lang-rust/pull/973)).
