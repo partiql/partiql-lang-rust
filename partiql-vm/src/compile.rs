@@ -228,6 +228,7 @@ impl Asm {
                 | Inst::SorterSort { eof_target: t, .. }
                 | Inst::Jump { target: t }
                 | Inst::JumpIfNotTrue { target: t, .. }
+                | Inst::FilterCompare { target: t, .. }
                 | Inst::DecrOrJump { target: t, .. }
                 | Inst::SkipRow { target: t, .. }
                 | Inst::Gosub { target: t, .. }
@@ -740,8 +741,17 @@ impl<'q> Emitter<'q> {
     fn emit_if(&mut self, cond: Option<&'q Cond>, row: Row<'_, 'q>) -> Result<()> {
         let skip = self.asm.label();
         if let Some(cond) = cond {
-            self.emit_expr(&cond.expr, cond.pred)?;
-            self.asm.jump_if_not_true(cond.pred, skip);
+            self.check_calls()?;
+            let filters = self.asm.b.emit_filter(&cond.expr, cond.pred)?;
+            if filters.is_empty() {
+                self.emit_expr(&cond.expr, cond.pred)?;
+                self.asm.jump_if_not_true(cond.pred, skip);
+            } else {
+                self.complete_calls()?;
+                for at in filters {
+                    self.asm.fixups.push((self.asm.current, at, skip));
+                }
+            }
         }
         row(self)?;
         self.asm.bind(skip);
@@ -967,13 +977,13 @@ impl<'q> Emitter<'q> {
         Ok(())
     }
 
-    fn emit_agg_steps(&mut self, agg: &GroupAgg, scan_of: Option<u16>) {
+    fn emit_agg_steps(&mut self, agg: &GroupAgg, sorter_id: Option<u16>) {
         for &(func, accum_reg) in &agg.steps {
             self.asm.push(Inst::AggStep {
                 func,
                 accum_reg,
                 input_reg: agg.input,
-                scan_of,
+                sorter_id,
             });
         }
     }
@@ -1049,6 +1059,11 @@ impl<'q> Emitter<'q> {
     fn emit_expr(&mut self, expr: &'q Expr, dst: SlotId) -> Result<()> {
         self.check_calls()?;
         self.asm.b.emit_expr(expr, dst)?;
+        self.complete_calls()
+    }
+
+    /// Fill in the calls of the subqueries that the expression just emitted reads.
+    fn complete_calls(&mut self) -> Result<()> {
         let mut called = FxHashSet::default();
         for call in std::mem::take(&mut self.asm.b.calls) {
             self.complete_call(&call, called.insert(call.id))?;

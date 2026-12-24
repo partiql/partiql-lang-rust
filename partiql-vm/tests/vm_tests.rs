@@ -1177,6 +1177,17 @@ fn strict_comparison_of_incomparable_types() {
         ("1 < 'a'", "INT and STRING"),
         ("[1] >= 1", "LIST and INT"),
         ("'a' BETWEEN 1 AND 2", "STRING and INT"),
+        // An Ion value is named by the type of the value it holds
+        ("`\"x\"` < 1", "STRING and INT"),
+        ("1 < `\"x\"`", "INT and STRING"),
+        (
+            "SELECT VALUE 1 FROM <<`\"x\"`>> AS t WHERE t >= 1",
+            "STRING and INT",
+        ),
+        (
+            "SELECT VALUE 1 FROM <<`[1]`>> AS t WHERE 1 = 1 AND 1.5 >= t",
+            "DECIMAL and LIST",
+        ),
     ] {
         let err = strict_error(query);
         assert!(err.contains("don't compare"), "{query}: {err}");

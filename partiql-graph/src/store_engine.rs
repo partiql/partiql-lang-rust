@@ -83,6 +83,19 @@ impl<'o, S: GraphStore, H: GraphHost> StoreEngine<'o, S, H> {
         usize::try_from(self.store.node_count()).unwrap_or(usize::MAX)
     }
 
+    /// The work of one answer of [`GraphStore::degree`]. Where the store reads each edge to count
+    /// it, that is the work of listing them. It is charged after the read, so a match reads at
+    /// most one node's edges past its budget.
+    fn degree_cost(&self, degree: &Result<u64, StoreError>) -> usize {
+        match degree {
+            Ok(steps) if self.store.degree_reads_edges() => usize::try_from(*steps)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(STEP_READ_COST)
+                .max(STEP_COUNT_COST),
+            _ => STEP_COUNT_COST,
+        }
+    }
+
     /// Stops the match because the store failed.
     fn store_failed(&self, error: StoreError) -> Stop {
         let (pattern, patterns) = self.pattern.get();
@@ -298,6 +311,20 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
             return heads;
         }
         let mut found = Heads::default();
+        // The nodes of one label come from the store's list of them, when it keeps one. They
+        // have the label, so only the WHERE is left to test.
+        if let LabelFilter::Named(label) = spec.label {
+            let unlabeled = NodeFilter {
+                label: LabelFilter::Always,
+                filter: spec.filter.clone(),
+            };
+            let read = self.store.for_each_labeled_node(label, |node| {
+                self.visit_head(binder, &unlabeled, node, &mut found)
+            });
+            if let Some(read) = read {
+                return self.finish_heads(binder, &unlabeled, read, found);
+            }
+        }
         let read = self
             .store
             .for_each_node(|node| self.visit_head(binder, spec, node, &mut found));
@@ -374,6 +401,41 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
             }
         }
         Ok(result)
+    }
+
+    fn steps_to_read(
+        &self,
+        from: &S::Node,
+        step: &TripleStepMatch<StoreTypes<S>>,
+    ) -> Option<Result<usize, Stop>> {
+        // The slots and the label `expand` reads.
+        let label = match &step.spec.triple.e.label {
+            LabelFilter::Never => return Some(Ok(0)),
+            LabelFilter::Named(label) => Some(*label),
+            _ => None,
+        };
+        let (in_, undirected, out) = slots(&step.spec.dir);
+        let mut steps = 0usize;
+        for (wanted, adjacent) in [
+            (undirected, Adjacent::Undirected),
+            (out, Adjacent::Out),
+            (in_, Adjacent::In),
+        ] {
+            if !wanted {
+                continue;
+            }
+            let degree = self.store.degree(*from, adjacent, label)?;
+            if let Err(stop) = self.charge(self.degree_cost(&degree)) {
+                return Some(Err(stop));
+            }
+            match degree {
+                Ok(degree) => {
+                    steps = steps.saturating_add(usize::try_from(degree).unwrap_or(usize::MAX));
+                }
+                Err(e) => return Some(Err(self.store_failed(e))),
+            }
+        }
+        Some(Ok(steps))
     }
 
     fn work_done(&self) -> usize {
@@ -480,7 +542,7 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
         from: &S::Node,
         step: &TripleStepMatch<StoreTypes<S>>,
     ) -> Option<Result<usize, Stop>> {
-        // With no edge to take off, the count reads one slot and charges `STEP_COUNT_COST`.
+        // With no edge to take off, the count charges what reading one degree costs.
         self.count_steps_except(from, step, &[])
     }
 
@@ -503,8 +565,9 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
             return None;
         }
         // The count reads the store at each node of a scan, and a scan that collects its nodes
-        // first would hold them all before anything is charged.
-        if !S::REENTRANT {
+        // first would hold them all before anything is charged. It charges at the end, so it
+        // would also read every edge first where a degree does.
+        if !S::REENTRANT || self.store.degree_reads_edges() {
             return None;
         }
         // One direction each, so no directed self-loop is skipped. The paths that reach a
@@ -633,7 +696,7 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
         let units = except
             .len()
             .saturating_mul(EDGE_LOOKUP_COST)
-            .saturating_add(STEP_COUNT_COST);
+            .saturating_add(self.degree_cost(&steps));
         if let Err(stop) = self.charge(units) {
             return Some(Err(stop));
         }
@@ -955,10 +1018,11 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
     }
 
     /// The heads of `spec` from the host's index ([`GraphHost::seed`]), with the results,
-    /// errors, counts and work of the scan in [`GraphExpand::heads`]. `None`, with nothing
-    /// done, when the head has a label or more than one WHERE, when the host has no index, or
-    /// when the scan's work might pass the limit, so that the scan runs and stops where it
-    /// always does.
+    /// errors, counts and work of the scan in [`GraphExpand::heads`]. A label is tested on the
+    /// nodes the index gives. `None`, with nothing done, when the head has more than one WHERE,
+    /// when the host has no index, when it has a label and the store no counts by label, or when
+    /// the work of testing every node might pass the limit, so that the scan runs and stops where
+    /// it always does.
     fn seeded_heads(
         &self,
         binder: &BindSpec<StoreTypes<S>>,
@@ -967,19 +1031,16 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
         if let Some(heads) = self.store_heads(binder, spec) {
             return Some(heads);
         }
-        let NodeFilter {
-            label: LabelFilter::Always,
-            filter: ValueFilter::Filter(exprs),
-        } = spec
-        else {
+        let ValueFilter::Filter(exprs) = &spec.filter else {
             return None;
         };
-        let [filter] = exprs.as_ref() else {
+        let ([filter], false) = (exprs.as_ref(), matches!(spec.label, LabelFilter::Never)) else {
             return None;
         };
         // The scan charges one unit per node, one per variable for each WHERE (at least one),
-        // and one per node kept. Asking for the index only when that fits keeps a small
-        // budget from paying for an index build.
+        // and one per node kept, or less when there is a label. Asking for the index only when
+        // that fits keeps a small budget from paying for an index build. The scan of one label may
+        // cost less than this, and it then runs where the index would have fit too.
         let nodes = self.node_count();
         let per_where = self.where_units();
         let tested = nodes.checked_mul(per_where.checked_add(1)?)?;
@@ -997,16 +1058,44 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
         if !ordered || !self.fits(tested.checked_add(found.len())?) {
             return None;
         }
-        // Every node is tested; the nodes not found cost their test and their WHERE at once,
-        // and each node found is tested as the scan tests it.
-        MatchStats::add(&self.stats.nodes_tested, nodes);
-        let others = (nodes - found.len()).saturating_mul(per_where);
-        if let Err(stop) = self.charge(nodes.saturating_add(others)) {
+        // The nodes not found cost what they cost the scan: the test of each node it reads, and the
+        // WHERE of each one the label admits. The nodes found have the label, so only the WHERE is
+        // left to test.
+        // The host has an index only for a graph value, which always counts its nodes by label, so
+        // the counts are not asked for before the index.
+        let (read, admitted, found) = match &spec.label {
+            LabelFilter::Always => (nodes, nodes, found),
+            label => {
+                let admitted = self.nodes_admitted(label)?;
+                let list = match label {
+                    LabelFilter::Named(l) => self
+                        .store
+                        .for_each_labeled_node(*l, |_| ControlFlow::Break(())),
+                    _ => None,
+                };
+                let read = match list {
+                    None => nodes,
+                    Some(Ok(())) => admitted,
+                    // The scan reads the list again, and reports the error.
+                    Some(Err(_)) => return None,
+                };
+                let mut found = found;
+                found.retain(|n| {
+                    S::Node::from_u64(*n).is_some_and(|n| self.label_matches(label, Elem::Node(n)))
+                });
+                (read, admitted, found)
+            }
+        };
+        MatchStats::add(&self.stats.nodes_tested, read);
+        let others = admitted
+            .saturating_sub(found.len())
+            .saturating_mul(per_where);
+        if let Err(stop) = self.charge(read.saturating_add(others)) {
             return Some(Err(stop));
         }
         let mut heads = Vec::with_capacity(found.len());
         for node in found.into_iter().filter_map(S::Node::from_u64) {
-            if self.node_matches(binder, spec, &node) {
+            if self.node_value_matches(binder, &spec.filter, &node) {
                 MatchStats::add(&self.stats.paths, 1);
                 if let Err(stop) = self.charge(1) {
                     return Some(Err(stop));
@@ -1015,6 +1104,20 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
             }
         }
         Some(Ok(heads))
+    }
+
+    /// How many nodes `label` admits, when the store counts its nodes by label. It charges nothing:
+    /// its caller charges the scan of those nodes.
+    fn nodes_admitted(&self, label: &LabelFilter<StoreTypes<S>>) -> Option<usize> {
+        let mut admitted = 0u64;
+        let read = self.store.count_nodes_by_labels(|labels, count| {
+            if label_filter_matches(label, !labels.is_empty(), &|l| labels.contains(l)) {
+                admitted = admitted.saturating_add(count);
+            }
+            ControlFlow::Continue(())
+        })?;
+        read.ok()?;
+        usize::try_from(admitted).ok()
     }
 
     /// The heads of `spec` from an index of the store ([`GraphHost::store_seed`]). `None`, with
@@ -1127,7 +1230,13 @@ mod tests {
         assert_eq!(heads, Some(vec![GNodeId::new(3), GNodeId::new(7)]));
         assert_eq!(stats.work.get(), 32);
         for limit in (0..=33).chain([usize::MAX]) {
-            for label in [LabelFilter::Always, LabelFilter::Named("A".to_string())] {
+            let named = LabelFilter::Named("A".to_string());
+            for label in [
+                LabelFilter::Always,
+                named.clone(),
+                LabelFilter::AnyLabel,
+                LabelFilter::Negated(Box::new(named)),
+            ] {
                 let scanned = heads_of(&seeded_host(limit, false), label.clone());
                 let seeded = heads_of(&seeded_host(limit, true), label);
                 assert_eq!(seeded.0, scanned.0, "limit {limit}");
@@ -1149,8 +1258,12 @@ mod tests {
         // The same wrong seed for `a` is read, when the scan's work fits.
         host.seeds[0].0 = "a".to_string();
         host.seeds[0].2 = vec![7];
-        let (heads, _) = heads_of(&host, LabelFilter::Always);
-        assert_eq!(heads, Some(vec![GNodeId::new(7)]));
+        let named = LabelFilter::Named("A".to_string());
+        for label in [LabelFilter::Always, named.clone(), LabelFilter::AnyLabel] {
+            assert_eq!(heads_of(&host, label).0, Some(vec![GNodeId::new(7)]));
+        }
+        let none = heads_of(&host, LabelFilter::Negated(Box::new(named)));
+        assert_eq!(none.0, Some(vec![]));
         host.limit = 30;
         let (heads, _) = heads_of(&host, LabelFilter::Always);
         assert_eq!(heads, None);

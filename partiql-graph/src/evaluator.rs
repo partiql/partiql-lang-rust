@@ -1523,7 +1523,8 @@ pub(crate) mod count_tests {
         );
         let (rows, stats) = run(hub(100, 0, 1_000), matcher);
         assert_eq!(rows, 100);
-        assert_eq!(stats.nodes_tested.get(), 1 + 200 + 1_001);
+        // Only the hub is read: it is the one node in the list of its label.
+        assert_eq!(stats.nodes_tested.get(), 1);
         // 100 steps from the hub and one from each spoke; a scan of every edge per step would
         // read 2 * 1,200.
         assert_eq!(stats.steps_read.get(), 200);
@@ -1626,7 +1627,7 @@ pub(crate) mod count_tests {
                 EdgeDirection::Directed,
             );
         }
-        let mut host = TestHost::new(150_000);
+        let mut host = TestHost::new(50_000);
         let never = host.add(Box::new(|_, _| false));
         let mut last = step(("h", "e", "t"), None, None);
         last.spec.triple.e.filter = ValueFilter::Filter(Box::new([never]));
@@ -1635,17 +1636,17 @@ pub(crate) mod count_tests {
         assert_eq!(rows, None);
         assert_eq!(
             error.as_deref(),
-            Some("the query's graph matching passed its limit of 150000 units of work (max_graph_bindings) at path pattern 1 of 1")
+            Some("the query's graph matching passed its limit of 50000 units of work (max_graph_bindings) at path pattern 1 of 1")
         );
-        // The node scan spent 100,002 units, then the hub's list ran out the budget: each
-        // step read costs one unit, and its WHERE one more.
-        assert_eq!(stats.nodes_tested.get(), 100_002);
+        // The head is the one node read, then the hub's list ran out the budget: each step
+        // read costs one unit, and its WHERE one more.
+        assert_eq!(stats.nodes_tested.get(), 1);
         assert!(
             stats.steps_read.get() > 1 && stats.steps_read.get() < 50_000,
             "{stats:?}"
         );
         let work = stats.work.get();
-        assert!((150_001..=150_002).contains(&work), "{stats:?}");
+        assert!((50_001..=50_002).contains(&work), "{stats:?}");
         // Besides the head and the first step, every unit beyond the node scan and the steps
         // read is a WHERE evaluated on one of the hub's edges.
         let where_units = work - stats.nodes_tested.get() - stats.steps_read.get();
@@ -2068,7 +2069,7 @@ mod search_count_tests {
             ),
         );
         assert_eq!(rows, 100);
-        assert_eq!(stats.nodes_tested.get(), 1_202);
+        assert_eq!(stats.nodes_tested.get(), 1);
         assert_eq!(stats.steps_read.get(), 200);
         assert_eq!(stats.node_checks.get(), 0);
     }

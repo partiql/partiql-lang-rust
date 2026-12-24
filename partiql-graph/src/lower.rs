@@ -586,7 +586,8 @@ pub struct GroupedScan {
 /// ([`column_cannot_fail`]). `group` has keys that read columns of one element variable, no
 /// `GROUP AS`, and only `COUNT` aggregates of literals that are not NULL or MISSING. The rows
 /// of a `(g MATCH ...)` hold whole payloads, and a key that reads an absent property of one is
-/// an error in strict mode, so there it is only rewritten in permissive mode.
+/// an error in strict mode, so there it is only rewritten in permissive mode. For the same reason
+/// a key in strict mode names a column and steps no further into its value.
 pub fn grouped_graph_match(
     scan: &BindingsOp,
     group: &BindingsOp,

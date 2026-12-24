@@ -276,3 +276,200 @@ fn only_an_operand_that_can_be_no_boolean_is_evaluated_after_the_result_is_decid
     both(query, false, Some(partiql_value::bag![no].into()));
     both(query, true, None);
 }
+
+/// Values, and whether each is positive: true, false or, of NULL and MISSING, unknown.
+const SIGNS: [(&str, Option<bool>); 4] = [
+    ("5", Some(true)),
+    ("-5", Some(false)),
+    ("NULL", None),
+    ("MISSING", None),
+];
+
+/// Whether a query keeps its one row, on both engines. An error is `None`.
+#[track_caller]
+fn keeps(query: &str, strict: bool, expected: Option<bool>) {
+    let rows = |kept: bool| match kept {
+        true => partiql_value::bag![1],
+        false => partiql_value::bag![],
+    };
+    both(query, strict, expected.map(|kept| rows(kept).into()));
+}
+
+#[test]
+fn a_filter_of_comparisons_keeps_a_row_only_when_all_are_true() {
+    for strict in [false, true] {
+        for (x, first) in SIGNS {
+            keeps(
+                &format!("SELECT VALUE 1 FROM <<{x}>> AS x WHERE x >= 0"),
+                strict,
+                Some(first == Some(true)),
+            );
+            for (y, second) in SIGNS {
+                let from = format!("FROM <<{x}>> AS x, <<{y}>> AS y");
+                let kept = first == Some(true) && second == Some(true);
+                for filter in [
+                    "x >= 0 AND y >= 0",
+                    "0 <= x AND 0 <= y",
+                    "x = 5 AND y <> -5",
+                ] {
+                    let query = format!("SELECT VALUE 1 {from} WHERE {filter}");
+                    keeps(&query, strict, Some(kept));
+                }
+                for (z, third) in SIGNS {
+                    let query = format!(
+                        "SELECT VALUE 1 {from}, <<{z}>> AS z WHERE x >= 0 AND y >= 0 AND z >= 0"
+                    );
+                    keeps(&query, strict, Some(kept && third == Some(true)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_filter_of_comparisons_reads_the_next_one_unless_one_is_false() {
+    for fails in [FAILS, "CAST('a' AS INT) >= 1", "1 < 'a'"] {
+        for (x, first) in SIGNS {
+            let skipped = first == Some(false);
+            let query = format!("SELECT VALUE 1 FROM <<{x}>> AS x WHERE x >= 0 AND {fails}");
+            keeps(&query, false, Some(false));
+            keeps(&query, true, skipped.then_some(false));
+            for (y, second) in SIGNS {
+                let skipped = skipped || second == Some(false);
+                let query = format!(
+                    "SELECT VALUE 1 FROM <<{x}>> AS x, <<{y}>> AS y \
+                     WHERE x >= 0 AND y >= 0 AND {fails}"
+                );
+                keeps(&query, false, Some(false));
+                keeps(&query, true, skipped.then_some(false));
+            }
+        }
+        let query = format!("SELECT VALUE 1 FROM <<5>> AS x WHERE {fails} AND x < 0");
+        keeps(&query, false, Some(false));
+        keeps(&query, true, None);
+    }
+}
+
+#[test]
+fn a_join_condition_of_comparisons_matches_only_when_all_are_true() {
+    for strict in [false, true] {
+        for (x, first) in SIGNS {
+            for (y, second) in SIGNS {
+                let from = format!("FROM <<{x}>> AS x");
+                let on = format!("JOIN <<{y}>> AS y ON x >= 0 AND y >= 0");
+                let matched = first == Some(true) && second == Some(true);
+                keeps(
+                    &format!("SELECT VALUE 1 {from} {on}"),
+                    strict,
+                    Some(matched),
+                );
+                // The left row is kept either way: padded with NULL when nothing matches
+                let query = format!("SELECT VALUE y = 5 {from} LEFT {on}");
+                let row = if matched {
+                    Value::Boolean(true)
+                } else {
+                    Value::Null
+                };
+                both(&query, strict, Some(partiql_value::bag![row].into()));
+            }
+            // An error in the second comparison is raised unless the first is false
+            let skipped = first == Some(false);
+            let query = format!(
+                "SELECT VALUE y FROM <<{x}>> AS x LEFT JOIN <<1>> AS y ON x >= 0 AND {FAILS}"
+            );
+            let padded = || Some(partiql_value::bag![Value::Null].into());
+            both(&query, false, padded());
+            both(&query, true, if skipped { padded() } else { None });
+        }
+    }
+}
+
+#[test]
+fn a_subquery_in_a_filter_of_comparisons_runs_only_when_its_comparison_is_read() {
+    let fails = "(SELECT CAST('a' AS INT) + x AS v FROM <<1>> AS u) = 1";
+    let rows = "FROM <<-1, 2, 3>> AS x";
+    for strict in [false, true] {
+        for (filter, expected) in [
+            // One subquery for each comparison, both of the row
+            (
+                "(SELECT u + x AS v FROM <<1>> AS u) >= 3 AND (SELECT u * x AS v FROM <<2>> AS u) < 6",
+                partiql_value::bag![2],
+            ),
+            // The same subquery, not of the row, in two comparisons
+            (
+                "x >= (SELECT MAX(u) AS v FROM <<0, 2>> AS u) AND (SELECT MAX(u) AS v FROM <<0, 2>> AS u) = 2",
+                partiql_value::bag![2, 3],
+            ),
+        ] {
+            let query = format!("SELECT VALUE x {rows} WHERE {filter}");
+            both(&query, strict, Some(expected.into()));
+        }
+        let query = format!("SELECT VALUE x FROM <<-1, -2>> AS x WHERE x >= 0 AND {fails}");
+        both(&query, strict, Some(partiql_value::bag![].into()));
+    }
+    let query = format!("SELECT VALUE x {rows} WHERE x >= 0 AND {fails}");
+    both(&query, false, Some(partiql_value::bag![].into()));
+    both(&query, true, None);
+}
+
+#[test]
+fn integers_compare_exactly_at_their_limits_and_with_decimals_and_doubles() {
+    let decimal = |text: &str| Value::from(text.parse::<rust_decimal::Decimal>().expect("decimal"));
+    let double = |f: f64| Value::Real(f.into());
+    let two_to_63 = 9_223_372_036_854_775_808.0;
+    // Smallest first, equal numbers together
+    let ordered = [
+        vec![decimal("-9223372036854775808.5")],
+        vec![Value::Integer(i64::MIN), double(-two_to_63)],
+        vec![Value::Integer(i64::MIN + 1)],
+        vec![Value::Integer(-1)],
+        vec![Value::Integer(0), decimal("0.0"), double(-0.0)],
+        vec![decimal("0.5"), double(0.5)],
+        vec![Value::Integer(1), decimal("1.0"), double(1.0)],
+        vec![Value::Integer(i64::MAX - 1)],
+        vec![Value::Integer(i64::MAX)],
+        vec![decimal("9223372036854775807.5")],
+        vec![double(two_to_63)],
+    ];
+    let numbers: Vec<_> = (0..)
+        .zip(ordered)
+        .flat_map(|(rank, equal)| equal.into_iter().map(move |n| (rank, n)))
+        .collect();
+    let rounds = |n: &Value| matches!(n, Value::Real(f) if f.abs() >= two_to_63);
+    let mut wrong = vec![];
+    for (i, a) in &numbers {
+        for (j, b) in &numbers {
+            let row = Value::from(list![tuple![("a", a.clone()), ("b", b.clone())]]);
+            for (op, holds) in [
+                ("<", i < j),
+                ("<=", i <= j),
+                (">", i > j),
+                (">=", i >= j),
+                ("=", i == j),
+                ("<>", i != j),
+            ] {
+                let value = format!("SELECT VALUE t.a {op} t.b FROM g AS t");
+                let filter = format!("SELECT VALUE TRUE FROM g AS t WHERE t.a {op} t.b");
+                for (query, expected) in [
+                    (value, partiql_value::bag![holds]),
+                    (
+                        filter,
+                        std::iter::repeat_n(true, usize::from(holds)).collect(),
+                    ),
+                ] {
+                    for (engine, result) in run(&query, &row, true) {
+                        // partiql-eval rounds the integer to a double, so it takes 2^63 for its
+                        // neighbours: see `partiql_value::util::coerce_int_to_real`
+                        if engine == "partiql-eval" && (rounds(a) || rounds(b)) {
+                            continue;
+                        }
+                        if result != Some(expected.clone().into()) {
+                            wrong.push(format!("{engine}: {a:?} {op} {b:?} gives {result:?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

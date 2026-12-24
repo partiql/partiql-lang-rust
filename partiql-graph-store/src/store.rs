@@ -280,6 +280,22 @@ pub trait GraphStore: 'static {
     where
         F: FnMut(Self::Node) -> ControlFlow<()>;
 
+    /// Calls `f` with every node that has `label`, each once and in the order
+    /// [`Self::for_each_node`] gives them, from a list the store keeps. `None`, with `f` not
+    /// called, when the store keeps none; matching then reads every node and tests its label.
+    ///
+    /// Matching does not test the label of a node given here, and charges nothing for the nodes
+    /// not given. So a list with a node that does not have the label, that leaves one out, or that
+    /// gives one twice gives wrong rows. `testkit::check_store` finds that. A store gives `None` for
+    /// every call or for none. The default is `None`.
+    fn for_each_labeled_node<F>(&self, label: Self::Label, f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(Self::Node) -> ControlFlow<()>,
+    {
+        let _ = (label, f);
+        None
+    }
+
     /// Calls `f` with each edge at `node` in direction `dir`, and the node at its other end:
     /// `node` itself for a self-loop. With a `label`, only the edges that have it. Each edge
     /// comes once.
@@ -294,11 +310,14 @@ pub trait GraphStore: 'static {
         F: FnMut(Self::Edge, Self::Node) -> ControlFlow<()>;
 
     /// The number of edges [`Self::for_each_neighbor`] gives, when the store can tell for less
-    /// than it costs to list them, for example by reading only that node's records. A count of
-    /// matches then reads no edge of its last step, or none at all. The query's budget is charged
-    /// one unit for each answer, whatever the store reads for it.
+    /// than it costs to give them to PartiQL. The store may keep the number, or read the node's
+    /// edges for it, and [`Self::degree_reads_edges`] says which. A count of matches then does not
+    /// list the edges of its last step. Where the store reads no edge for the number, some counts
+    /// list no edge at all.
     ///
-    /// A store gives `None` for every call or for none. The default is `None`.
+    /// A store gives `None` for every call or for none. The default is `None`. Matching takes an
+    /// answer to mean that the store has an index of the node's edges in `dir`, and may read edges
+    /// backward to save work.
     fn degree(
         &self,
         node: Self::Node,
@@ -307,6 +326,17 @@ pub trait GraphStore: 'static {
     ) -> Option<Result<u64, StoreError>> {
         let _ = (node, dir, label);
         None
+    }
+
+    /// Whether [`Self::degree`] reads a record for each edge it counts. The default is `true`: the
+    /// query's budget is charged one unit for each edge, as when the edges are listed. A store that
+    /// keeps the number, or finds it without reading the edges, gives `false`, and each answer is
+    /// one unit.
+    ///
+    /// The charge comes after the answer, so one call may read all the edges of a node when the
+    /// budget has room for fewer. A store for which that is too much gives no degree.
+    fn degree_reads_edges(&self) -> bool {
+        true
     }
 
     /// The value of `prop` at `elem`.

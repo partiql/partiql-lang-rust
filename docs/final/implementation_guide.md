@@ -901,7 +901,7 @@ fn compile_add_example(slot_count: usize) -> Program {
             Inst::LoadConst { dst: 1, const_idx: 0 },
             // Register 2 = register 0 + register 1
             Inst::AddI64 { dst: 2, a: 1, b: 1 },
-            // Store result in slot 0
+            // Copy the result into register 0
             Inst::Copy { dst: 0, src: 2 },
         ],
         consts: vec![ValueOwned::I64(42)],

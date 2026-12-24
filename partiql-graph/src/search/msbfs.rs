@@ -13,6 +13,9 @@
 //! The state, parents and finished lanes of a batch are one owned [`Batch`], so batches could
 //! run on other threads. Work is charged per lane: what a search from that source alone would
 //! read, so the budget does not depend on how sources are batched.
+//!
+//! One source and one target can be searched from both ends instead: see [`meet`]. That search
+//! is charged for what it reads itself, so a pair can cost less than it does in a batch.
 
 use super::{Op, PathProgram, HEAD};
 use crate::engine::{GraphEngine, Stop};
@@ -21,7 +24,12 @@ use crate::result::{PathPatternNodes, Slot};
 use crate::types::GraphTypes;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
-use std::rc::Rc;
+use std::hash::Hash;
+use std::ops::Range;
+
+use meet::Meet;
+
+mod meet;
 
 /// The most sources a batch runs together.
 pub(super) const LANES: usize = 512;
@@ -229,8 +237,9 @@ type Pending = (usize, SmallVec<[u32; 4]>, SmallVec<[Slot; 4]>);
 /// The parents of a state for one lane: each state before it, with the edge between.
 type Parents<GT> = SmallVec<[(u32, <GT as GraphTypes>::EdgeId); 1]>;
 
-/// The states node-only moves reach, shared, and the units of work finding them took.
-type Closure<GT> = (Rc<[Reached<GT>]>, usize);
+/// The states node-only moves reach, as a range of [`Batch::arena`], and the units of work
+/// finding them took.
+type Closure = (Range<usize>, usize);
 
 /// The search of one batch of sources.
 struct Batch<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> {
@@ -247,10 +256,32 @@ struct Batch<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> {
     reached: Vec<FxHashSet<GT::NodeId>>,
     /// The result of each [`Self::closure`] so far, so that lanes and the rebuild share it.
     /// Memory follows charged work: each entry is an arrival a lane paid for.
-    memo: FxHashMap<State<GT>, Closure<GT>>,
+    memo: FxHashMap<State<GT>, Closure>,
+    /// The states of every closure in `memo`, one after another, so that a new vertex
+    /// allocates no list of its own.
+    arena: Vec<Reached<GT>>,
+    /// The stack of [`Self::closure`], kept for its capacity.
+    pending: Vec<Pending>,
 }
 
 impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
+    fn new(program: &'p PathProgram<GT>, graph: &'p G, kind: SearchKind, lanes: usize) -> Self {
+        Batch {
+            program,
+            graph,
+            kind,
+            ids: FxHashMap::default(),
+            states: vec![],
+            seen: vec![],
+            parents: FxHashMap::default(),
+            ends: vec![vec![]; lanes],
+            reached: vec![FxHashSet::default(); lanes],
+            memo: FxHashMap::default(),
+            arena: vec![],
+            pending: vec![],
+        }
+    }
+
     /// [`Self::closure`], computed once per batch. Every call charges its units of work, as a
     /// search from one source alone would.
     fn reach(
@@ -258,7 +289,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
         pc: usize,
         vertex: &GT::NodeId,
         counts: &SmallVec<[u32; 4]>,
-    ) -> Result<Closure<GT>, Stop> {
+    ) -> Result<Closure, Stop> {
         let at = State {
             vertex: vertex.clone(),
             pc,
@@ -269,30 +300,30 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
             return Ok((reached.clone(), *units));
         }
         let before = self.graph.work_done();
-        let reached = self.closure(pc, vertex, counts)?;
+        let start = self.arena.len();
+        self.closure(pc, vertex, counts)?;
         // What the closure charged, its WHEREs included.
         let units = self.graph.work_done().saturating_sub(before);
-        let reached: Rc<[Reached<GT>]> = reached.into();
+        let reached = start..self.arena.len();
         self.memo.insert(at, (reached.clone(), units));
         Ok((reached, units))
     }
 
-    /// The states that node-only moves reach from `pc` at `vertex` with `counts`, in the order
-    /// the depth-first search tries them.
+    /// Appends to the arena the states that node-only moves reach from `pc` at `vertex` with
+    /// `counts`, in the order the depth-first search tries them.
     fn closure(
-        &self,
+        &mut self,
         pc: usize,
         vertex: &GT::NodeId,
         counts: &SmallVec<[u32; 4]>,
-    ) -> Result<Vec<Reached<GT>>, Stop> {
+    ) -> Result<(), Stop> {
         let program = self.program;
-        let mut out = vec![];
-        let mut stack: Vec<Pending> = vec![(pc, counts.clone(), SmallVec::new())];
-        while let Some((mut pc, mut counts, mut slots)) = stack.pop() {
+        self.pending.push((pc, counts.clone(), SmallVec::new()));
+        while let Some((mut pc, mut counts, mut slots)) = self.pending.pop() {
             loop {
                 match program.ops[pc] {
                     Op::Edge { .. } | Op::End => {
-                        out.push((
+                        self.arena.push((
                             State {
                                 vertex: vertex.clone(),
                                 pc,
@@ -330,7 +361,8 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
                             if leave {
                                 // Tried after leaving, as the depth-first search does.
                                 self.graph.charge(cost)?;
-                                stack.push((info.enter + 1, counts.clone(), slots.clone()));
+                                self.pending
+                                    .push((info.enter + 1, counts.clone(), slots.clone()));
                             } else {
                                 self.graph.charge(cost)?;
                                 pc = info.enter + 1;
@@ -347,8 +379,8 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
                 }
             }
         }
-        // `stack` is LIFO, so a repetition pushed while leaving is tried after the leave.
-        Ok(out)
+        // `pending` is LIFO, so a repetition pushed while leaving is tried after the leave.
+        Ok(())
     }
 
     fn intern(&mut self, state: State<GT>) -> u32 {
@@ -374,9 +406,9 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
         for (lane, source) in sources.iter().enumerate() {
             active = active.or(M::bit(lane));
             let (reached, _) = self.reach(0, source, &SmallVec::new())?;
-            for (state, _) in reached.iter() {
+            for at in reached {
                 self.graph.charge(1)?;
-                let id = self.intern(state.clone());
+                let id = self.intern(self.arena[at].0.clone());
                 let bits = next.entry(id).or_default();
                 *bits = bits.or(M::bit(lane));
             }
@@ -428,8 +460,8 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
                 for (edge, vertex) in steps {
                     let (reached, units) = self.reach(state.pc + 1, &vertex, &state.counts)?;
                     self.graph.charge(units.saturating_mul(others))?;
-                    for (to, _) in reached.iter() {
-                        let to = self.intern(to.clone());
+                    for at in reached {
+                        let to = self.intern(self.arena[at].0.clone());
                         let new = lanes.and_not(self.seen[to as usize]);
                         if new.is_empty() {
                             continue;
@@ -574,7 +606,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'_, GT, G, M> {
         to: &State<GT>,
     ) -> Result<SmallVec<[Slot; 4]>, Stop> {
         let (reached, _) = self.reach(pc, vertex, counts)?;
-        reached
+        self.arena[reached]
             .iter()
             .find(|(state, _)| state == to)
             .map(|(_, slots)| slots.clone())
@@ -593,6 +625,15 @@ pub(super) fn run<GT: GraphTypes, G: GraphEngine<GT>>(
     targets: Option<&FxHashSet<GT::NodeId>>,
 ) -> Result<Vec<PathPatternNodes<GT>>, Stop> {
     let mut rows = vec![];
+    if let Some((source, target)) = one_pair(heads, targets) {
+        if let Some(meet) = Meet::new(program) {
+            let mut batch = Batch::<'_, GT, G, u64>::new(program, graph, kind, 1);
+            if batch.meet(&meet, source, target)? {
+                batch.rows(0, source, &mut rows)?;
+                return Ok(rows);
+            }
+        }
+    }
     if heads.len() <= NARROW_LANES {
         batch::<GT, G, u64>(program, graph, kind, heads, targets, &mut rows)?;
     } else {
@@ -606,6 +647,20 @@ pub(super) fn run<GT: GraphTypes, G: GraphEngine<GT>>(
     Ok(rows)
 }
 
+/// The one source and the one target, when they are two vertices. A closed path is left to the
+/// search from the source, since both ends would start on the same vertex.
+fn one_pair<'a, N: Eq + Hash>(
+    heads: &'a [N],
+    targets: Option<&'a FxHashSet<N>>,
+) -> Option<(&'a N, &'a N)> {
+    let ([source], Some(targets)) = (heads, targets) else {
+        return None;
+    };
+    let target = targets.iter().next()?;
+    (targets.len() == 1 && target != source && super::both_ends_allowed())
+        .then_some((source, target))
+}
+
 fn batch<GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask>(
     program: &PathProgram<GT>,
     graph: &G,
@@ -614,18 +669,7 @@ fn batch<GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask>(
     targets: Option<&FxHashSet<GT::NodeId>>,
     rows: &mut Vec<PathPatternNodes<GT>>,
 ) -> Result<(), Stop> {
-    let mut batch: Batch<'_, GT, G, M> = Batch {
-        program,
-        graph,
-        kind,
-        ids: FxHashMap::default(),
-        states: vec![],
-        seen: vec![],
-        parents: FxHashMap::default(),
-        ends: vec![vec![]; sources.len()],
-        reached: vec![FxHashSet::default(); sources.len()],
-        memo: FxHashMap::default(),
-    };
+    let mut batch: Batch<'_, GT, G, M> = Batch::new(program, graph, kind, sources.len());
     batch.run(sources, targets)?;
     for (lane, source) in sources.iter().enumerate() {
         batch.rows(lane, source, rows)?;

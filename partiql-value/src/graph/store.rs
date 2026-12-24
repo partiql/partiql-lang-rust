@@ -104,6 +104,19 @@ impl GraphStore for GraphTopology {
     }
 
     #[inline]
+    fn for_each_labeled_node<F>(&self, label: GLabelId, mut f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(GNodeId) -> ControlFlow<()>,
+    {
+        for node in self.labeled_nodes(label) {
+            if f(*node).is_break() {
+                break;
+            }
+        }
+        Some(Ok(()))
+    }
+
+    #[inline]
     fn for_each_neighbor<F>(
         &self,
         node: GNodeId,
@@ -130,6 +143,11 @@ impl GraphStore for GraphTopology {
         label: Option<GLabelId>,
     ) -> Option<Result<u64, StoreError>> {
         Some(Ok(steps(self, node, dir, label).len() as u64))
+    }
+
+    #[inline]
+    fn degree_reads_edges(&self) -> bool {
+        false
     }
 
     fn read(&self, _: GElemRef, _: u32) -> Result<PropRead<'_, NoNative>, StoreError> {
@@ -255,6 +273,13 @@ impl GraphStore for SimpleGraph {
         GraphStore::for_each_node(&**self.topology(), f)
     }
 
+    fn for_each_labeled_node<F>(&self, label: GLabelId, f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(GNodeId) -> ControlFlow<()>,
+    {
+        GraphStore::for_each_labeled_node(&**self.topology(), label, f)
+    }
+
     fn for_each_neighbor<F>(
         &self,
         node: GNodeId,
@@ -275,6 +300,10 @@ impl GraphStore for SimpleGraph {
         label: Option<GLabelId>,
     ) -> Option<Result<u64, StoreError>> {
         GraphStore::degree(&**self.topology(), node, dir, label)
+    }
+
+    fn degree_reads_edges(&self) -> bool {
+        GraphStore::degree_reads_edges(&**self.topology())
     }
 
     fn read(&self, elem: GElemRef, prop: u32) -> Result<PropRead<'_, Value>, StoreError> {
