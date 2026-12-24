@@ -572,6 +572,7 @@ pub struct GroupedScan {
     pub scan: BindingsOp,
     /// The `GROUP BY`, with a sum of the matches for each `COUNT`.
     pub group: BindingsOp,
+    /// How the engine gives one row per element, with its number of matches.
     pub rows: MatchGroup,
 }
 

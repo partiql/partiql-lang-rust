@@ -20,6 +20,9 @@ use std::marker::PhantomData;
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 type FxIndexMap<K, V> = IndexMap<K, V, FxBuildHasher>;
 
+/// The plan groups the matches by a variable that its pattern does not bind.
+const UNKNOWN_GROUP: &str = "an unknown group";
+
 /// An evaluator for [`PathPatternMatch`]s over a graph.
 pub struct GraphEvaluator<GT: GraphTypes, G: GraphEngine<GT>> {
     graph: G,
@@ -197,14 +200,21 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             self.eval_path_pattern(matcher, false, Some(&mut count))
                 .map(drop)
         } else {
-            self.eval_matches(matcher).and_then(|matches| {
-                self.emit_rows(&matches, true, |named, _, _| {
-                    let bound = named.iter().find(|(name, _)| *name == variable);
-                    if let (Some((_, element)), Some(groups)) = (bound, &mut count.groups) {
-                        groups.add(element, 1);
-                    }
+            let mut unbound = false;
+            self.eval_matches(matcher)
+                .and_then(|matches| {
+                    self.emit_rows(&matches, true, |named, _, _| {
+                        let bound = named.iter().find(|(name, _)| *name == variable);
+                        match (bound, &mut count.groups) {
+                            (Some((_, element)), Some(groups)) => groups.add(element, 1),
+                            _ => unbound = true,
+                        }
+                    })
                 })
-            })
+                .and_then(|()| match unbound {
+                    true => Err(self.graph.invalid_plan(UNKNOWN_GROUP)),
+                    false => Ok(()),
+                })
         };
         if done.is_err() {
             return false;
@@ -734,7 +744,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             Some(groups) => {
                 let named = |b: &BindSpec<GT>| self.graph.binder_name(b) == groups.variable;
                 let position = binders.iter().position(named);
-                Some(position.ok_or_else(|| self.graph.invalid_plan("an unknown group"))?)
+                Some(position.ok_or_else(|| self.graph.invalid_plan(UNKNOWN_GROUP))?)
             }
             None => None,
         };
