@@ -71,9 +71,10 @@ fn as_str(v: &Value) -> Option<&str> {
     }
 }
 
+/// The attribute name a computed key gives: it matches only its own case, as `t['Id']` does.
 #[inline]
 fn as_name(v: &Value) -> Option<BindingsName<'_>> {
-    as_str(v).map(|key| BindingsName::CaseInsensitive(Cow::Borrowed(key)))
+    as_str(v).map(|key| BindingsName::CaseSensitive(Cow::Borrowed(key)))
 }
 
 #[inline]

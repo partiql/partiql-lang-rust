@@ -50,14 +50,18 @@ pub enum PhysicalType {
 pub fn field_matches(name: &BindingsName<'_>, field: &str) -> bool {
     match name {
         BindingsName::CaseSensitive(name) => name == field,
-        // Names that are not ASCII fold as Unicode does, as in `partiql-eval`
-        BindingsName::CaseInsensitive(name) => {
-            name.eq_ignore_ascii_case(field)
-                || !(name.is_ascii() && field.is_ascii())
-                    && UniCase::new(name.as_ref()) == UniCase::new(field)
-        }
+        BindingsName::CaseInsensitive(name) => matches_any_case(name, name.is_ascii(), field),
         _ => false,
     }
+}
+
+/// Whether `name` and `field` differ at most in case. Names that are not ASCII fold as Unicode
+/// does, as in `partiql-eval`. Two ASCII names, the usual case, need only the first test.
+/// `is_ascii` is `name.is_ascii()`, which a caller with many fields works out once.
+#[inline]
+pub(crate) fn matches_any_case(name: &str, is_ascii: bool, field: &str) -> bool {
+    name.eq_ignore_ascii_case(field)
+        || !(is_ascii && field.is_ascii()) && UniCase::new(name) == UniCase::new(field)
 }
 
 /// `name`, borrowing nothing.
