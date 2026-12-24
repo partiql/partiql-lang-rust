@@ -167,16 +167,7 @@ fn holds_json(value: &ValueRef<'_>) -> bool {
 /// one equals a NULL in the other, NaN equals NaN, and the result is never NULL); values of
 /// different types are not equal. Ion variants are compared as the values they hold, keys made
 /// in `scratch`.
-#[inline]
 pub(crate) fn eq<'a>(a: ValueRef<'a>, b: ValueRef<'a>, scratch: &'a Arena) -> Result<ValueRef<'a>> {
-    match (a, b) {
-        (ValueRef::I64(a), ValueRef::I64(b)) => Ok(ValueRef::Bool(a == b)),
-        (a, b) => eq_any(a, b, scratch),
-    }
-}
-
-#[inline(never)]
-fn eq_any<'a>(a: ValueRef<'a>, b: ValueRef<'a>, scratch: &'a Arena) -> Result<ValueRef<'a>> {
     EqOperand::new(a, scratch)?.eq(b, scratch)
 }
 

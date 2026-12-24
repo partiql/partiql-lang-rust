@@ -959,6 +959,20 @@ impl<'vm> QueryIterator<'vm> {
                     }
                 }
 
+                Inst::CompareDynamic {
+                    dst,
+                    a,
+                    b,
+                    op,
+                    strict,
+                } => {
+                    let (a, b) = (regs[*a as usize], regs[*b as usize]);
+                    regs[*dst as usize] = match op.of(a, b, *strict, &banks[1]) {
+                        Ok(value) => value,
+                        Err(e) => return Some(Err(e)),
+                    };
+                }
+
                 Inst::FilterCompare {
                     a,
                     b,

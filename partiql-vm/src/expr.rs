@@ -852,7 +852,7 @@ impl Comparison {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     fn of_any<'a>(
         self,
         a: ValueRef<'a>,
@@ -1566,17 +1566,6 @@ impl Program {
             } => {
                 self.eval_exp_dynamic(*dst, *a, *b, *a_cast, *b_cast, arena, regs, udf)?;
             }
-            // --- Comparison ---
-            Inst::CompareDynamic {
-                dst,
-                a,
-                b,
-                op,
-                strict,
-            } => {
-                regs[*dst as usize] =
-                    op.of(regs[*a as usize], regs[*b as usize], *strict, arena)?;
-            }
             // --- Concat ---
             Inst::ConcatStr { dst, a, b } => {
                 let result = match (regs[*a as usize], regs[*b as usize]) {
@@ -2157,6 +2146,7 @@ impl Program {
             | Inst::Gosub { .. }
             | Inst::Return { .. }
             | Inst::Copy { .. }
+            | Inst::CompareDynamic { .. }
             | Inst::LoadConst { .. }
             | Inst::Json { .. }
             | Inst::SorterNewGroup { .. }
