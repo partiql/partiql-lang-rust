@@ -481,7 +481,8 @@ pub enum Inst {
     },
     /// `base[key]`: the attribute of the tuple `base` with the name the string `key` gives, in its own case.
     /// A NULL key of a tuple gives NULL. A step that finds no value is MISSING, or in strict mode an error
-    /// unless `base` is NULL.
+    /// unless `base` is NULL. A NULL `base` is MISSING, as for `PropertyStep`, where partiql-lang-kotlin gives
+    /// NULL for a NULL struct (see #844).
     GetKey {
         dst: u16,
         base: u16,
@@ -3540,7 +3541,11 @@ fn path_step_on_json() -> EngineError {
     EngineError::Json(JsonError::not_supported(feature::PATH_STEP))
 }
 
-/// The attribute of `base` with the name `key` gives (see [`Inst::GetKey`]).
+/// The most characters of a computed key that an error shows, as it can be as large as the input.
+const KEY_PREVIEW_CHARS: usize = 32;
+
+/// The attribute of `base` with the name `key` gives (see [`Inst::GetKey`]). It stays out of the interpreter loop.
+#[inline(never)]
 fn computed_key<'a>(base: ValueRef<'a>, key: ValueRef<'a>, strict: bool) -> Result<ValueRef<'a>> {
     match (base, key) {
         (ValueRef::Json(_), _) => return Err(path_step_on_json()),
@@ -3553,13 +3558,21 @@ fn computed_key<'a>(base: ValueRef<'a>, key: ValueRef<'a>, strict: bool) -> Resu
         }
         _ => {}
     }
-    match strict {
-        true => Err(EngineError::TypeError(format!(
-            "a path step with a computed key found no value in a value of type `{}`",
-            compare::type_name(&base)
-        ))),
-        false => Ok(ValueRef::Missing),
+    if !strict {
+        return Ok(ValueRef::Missing);
     }
+    let step = match key {
+        ValueRef::Str(key) => {
+            let start: String = key.chars().take(KEY_PREVIEW_CHARS).collect();
+            let cut = if start.len() < key.len() { "..." } else { "" };
+            format!("{start:?}{cut}")
+        }
+        key => compare::type_name(&key).to_string(),
+    };
+    Err(EngineError::TypeError(format!(
+        "path step `[{step}]` found no value in a value of type `{}`",
+        compare::type_name(&base)
+    )))
 }
 
 /// `operator`, as written, doesn't take an operand of type JSON: FUNCTION_TYPE_MISMATCH, an error in strict mode and

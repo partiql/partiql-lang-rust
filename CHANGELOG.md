@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Changed
 - *BREAKING* partiql-logical-planner: a bare variable in brackets, as in `t[v]`, is a list index, where it read the field named `v`. To read a field, write `t.v`, `t['v']` or `t[CAST(v AS STRING)]` ([#975](https://github.com/partiql/partiql-lang-rust/pull/975)).
+- *BREAKING* partiql-logical-planner, partiql-ast-passes: `SELECT t[v]` without `AS` names its column `_1`, not `v`. `x[name]` on a graph element variable is an error ([#975](https://github.com/partiql/partiql-lang-rust/pull/975)).
 - *BREAKING* partiql-logical-planner: a string in brackets, as in `t['Id']`, matches only an attribute of that case, as `t."Id"` does. It matched any case ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - *BREAKING* partiql-vm (EXPERIMENTAL): `DataSourceMetadata::resolve`, `ScanSource::field` and `ScanSourceType::FieldPath` take a `BindingsName`, which says whether case matters. `source::field_matches` compares one with a field, and a source calls `RegisterWriter::mark_null_row` for a NULL row ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - *BREAKING* partiql-json-item (EXPERIMENTAL): a real datetime past what an SQL/JSON item holds is `BuildError::DatetimeRange`. It was `Datetime`, which now means a date or time that is not a real one ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).

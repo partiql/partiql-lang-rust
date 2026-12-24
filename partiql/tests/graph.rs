@@ -550,6 +550,11 @@ fn graph_table_errors() {
             "SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x[owner] AS v)) AS r",
             e2,
         ),
+        // The name of a property is fixed.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x[CAST('owner' AS STRING)] AS v)) AS r",
+            e2,
+        ),
         (
             "SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS ((SELECT VALUE x FROM << 1 >>) AS c)) AS r",
             e2,

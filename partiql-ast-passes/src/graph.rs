@@ -480,7 +480,8 @@ fn implicit_column_name(expr: &Expr) -> Option<SymbolPrimitive> {
     }
 }
 
-/// The attribute name of a path step `.name`, `."Name"` or `['name']`. `[name]` is a position.
+/// The attribute name of a path step `.name`, `."Name"` or `['name']`. `[name]` is a position, and
+/// a computed key, as in `[CAST(e AS STRING)]`, can't be a property reference, whose name is fixed.
 fn key_name(step: &PathStep) -> Option<SymbolPrimitive> {
     match step {
         PathStep::PathProject(step) => match &*step.index {

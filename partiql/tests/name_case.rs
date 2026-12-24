@@ -145,10 +145,16 @@ fn a_cast_to_string_in_brackets_names_an_attribute() {
         ("l[CAST(NULL AS STRING)]", Value::Missing),
         // Not a literal and not a CAST to STRING, so a position
         ("t['I' || 'd']", Value::Missing),
+        ("t[`\"Id\"`]", Value::Missing),
+        ("MISSING[CAST('Id' AS STRING)]", Value::Missing),
         ("t[d.k]", Value::Missing),
         ("t[CAST('Id' AS CHAR(2))]", Value::Missing),
     ] {
         check(&over_row(e), bag![list![want]].into());
+    }
+    // As a step on NULL is for any name
+    for e in ["NULL[CAST('Id' AS STRING)]", "NULL['Id']"] {
+        check_steps(&over_row(e), bag![list![Value::Missing]].into(), false);
     }
 }
 

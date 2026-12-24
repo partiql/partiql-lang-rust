@@ -314,27 +314,31 @@ impl Lowerer<'_> {
                 PathStep::PathProject(step) => match &*step.index {
                     // In `a.b`, `b` is an attribute name, not a variable.
                     Expr::VarRef(var) => PathComponent::Key(symprim_to_binding(&var.node.name)?),
+                    // The parser writes no other step after a dot
                     _ => return Err(nyi("Unsupported path step")),
                 },
-                // In `a[e]`, the form of `e` decides: a string literal or an explicit `CAST` to STRING names an
-                // attribute, and anything else is a position, a variable included, even if it turns out to be a
-                // string (the specification's section on tuple navigation with array notation).
-                PathStep::PathIndex(step) => match self.lower_expr(&step.index, cx)? {
-                    ValueExpr::Lit(lit) => match *lit {
-                        logical::Lit::Int8(idx) => PathComponent::Index(idx.into()),
-                        logical::Lit::Int16(idx) => PathComponent::Index(idx.into()),
-                        logical::Lit::Int32(idx) => PathComponent::Index(idx.into()),
-                        logical::Lit::Int64(idx) => PathComponent::Index(idx),
-                        logical::Lit::String(key) => {
-                            PathComponent::Key(BindingsName::CaseSensitive(Cow::Owned(key)))
-                        }
-                        lit => PathComponent::IndexExpr(Box::new(ValueExpr::Lit(Box::new(lit)))),
-                    },
-                    ValueExpr::CastExpr(cast) if cast.as_type == Type::StringType => {
-                        PathComponent::KeyExpr(Box::new(ValueExpr::CastExpr(cast)))
+                PathStep::PathIndex(step) => {
+                    let is_key = is_key(&step.index);
+                    match self.lower_expr(&step.index, cx)? {
+                        ValueExpr::Lit(lit) => match (*lit, is_key) {
+                            (logical::Lit::String(key), true) => {
+                                PathComponent::Key(BindingsName::CaseSensitive(Cow::Owned(key)))
+                            }
+                            (logical::Lit::Int8(i), false) => PathComponent::Index(i.into()),
+                            (logical::Lit::Int16(i), false) => PathComponent::Index(i.into()),
+                            (logical::Lit::Int32(i), false) => PathComponent::Index(i.into()),
+                            (logical::Lit::Int64(i), false) => PathComponent::Index(i),
+                            (lit, true) => {
+                                PathComponent::KeyExpr(Box::new(ValueExpr::Lit(lit.into())))
+                            }
+                            (lit, false) => {
+                                PathComponent::IndexExpr(Box::new(ValueExpr::Lit(lit.into())))
+                            }
+                        },
+                        expr if is_key => PathComponent::KeyExpr(Box::new(expr)),
+                        expr => PathComponent::IndexExpr(Box::new(expr)),
                     }
-                    expr => PathComponent::IndexExpr(Box::new(expr)),
-                },
+                }
                 PathStep::PathForEach => return Err(nyi("PathStep::PathForEach")),
                 PathStep::PathUnpivot => return Err(nyi("PathStep::PathUnpivot")),
                 _ => return Err(nyi("Unsupported path step")),
@@ -784,6 +788,24 @@ pub(super) fn lit_to_lit(lit: &Lit) -> Result<logical::Lit> {
         _ => return Err(nyi("literal variant")),
     };
     Ok(val)
+}
+
+/// Whether `e` in `a[e]` names an attribute. Its form decides: a string literal or an explicit `CAST` to STRING does,
+/// and anything else is a position, a variable included, even if it turns out to be a string (the specification's
+/// section on tuple navigation with array notation).
+fn is_key(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(lit) => matches!(
+            lit.node,
+            Lit::CharStringLit(_) | Lit::NationalCharStringLit(_)
+        ),
+        Expr::Call(call) if call.node.func_name.value.eq_ignore_ascii_case("cast") => {
+            call.node.args.iter().any(|arg| {
+                cast::is_target(&arg.node) && cast::target(&arg.node) == Ok(Type::StringType)
+            })
+        }
+        _ => false,
+    }
 }
 
 /// The SQL aggregate named `name`, in lowercase: one list for GROUP BY aggregates and for

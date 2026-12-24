@@ -758,7 +758,9 @@ pub(crate) fn symprim_to_binding(sym: &SymbolPrimitive) -> Result<BindingsName<'
 }
 
 /// The name a SELECT-list item or GROUP BY key without `AS` gets from its expression:
-/// `a` for `a`, `e` for `b.c.d.e`. A step in brackets gives none, as in partiql-lang-kotlin.
+/// `a` for `a`, `e` for `b.c.d.e`. A step in brackets gives none.
+///
+/// TODO: partiql-lang-kotlin names `t['a']` `a`.
 fn infer_alias(expr: &Expr) -> Option<SymbolPrimitive> {
     match expr {
         Expr::VarRef(var) => Some(var.node.name.clone()),
