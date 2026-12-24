@@ -22,7 +22,7 @@ use partiql_vm::value::{RegisterReader, RowShape, Shape, ValueType, ValueView, V
 use partiql_vm::EvaluationMode;
 use partiql_vm::{
     CompilationCatalog, CompilationContext, ExecutionCatalog, ExecutionContext, ExecutionResult,
-    PartiQLVM, PlanCompiler,
+    PartiQLVM, PlanCompiler, QueryIterator,
 };
 
 use indexmap::IndexSet;
@@ -574,13 +574,22 @@ fn try_eval_vm_mode(
 
     let mut values = vec![];
     for take in runs {
-        let ExecutionResult::Query(iter) = vm.execute().expect("execute failed");
+        let ExecutionResult::Query(mut iter) = vm.execute().expect("execute failed");
 
         let mut results: Vec<Value> = Vec::new();
         let mut error = None;
-        for row_result in iter.take(take.unwrap_or(usize::MAX)) {
+        for _ in 0..take.unwrap_or(usize::MAX) {
+            let Some(row_result) = iter.next() else { break };
             match row_result {
-                Ok(row) => results.push(row_to_value(&row, &shape)),
+                Ok(row) => {
+                    let value = row_to_value(&row, &shape);
+                    // A copy of the row is the same value, but an Ion variant can't be copied
+                    match row.to_value(shape.row_shape()) {
+                        Ok(copy) => assert_eq!(copy, value, "a copy of a row of `{query}`"),
+                        Err(e) => assert!(e.to_string().contains("has an Ion value"), "{e}"),
+                    }
+                    results.push(value);
+                }
                 Err(e) => {
                     error = Some(e);
                     break;
@@ -899,6 +908,17 @@ fn strict_limit_offset_counts() {
     }
 }
 
+/// The first error, which may follow rows (a set operator's right operand fails after its left's
+/// rows).
+fn first_error(rows: &mut QueryIterator<'_>) -> Option<partiql_vm::EngineError> {
+    while let Some(row) = rows.next() {
+        if let Err(e) = row {
+            return Some(e);
+        }
+    }
+    None
+}
+
 /// The error a query (over no tables) raises in strict mode.
 fn strict_error(query: &str) -> String {
     let parsed = Parser::default().parse(query).expect("parse failed");
@@ -911,9 +931,7 @@ fn strict_error(query: &str) -> String {
         .expect("compile failed");
     let mut vm = PartiQLVM::new(compiled, &ExecutionContext::new()).expect("VM creation failed");
     let ExecutionResult::Query(mut iter) = vm.execute().expect("execute failed");
-    // The error may follow rows (a set operator's right operand fails after its left's rows)
-    let err = iter.find_map(|row| row.err());
-    format!("{err:?}")
+    format!("{:?}", first_error(&mut iter))
 }
 
 /// The error a query (over no tables) raises in `mode`, when compiled or when run.
@@ -929,9 +947,7 @@ fn error_in(query: &str, mode: EvaluationMode) -> String {
     };
     let mut vm = PartiQLVM::new(compiled, &ExecutionContext::new()).expect("VM creation failed");
     let ExecutionResult::Query(mut iter) = vm.execute().expect("execute failed");
-    // The error may follow rows (a set operator's right operand fails after its left's rows)
-    let err = iter.find_map(|row| row.err());
-    format!("{err:?}")
+    format!("{:?}", first_error(&mut iter))
 }
 
 /// In strict mode, an aggregate (SQL or `COLL_*`) over an input it can't take, or a

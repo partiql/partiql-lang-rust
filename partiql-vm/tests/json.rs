@@ -120,9 +120,9 @@ fn vm_with(
         Err(e) => return format!("bind {e}"),
     };
     let shape = vm.shape().clone();
-    let ExecutionResult::Query(rows) = vm.execute().expect("an execution");
+    let ExecutionResult::Query(mut rows) = vm.execute().expect("an execution");
     let mut values = vec![];
-    for row in rows {
+    while let Some(row) = rows.next() {
         match row {
             Ok(row) => values.push(row_to_value(&row, &shape)),
             Err(EngineError::Json(e)) => return json_error(&e),

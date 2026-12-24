@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-vm: a row now borrows its `QueryIterator`, so it must be read or copied before the next one. `QueryIterator` is no longer an `Iterator`: replace `for row in rows` with `while let Some(row) = rows.next()`.
 - *BREAKING* partiql-graph (EXPERIMENTAL): `GraphHost` names nodes and edges by `u64` keys, and `GraphAccess` is gone. `SimpleGraphEngine::new` borrows its graph, and `GraphEvaluator::eval` and `element::call` take what reads properties ([#966](https://github.com/partiql/partiql-lang-rust/pull/966)).
 - *BREAKING* partiql-value (EXPERIMENTAL): `GElemBinding` holds an element key and its payload, and `GPathBinding` has no lifetime and no `graph()`. The label, id and edge-end reads moved to `GraphStore` ([#966](https://github.com/partiql/partiql-lang-rust/pull/966)).
 - partiql-vm: a query whose graph store or table function panics gives no more rows, if the caller catches the panic ([#966](https://github.com/partiql/partiql-lang-rust/pull/966)).
@@ -120,6 +121,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-vm: `RegisterReader::to_value` copies a row to a `Value` that outlives it.
 - partiql-graph-store (EXPERIMENTAL): a new crate with `GraphStore`, the trait a graph that PartiQL does not own implements. Its `testkit` feature has `check_store`, which checks a store against the trait's rules ([#966](https://github.com/partiql/partiql-lang-rust/pull/966)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): graph matching runs over a graph store, bound as `Graph::Store` or `GraphHandle::Store`. A store that fails is a fatal error in both modes ([#966](https://github.com/partiql/partiql-lang-rust/pull/966)).
 - partiql-logical: `ValueExpr::is_always_boolean` tells whether an expression can only be a boolean, `NULL` or `MISSING` ([#968](https://github.com/partiql/partiql-lang-rust/pull/968)).
