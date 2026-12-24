@@ -994,6 +994,9 @@ fn arithmetic_on_a_value_that_is_not_a_number() {
             format!("2 ^ {operand}"),
             format!("+({operand})"),
             format!("-({operand})"),
+            format!("NULL + {operand}"),
+            format!("{operand} * MISSING"),
+            format!("NULL ^ {operand}"),
         ] {
             let [permissive, strict] = modes.map(|mode| run(&expr, mode));
             assert_eq!(
@@ -1010,8 +1013,9 @@ fn arithmetic_on_a_value_that_is_not_a_number() {
     }
     for mode in modes {
         for (expr, want) in [
-            ("NULL + 'a'", "null"),
-            ("'a' + MISSING", "$missing::null"),
+            ("NULL + 1", "null"),
+            ("NULL - MISSING", "$missing::null"),
+            ("DATE '2024-01-02' + NULL", "null"),
             ("NULL ^ 2", "null"),
             ("+NULL", "null"),
             ("+1.50", "1.50"),

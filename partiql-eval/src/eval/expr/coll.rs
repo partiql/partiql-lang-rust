@@ -63,9 +63,11 @@ impl BindEvalExpr for EvalCollFn {
                         refuse_json(ctx, feature::COMPARISON);
                         return Missing;
                     }
-                    let ion = value
-                        .sequence_iter()
-                        .is_some_and(|mut items| items.any(|i| matches!(i, Value::Variant(_))));
+                    let lowers = matches!(takes, Takes::Numbers(_) | Takes::Booleans(_));
+                    let ion = lowers
+                        && value
+                            .sequence_iter()
+                            .is_some_and(|mut items| items.any(|i| matches!(i, Value::Variant(_))));
                     let inputs = ion.then(|| {
                         let items = value.sequence_iter().into_iter().flatten();
                         let items = items.map(|i| takes.input(Cow::Borrowed(i)).into_owned());

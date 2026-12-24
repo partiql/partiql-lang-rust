@@ -1006,12 +1006,8 @@ impl Program {
     ) -> Result<()> {
         let av = regs[lhs as usize];
         let bv = regs[rhs as usize];
-        // An unknown operand makes the result unknown: MISSING over NULL
         if is_null_or_missing(av) || is_null_or_missing(bv) {
-            regs[dst as usize] = match is_missing(av) || is_missing(bv) {
-                true => ValueRef::Missing,
-                false => ValueRef::Null,
-            };
+            regs[dst as usize] = arithmetic_on_unknown(av, bv, self.strict)?;
             return Ok(());
         }
         // Mixed numbers widen: an int to the other operand's type; a float with a decimal to
@@ -1108,10 +1104,7 @@ impl Program {
         let av = regs[lhs as usize];
         let bv = regs[rhs as usize];
         if is_null_or_missing(av) || is_null_or_missing(bv) {
-            regs[dst as usize] = match is_missing(av) || is_missing(bv) {
-                true => ValueRef::Missing,
-                false => ValueRef::Null,
-            };
+            regs[dst as usize] = arithmetic_on_unknown(av, bv, self.strict)?;
             return Ok(());
         }
         // Cast both operands to f64 if needed, then use ExpF64
@@ -3583,13 +3576,7 @@ fn arithmetic<T>(result: Option<T>) -> Result<T> {
 /// strict mode, as in the tree-walking evaluator. A datetime or an INTERVAL is an error in both
 /// modes: PartiQL defines arithmetic on them, which the VM doesn't have, so MISSING would be wrong.
 fn arithmetic_mismatch<'a>(operands: &[ValueRef<'_>], strict: bool) -> Result<ValueRef<'a>> {
-    let unsupported = |v: &ValueRef<'_>| {
-        matches!(
-            v,
-            ValueRef::Date(_) | ValueRef::Time(_) | ValueRef::Timestamp(_) | ValueRef::Interval(_)
-        )
-    };
-    if !strict && !operands.iter().any(unsupported) {
+    if !strict && !operands.iter().any(is_datetime_or_interval) {
         return Ok(ValueRef::Missing);
     }
     let types: Vec<&str> = operands.iter().map(compare::type_name).collect();
@@ -3597,6 +3584,39 @@ fn arithmetic_mismatch<'a>(operands: &[ValueRef<'_>], strict: bool) -> Result<Va
         "arithmetic takes numbers, not {}",
         types.join(" and ")
     )))
+}
+
+/// The result of arithmetic on two operands, one of which is NULL or MISSING: unknown, MISSING
+/// over NULL. A value of a type that has no arithmetic is a mismatch all the same, as in the
+/// tree-walking evaluator.
+fn arithmetic_on_unknown<'a>(
+    a: ValueRef<'_>,
+    b: ValueRef<'_>,
+    strict: bool,
+) -> Result<ValueRef<'a>> {
+    let has_arithmetic = |v: &ValueRef<'_>| {
+        is_null_or_missing(*v)
+            || matches!(
+                v,
+                ValueRef::I64(_) | ValueRef::F64(_) | ValueRef::Decimal(_)
+            )
+            || is_datetime_or_interval(v)
+    };
+    let operands = [a, b];
+    if !operands.iter().all(has_arithmetic) {
+        return arithmetic_mismatch(&operands, strict);
+    }
+    Ok(match is_missing(a) || is_missing(b) {
+        true => ValueRef::Missing,
+        false => ValueRef::Null,
+    })
+}
+
+fn is_datetime_or_interval(v: &ValueRef<'_>) -> bool {
+    matches!(
+        v,
+        ValueRef::Date(_) | ValueRef::Time(_) | ValueRef::Timestamp(_) | ValueRef::Interval(_)
+    )
 }
 
 fn is_null_or_missing(v: ValueRef<'_>) -> bool {

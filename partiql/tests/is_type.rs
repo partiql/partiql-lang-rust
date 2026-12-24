@@ -33,6 +33,8 @@ fn each_type_holds_only_its_own_values() {
     let values = [
         ("'a'", "STRING"),
         ("`\"a\"`", "STRING"),
+        ("`abc`", "STRING"),
+        ("`(1 2)`", "LIST"),
         ("CAST('a' AS VARCHAR(3))", "STRING"),
         ("{'a': 1}", "STRUCT"),
         ("`{a: 1}`", "STRUCT"),
@@ -63,6 +65,7 @@ fn null_and_missing_are_of_no_known_type() {
         check(&format!("NULL IS NOT {ty}"), Value::Null);
         check(&format!("MISSING IS {ty}"), Value::Missing);
         check(&format!("MISSING IS NOT {ty}"), Value::Null);
+        check(&format!("`null.string` IS {ty}"), Value::Null);
     }
 }
 
@@ -72,6 +75,11 @@ fn other_names_have_no_plan() {
     let catalog = PartiqlCatalog::default().to_shared_catalog();
     for expr in ["'a' IS \"STRING\"", "1 IS INT", "<<1>> IS BAG"] {
         let parsed = common::parse(expr).expect("parse");
-        assert!(common::lower(&catalog, &parsed).is_err(), "{expr}");
+        let error = common::lower(&catalog, &parsed).expect_err(expr);
+        let error = format!("{error:?}");
+        assert!(
+            error.contains("Unsupported rhs for `IS`"),
+            "{expr}: {error}"
+        );
     }
 }

@@ -1,5 +1,5 @@
-//! SUM, AVG, ANY and EVERY over a value they do not take, on both engines: an error in strict mode, and MISSING in
-//! permissive mode.
+//! SUM, AVG, ANY, EVERY and arithmetic over a value they do not take, on both engines: an error in strict mode, and
+//! MISSING in permissive mode.
 
 use partiql_catalog::catalog::PartiqlCatalog;
 use partiql_eval::env::basic::MapBindings;
@@ -107,6 +107,30 @@ fn null_and_missing_are_skipped() {
                     [Ok(want.clone()), Ok(want)],
                     "{query}"
                 );
+            }
+        }
+    }
+}
+
+/// An operand that is no number is a mismatch beside NULL and MISSING too. partiql-eval has no
+/// `^`.
+#[test]
+fn arithmetic_refuses_a_value_that_is_not_a_number() {
+    let missing = legacy("<<MISSING>>", false).unwrap();
+    for wrong in ["'a'", "true", "[1]", "`\"a\"`"] {
+        for other in ["1", "NULL", "MISSING"] {
+            for op in ["+", "-", "*", "/", "%"] {
+                for expr in [
+                    format!("{wrong} {op} {other}"),
+                    format!("{other} {op} {wrong}"),
+                ] {
+                    let query = format!("SELECT VALUE {expr} FROM <<0>> AS z");
+                    let want = [Ok(missing.clone()), Ok(missing.clone())];
+                    assert_eq!(both(&query, false), want, "{expr}");
+                    let [legacy, vm] = both(&query, true);
+                    assert!(legacy.is_err(), "partiql-eval, strict: {expr}: {legacy:?}");
+                    assert!(vm.is_err(), "partiql-vm, strict: {expr}: {vm:?}");
+                }
             }
         }
     }
