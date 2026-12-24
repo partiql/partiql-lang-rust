@@ -481,15 +481,18 @@ pub(super) fn known_type(expr: &ValueExpr) -> Option<Known> {
             | BinaryOp::Lt
             | BinaryOp::Lteq
             | BinaryOp::In => Known::Other("BOOL"),
-            BinaryOp::Add
-            | BinaryOp::Sub
-            | BinaryOp::Mul
-            | BinaryOp::Div
-            | BinaryOp::Mod
-            | BinaryOp::Exp => match (known_type(lhs)?, known_type(rhs)?) {
-                (Known::Number(l), Known::Number(r)) => Known::Number(l.max(r)),
-                _ => return None,
-            },
+            op if is_arithmetic(op) => {
+                // A chain such as `a + b + c` nests to the left, so its left operands are read in a loop
+                let (mut first, mut widest) = (lhs, known_number(rhs)?);
+                while let ValueExpr::BinaryExpr(op, l, r) = &**first {
+                    if !is_arithmetic(op) {
+                        break;
+                    }
+                    widest = widest.max(known_number(r)?);
+                    first = l;
+                }
+                Known::Number(widest.max(known_number(first)?))
+            }
             _ => return None,
         },
         ValueExpr::UnExpr(UnaryOp::Neg | UnaryOp::Pos, operand) => match known_type(operand)? {
@@ -512,6 +515,25 @@ pub(super) fn known_type(expr: &ValueExpr) -> Option<Known> {
         },
         _ => return None,
     })
+}
+
+fn is_arithmetic(op: &BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Mod
+            | BinaryOp::Exp
+    )
+}
+
+fn known_number(expr: &ValueExpr) -> Option<Num> {
+    match known_type(expr)? {
+        Known::Number(number) => Some(number),
+        _ => None,
+    }
 }
 
 /// The known type of a `JSON_VALUE` or `JSON_QUERY` result of type `ty`, or `None` for a type this version doesn't

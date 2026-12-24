@@ -626,27 +626,32 @@ pub fn node_only_reads(
         // Each of these operators reads only its operands. One added later is not kept until it
         // is checked and listed here.
         ValueExpr::UnExpr(UnaryOp::Pos | UnaryOp::Neg | UnaryOp::Not, e) => each(e),
-        ValueExpr::BinaryExpr(
-            BinaryOp::And
-            | BinaryOp::Or
-            | BinaryOp::Concat
-            | BinaryOp::Eq
-            | BinaryOp::Neq
-            | BinaryOp::Gt
-            | BinaryOp::Gteq
-            | BinaryOp::Lt
-            | BinaryOp::Lteq
-            | BinaryOp::Add
-            | BinaryOp::Sub
-            | BinaryOp::Mul
-            | BinaryOp::Div
-            | BinaryOp::Mod
-            | BinaryOp::Exp
-            | BinaryOp::BitwiseAnd
-            | BinaryOp::In,
-            l,
-            r,
-        ) => each(l) && each(r),
+        ValueExpr::BinaryExpr(..) => {
+            let (first, chain) = expr.operator_chain();
+            chain.iter().all(|(op, _)| {
+                matches!(
+                    op,
+                    BinaryOp::And
+                        | BinaryOp::Or
+                        | BinaryOp::Concat
+                        | BinaryOp::Eq
+                        | BinaryOp::Neq
+                        | BinaryOp::Gt
+                        | BinaryOp::Gteq
+                        | BinaryOp::Lt
+                        | BinaryOp::Lteq
+                        | BinaryOp::Add
+                        | BinaryOp::Sub
+                        | BinaryOp::Mul
+                        | BinaryOp::Div
+                        | BinaryOp::Mod
+                        | BinaryOp::Exp
+                        | BinaryOp::BitwiseAnd
+                        | BinaryOp::In
+                )
+            }) && each(first)
+                && chain.iter().rev().all(|(_, right)| each(right))
+        }
         ValueExpr::BetweenExpr(logical::BetweenExpr { value, from, to }) => {
             each(value) && each(from) && each(to)
         }
@@ -706,11 +711,21 @@ pub fn plan_kernel(expr: &ValueExpr) -> Option<Kernel> {
             _ => return None,
         },
         ValueExpr::UnExpr(UnaryOp::Not, e) => Kernel::Not(Box::new(plan_kernel(e)?)),
-        ValueExpr::BinaryExpr(BinaryOp::And, l, r) => {
-            Kernel::And(Box::new(plan_kernel(l)?), Box::new(plan_kernel(r)?))
-        }
-        ValueExpr::BinaryExpr(BinaryOp::Or, l, r) => {
-            Kernel::Or(Box::new(plan_kernel(l)?), Box::new(plan_kernel(r)?))
+        ValueExpr::BinaryExpr(op @ (BinaryOp::And | BinaryOp::Or), ..) => {
+            let (mut first, mut kernels) = (expr, vec![]);
+            while let ValueExpr::BinaryExpr(link, l, r) = first {
+                if link != op {
+                    break;
+                }
+                kernels.push(plan_kernel(r)?);
+                first = l;
+            }
+            kernels.push(plan_kernel(first)?);
+            kernels.reverse();
+            match op {
+                BinaryOp::And => Kernel::And(kernels),
+                _ => Kernel::Or(kernels),
+            }
         }
         ValueExpr::BinaryExpr(op, l, r) => {
             let op = match op {
@@ -751,13 +766,13 @@ pub fn seed_conjunct(
     elements: usize,
 ) -> Option<(BindingsName<'static>, SeedRead, &ValueExpr, SeedKey)> {
     fn conjuncts<'e>(expr: &'e ValueExpr, out: &mut Vec<&'e ValueExpr>) {
-        match expr {
-            ValueExpr::BinaryExpr(BinaryOp::And, l, r) => {
-                conjuncts(l, out);
-                conjuncts(r, out);
-            }
-            _ => out.push(expr),
+        let (mut first, mut rest) = (expr, vec![]);
+        while let ValueExpr::BinaryExpr(BinaryOp::And, l, r) = first {
+            rest.push(r);
+            first = l;
         }
+        out.push(first);
+        rest.into_iter().rev().for_each(|r| conjuncts(r, out));
     }
     let mut all = vec![];
     conjuncts(expr, &mut all);
@@ -794,8 +809,15 @@ pub fn test_cannot_fail(expr: &ValueExpr, elements: usize) -> bool {
     match expr {
         ValueExpr::Lit(lit) => matches!(lit.as_ref(), Lit::Null | Lit::Missing | Lit::Bool(_)),
         ValueExpr::UnExpr(UnaryOp::Not, e) => test_cannot_fail(e, elements),
-        ValueExpr::BinaryExpr(BinaryOp::And | BinaryOp::Or, l, r) => {
-            test_cannot_fail(l, elements) && test_cannot_fail(r, elements)
+        ValueExpr::BinaryExpr(BinaryOp::And | BinaryOp::Or, ..) => {
+            let mut first = expr;
+            while let ValueExpr::BinaryExpr(BinaryOp::And | BinaryOp::Or, l, r) = first {
+                if !test_cannot_fail(r, elements) {
+                    return false;
+                }
+                first = l;
+            }
+            test_cannot_fail(first, elements)
         }
         ValueExpr::BinaryExpr(BinaryOp::Eq | BinaryOp::Neq, l, r) => {
             (element_id(l) && plain(r)) || (plain(l) && element_id(r))

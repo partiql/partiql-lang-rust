@@ -15,6 +15,7 @@ use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
+use std::fmt::{self, Write};
 
 #[derive(Clone, Debug)]
 pub enum Expr {
@@ -118,22 +119,28 @@ impl Expr {
             Expr::Subquery { id, .. } => f(*id),
             Expr::Literal(_) | Expr::SlotRef(_) | Expr::GraphCall(_) => {}
             Expr::Like { value, .. } => value.for_each_subquery(f),
-            Expr::Add(a, b)
-            | Expr::Sub(a, b)
-            | Expr::Mul(a, b)
-            | Expr::Div(a, b)
-            | Expr::Mod(a, b)
-            | Expr::Exp(a, b)
-            | Expr::Eq(a, b)
-            | Expr::Neq(a, b)
-            | Expr::Compare(_, a, b)
-            | Expr::And(a, b)
-            | Expr::Or(a, b)
-            | Expr::Concat(a, b)
-            | Expr::In(a, b)
-            | Expr::BitwiseAnd(a, b) => {
-                a.for_each_subquery(f);
-                b.for_each_subquery(f);
+            Expr::Add(..)
+            | Expr::Sub(..)
+            | Expr::Mul(..)
+            | Expr::Div(..)
+            | Expr::Mod(..)
+            | Expr::Exp(..)
+            | Expr::Eq(..)
+            | Expr::Neq(..)
+            | Expr::Compare(..)
+            | Expr::And(..)
+            | Expr::Or(..)
+            | Expr::Concat(..)
+            | Expr::In(..)
+            | Expr::BitwiseAnd(..) => {
+                // A chain nests to the left, so its left operands are read in a loop
+                let (mut first, mut rest) = (self, vec![]);
+                while let Some((left, right)) = operands(first) {
+                    rest.push(right);
+                    first = left;
+                }
+                first.for_each_subquery(f);
+                rest.iter().rev().for_each(|e| e.for_each_subquery(f));
             }
             Expr::Path(base, steps) => {
                 base.for_each_subquery(f);
@@ -3067,7 +3074,7 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
     }
 
     fn lower_binary(&self, expr: &ValueExpr) -> Result<Expr> {
-        let (first, chain) = binary_chain(expr);
+        let (first, chain) = expr.operator_chain();
         let mut left = self.lower_expr(first)?;
         for (op, right) in chain.into_iter().rev() {
             left = binary_expr(op, left, self.lower_expr(right)?)?;
@@ -3182,18 +3189,6 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
     }
 }
 
-/// The leftmost operand of a chain such as `a + b + c`, and its operators with their right
-/// operands, the last one first. A chain nests to the left, so that a pass that recurses on
-/// what this returns takes no more stack for a long chain than for a short one.
-pub(crate) fn binary_chain(expr: &ValueExpr) -> (&ValueExpr, Vec<(&BinaryOp, &ValueExpr)>) {
-    let (mut first, mut chain) = (expr, vec![]);
-    while let ValueExpr::BinaryExpr(op, left, right) = first {
-        chain.push((op, &**right));
-        first = left;
-    }
-    (first, chain)
-}
-
 /// The operands of a binary operator, or `None` for any other expression.
 fn operands(expr: &Expr) -> Option<(&Expr, &Expr)> {
     match expr {
@@ -3246,8 +3241,26 @@ fn binary_expr(op: &BinaryOp, left: Expr, right: Expr) -> Result<Expr> {
     }
 }
 
+/// The error of an expression the VM does not compile. It has the start of its debug form: that
+/// recurses, so a long chain in an operand would need as much stack as it is long.
 fn unsupported(expr: &ValueExpr) -> EngineError {
-    EngineError::UnsupportedExpr(format!("{expr:?}"))
+    struct Start(String);
+    impl Write for Start {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            const MAX: usize = 1_000;
+            self.0
+                .extend(text.chars().take(MAX - self.0.len().min(MAX)));
+            if self.0.len() < MAX {
+                Ok(())
+            } else {
+                self.0.push_str("...");
+                Err(fmt::Error)
+            }
+        }
+    }
+    let mut start = Start(String::new());
+    let _ = write!(start, "{expr:?}");
+    EngineError::UnsupportedExpr(start.0)
 }
 
 pub(crate) fn lit_to_value(lit: &Lit) -> Result<ValueOwned> {

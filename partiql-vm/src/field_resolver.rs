@@ -10,7 +10,6 @@
 //! 4. Scan nodes populate column_slots in the resolver
 //! 5. Expression compiler uses resolver to emit SlotRef instead of GetField
 
-use crate::expr::binary_chain;
 use partiql_logical::{PathComponent, Pattern, ValueExpr};
 use partiql_value::BindingsName;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -161,7 +160,7 @@ impl<'a> ExprFieldExtractor<'a> {
             ValueExpr::Lit(_) | ValueExpr::DBRef(_) => {}
             ValueExpr::UnExpr(_, e) => self.walk(e),
             ValueExpr::BinaryExpr(..) => {
-                let (first, chain) = binary_chain(expr);
+                let (first, chain) = expr.operator_chain();
                 self.walk(first);
                 self.walk_all(chain.into_iter().rev().map(|(_, right)| right));
             }

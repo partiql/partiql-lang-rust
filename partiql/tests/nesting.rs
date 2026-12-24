@@ -216,8 +216,7 @@ fn small_graph() -> Value {
         .expect("a graph")
 }
 
-/// Plans `query` with both engines, and runs what they compile. The outcome does not matter
-/// here: a form that an engine does not support is an error, and errors nest as deeply.
+/// Prints `query`, and does what [`execute`] does.
 fn run(query: &str) {
     let parsed = parse(query).unwrap_or_else(|e| panic!("{}: {query}", e.errors[0]));
     let copy = parsed.statements.clone();
@@ -228,6 +227,13 @@ fn run(query: &str) {
     for statement in &parsed.statements {
         let _ = statement.to_pretty_string(80);
     }
+    execute(query);
+}
+
+/// Plans `query` with both engines, and runs what they compile. The outcome does not matter
+/// here: a form that an engine does not support is an error, and errors nest as deeply.
+fn execute(query: &str) {
+    let parsed = parse(query).unwrap_or_else(|e| panic!("{}: {query}", e.errors[0]));
     let g = match query.contains("MATCH") {
         true => small_graph(),
         false => Value::from(1),
@@ -323,11 +329,11 @@ fn expression_chains(links: usize) -> [(&'static str, &'static str, Value); 5] {
     ]
 }
 
-/// A chain of operators is not nested: 1,000 of them plan and run on both engines.
+/// A chain of operators is not nested: 6,000 of them plan and run on both engines.
 #[test]
 fn long_chains_run() {
     on_small_stack(|| {
-        const LINKS: usize = 1_000;
+        const LINKS: usize = 6_000;
         for (first, next, expected) in expression_chains(LINKS) {
             let chain = next.repeat(LINKS);
             assert_result(
@@ -335,16 +341,26 @@ fn long_chains_run() {
                 bag![expected],
             );
         }
+        // A graph match has its own passes over its WHERE
+        for (first, next) in [
+            ("ELEMENT_ID(a) = 'a'", " AND ELEMENT_ID(a) <> 'b'"),
+            ("a IS LABELED A", " OR a IS LABELED A"),
+            ("a.x", " + 1"),
+        ] {
+            let chain = next.repeat(LINKS);
+            execute(&format!("SELECT 1 FROM (g MATCH (a WHERE {first}{chain}))"));
+            execute(&format!("SELECT 1 FROM (g MATCH (a) WHERE {first}{chain})"));
+        }
         for (op, links, rows) in [
-            ("OUTER UNION ALL", LINKS, LINKS + 1),
-            ("OUTER UNION", LINKS, 1),
+            ("OUTER UNION ALL", LINKS / 6, LINKS / 6 + 1),
+            ("OUTER UNION", LINKS / 6, 1),
             (
                 "OUTER UNION ALL SELECT VALUE x FROM g AS x OUTER UNION",
-                LINKS / 2,
+                LINKS / 12,
                 1,
             ),
-            ("OUTER INTERSECT", LINKS / 5, 1),
-            ("OUTER EXCEPT ALL", LINKS / 5, 0),
+            ("OUTER INTERSECT", LINKS / 24, 1),
+            ("OUTER EXCEPT ALL", LINKS / 24, 0),
         ] {
             let chain = format!(" {op} SELECT VALUE x FROM g AS x").repeat(links);
             assert_result(
@@ -353,7 +369,7 @@ fn long_chains_run() {
             );
         }
         for join in [", g AS y", " CROSS JOIN g AS y", " JOIN g AS y ON x = 1"] {
-            let joins = join.repeat(LINKS / 5);
+            let joins = join.repeat(LINKS / 24);
             assert_result(&format!("SELECT VALUE x FROM g AS x{joins}"), bag![1]);
         }
     });
@@ -414,13 +430,11 @@ fn chains_run_at_the_nesting_limit() {
             let chain = next.repeat(links);
             format!("SELECT VALUE {open}{first}{chain}{tail} FROM g AS x")
         };
-        let links = (0..=MAX_CHAIN)
-            .rev()
-            .find(|&links| parse(&query(links)).is_ok())
-            .expect("a chain that fits");
-        assert!(links > MAX_CHAIN / 3, "{links}");
+        let all: Vec<usize> = (1..=MAX_CHAIN).collect();
+        let links = all.partition_point(|&links| parse(&query(links)).is_ok());
+        assert!(links > MAX_CHAIN / 5, "{links}");
         let query = query(links);
-        on_small_stack(move || run(&query));
+        on_small_stack(move || execute(&query));
     }
 }
 
@@ -451,6 +465,21 @@ fn assert_result(query: &str, expected: Bag) {
     assert_eq!(evaluated.result, expected);
     let vm = vm_runner::run_vm(&g, false, DEFAULT_MAX_GRAPH_BINDINGS, query);
     assert_eq!(vm.result, Ok(expected));
+}
+
+/// A clone handles a chain in a loop, and is the same tree.
+#[test]
+fn long_chains_clone() {
+    for (links, first, next) in [
+        (6_000, "x", " + 1"),
+        (1_000, "SELECT 1 AS a", " UNION ALL SELECT 1 AS a"),
+    ] {
+        let long = format!("{first}{}", next.repeat(links));
+        on_small_stack(move || drop(parse(&long).expect("parses").statements.clone()));
+        let short = format!("{first}{}", next.repeat(3));
+        let parsed = parse(&short).expect("parses");
+        assert_eq!(parsed.statements, parsed.statements.clone());
+    }
 }
 
 /// Neither engine runs `UNION` without `OUTER` yet, but a long chain of it plans.

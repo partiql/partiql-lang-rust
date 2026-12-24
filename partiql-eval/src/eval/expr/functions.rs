@@ -50,6 +50,7 @@ impl<const STRICT: bool> EvalExpr for EvalExprFnScalar<STRICT> {
         let typ = TYPE_DYNAMIC;
         match evaluate_and_validate_args::<{ STRICT }, Check<STRICT>, _>(
             &self.args,
+            None,
             |_| &typ,
             bindings,
             ctx,

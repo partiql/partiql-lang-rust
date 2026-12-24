@@ -12,8 +12,8 @@ use crate::catalog::CompilationContext;
 use crate::error::{count_u16, EngineError, Result};
 use crate::expr::GraphCallScope;
 use crate::expr::{
-    binary_chain, global_ref, lit_to_value, AggFunc, Coercion, Expr, LogicalExprCompiler,
-    LoweredGlobals, LoweredSubqueries, SlotResolver,
+    global_ref, lit_to_value, AggFunc, Coercion, Expr, LogicalExprCompiler, LoweredGlobals,
+    LoweredSubqueries, SlotResolver,
 };
 use crate::field_resolver::{CompileContext, ExprFieldExtractor};
 use crate::graph_match::SeedHint;
@@ -2225,7 +2225,7 @@ fn expr_refs<'e>(expr: &'e ValueExpr, out: &mut ExprRefs<'e>) {
         }
         ValueExpr::UnExpr(_, e) => walk_all(&mut std::iter::once(&**e)),
         ValueExpr::BinaryExpr(..) => {
-            let (first, chain) = binary_chain(expr);
+            let (first, chain) = expr.operator_chain();
             let rest = chain.into_iter().rev().map(|(_, right)| right);
             walk_all(&mut std::iter::once(first).chain(rest));
         }

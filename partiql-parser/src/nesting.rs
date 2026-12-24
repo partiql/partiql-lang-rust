@@ -14,6 +14,8 @@ use crate::lexer::Token;
 /// The passes over a query recurse per level, so the limit bounds the stack they use. A chain
 /// such as `a + b + c` or `a AND b AND c` is one level however long it is, as the right operand
 /// of each operator ends at the next one. [`MAX_CHAIN`] limits its length.
+///
+/// A later version may raise this limit. That is not a breaking change.
 pub const MAX_NESTING: usize = 200;
 
 /// The longest chain of operators, such as the `AND`s of `a AND b AND c` or the `UNION`s of
@@ -21,17 +23,24 @@ pub const MAX_NESTING: usize = 200;
 /// [`LexicalError::ChainTooLong`](crate::LexicalError::ChainTooLong).
 ///
 /// A chain is a tree as deep as the chain is long: the first operator is in the left operand of
-/// the second, and so on. The limit is on the depth of that tree. An operator counts as 1, and a
-/// `JOIN`, a comma in `FROM`, an `INTERSECT` and an `EXCEPT` as 5. What is in an operand adds to
-/// it with 3 for each level of nesting, so a chain in brackets can be a little shorter.
-pub const MAX_CHAIN: usize = 1_024;
+/// the second, and so on. The limit is on the stack that the passes over that tree use. An
+/// operator counts as 1, a `UNION` as 6, and a `JOIN`, a comma in `FROM`, an `INTERSECT` and an
+/// `EXCEPT` as 24, so 256 joins fit. Each level of nesting around a chain or in its operands
+/// counts as 24 too, so a chain in brackets is shorter.
+///
+/// A later version may raise this limit or count an operator as less. That is not a breaking
+/// change.
+pub const MAX_CHAIN: usize = 6_144;
 
 /// What a join or a set operator other than `UNION` counts as in a chain: the passes over a
-/// query use more stack for one than for another operator.
-const HEAVY: usize = 5;
+/// query use more stack for one than for an operator of an expression.
+const HEAVY: usize = 24;
+
+/// What a `UNION` counts as in a chain, for the same reason.
+const UNION: usize = 6;
 
 /// What a level of nesting counts as in a chain, for the same reason.
-const NESTED: usize = 3;
+const NESTED: usize = 24;
 
 /// What opened a level of nesting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,7 +214,7 @@ impl Nesting {
                 let before = self.end_part(Precedence::Join).level;
                 let links = match before {
                     Level::Operator(Precedence::SetOp) => HEAVY,
-                    _ => 1,
+                    _ => UNION,
                 };
                 self.set_operator(Precedence::Union, links);
             }
@@ -427,7 +436,7 @@ mod tests {
         for (query, expected) in [
             ("a", 0),
             ("a + b", 1),
-            ("a + b - c * d", 2 + 2),
+            ("a + b - c * d", 1 + NESTED),
             ("a * b + c", 2),
             ("a * b * c + d + e", 4),
             ("a = b AND c = d AND e = f", 1 + NESTED + 1),
@@ -458,14 +467,14 @@ mod tests {
             ),
             ("SELECT * FROM a, b GROUP BY c, d, e ORDER BY f, g", HEAVY),
             // Set operators
-            ("a UNION b OUTER UNION ALL c", 2),
+            ("a UNION b OUTER UNION ALL c", 2 * UNION),
             (
                 "SELECT a FROM b, c UNION SELECT d UNION SELECT e",
-                HEAVY + 2,
+                HEAVY + 2 * UNION,
             ),
             ("SELECT a UNION SELECT b FROM c, d", HEAVY + NESTED),
-            ("a UNION b EXCEPT c UNION d", 1 + 2 * HEAVY),
-            ("a UNION b LIMIT 1 UNION c", 1 + HEAVY),
+            ("a UNION b EXCEPT c UNION d", UNION + 2 * HEAVY),
+            ("a UNION b LIMIT 1 UNION c", UNION + HEAVY),
             ("a INTERSECT b", HEAVY),
         ] {
             assert_eq!(measure(query).1, expected, "`{query}`");

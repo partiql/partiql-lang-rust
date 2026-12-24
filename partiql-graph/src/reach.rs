@@ -229,7 +229,10 @@ fn reads_only(expr: &ValueExpr, variables: &[String], allowed: &[&str]) -> bool 
                 })
         }
         ValueExpr::UnExpr(_, e) => reads_only(e, variables, allowed),
-        ValueExpr::BinaryExpr(_, l, r) => each(&mut [l.as_ref(), r.as_ref()].into_iter()),
+        ValueExpr::BinaryExpr(..) => {
+            let (first, chain) = expr.operator_chain();
+            each(&mut std::iter::once(first).chain(chain.into_iter().rev().map(|(_, r)| r)))
+        }
         ValueExpr::DynamicLookup(lookups) => each(&mut lookups.iter()),
         ValueExpr::TupleExpr(t) => each(&mut t.attrs.iter().chain(&t.values)),
         ValueExpr::ListExpr(l) => each(&mut l.elements.iter()),

@@ -6,13 +6,14 @@ use crate::eval::evaluable::{
     EvalOuterUnion, EvalSubQueryExpr, Evaluable, Every, GraphCountSource, Max, Min, Sum,
 };
 use crate::eval::expr::{
-    is_cast_target, BindError, BindEvalExpr, EvalBagExpr, EvalBetweenExpr, EvalCastExpr,
-    EvalCollFn, EvalDynamicLookup, EvalExpr, EvalExtractFn, EvalFnAbs, EvalFnBaseTableExpr,
-    EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnOverlay, EvalFnPosition,
-    EvalFnSubstring, EvalGraphElementCall, EvalGraphGroup, EvalGraphMatch, EvalIsTypeExpr,
-    EvalJsonOp, EvalJsonParse, EvalLikeMatch, EvalLikeNonStringNonLiteralMatch, EvalListExpr,
-    EvalLitExpr, EvalOpBinary, EvalOpUnary, EvalOverlapsExpr, EvalPath, EvalPathLength,
-    EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn, EvalTupleExpr, EvalVarRef, JsonOpKind,
+    is_cast_target, BindError, BindEvalExpr, ChainOperand, EvalBagExpr, EvalBetweenExpr,
+    EvalCastExpr, EvalChain, EvalCollFn, EvalDynamicLookup, EvalExpr, EvalExtractFn, EvalFnAbs,
+    EvalFnBaseTableExpr, EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnOverlay,
+    EvalFnPosition, EvalFnSubstring, EvalGraphElementCall, EvalGraphGroup, EvalGraphMatch,
+    EvalIsTypeExpr, EvalJsonOp, EvalJsonParse, EvalLikeMatch, EvalLikeNonStringNonLiteralMatch,
+    EvalListExpr, EvalLitExpr, EvalOpBinary, EvalOpUnary, EvalOverlapsExpr, EvalPath,
+    EvalPathLength, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn, EvalTupleExpr, EvalVarRef,
+    JsonOpKind,
 };
 use crate::eval::graph::kernel::KernelHint;
 use crate::eval::graph::plan::FilterId;
@@ -613,7 +614,7 @@ impl<'c> EvaluatorPlanner<'c> {
     fn plan_value<const STRICT: bool>(&mut self, ve: &ValueExpr) -> Box<dyn EvalExpr> {
         match ve {
             ValueExpr::UnExpr(op, operand) => self.plan_unary::<{ STRICT }>(op, operand),
-            ValueExpr::BinaryExpr(op, lhs, rhs) => self.plan_binary::<{ STRICT }>(op, lhs, rhs),
+            ValueExpr::BinaryExpr(..) => self.plan_binary::<{ STRICT }>(ve),
             ValueExpr::Lit(lit) => self.plan_literal::<{ STRICT }>(lit),
             ValueExpr::Path(expr, components) => self.plan_path::<{ STRICT }>(expr, components),
             ValueExpr::VarRef(name, scope) => self.plan_var_ref::<{ STRICT }>(name, scope),
@@ -688,26 +689,24 @@ impl<'c> EvaluatorPlanner<'c> {
         self.unwrap_bind("unary operator", bind)
     }
 
-    /// The evaluator of a binary operator. A chain such as `a + b + c` nests to the left, so its
-    /// left operands are planned in a loop: a long chain takes no more stack than a short one.
-    fn plan_binary<const STRICT: bool>(
-        &mut self,
-        op: &BinaryOp,
-        lhs: &ValueExpr,
-        rhs: &ValueExpr,
-    ) -> Box<dyn EvalExpr> {
-        let (mut first, mut chain) = (lhs, vec![(op, rhs)]);
-        while let ValueExpr::BinaryExpr(op, lhs, rhs) = first {
-            chain.push((op, rhs));
-            first = lhs;
-        }
+    /// The evaluator of a binary operator, or of a chain such as `a + b + c`, which nests to the
+    /// left: a long chain takes no more stack than a short one.
+    fn plan_binary<const STRICT: bool>(&mut self, expr: &ValueExpr) -> Box<dyn EvalExpr> {
+        let (first, chain) = expr.operator_chain();
         let mut lhs = self.plan_value::<{ STRICT }>(first);
-        while let Some((op, rhs)) = chain.pop() {
+        let mut links = Vec::with_capacity(chain.len() - 1);
+        for (op, rhs) in chain.into_iter().rev() {
             let args = vec![lhs, self.plan_value::<{ STRICT }>(rhs)];
             let bind = EvalOpBinary::try_from(op).and_then(|op| op.bind::<{ STRICT }>(args));
-            lhs = self.unwrap_bind("binary operator", bind);
+            links.push(self.unwrap_bind("binary operator", bind));
+            lhs = Box::new(ChainOperand);
         }
-        lhs
+        let first = links.remove(0);
+        if links.is_empty() {
+            first
+        } else {
+            Box::new(EvalChain { first, links })
+        }
     }
 
     fn plan_literal<const STRICT: bool>(&mut self, lit: &Lit) -> Box<dyn EvalExpr> {

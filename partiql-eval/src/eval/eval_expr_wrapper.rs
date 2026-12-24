@@ -365,13 +365,42 @@ impl<const STRICT: bool, const N: usize, E: ExecuteEvalExpr<N>, ArgC: ArgChecker
         }
     }
 
+    /// Evaluates the expression. `first` is the value of the first argument when it is already
+    /// known.
+    #[inline]
+    fn evaluate_from<'a, 'c>(
+        &'a self,
+        first: Option<Cow<'a, Value>>,
+        bindings: &'a dyn RefTupleView<'a, Value>,
+        ctx: &'c dyn EvalContext,
+    ) -> Cow<'a, Value>
+    where
+        'c: 'a,
+    {
+        if STRICT && (ctx.has_errors()) {
+            return Cow::Owned(Missing);
+        }
+        let args = self.evaluate_args(first, bindings, ctx);
+        // An operand that failed is not an unknown: `<error> OR TRUE` must not keep a row
+        if STRICT && ctx.has_errors() {
+            return Cow::Owned(Missing);
+        }
+        match args {
+            ControlFlow::Continue(args) => self.expr.evaluate(args, ctx),
+            ControlFlow::Break(short_circuit) => Cow::Owned(short_circuit),
+        }
+    }
+
     /// Evaluate the input argument expressions in [`self.args`] in the environment, type check them,
     /// and convert them into an array of `N` `Cow<'_, Value>`s.
     ///
     /// If type-checking fails, the appropriate failure case of [`ArgCheckControlFlow`] is returned,
     /// else [`ArgCheckControlFlow::Continue`] is returned containing the `N` values.
+    ///
+    /// `first` is the value of the first argument when it is already known.
     pub fn evaluate_args<'a, 'c>(
         &'a self,
+        first: Option<Cow<'a, Value>>,
         bindings: &'a dyn RefTupleView<'a, Value>,
         ctx: &'c dyn EvalContext,
     ) -> ControlFlow<Value, [Cow<'a, Value>; N]>
@@ -391,6 +420,7 @@ impl<const STRICT: bool, const N: usize, E: ExecuteEvalExpr<N>, ArgC: ArgChecker
 
         match evaluate_and_validate_args::<{ STRICT }, ArgC, _>(
             &self.args,
+            first,
             |n| &self.types[n],
             bindings,
             ctx,
@@ -413,6 +443,7 @@ pub(crate) fn evaluate_and_validate_args<
     F: Fn(usize) -> &'t PartiqlShape,
 >(
     args: &'a [Box<dyn EvalExpr>],
+    mut first: Option<Cow<'a, Value>>,
     types: F,
     bindings: &'a dyn RefTupleView<'a, Value>,
     ctx: &'c dyn EvalContext,
@@ -427,7 +458,10 @@ where
     // Only the argument itself is evaluated here, as this recurses for each level of an
     // expression: what checking it needs is then not on the stack once per level.
     for (idx, arg) in args.iter().enumerate() {
-        let arg = arg.evaluate(bindings, ctx);
+        let arg = match first.take() {
+            Some(first) => first,
+            None => arg.evaluate(bindings, ctx),
+        };
         let checked =
             check_arg::<{ STRICT }, ArgC, _>(arg, idx, args.len(), &types, &mut propagate, ctx);
         match checked {
@@ -559,18 +593,19 @@ impl<const STRICT: bool, const N: usize, E: ExecuteEvalExpr<N>, ArgC: ArgChecker
         'c: 'a,
         'a: 'o,
     {
-        if STRICT && (ctx.has_errors()) {
-            return Cow::Owned(Missing);
-        }
-        let args = self.evaluate_args(bindings, ctx);
-        // An operand that failed is not an unknown: `<error> OR TRUE` must not keep a row
-        if STRICT && ctx.has_errors() {
-            return Cow::Owned(Missing);
-        }
-        match args {
-            ControlFlow::Continue(args) => self.expr.evaluate(args, ctx),
-            ControlFlow::Break(short_circuit) => Cow::Owned(short_circuit),
-        }
+        self.evaluate_from(None, bindings, ctx)
+    }
+
+    fn evaluate_with_first<'a, 'c>(
+        &'a self,
+        first: Cow<'a, Value>,
+        bindings: &'a dyn RefTupleView<'a, Value>,
+        ctx: &'c dyn EvalContext,
+    ) -> Cow<'a, Value>
+    where
+        'c: 'a,
+    {
+        self.evaluate_from(Some(first), bindings, ctx)
     }
 }
 
