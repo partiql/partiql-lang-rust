@@ -1,0 +1,548 @@
+//! Graph matches over a graph that PartiQL does not own, a sharded store with wide keys: both
+//! engines give what they give over the same graph in memory, with the same work.
+
+use partiql_catalog::catalog::PartiqlCatalog;
+use partiql_eval::plan::EvaluationMode;
+use partiql_graph_store::testkit::{check_store, ShardedTestStore, TestValue};
+use partiql_graph_store::{GraphStoreHandle, ScalarRef, SeedKey};
+use partiql_value::{tuple, Bag, EdgeDirection, Graph, GraphBuilder, SimpleGraph, Tuple, Value};
+use rust_decimal::Decimal;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+use crate::common::{compile, lower, parse, CountingContext};
+
+mod common;
+mod vm_runner;
+
+type Props<'a> = &'a [(&'a str, TestValue)];
+
+fn text(s: &str) -> TestValue {
+    TestValue::Str(s.to_string())
+}
+
+/// The nodes: id, labels, properties. A property named twice is a bag.
+fn with_nodes(each: &mut dyn FnMut(&str, &[&str], Props<'_>)) {
+    let int = TestValue::Int;
+    each("a", &["Person"], &[("name", text("Ann")), ("age", int(30))]);
+    each("b", &["Person"], &[("name", text("Bob")), ("age", int(25))]);
+    each(
+        "c",
+        &["Person", "Admin"],
+        &[("name", text("Cy")), ("age", TestValue::Null)],
+    );
+    each("d", &["Person"], &[("name", text("Di"))]);
+    each("e", &[], &[]);
+    each("f", &["City"], &[("tag", int(1)), ("tag", int(2))]);
+}
+
+const EDGES: &[(&str, &str, &str)] = &[
+    ("a", "Knows", "b"),
+    ("a", "Knows", "c"),
+    ("b", "Knows", "c"),
+    ("c", "Knows", "a"),
+    ("c", "Knows", "d"),
+    ("d", "Knows", "d"),
+    ("a", "Inside", "f"),
+    ("a", "Inside", "f"),
+    ("b", "Inside", "f"),
+    ("e", "Of", "a"),
+];
+
+fn store() -> ShardedTestStore {
+    let mut nodes = vec![];
+    with_nodes(&mut |id, labels, props| {
+        nodes.push((
+            id.to_string(),
+            labels.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            props
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.clone()))
+                .collect::<Vec<_>>(),
+        ));
+    });
+    let mut store = ShardedTestStore::new(3);
+    for (id, labels, props) in &nodes {
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let props: Vec<(&str, TestValue)> =
+            props.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
+        store = store.node(id, &labels, &props);
+    }
+    for (from, label, to) in EDGES {
+        store = store.edge(from, label, to);
+    }
+    store
+}
+
+fn in_memory() -> SimpleGraph {
+    let value = |v: &TestValue| match v {
+        TestValue::Int(i) => Value::from(*i),
+        TestValue::Str(s) => Value::from(s.as_str()),
+        _ => Value::Null,
+    };
+    let mut graph = Some(GraphBuilder::new());
+    with_nodes(&mut |id, labels, props| {
+        let mut payload = Tuple::new();
+        for (name, _) in props {
+            if payload.pairs().any(|(n, _)| n == name) {
+                continue;
+            }
+            let values: Vec<Value> = props
+                .iter()
+                .filter(|(n, _)| n == name)
+                .map(|(_, v)| value(v))
+                .collect();
+            let read = match values.as_slice() {
+                [one] => one.clone(),
+                _ => Value::from(Bag::from(values)),
+            };
+            payload.insert(name, read);
+        }
+        let payload = (!payload.is_empty()).then(|| Value::from(payload));
+        graph = graph.take().map(|g| g.node(id, labels.to_vec(), payload));
+    });
+    let mut graph = graph.expect("a builder");
+    for (i, (from, label, to)) in EDGES.iter().enumerate() {
+        graph = graph.edge(
+            format!("edge {i}"),
+            *from,
+            *to,
+            [*label],
+            None,
+            EdgeDirection::Directed,
+        );
+    }
+    graph.build().expect("a graph")
+}
+
+fn graph_value(graph: impl Into<Graph>) -> Value {
+    Value::Graph(Box::new(graph.into()))
+}
+
+/// What one engine gave: its rows or its first error, and its graph work.
+type Outcome = (Result<Value, String>, usize);
+
+fn eval(graph: &Value, strict: bool, limit: usize, query: &str) -> Outcome {
+    let mode = match strict {
+        true => EvaluationMode::Strict,
+        false => EvaluationMode::Permissive,
+    };
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let parsed = parse(query).expect("parse");
+    let lowered = lower(&catalog, &parsed).expect("lower");
+    let plan = compile(mode, &catalog, lowered).expect("compile");
+    let ctx = CountingContext::new(tuple![("g", graph.clone())].into(), limit);
+    let result = plan
+        .execute(&ctx)
+        .map(|r| r.result)
+        .map_err(|e| e.errors[0].to_string());
+    (result, ctx.used())
+}
+
+/// Runs `query` over `graph` on both engines and checks they agree.
+#[track_caller]
+fn both(graph: &Value, strict: bool, limit: usize, query: &str) -> Outcome {
+    let (result, used) = eval(graph, strict, limit, query);
+    let vm = vm_runner::run_vm(graph, strict, limit, query);
+    match (&result, &vm.result) {
+        (Ok(rows), Ok(vm_rows)) => {
+            assert_eq!(rows, vm_rows, "rows of `{query}` (strict: {strict})");
+            assert_eq!(used, vm.used, "work of `{query}` (strict: {strict})");
+        }
+        (Err(error), Err(vm_error)) => assert!(
+            vm_error.ends_with(error.trim_start_matches("Illegal State: ")),
+            "first error of `{query}` (strict: {strict}): {error} / {vm_error}"
+        ),
+        _ => panic!(
+            "`{query}` (strict: {strict}): eval {result:?}, VM {:?}",
+            vm.result
+        ),
+    }
+    (result, used)
+}
+
+/// Each query reads no edge id, which the two graphs name differently, and has one answer
+/// whatever order the elements come in.
+const QUERIES: &[&str] = &[
+    // Scans, labels and property reads
+    "MATCH (x) COLUMNS (ELEMENT_ID(x) AS i, x.name AS n)",
+    "MATCH (x:Person) COLUMNS (x.name AS n, x.\"age\" AS a)",
+    "MATCH (x:Person&!Admin) COLUMNS (x.NAME AS n)",
+    "MATCH (x:%) COLUMNS (ELEMENT_ID(x) AS i)",
+    "MATCH (x:Nobody) COLUMNS (ELEMENT_ID(x) AS i)",
+    "MATCH (x:City) COLUMNS (x.tag AS t)",
+    "MATCH (x) COLUMNS (x.name IS MISSING AS m, x.age IS NULL AS u, PROPERTY_EXISTS(x, age) AS p)",
+    "MATCH (x WHERE x.age > 26) COLUMNS (x.name AS n)",
+    "MATCH (x WHERE x.age = 25) COLUMNS (x.name AS n)",
+    "MATCH (x WHERE x.name = 'Ann') -[e]-> (y) COLUMNS (ELEMENT_ID(y) AS i)",
+    // Steps, each direction, parallel edges and self-loops
+    "MATCH (x) -[e:Knows]-> (y) COLUMNS (x.name AS n, y.name AS m)",
+    "MATCH (x) <-[e:Inside]- (y) COLUMNS (ELEMENT_ID(x) AS i, y.name AS m)",
+    "MATCH (x) -[e]- (y) COLUMNS (ELEMENT_ID(x) AS i, ELEMENT_ID(y) AS j, e.w AS w)",
+    "MATCH (x) ~[e]~ (y) COLUMNS (ELEMENT_ID(x) AS i)",
+    "MATCH (x) -[e:Knows|Inside]-> (y WHERE y.age IS NOT NULL) COLUMNS (x.name AS n, y.age AS a)",
+    "MATCH (x) -[e]-> (y) WHERE x.age > y.age COLUMNS (x.name AS n, y.name AS m)",
+    "MATCH (x) -[e]-> (y) COLUMNS (e IS LABELED Knows AS k, e IS DIRECTED AS d, x IS SOURCE OF e AS s, y IS DESTINATION OF e AS t)",
+    "MATCH (x) -> (y) -> (z) COLUMNS (ELEMENT_ID(x) AS i, ELEMENT_ID(z) AS k)",
+    "MATCH TRAIL (x) -> (y) -> (z) COLUMNS (ELEMENT_ID(x) AS i, ELEMENT_ID(z) AS k)",
+    "MATCH (x) -> (x) COLUMNS (ELEMENT_ID(x) AS i)",
+    // Joins
+    "MATCH (x:Person) -[:Knows]-> (y), (y) -[:Inside]-> (z) COLUMNS (x.name AS n, y.name AS m)",
+    "MATCH DIFFERENT EDGES (x) -[:Inside]-> (z), (y) -[:Inside]-> (z) COLUMNS (x.name AS n, y.name AS m)",
+    // Quantifiers, groups and selectors
+    "MATCH (x:Person) -[e:Knows]->{1,3} (y) COLUMNS (x.name AS n, y.name AS m, COUNT(e.w) AS c)",
+    "MATCH TRAIL (x WHERE x.name = 'Ann') -[e:Knows]->* (y) COLUMNS (ELEMENT_ID(y) AS i)",
+    "MATCH ACYCLIC (x) (-[e:Knows]-> (m WHERE m.name <> 'Bob')){1,3} (y) COLUMNS (ELEMENT_ID(y) AS i, COUNT(m.age) AS s)",
+    "MATCH p = ANY SHORTEST (x) -[e]->* (y) COLUMNS (ELEMENT_ID(x) AS i, ELEMENT_ID(y) AS j, PATH_LENGTH(p) AS n)",
+    "MATCH ALL SHORTEST (x WHERE x.name = 'Ann') -[e]->* (y) COLUMNS (ELEMENT_ID(y) AS j)",
+    // A property that only one WHERE reads, wherever a pattern has one
+    "MATCH ((x) -[e]-> (y) WHERE x.age > 26) COLUMNS (y.name AS n)",
+    "MATCH ((x) -[e]-> (y) WHERE y.age > 26){1,2} (z) COLUMNS (z.name AS n)",
+    "MATCH (x) -> (y) -> (z WHERE z.age > 26) COLUMNS (x.name AS n)",
+    "MATCH (x) -> (y), (y) -> (z) WHERE z.age > x.age COLUMNS (y.name AS n)",
+    "MATCH ANY SHORTEST (x WHERE x.age > 26) -[e]->+ (y WHERE y.age < 28) COLUMNS (y.name AS n)",
+    // A subquery may read anything, so its match reads whole elements
+    "MATCH (x:Person WHERE x.name IN (SELECT VALUE n FROM <<'Ann', 'Di'>> AS n)) COLUMNS (x.name AS n, x.age AS a)",
+    "MATCH (x:Person) COLUMNS (x['name'] AS n)",
+];
+
+/// How many names the test store's `for_each_prop_name` gives: those of its labels too.
+const NAMES: usize = 9;
+
+/// The rows of `query`, a pattern and its columns, and the count of its matches.
+fn queries(query: &str) -> [String; 2] {
+    let pattern = &query[..query.rfind(" COLUMNS").expect("columns")];
+    [
+        format!("SELECT VALUE r FROM GRAPH_TABLE (g {query}) AS r"),
+        format!("SELECT COUNT(*) AS n FROM GRAPH_TABLE (g {pattern} COLUMNS (1 AS k)) AS r"),
+    ]
+}
+
+#[test]
+fn a_store_gives_what_the_same_graph_in_memory_gives() {
+    let store = graph_value(GraphStoreHandle::new(store()));
+    let memory = graph_value(in_memory());
+    let whole = "SELECT VALUE r FROM (g MATCH (x:Person) -[e]-> (y)) AS r".to_string();
+    for query in QUERIES.iter().flat_map(|q| queries(q)).chain([whole]) {
+        for strict in [false, true] {
+            let (expected, work) = both(&memory, strict, usize::MAX, &query);
+            let (rows, used) = both(&store, strict, usize::MAX, &query);
+            match (&rows, &expected) {
+                (Ok(rows), Ok(expected)) => {
+                    assert_eq!(rows, expected, "`{query}` (strict: {strict})");
+                    let none = query.contains("Nobody") || query.contains("~[e]~");
+                    let empty = rows.sequence_iter().is_none_or(|mut r| r.next().is_none());
+                    assert!(none || !empty, "`{query}` found nothing");
+                    if !query.contains("COUNT(*)") {
+                        // A match that reads an unquoted name also pays for the names it looks at.
+                        assert!(
+                            [work, work + NAMES].contains(&used),
+                            "work of `{query}` (strict: {strict}): {used}, in memory {work}"
+                        );
+                    }
+                }
+                // Which element's error comes first depends on the order of the elements.
+                (Err(a), Err(b)) if strict => assert!(
+                    [a, b].iter().all(|e| e.contains("found no value")),
+                    "`{query}`: {a}, not {b}"
+                ),
+                _ => panic!("`{query}` (strict: {strict}): {rows:?}, not {expected:?}"),
+            }
+        }
+    }
+}
+
+fn rows(columns: &str) -> String {
+    format!("SELECT VALUE r FROM GRAPH_TABLE (g {columns}) AS r")
+}
+
+fn handle(store: ShardedTestStore) -> Value {
+    graph_value(GraphStoreHandle::new(store))
+}
+
+#[test]
+fn every_kind_of_graph_keeps_the_rules_of_a_store() {
+    let labels = ["Person", "Admin", "City", "Knows", "Inside", "Of", "Nobody"];
+    let keys = [SeedKey::Int(25), SeedKey::Int(1), SeedKey::Str("Ann")];
+    check_store(&store(), &labels, &keys).expect("the store");
+    check_store(&store().with_seeds(), &labels, &keys).expect("the store with an index");
+    check_store(&GraphStoreHandle::new(store().with_seeds()), &labels, &keys).expect("a handle");
+    let broken = check_store(&backward_store(), &labels, &keys);
+    assert!(broken.is_err(), "an index in the wrong order");
+
+    let mut graph = in_memory();
+    check_store(&graph, &labels, &keys).expect("a graph value");
+    // Undirected edges, a self-loop among them, and edges with no label
+    graph = GraphBuilder::new()
+        .node("a", ["Person"], None)
+        .node("b", Vec::<String>::new(), Some(Value::from(1)))
+        .edge("u", "a", "b", ["Knows"], None, EdgeDirection::Undirected)
+        .edge("v", "b", "a", ["Knows"], None, EdgeDirection::Undirected)
+        .edge("w", "a", "a", ["Knows"], None, EdgeDirection::Undirected)
+        .edge(
+            "d",
+            "b",
+            "b",
+            Vec::<String>::new(),
+            None,
+            EdgeDirection::Directed,
+        )
+        .build()
+        .expect("a graph");
+    check_store(&graph, &labels, &keys).expect("a graph with undirected edges");
+    check_store(&**graph.topology(), &labels, &keys).expect("a topology");
+}
+
+/// Wherever the store fails, the query is an error on each engine and never a short answer.
+#[test]
+fn a_store_failure_is_an_error_at_every_call() {
+    /// More calls than any of the queries makes.
+    const ENOUGH: u64 = 10_000;
+    let failures = [
+        "the graph store failed while matching path pattern 1 of 1",
+        "the graph store failed while matching path pattern 1 of 2",
+        "the graph store failed while matching path pattern 2 of 2",
+        "the graph store failed while reading a property",
+        "the graph store failed",
+    ];
+    let texts = [
+        rows("MATCH (x:Person WHERE x.age > 26) -[e:Knows]-> (y) COLUMNS (ELEMENT_ID(y) AS i, y.name AS n, e IS LABELED Of AS l)"),
+        rows("MATCH (x WHERE x.age = 25) -[e]- (y) COLUMNS (y.name AS n)"),
+        rows("MATCH ANY SHORTEST (x WHERE x.name = 'Ann') -[e:Knows]->* (y) COLUMNS (y.name AS n)"),
+        rows("MATCH (x:Person) -[:Knows]-> (y), (y) -[:Inside]-> (z) COLUMNS (x.name AS n)"),
+        rows("MATCH TRAIL (x WHERE x.name = 'Ann') -[e:Knows]->{1,2} (y) COLUMNS (COUNT(e.w) AS c)"),
+        "SELECT COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (x) -> (y) -> (z) COLUMNS (1 AS k)) AS r"
+            .to_string(),
+        "SELECT VALUE r FROM (g MATCH (x:Person) -[e]-> (y)) AS r".to_string(),
+    ];
+    for text in &texts {
+        for strict in [false, true] {
+            let expected = both(&handle(store().with_seeds()), strict, usize::MAX, text).0;
+            for vm in [false, true] {
+                let run = |calls| {
+                    let graph = handle(store().with_seeds().failing_after(calls));
+                    match vm {
+                        false => eval(&graph, strict, usize::MAX, text).0,
+                        true => vm_runner::run_vm(&graph, strict, usize::MAX, text).result,
+                    }
+                };
+                let at = |calls| format!("`{text}` (strict: {strict}, VM: {vm}), call {calls}");
+                let mut failed = 0;
+                for calls in 0..ENOUGH {
+                    match run(calls) {
+                        Err(e) if failures.iter().any(|f| e.ends_with(f)) => failed += 1,
+                        done => {
+                            assert_eq!(done.is_ok(), expected.is_ok(), "{}: {done:?}", at(calls));
+                            if let (Ok(rows), Ok(expected)) = (done, &expected) {
+                                assert_eq!(&rows, expected, "{}", at(calls));
+                                break;
+                            }
+                        }
+                    }
+                }
+                assert!(failed > 0, "{} does not fail", at(0));
+            }
+        }
+    }
+}
+
+/// An index of the store gives the rows of a scan, for less work, and its budget errors are the
+/// same on both engines.
+#[test]
+fn an_index_of_the_store_seeds_the_head() {
+    let scanned = handle(store());
+    let seeded = handle(store().with_seeds());
+    for columns in [
+        "MATCH (x WHERE x.age = 25) COLUMNS (x.name AS n)",
+        "MATCH (x:Person WHERE x.name = 'Ann') -[e]-> (y) COLUMNS (ELEMENT_ID(y) AS i)",
+    ] {
+        let text = rows(columns);
+        let (expected, scan) = both(&scanned, false, usize::MAX, &text);
+        let (found, seed) = both(&seeded, false, usize::MAX, &text);
+        assert_eq!(found, expected, "{text}");
+        assert!(seed < scan, "{text}: {seed} units, a scan {scan}");
+        for limit in 0..=seed {
+            let limited = both(&seeded, false, limit, &text).0;
+            assert_eq!(
+                limited.is_ok(),
+                limit == seed,
+                "{text} at {limit}: {limited:?}"
+            );
+        }
+        // A strict read of a property that a node does not have is an error, which a scan finds.
+        let strict = both(&seeded, true, usize::MAX, &text);
+        assert_eq!(strict, both(&scanned, true, usize::MAX, &text), "{text}");
+    }
+    // No node has a property that the store does not know, so nothing is scanned.
+    let unknown = rows("MATCH (x WHERE x.\"nothing\" = 1) COLUMNS (x.\"name\" AS n)");
+    assert_eq!(both(&scanned, false, 0, &unknown).1, 0);
+}
+
+/// Looking an unquoted name up reads every property name of the store, once per run of the match.
+#[test]
+fn looking_a_name_up_is_charged() {
+    let graph = handle(store());
+    let quoted = "GRAPH_TABLE (g MATCH (x:Nobody) COLUMNS (x.\"name\" AS n)) AS r";
+    let unquoted = quoted.replace('"', "");
+    let query = |table: &str| format!("SELECT VALUE r FROM <<1, 2>> AS t, {table}");
+    let all = both(&graph, false, usize::MAX, &query(quoted)).1 + 2 * NAMES;
+    let (rows, used) = both(&graph, false, all, &query(&unquoted));
+    assert!(rows.is_ok(), "{rows:?}");
+    assert_eq!(used, all);
+    for limit in 0..all {
+        let error = both(&graph, false, limit, &query(&unquoted))
+            .0
+            .expect_err("an error");
+        assert!(
+            error.contains("passed its limit") && error.ends_with("path pattern 1 of 1"),
+            "{error}"
+        );
+    }
+}
+
+/// A caller that catches a store's panic gets no more rows from the query. `run_vm` checks it.
+#[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "a panic ends the process")]
+fn a_query_ends_when_its_store_panics() {
+    let query = "SELECT VALUE r FROM <<1, 2, 3>> AS t, GRAPH_TABLE (g MATCH (x WHERE x.age > 26) -[e:Knows]-> (y) COLUMNS (y.name AS n)) AS r";
+    let mut panics = 0;
+    loop {
+        let graph = handle(store().panicking_at(panics));
+        let run = catch_unwind(AssertUnwindSafe(|| {
+            vm_runner::run_vm(&graph, false, usize::MAX, query)
+        }));
+        match run {
+            Ok(done) => {
+                assert!(done.result.is_ok(), "{:?}", done.result);
+                break;
+            }
+            Err(panic) => {
+                let text = panic.downcast_ref::<String>().expect("a message");
+                assert!(text.contains("the store panics"), "call {panics}: {text}");
+            }
+        }
+        panics += 1;
+    }
+    assert!(panics > 0, "no call panics");
+}
+
+/// A store with several nodes of one name, which its index gives in the wrong order.
+fn backward_store() -> ShardedTestStore {
+    (0..5).fold(store().with_backward_seeds(), |store, i| {
+        store.node(&format!("twin {i}"), &[], &[("name", text("Ann"))])
+    })
+}
+
+#[test]
+fn an_index_in_the_wrong_order_is_an_error() {
+    let store = backward_store();
+    let query = rows("MATCH (x WHERE x.name = 'Ann') COLUMNS (ELEMENT_ID(x) AS i)");
+    let error = both(&handle(store), false, usize::MAX, &query).0;
+    let error = error.expect_err("an error");
+    assert!(
+        error.ends_with("the graph store broke its contract while matching path pattern 1 of 1: a seed list was not in node order"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_unquoted_name_of_two_properties_is_ambiguous() {
+    let graph = handle(
+        ShardedTestStore::new(2)
+            .node("a", &[], &[("name", text("Ann"))])
+            .node("b", &[], &[("NAME", text("Bob"))]),
+    );
+    for strict in [false, true] {
+        for columns in [
+            "MATCH (x) COLUMNS (x.name AS n)",
+            "MATCH (x WHERE x.Name = 'Ann') COLUMNS (ELEMENT_ID(x) AS n)",
+            // Also when the match reads whole elements
+            "MATCH (x WHERE ELEMENT_ID(x) IN (SELECT VALUE n FROM <<'a'>> AS n)) COLUMNS (x.name AS n)",
+        ] {
+            let error = both(&graph, strict, usize::MAX, &rows(columns)).0;
+            let error = error.expect_err("an error");
+            assert!(error.contains("matches 2 properties"), "{error}");
+        }
+    }
+    let whole = "SELECT VALUE r FROM (g MATCH (x WHERE x.name = 'Ann')) AS r";
+    let error = both(&graph, false, usize::MAX, whole)
+        .0
+        .expect_err("an error");
+    assert!(error.contains("matches 2 properties"), "{error}");
+    // Each row of that form is a tuple of its own, where a name finds the first attribute.
+    let tuples = "SELECT VALUE r.x.name FROM (g MATCH (x)) AS r";
+    assert!(both(&graph, false, usize::MAX, tuples).0.is_ok());
+    let quoted = rows("MATCH (x WHERE x.\"NAME\" = 'Bob') COLUMNS (x.\"NAME\" AS n)");
+    let found = both(&graph, false, usize::MAX, &quoted).0;
+    assert_eq!(
+        found,
+        Ok(Value::from(Bag::from(vec![Value::from(tuple![(
+            "n", "Bob"
+        )])])))
+    );
+}
+
+/// The value of property `v`, or the error of reading it.
+fn read(scalar: ScalarRef<'static>) -> Result<Value, String> {
+    let store = ShardedTestStore::new(1).node("a", &[], &[("v", TestValue::Scalar(scalar))]);
+    let graph = handle(store);
+    let whole = "SELECT VALUE r.x.v FROM (g MATCH (x)) AS r";
+    let one = both(
+        &graph,
+        false,
+        usize::MAX,
+        "SELECT VALUE r.v FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.v AS v)) AS r",
+    )
+    .0;
+    assert_eq!(one, both(&graph, false, usize::MAX, whole).0);
+    one.map(|rows| rows.into_iter().next().expect("a row"))
+}
+
+#[test]
+fn a_value_out_of_range_is_an_error() {
+    assert_eq!(read(ScalarRef::Bool(true)), Ok(Value::from(true)));
+    assert_eq!(read(ScalarRef::UInt(7)), Ok(Value::from(7)));
+    assert_eq!(read(ScalarRef::Float(1.5)), Ok(Value::from(1.5)));
+    assert_eq!(read(ScalarRef::Str("Ann".into())), Ok(Value::from("Ann")));
+    assert_eq!(
+        read(ScalarRef::UInt(u64::MAX)),
+        Ok(Value::from(Decimal::from(u64::MAX)))
+    );
+    let decimal = |mantissa, scale| read(ScalarRef::Decimal { mantissa, scale });
+    assert_eq!(decimal(-1234, 2), Ok(Value::from(Decimal::new(-1234, 2))));
+    let time = |nanos, offset_minutes| {
+        read(ScalarRef::Timestamp {
+            nanos,
+            offset_minutes,
+        })
+    };
+    assert!(time(1_500_000_000, None).is_ok());
+    assert!(time(1_500_000_000, Some(-90)).is_ok());
+    let past = |what| {
+        Err(format!(
+            "a property in this graph has a {what} that PartiQL cannot hold"
+        ))
+    };
+    let end = |r: Result<Value, String>| {
+        r.map_err(|e| e.trim_start_matches("Illegal State: ").to_string())
+    };
+    assert_eq!(end(decimal(i128::MAX, 0)), past("decimal"));
+    assert_eq!(end(decimal(1, 200)), past("decimal"));
+    assert_eq!(end(time(i128::MAX, None)), past("timestamp"));
+    assert_eq!(end(time(0, Some(i16::MAX))), past("timestamp"));
+}
+
+/// A store equals only itself, however many handles it has.
+#[test]
+fn a_store_is_one_value() {
+    let one = GraphStoreHandle::new(store());
+    let graphs = |h: &GraphStoreHandle| graph_value(h.clone());
+    let list = vec![graphs(&one), graphs(&one), handle(store())];
+    assert_eq!(list[0], list[1]);
+    assert_ne!(list[0], list[2]);
+    let distinct = "SELECT COUNT(*) AS n FROM (SELECT DISTINCT VALUE x FROM g AS x) AS y";
+    let count = both(&Value::from(Bag::from(list)), false, usize::MAX, distinct).0;
+    assert_eq!(
+        count,
+        Ok(Value::from(Bag::from(vec![Value::from(tuple![("n", 2)])])))
+    );
+}

@@ -1,5 +1,6 @@
 //! Counts of the work one evaluation of a graph pattern does.
 
+use partiql_graph_store::StoreError;
 use std::cell::Cell;
 
 /// Counts of the work one evaluation of a graph pattern does. Every update saturates, so no
@@ -47,6 +48,13 @@ pub(crate) enum StopReason {
     /// The host failed ([`GraphHost::failed`](crate::GraphHost::failed)), and holds its own
     /// error.
     HostFailed,
+    /// The store failed while matching or joining path pattern `pattern` (from 0) of
+    /// `patterns`.
+    Store {
+        error: StoreError,
+        pattern: usize,
+        patterns: usize,
+    },
 }
 
 /// A count that can be added and multiplied without wrapping.

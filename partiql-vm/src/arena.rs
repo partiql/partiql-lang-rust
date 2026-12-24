@@ -188,7 +188,8 @@ impl Arena {
         self.current.set(mark.chunk);
         self.offset.set(mark.offset);
         // SAFETY: as in `alloc_graph`. Dropping an `Arc` here may drop a graph whose payloads
-        // hold graphs, which never touches this arena.
+        // hold graphs, or run the `Drop` of a graph store. Neither reaches this arena: it is
+        // private to the crate, and a store is `'static`, so it holds no reference into it.
         let graphs = unsafe { &mut *self.graphs.get() };
         if mark.graphs < graphs.len() {
             graphs.truncate(mark.graphs);

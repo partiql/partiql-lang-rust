@@ -26,6 +26,7 @@ partiql-common = { path = "../partiql-common", version = "0.15.*" }
 partiql-logical = { path = "../partiql-logical", version = "0.15.*" }
 partiql-value = { path = "../partiql-value", version = "0.15.*" }
 partiql-graph = { path = "../partiql-graph", version = "0.15.*" }
+partiql-graph-store = { path = "../partiql-graph-store", version = "0.15.*" }
 partiql-json = { path = "../partiql-json", version = "0.15.*" }
 partiql-catalog = { path = "../partiql-catalog", version = "0.15.*" }
 partiql-types = { path = "../partiql-types", version = "0.15.*" }

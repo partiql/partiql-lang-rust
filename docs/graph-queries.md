@@ -150,6 +150,167 @@ fn people_graph() -> Value {
 }
 ```
 
+### With a graph store
+
+An application whose graph is somewhere else, such as in its own tables, does not have to copy it
+into a graph value. It implements `GraphStore` from the `partiql-graph-store` crate
+(EXPERIMENTAL), and a query reads the nodes, edges and properties it needs through that. This
+store has people, each with a name, and who knows whom:
+
+<!-- partiql/tests/graph_store_example.rs copies this code. Keep the two in sync. -->
+
+```rust
+use partiql_graph_store::Elem::{Edge, Node};
+use partiql_graph_store::{
+    Adjacent, EdgeDirection, EdgeEnds, ElemKind, GraphStore, GraphStoreHandle, NoNative, PropRead,
+    ScalarRef, StoreElem, StoreError,
+};
+use partiql_value::{Graph, Value};
+use std::borrow::Cow;
+use std::ops::ControlFlow;
+
+/// People, by position, and who knows whom. An edge's key is its position too.
+struct People {
+    names: Vec<String>,
+    knows: Vec<(u32, u32)>,
+}
+
+impl GraphStore for People {
+    type Node = u32;
+    type Edge = u32;
+    type Label = u32;
+    type Prop = u32;
+    type Native = NoNative;
+
+    fn node_count(&self) -> u64 {
+        self.names.len() as u64
+    }
+
+    // Every node is a Person and every edge is a Knows, so one key does for both kinds.
+    fn label(&self, name: &str, kind: ElemKind) -> Result<Option<u32>, StoreError> {
+        let has = match kind {
+            ElemKind::Node => name == "Person",
+            ElemKind::Edge => name == "Knows",
+        };
+        Ok(has.then_some(0))
+    }
+
+    fn has_label(&self, _: StoreElem<Self>, _: u32) -> Result<bool, StoreError> {
+        Ok(true)
+    }
+
+    fn has_any_label(&self, _: StoreElem<Self>) -> Result<bool, StoreError> {
+        Ok(true)
+    }
+
+    fn prop(&self, name: &str) -> Result<Option<u32>, StoreError> {
+        Ok((name == "name").then_some(0))
+    }
+
+    fn for_each_prop_name<F>(&self, mut f: F) -> Result<(), StoreError>
+    where
+        F: FnMut(&str, u32) -> ControlFlow<()>,
+    {
+        let _ = f("name", 0);
+        Ok(())
+    }
+
+    fn ends(&self, edge: u32) -> Result<EdgeEnds<u32>, StoreError> {
+        let (from, to) = *self.knows.get(edge as usize).ok_or(StoreError::Failed)?;
+        Ok(EdgeEnds {
+            from,
+            to,
+            direction: EdgeDirection::Directed,
+        })
+    }
+
+    fn for_each_node<F>(&self, f: F) -> Result<(), StoreError>
+    where
+        F: FnMut(u32) -> ControlFlow<()>,
+    {
+        let _ = (0..self.names.len() as u32).try_for_each(f);
+        Ok(())
+    }
+
+    fn for_each_neighbor<F>(
+        &self,
+        node: u32,
+        dir: Adjacent,
+        _: Option<u32>,
+        mut f: F,
+    ) -> Result<(), StoreError>
+    where
+        F: FnMut(u32, u32) -> ControlFlow<()>,
+    {
+        for (edge, (from, to)) in (0..).zip(&self.knows) {
+            let other = match dir {
+                Adjacent::Out if *from == node => *to,
+                Adjacent::In if *to == node => *from,
+                _ => continue,
+            };
+            if f(edge, other).is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn read(&self, elem: StoreElem<Self>, _: u32) -> Result<PropRead<'_, NoNative>, StoreError> {
+        Ok(match elem {
+            Node(n) => PropRead::Scalar(ScalarRef::Str(Cow::Borrowed(&self.names[n as usize]))),
+            Edge(_) => PropRead::Missing,
+        })
+    }
+
+    fn for_each_prop<F>(&self, elem: StoreElem<Self>, mut f: F) -> Result<(), StoreError>
+    where
+        F: FnMut(&str, PropRead<'_, NoNative>) -> ControlFlow<()>,
+    {
+        if let Node(_) = elem {
+            let _ = f("name", self.read(elem, 0)?);
+        }
+        Ok(())
+    }
+
+    fn element_id(&self, elem: StoreElem<Self>) -> Result<Cow<'_, str>, StoreError> {
+        Ok(Cow::Owned(match elem {
+            Node(n) => format!("person {n}"),
+            Edge(e) => format!("knows {e}"),
+        }))
+    }
+}
+
+fn people_store() -> Value {
+    let names = ["Alice", "Bob", "Carol"].map(String::from).to_vec();
+    let store = People {
+        names,
+        knows: vec![(0, 1), (1, 2)],
+    };
+    Value::from(Graph::Store(GraphStoreHandle::new(store)))
+}
+```
+
+Bind the value like any graph. The rules a store must keep are in the documentation of
+`GraphStore`. A query checks only some of them, and a store that breaks another gives wrong rows
+with no error. `check_store`, behind the crate's `testkit` feature, checks them all over a small
+graph, so call it in a test of your store.
+
+A query over a store differs from one over a graph value in these ways:
+
+- An unquoted property name that matches two properties of the store, such as `name` and `Name`,
+  is an error. A graph value gives the first one the element has. Inside a subquery of the match,
+  and over the tuples that `(g MATCH ...)` returns, a store gives the first one too.
+- Looking up an unquoted property name charges one unit of the
+  [work budget](#the-work-budget) for each property name in the store, each time the match runs. A quoted
+  name charges nothing.
+- A store equals only itself, for `=` and for `DISTINCT`. Two stores with the same content are
+  not equal.
+- A store may answer `property = literal` from an index of its own (`GraphStore::seed`). A query
+  asks it only in `Permissive` mode, for a `WHERE` that is that one comparison. The match then
+  charges only for the nodes the index gives.
+- A store that fails stops the query with an error in both modes.
+- A store cannot be written as Ion, and prints as `<graph store>`.
+
 ## Run a query
 
 Bind the graph to a name in the evaluation context, then parse, plan and evaluate as usual:
@@ -1209,7 +1370,7 @@ How it differs from `GRAPH_TABLE`:
 
 ## Common errors
 
-All but the last two errors come from planning (`LogicalPlanner::lower`), before the query
+All but the last four errors come from planning (`LogicalPlanner::lower`), before the query
 runs.
 
 | Query | Error | Fix |
@@ -1237,6 +1398,8 @@ runs.
 | `(g MATCH p = (a) -> (b))` | ``Not yet implemented: path variables in the (g MATCH ...) form, which does not define a path result; write `GRAPH_TABLE (g MATCH p = ... COLUMNS (PATH_LENGTH(p) AS len))` `` | Use `GRAPH_TABLE`. |
 | `('not a graph' MATCH (x))` | ``Illegal State: expected a graph, found `STRING` `` in `Strict` mode; `MISSING` in `Permissive` mode | Bind a graph value. |
 | `MATCH (p:Person) COLUMNS (p.age AS age)`, with Carol, who has no `age` | ``Illegal State: path step `.age` found no value in a value of type `STRUCT` `` in `Strict` mode, even under `IS MISSING`; `MISSING` in `Permissive` mode | Keep only the elements that have it, as in `MATCH (p:Person WHERE PROPERTY_EXISTS(p, age)) COLUMNS (p.age AS age)`, which returns Alice's and Bob's ages in both modes. `PROPERTY_EXISTS` tests for the property without reading it. Or run in `Permissive` mode. |
+| `COLUMNS (p.name AS n)`, over a store that has `name` and `Name` | ``property name `name` matches 2 properties of this graph that differ only in case; quote the name`` | Write `p."name"`. |
+| Any query over a store that fails | `the graph store failed while matching path pattern 1 of 1`, or `the graph store failed while reading a property` | Look at the store's own log. The error does not say what failed. |
 
 Three more things to check when a query returns fewer rows than you expect:
 

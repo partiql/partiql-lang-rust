@@ -7,5 +7,5 @@ pub(crate) mod host;
 pub(crate) mod kernel;
 pub(crate) mod seed;
 
-pub(crate) use partiql_graph::{evaluator, plan, simple_graph};
+pub(crate) use partiql_graph::{evaluator, plan};
 pub use partiql_graph::{string_graph, types};
