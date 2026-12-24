@@ -7,6 +7,7 @@ use crate::plan::{
     PathPatternMatch, SearchPrefix, TripleStepMatch, ValueFilter,
 };
 use crate::search::{PathProgram, Search};
+use crate::store_engine::no_where;
 use crate::string_graph::StringGraphTypes;
 use crate::types::GraphTypes;
 use crate::unroll::Unrolled;
@@ -193,6 +194,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             groups: Some(Groups {
                 variable,
                 matches: FxIndexMap::default(),
+                last: 0,
             }),
         };
         let done = if counts_last_level(&matcher) {
@@ -786,22 +788,28 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             })
             .collect();
         let last_step = steps.len() - 1;
+        // A counted last step with no variable repeated and no path mode to check needs only the
+        // number of its steps from each path, when the engine can count them. It charges the
+        // count read, not the paths counted.
+        let last_edge = 2 * last_step + 1;
+        let factored = count.is_some()
+            && path_mode == PathMode::Walk
+            && earlier[last_edge].is_none()
+            && earlier[last_edge + 1].is_none()
+            // The last step binds no element that the count is grouped by.
+            && grouped.is_none_or(|p| p < last_edge);
         for (k, step) in steps.iter().enumerate() {
             let (edge_pos, node_pos) = (2 * k + 1, 2 * k + 2);
             let mut extended = vec![];
-            // A counted last step with no variable repeated and no path mode to check needs
-            // only the number of its steps from each path, when the engine can count them. It
-            // charges the count read, not the paths counted.
-            let factored = k == last_step
-                && count.is_some()
-                && path_mode == PathMode::Walk
-                && earlier[edge_pos].is_none()
-                && earlier[node_pos].is_none()
-                // The last step binds no element that the count is grouped by.
-                && grouped.is_none_or(|p| p < edge_pos);
+            // The last step, counted as soon as a path reaches it, so that the path is not kept.
+            // A WHERE of this step is evaluated for every path before the last step is charged,
+            // so that a budget error does not hide an error it records.
+            let next = steps
+                .get(k + 1)
+                .filter(|_| factored && k + 1 == last_step && no_where(step));
             for path in &paths {
                 let from = path.tail.last().map(|(_, n)| n).unwrap_or(&path.head);
-                if factored {
+                if factored && k == last_step {
                     if let Some(found) = self.graph.count_steps(from, step) {
                         if let Some(count) = count.as_deref_mut() {
                             let element = grouped.and_then(|p| path.element(p));
@@ -840,16 +848,19 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     }
                     // A kept path costs its length, as it is copied.
                     self.graph.charge(kept_path_cost(path.tail.len()))?;
-                    if k == last_step {
-                        if let Some(count) = count.as_deref_mut() {
-                            let element = grouped.and_then(|p| match p {
-                                p if p == edge_pos => Some(GraphElement::Edge(&e)),
-                                p if p == node_pos => Some(GraphElement::Node(&n)),
-                                p => path.element(p),
-                            });
-                            self.add_count(count, element, 1)?;
-                            continue;
-                        }
+                    // The paths that this one becomes, when they are counted and not kept.
+                    let found = match next {
+                        Some(last) => self.graph.count_steps(&n, last).transpose()?,
+                        None => (k == last_step).then_some(1),
+                    };
+                    if let (Some(count), Some(found)) = (count.as_deref_mut(), found) {
+                        let element = grouped.and_then(|p| match p {
+                            p if p == edge_pos => Some(GraphElement::Edge(&e)),
+                            p if p == node_pos => Some(GraphElement::Node(&n)),
+                            p => path.element(p),
+                        });
+                        self.add_count(count, element, found)?;
+                        continue;
                     }
                     let mut tail = path.tail.clone();
                     tail.push((e, n));
@@ -916,6 +927,8 @@ impl<GT: GraphTypes> Default for Count<'_, GT> {
 struct Groups<'v, GT: GraphTypes> {
     variable: &'v str,
     matches: FxIndexMap<GroupElement<GT>, usize>,
+    /// The position in `matches` of the group added to last.
+    last: usize,
 }
 
 impl<GT: GraphTypes> Groups<'_, GT> {
@@ -925,7 +938,16 @@ impl<GT: GraphTypes> Groups<'_, GT> {
             GraphElement::Node(n) => GroupElement::Node(n.clone()),
             GraphElement::Edge(e) => GroupElement::Edge(e.clone()),
         };
-        *self.matches.entry(element).or_default() += found;
+        // The paths from one head come together, so the group is often the last one.
+        if let Some((last, matches)) = self.matches.get_index_mut(self.last) {
+            if *last == element {
+                *matches += found;
+                return;
+            }
+        }
+        let entry = self.matches.entry(element);
+        self.last = entry.index();
+        *entry.or_default() += found;
     }
 }
 

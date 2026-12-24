@@ -12,6 +12,7 @@ use crate::result::{GraphElement, PathPatternNodes, Triple};
 use crate::stats::{product_exceeds, MatchStats, StopReason};
 use crate::store_types::StoreTypes;
 use crate::string_graph::StringGraphTypes;
+use crate::types::GraphTypes;
 use crate::work::GraphWork;
 use indexmap::IndexSet;
 use lasso::Rodeo;
@@ -280,7 +281,7 @@ fn no_where_but_node<S: GraphStore>(step: &TripleStepMatch<StoreTypes<S>>) -> bo
 /// Whether [`GraphExpand::expand`] evaluates no WHERE for `step`: none on its edge, its
 /// right-hand node or the triple. It leaves out the label tests, which evaluate nothing. Keep it
 /// in step with the tests `expand` runs on each step it reads.
-fn no_where<S: GraphStore>(step: &TripleStepMatch<StoreTypes<S>>) -> bool {
+pub(crate) fn no_where<GT: GraphTypes>(step: &TripleStepMatch<GT>) -> bool {
     let TripleStepMatch {
         spec: TripleStepFilter { triple, .. },
         filter,
