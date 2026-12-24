@@ -962,6 +962,7 @@ impl<'vm> QueryIterator<'vm> {
                     }
                 }
 
+                // The two comparisons read Ion variants as the values they hold, in `Comparison::of`
                 Inst::CompareDynamic {
                     dst,
                     a,
@@ -1001,12 +1002,20 @@ impl<'vm> QueryIterator<'vm> {
                         }
                         _ => false,
                     };
-                    if *last {
-                        if !holds {
-                            self.vm.ip = *target as usize;
-                        }
-                    } else {
+                    if !*last {
                         regs[*all as usize] = ValueRef::Bool(holds);
+                        continue;
+                    }
+                    if !holds {
+                        self.vm.ip = *target as usize;
+                        continue;
+                    }
+                    // As for `JumpIfNotTrue`. Only a strict query has such checks
+                    if *strict {
+                        match program.check_row_fields(self.vm.ip, regs) {
+                            Ok(next) => self.vm.ip = next,
+                            Err(key) => return Some(Err(program.absent_field(key))),
+                        }
                     }
                 }
 
@@ -1468,10 +1477,10 @@ impl<'vm> QueryIterator<'vm> {
                     func,
                     accum_reg,
                     input_reg,
-                    unsorted,
+                    sorter_id,
                 } => {
                     let mut input = regs[*input_reg as usize];
-                    if unsorted.is_some() {
+                    if sorter_id.is_some() {
                         input = match variant::lower(input, &banks[1]) {
                             Ok(value) => value,
                             Err(e) => return Some(Err(e)),
@@ -1481,7 +1490,7 @@ impl<'vm> QueryIterator<'vm> {
                     }
                     let strict = self.vm.compiled.mode == EvaluationMode::Strict;
                     let accum = &mut regs[*accum_reg as usize..];
-                    match (aggregate::step(*func, accum, input, strict), unsorted) {
+                    match (aggregate::step(*func, accum, input, strict), sorter_id) {
                         (Ok(()), _) => {}
                         (Err(e), None) => return Some(Err(e)),
                         (Err(e), Some(sorter_id)) => {

@@ -455,7 +455,7 @@ pub enum Inst {
         cursor_id: u16,
     },
     /// Fail if the field of a scan's row in `slot` is absent: MISSING while `row_present` is true. Handled in the
-    /// VM loop, and by `NextRow` and `JumpIfNotTrue` for the checks right after them.
+    /// VM loop, and by `NextRow`, `JumpIfNotTrue` and `FilterCompare` for the checks right after them.
     RowField {
         slot: SlotId,
         row_present: SlotId,
@@ -721,13 +721,13 @@ pub enum Inst {
     /// Update accumulator register with a new input value.
     /// For Count, `input_reg` is ignored (counts rows, not values).
     ///
-    /// `unsorted` is the id of the sorter that this aggregation passes by, when the input comes straight from a scan's row: an Ion
+    /// `sorter_id` is the sorter that this aggregation passes by, when the input comes straight from a scan's row: an Ion
     /// variant is decoded first, and an error of the aggregate waits in the sorter for `AggCheck`.
     AggStep {
         func: AggFunc,
         accum_reg: u16,
         input_reg: u16,
-        unsorted: Option<u16>,
+        sorter_id: Option<u16>,
     },
 
     /// Raise the first error that `AggStep` left in the sorter, once every row has been read.
@@ -872,11 +872,13 @@ impl Comparison {
             compare::Order::Ordered(order) => ValueRef::Bool(self.holds(order)),
             compare::Order::Unordered => ValueRef::Bool(false),
             compare::Order::Incomparable if strict => {
+                // The error names the types of the values that Ion variants hold
+                let (a, b) = (variant::lower(a, arena)?, variant::lower(b, arena)?);
                 return Err(EngineError::TypeError(format!(
                     "{self:?} of values that don't compare: {} and {}",
                     compare::type_name(&a),
                     compare::type_name(&b)
-                )))
+                )));
             }
             compare::Order::Incomparable => ValueRef::Missing,
         })
@@ -3787,7 +3789,6 @@ impl ValueOperands {
             | Inst::MulDynamic { dst, a, b, .. }
             | Inst::DivDynamic { dst, a, b, .. }
             | Inst::ExpDynamic { dst, a, b, .. }
-            | Inst::CompareDynamic { dst, a, b, .. }
             | Inst::ConcatDynamic { dst, a, b, .. }
             | Inst::BitwiseAnd { dst, a, b, .. }
             | Inst::AndBool { dst, a, b, .. }
