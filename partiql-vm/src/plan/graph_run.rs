@@ -240,7 +240,7 @@ impl QueryIterator<'_> {
                 let mut add = |named: &[(&str, GraphElement<'_, StoreTypes<S>>)],
                                groups: &[(&str, Vec<GraphElement<'_, StoreTypes<S>>>)],
                                lengths: &[Option<usize>],
-                               matches: Option<(&str, usize)>| {
+                               matches: Option<(&str, i64)>| {
                     if host.failed.get() {
                         return;
                     }
@@ -645,7 +645,7 @@ impl Cx<'_, '_> {
         named: &[(&str, GraphElement<'_, StoreTypes<S>>)],
         groups: &[(&str, Vec<GraphElement<'_, StoreTypes<S>>>)],
         lengths: &[Option<usize>],
-        matches: Option<(&str, usize)>,
+        matches: Option<(&str, i64)>,
     ) -> Result<ValueRef<'static>> {
         let groups: Vec<(&str, Vec<ElemKey>)> = groups
             .iter()
@@ -696,8 +696,6 @@ impl Cx<'_, '_> {
             }
         }
         if let Some((name, matches)) = matches {
-            // At most 2^32 matches (`MAX_COUNTED_ROWS`)
-            let matches = i64::try_from(matches).unwrap_or(i64::MAX);
             fields.push((name, ValueRef::I64(matches)));
         }
         let bank = &self.it.vm.banks[bank];

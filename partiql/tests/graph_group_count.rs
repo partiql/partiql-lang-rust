@@ -1,7 +1,7 @@
-//! A `GROUP BY` that counts the rows of a graph match by one element of each groups the matches
-//! by that element while it matches, then groups one row per element. These tests check, over
-//! random graphs, that each engine gives what it gives when it builds a row per match, and that
-//! both engines do the same work.
+//! A `GROUP BY` that counts a graph match's rows by one element of each row. The matcher groups
+//! the matches by that element while it matches, and the `GROUP BY` then groups one row per
+//! element. These tests check, over random graphs, that each engine gives what it gives when it
+//! builds a row per match, and that both engines do the same work.
 //!
 //! The reference has the column `ELEMENT_ID(a) || ''`, which raises no error but which the
 //! planner does not prove cannot fail, or joins the match with one row, so its rows are built.
@@ -9,7 +9,7 @@
 use partiql_catalog::catalog::PartiqlCatalog;
 use partiql_eval::plan::EvaluationMode;
 use partiql_graph::lower::grouped_graph_match;
-use partiql_value::{tuple, EdgeDirection, Graph, GraphBuilder, Tuple, Value};
+use partiql_value::{tuple, Bag, EdgeDirection, Graph, GraphBuilder, Tuple, Value};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_decimal::Decimal;
@@ -136,6 +136,13 @@ const KEYS: &[(&str, &str)] = &[
     ),
     ("b IS LABELED A AS x", "r.x AS x"),
     ("ELEMENT_ID(e) AS x", "x AS x"),
+    // The rewritten rows hold their number of matches as `$matches`.
+    ("a.k AS \"$Matches\"", "r.$matches AS x"),
+    ("a.k AS \"$matche\u{17f}\"", "r.$matches AS x"),
+    (
+        "a.k AS \"$Matches\", a.w AS \"$MATCHES$\"",
+        "r.$Matches AS x, r.$matches$ AS y",
+    ),
 ];
 
 /// Checks that `grouped` gives what `reference` gives on each engine, that both engines do the
@@ -208,6 +215,36 @@ fn grouping_by_an_element_first_gives_the_same_groups() {
                 check(&graph, false, &grouped, &query(", <<1>> AS u"));
             }
         }
+    }
+}
+
+/// Both engines count the matches without building them: the work is less than one unit per match.
+#[test]
+fn grouping_does_less_work_than_the_matches() {
+    const PARALLEL: usize = 100;
+    let mut g = GraphBuilder::new().node("a", ["A"], None);
+    for (id, label) in [("b", "B"), ("c", "B")] {
+        g = g.node(id, [label], None);
+    }
+    g = g.edge("e", "a", "b", ["E"], None, EdgeDirection::Directed);
+    for i in 0..PARALLEL {
+        g = g.edge(
+            format!("f{i}"),
+            "b",
+            "c",
+            ["F"],
+            None,
+            EdgeDirection::Directed,
+        );
+    }
+    let graph = Value::from(Graph::from(g.build().expect("a graph")));
+    let query = "SELECT x, COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (a) -[:E]-> (b) -[:F]-> (c) \
+                 COLUMNS (ELEMENT_ID(a) AS x)) AS r GROUP BY r.x AS x";
+    for (engine, run) in [("eval", eval as fn(&_, _, _, &_) -> _), ("VM", vm)] {
+        let (rows, used): Outcome = run(&graph, true, usize::MAX, query);
+        let expected = Value::from(tuple![("x", "a"), ("n", PARALLEL as i64)]);
+        assert_eq!(rows, Ok(Value::from(Bag::from(vec![expected]))), "{engine}");
+        assert!(used < PARALLEL, "{engine}: {used} units");
     }
 }
 

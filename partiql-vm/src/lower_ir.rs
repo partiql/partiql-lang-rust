@@ -775,6 +775,11 @@ impl<'a> Lowerer<'a> {
             shape,
             ordered,
         } = self.lower_op(graph, graph.single_input(id)?, ctx)?;
+        if self.group_next.take().is_some() {
+            return Err(EngineError::InvalidPlan(
+                "a grouped graph match that no scan ran".to_string(),
+            ));
+        }
         let mut lowered = match op {
             BindingsOp::Filter(filter) => {
                 let cond = self.lower_cond(&filter.expr, &resolver)?;
@@ -1380,7 +1385,7 @@ impl<'a> Lowerer<'a> {
         else {
             return Ok(None);
         };
-        self.group_next = Some((*table, grouped.rows));
+        self.group_next = Some((*table, grouped.match_group));
         Ok(Some(grouped.group))
     }
 

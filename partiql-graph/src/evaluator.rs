@@ -20,6 +20,9 @@ use std::marker::PhantomData;
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 type FxIndexMap<K, V> = IndexMap<K, V, FxBuildHasher>;
 
+/// The plan groups the matches by a variable that its pattern does not bind.
+const UNKNOWN_GROUP: &str = "an unknown group";
+
 /// An evaluator for [`PathPatternMatch`]s over a graph.
 pub struct GraphEvaluator<GT: GraphTypes, G: GraphEngine<GT>> {
     graph: G,
@@ -182,7 +185,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         mut group: F,
     ) -> bool
     where
-        F: FnMut(GraphElement<'_, GT>, usize),
+        F: FnMut(GraphElement<'_, GT>, i64),
     {
         let matcher = self.graph.convert_pathpattern_match(matcher);
         let mut count = Count {
@@ -197,19 +200,31 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             self.eval_path_pattern(matcher, false, Some(&mut count))
                 .map(drop)
         } else {
-            self.eval_matches(matcher).and_then(|matches| {
-                self.emit_rows(&matches, true, |named, _, _| {
-                    let bound = named.iter().find(|(name, _)| *name == variable);
-                    if let (Some((_, element)), Some(groups)) = (bound, &mut count.groups) {
-                        groups.add(element, 1);
-                    }
+            let mut unbound = false;
+            self.eval_matches(matcher)
+                .and_then(|matches| {
+                    self.emit_rows(&matches, true, |named, _, _| {
+                        let bound = named.iter().find(|(name, _)| *name == variable);
+                        match (bound, &mut count.groups) {
+                            (Some((_, element)), Some(groups)) => groups.add(element, 1),
+                            _ => unbound = true,
+                        }
+                    })
                 })
-            })
+                .and_then(|()| match unbound {
+                    true => Err(self.graph.invalid_plan(UNKNOWN_GROUP)),
+                    false => Ok(()),
+                })
         };
         if done.is_err() {
             return false;
         }
         for (element, matches) in count.groups.into_iter().flat_map(|g| g.matches) {
+            // At most `MAX_COUNTED_ROWS` in all, so it always fits.
+            let Ok(matches) = i64::try_from(matches) else {
+                self.graph.too_large();
+                return false;
+            };
             match &element {
                 GroupElement::Node(n) => group(GraphElement::Node(n), matches),
                 GroupElement::Edge(e) => group(GraphElement::Edge(e), matches),
@@ -220,7 +235,8 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
 
     /// Adds `found` paths, where the variable of the groups binds `element`, to `count`. Stops
     /// as too large when the sum passes the rows a join can index, [`MAX_COUNTED_ROWS`], or a
-    /// `usize`, as matching the paths would, so the count never wraps or saturates.
+    /// `usize`, as matching the paths would, so the count never wraps or saturates. With groups
+    /// and no `element`, the plan is not valid: the groups would add up to fewer than the paths.
     fn add_count(
         &self,
         count: &mut Count<'_, GT>,
@@ -228,8 +244,10 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         found: usize,
     ) -> Result<(), Stop> {
         count.rows = add_counted_rows(&self.graph, count.rows, found)?;
-        if let (Some(groups), Some(element), 1..) = (&mut count.groups, element, found) {
-            groups.add(&element, found);
+        match (&mut count.groups, element) {
+            (Some(groups), Some(element)) if found > 0 => groups.add(&element, found),
+            (Some(_), None) => return Err(self.graph.invalid_plan(UNKNOWN_GROUP)),
+            _ => {}
         }
         Ok(())
     }
@@ -734,7 +752,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             Some(groups) => {
                 let named = |b: &BindSpec<GT>| self.graph.binder_name(b) == groups.variable;
                 let position = binders.iter().position(named);
-                Some(position.ok_or_else(|| self.graph.invalid_plan("an unknown group"))?)
+                Some(position.ok_or_else(|| self.graph.invalid_plan(UNKNOWN_GROUP))?)
             }
             None => None,
         };
