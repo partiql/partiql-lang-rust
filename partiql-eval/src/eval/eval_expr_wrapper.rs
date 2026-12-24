@@ -368,14 +368,40 @@ impl<const STRICT: bool, const N: usize, E: ExecuteEvalExpr<N>, ArgC: ArgChecker
         }
     }
 
+    /// Evaluates the expression. `value_of` gives the value of each argument, in order.
+    #[inline]
+    fn evaluate_from<'a, 'c>(
+        &'a self,
+        value_of: impl FnMut(&'a dyn EvalExpr) -> Cow<'a, Value>,
+        ctx: &'c dyn EvalContext,
+    ) -> Cow<'a, Value>
+    where
+        'c: 'a,
+    {
+        if STRICT && (ctx.has_errors()) {
+            return Cow::Owned(Missing);
+        }
+        let args = self.evaluate_args(value_of, ctx);
+        // An operand that failed is not an unknown: `<error> OR TRUE` must not keep a row
+        if STRICT && ctx.has_errors() {
+            return Cow::Owned(Missing);
+        }
+        match args {
+            ControlFlow::Continue(args) => self.expr.evaluate(args, ctx),
+            ControlFlow::Break(short_circuit) => Cow::Owned(short_circuit),
+        }
+    }
+
     /// Evaluate the input argument expressions in [`self.args`] in the environment, type check them,
     /// and convert them into an array of `N` `Cow<'_, Value>`s.
     ///
     /// If type-checking fails, the appropriate failure case of [`ArgCheckControlFlow`] is returned,
     /// else [`ArgCheckControlFlow::Continue`] is returned containing the `N` values.
+    ///
+    /// `value_of` gives the value of each argument, in order.
     pub fn evaluate_args<'a, 'c>(
         &'a self,
-        bindings: &'a dyn RefTupleView<'a, Value>,
+        value_of: impl FnMut(&'a dyn EvalExpr) -> Cow<'a, Value>,
         ctx: &'c dyn EvalContext,
     ) -> ControlFlow<Value, [Cow<'a, Value>; N]>
     where
@@ -394,8 +420,8 @@ impl<const STRICT: bool, const N: usize, E: ExecuteEvalExpr<N>, ArgC: ArgChecker
 
         match evaluate_and_validate_args::<{ STRICT }, ArgC, _>(
             &self.args,
+            value_of,
             |n| &self.types[n],
-            bindings,
             ctx,
         ) {
             ControlFlow::Continue(result) => match result.try_into() {
@@ -416,8 +442,8 @@ pub(crate) fn evaluate_and_validate_args<
     F: Fn(usize) -> &'t PartiqlShape,
 >(
     args: &'a [Box<dyn EvalExpr>],
+    mut value_of: impl FnMut(&'a dyn EvalExpr) -> Cow<'a, Value>,
     types: F,
-    bindings: &'a dyn RefTupleView<'a, Value>,
     ctx: &'c dyn EvalContext,
 ) -> ControlFlow<Value, Vec<Cow<'a, Value>>>
 where
@@ -427,63 +453,19 @@ where
 
     let mut propagate = None;
 
+    // Only the argument itself is evaluated here, as this recurses for each level of an
+    // expression: what checking it needs is then not on the stack once per level.
     for (idx, arg) in args.iter().enumerate() {
-        let typ = types(idx);
-        let arg = arg.evaluate(bindings, ctx);
-        let arg = match arg {
-            Cow::Borrowed(arg) => arg.lower(),
-            Cow::Owned(arg) => arg.into_lower().map(Cow::Owned),
-        };
-        let arg = match arg {
-            Ok(arg) => arg,
-            Err(e) => {
-                // As a CAST of an Ion value that cannot be read reports it.
-                ctx.add_error(EvaluationError::IllegalState(format!(
-                    "the Ion literal cannot be read: {e}"
-                )));
-                return ControlFlow::Break(Missing);
-            }
-        };
-        match ArgC::arg_check(typ, arg) {
-            ArgCheckControlFlow::Continue(v) => {
-                if propagate.is_none() {
-                    result.push(v);
-                }
-            }
-            ArgCheckControlFlow::Propagate(v) => {
-                propagate = match propagate {
-                    None => Some(v),
-                    Some(prev) => match (prev, v) {
-                        (Null, Missing) => Missing,
-                        (Missing, _) => Missing,
-                        (Null, _) => Null,
-                        (_, new) => new,
-                    }
-                    .into(),
-                };
-            }
-            ArgCheckControlFlow::ShortCircuit(v) => return ControlFlow::Break(v),
-            ArgCheckControlFlow::Refuse(e) => {
-                if STRICT || e.is_fatal() {
-                    ctx.add_error(EvaluationError::Json(e));
-                }
-                return ControlFlow::Break(Missing);
-            }
-            ArgCheckControlFlow::ErrorOrShortCircuit(v, found) => {
-                if STRICT {
-                    let arg_end = args.len();
-                    let arg_count = 0..arg_end;
-
-                    let signature = (arg_count).map(types).map(|typ| format!("{typ}")).join(",");
-                    let before = (0..idx).map(|_| "_");
-                    let after = (idx + 1..arg_end).map(|_| "_");
-                    let arg_pattern = before.chain(std::iter::once(found)).chain(after).join(",");
-                    let msg = format!("expected `({signature})`, found `({arg_pattern})`");
-                    ctx.add_error(EvaluationError::IllegalState(msg));
-                }
-                return ControlFlow::Break(v);
-            }
-        }
+        let arg = value_of(arg.as_ref());
+        check_arg::<{ STRICT }, ArgC, _>(
+            arg,
+            idx,
+            args.len(),
+            &types,
+            &mut result,
+            &mut propagate,
+            ctx,
+        )?;
     }
 
     if let Some(v) = propagate {
@@ -493,27 +475,108 @@ where
         // If `propagate` is `None`, then return result
         match ArgC::validate_args(result) {
             Ok(result) => ControlFlow::Continue(result),
-            Err(err) => {
-                match err.refusal {
-                    // One fatal error stops the query after the operator, so a refusal on every row of a large
-                    // input records only the first
-                    Some(e) if e.is_fatal() => {
-                        if !ctx.has_fatal_error() {
-                            ctx.add_error(EvaluationError::Json(e));
-                        }
-                    }
-                    Some(e) if STRICT => ctx.add_error(EvaluationError::Json(e)),
-                    Some(_) => {}
-                    None if STRICT => ctx.add_error(EvaluationError::IllegalState(format!(
-                        "Arguments failed validation: {}",
-                        err.message
-                    ))),
-                    None => {}
-                }
-                ControlFlow::Break(err.propagate)
-            }
+            Err(err) => ControlFlow::Break(report_invalid_args::<{ STRICT }>(err, ctx)),
         }
     }
+}
+
+/// Checks the value of the argument `idx` of `count`. Adds it to `result` when it is to be used, and
+/// sets `propagate` when the operator gives that value instead of running.
+#[inline]
+fn check_arg<'a, 't, const STRICT: bool, ArgC: ArgChecker, F: Fn(usize) -> &'t PartiqlShape>(
+    arg: Cow<'a, Value>,
+    idx: usize,
+    count: usize,
+    types: &F,
+    result: &mut Vec<Cow<'a, Value>>,
+    propagate: &mut Option<Value>,
+    ctx: &dyn EvalContext,
+) -> ControlFlow<Value> {
+    let arg = match arg {
+        Cow::Borrowed(arg) => arg.lower(),
+        Cow::Owned(arg) => arg.into_lower().map(Cow::Owned),
+    };
+    let arg = match arg {
+        Ok(arg) => arg,
+        Err(e) => {
+            // As a CAST of an Ion value that cannot be read reports it.
+            ctx.add_error(EvaluationError::IllegalState(format!(
+                "the Ion literal cannot be read: {e}"
+            )));
+            return ControlFlow::Break(Missing);
+        }
+    };
+    match ArgC::arg_check(types(idx), arg) {
+        ArgCheckControlFlow::Continue(v) => {
+            if propagate.is_none() {
+                result.push(v);
+            }
+        }
+        ArgCheckControlFlow::Propagate(v) => {
+            *propagate = match propagate.take() {
+                None => Some(v),
+                Some(prev) => match (prev, v) {
+                    (Null, Missing) => Missing,
+                    (Missing, _) => Missing,
+                    (Null, _) => Null,
+                    (_, new) => new,
+                }
+                .into(),
+            };
+        }
+        ArgCheckControlFlow::ShortCircuit(v) => return ControlFlow::Break(v),
+        ArgCheckControlFlow::Refuse(e) => {
+            if STRICT || e.is_fatal() {
+                ctx.add_error(EvaluationError::Json(e));
+            }
+            return ControlFlow::Break(Missing);
+        }
+        ArgCheckControlFlow::ErrorOrShortCircuit(v, found) => {
+            if STRICT {
+                let msg = mismatch_message(idx, count, types, found);
+                ctx.add_error(EvaluationError::IllegalState(msg));
+            }
+            return ControlFlow::Break(v);
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+/// The error of the argument `idx` of `count`, which is a `found`, not the type expected.
+#[cold]
+fn mismatch_message<'t>(
+    idx: usize,
+    count: usize,
+    types: impl Fn(usize) -> &'t PartiqlShape,
+    found: &str,
+) -> String {
+    let signature = (0..count).map(types).map(|typ| format!("{typ}")).join(",");
+    let before = (0..idx).map(|_| "_");
+    let after = (idx + 1..count).map(|_| "_");
+    let arg_pattern = before.chain(std::iter::once(found)).chain(after).join(",");
+    format!("expected `({signature})`, found `({arg_pattern})`")
+}
+
+/// Records the error of arguments that are not valid together, and returns what the operator is.
+#[cold]
+fn report_invalid_args<const STRICT: bool>(err: ArgValidateError, ctx: &dyn EvalContext) -> Value {
+    match err.refusal {
+        // One fatal error stops the query after the operator, so a refusal on every row of a large
+        // input records only the first
+        Some(e) if e.is_fatal() => {
+            if !ctx.has_fatal_error() {
+                ctx.add_error(EvaluationError::Json(e));
+            }
+        }
+        Some(e) if STRICT => ctx.add_error(EvaluationError::Json(e)),
+        Some(_) => {}
+        None if STRICT => ctx.add_error(EvaluationError::IllegalState(format!(
+            "Arguments failed validation: {}",
+            err.message
+        ))),
+        None => {}
+    }
+    err.propagate
 }
 
 impl<const STRICT: bool, const N: usize, E: ExecuteEvalExpr<N>, ArgC: ArgChecker> EvalExpr
@@ -528,18 +591,24 @@ impl<const STRICT: bool, const N: usize, E: ExecuteEvalExpr<N>, ArgC: ArgChecker
         'c: 'a,
         'a: 'o,
     {
-        if STRICT && (ctx.has_errors()) {
-            return Cow::Owned(Missing);
-        }
-        let args = self.evaluate_args(bindings, ctx);
-        // An operand that failed is not an unknown: `<error> OR TRUE` must not keep a row
-        if STRICT && ctx.has_errors() {
-            return Cow::Owned(Missing);
-        }
-        match args {
-            ControlFlow::Continue(args) => self.expr.evaluate(args, ctx),
-            ControlFlow::Break(short_circuit) => Cow::Owned(short_circuit),
-        }
+        self.evaluate_from(|arg| arg.evaluate(bindings, ctx), ctx)
+    }
+
+    fn evaluate_with_first<'a, 'c>(
+        &'a self,
+        first: Cow<'a, Value>,
+        bindings: &'a dyn RefTupleView<'a, Value>,
+        ctx: &'c dyn EvalContext,
+    ) -> Cow<'a, Value>
+    where
+        'c: 'a,
+    {
+        let mut first = Some(first);
+        let value_of = |arg: &'a dyn EvalExpr| match first.take() {
+            Some(first) => first,
+            None => arg.evaluate(bindings, ctx),
+        };
+        self.evaluate_from(value_of, ctx)
     }
 }
 

@@ -15,6 +15,7 @@ use partiql_common::node::{IdAnnotated, NodeId};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::mem::replace;
 use std::ops::Deref;
 
 mod graph;
@@ -294,7 +295,7 @@ pub enum QuerySet {
     Table(QueryTable),
 }
 
-#[derive(Visit, Clone, Debug, PartialEq)]
+#[derive(Visit, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct BagOpExpr {
     #[visit(skip)]
@@ -303,6 +304,49 @@ pub struct BagOpExpr {
     pub setq: Option<SetQuantifier>,
     pub lhs: Box<AstNode<Query>>,
     pub rhs: Box<AstNode<Query>>,
+}
+
+/// A chain such as `q UNION r UNION s` nests to the left, so its left operands are cloned in a
+/// loop: a long chain takes no more stack than a short one.
+impl Clone for BagOpExpr {
+    fn clone(&self) -> Self {
+        let (mut first, mut chain) = (&self.lhs, vec![]);
+        while let QuerySet::BagOp(link) = &first.node.set.node {
+            chain.push((first, link));
+            first = &link.node.lhs;
+        }
+        let mut lhs = first.clone();
+        for (query, link) in chain.into_iter().rev() {
+            let set = QuerySet::BagOp(Box::new(AstNode {
+                id: link.id,
+                node: link.node.with_lhs(lhs),
+            }));
+            lhs = Box::new(AstNode {
+                id: query.id,
+                node: Query {
+                    set: AstNode {
+                        id: query.node.set.id,
+                        node: set,
+                    },
+                    order_by: query.node.order_by.clone(),
+                    limit_offset: query.node.limit_offset.clone(),
+                },
+            });
+        }
+        self.with_lhs(lhs)
+    }
+}
+
+impl BagOpExpr {
+    /// This operator with its right operand cloned and `lhs` as the left one.
+    fn with_lhs(&self, lhs: Box<AstNode<Query>>) -> Self {
+        BagOpExpr {
+            bag_op: self.bag_op.clone(),
+            setq: self.setq.clone(),
+            lhs,
+            rhs: self.rhs.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -608,13 +652,58 @@ pub enum ScopeQualifier {
     Qualified,
 }
 
-#[derive(Visit, Clone, Debug, PartialEq)]
+/// A binary operator.
+///
+/// A chain such as `a + b + c` nests to the left, so `BinOp` is cloned, visited and dropped with a
+/// loop over its left operands: a long chain takes no more stack than a short one. That holds for a
+/// tree built without the parser too. `==` and `{:?}` are derived, and recurse on each operand.
+#[derive(Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct BinOp {
-    #[visit(skip)]
     pub kind: BinOpKind,
     pub lhs: Box<Expr>,
     pub rhs: Box<Expr>,
+}
+
+impl Drop for BinOp {
+    fn drop(&mut self) {
+        while let Expr::BinOp(link) = &mut *self.lhs {
+            let leaf = Expr::Lit(AstNode {
+                id: link.id,
+                node: Lit::Null,
+            });
+            *self.lhs = replace(&mut *link.node.lhs, leaf);
+        }
+    }
+}
+
+impl Clone for BinOp {
+    fn clone(&self) -> Self {
+        let (mut first, mut chain) = (&self.lhs, vec![]);
+        while let Expr::BinOp(link) = &**first {
+            chain.push(link);
+            first = &link.node.lhs;
+        }
+        let mut lhs = first.clone();
+        while let Some(link) = chain.pop() {
+            lhs = Box::new(Expr::BinOp(AstNode {
+                id: link.id,
+                node: link.node.with_lhs(lhs),
+            }));
+        }
+        self.with_lhs(lhs)
+    }
+}
+
+impl BinOp {
+    /// This operator with its right operand cloned and `lhs` as the left one.
+    fn with_lhs(&self, lhs: Box<Expr>) -> Self {
+        BinOp {
+            kind: self.kind.clone(),
+            lhs,
+            rhs: self.rhs.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

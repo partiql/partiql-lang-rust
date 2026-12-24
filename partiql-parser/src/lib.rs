@@ -54,9 +54,12 @@
 
 mod error;
 mod lexer;
+mod nesting;
 mod parse;
 mod preprocessor;
 mod token_parser;
+
+pub use nesting::{MAX_CHAIN, MAX_NESTING};
 
 use parse::{parse_partiql, parse_partiql_statements, AstData, ErrorData};
 use partiql_ast::ast;

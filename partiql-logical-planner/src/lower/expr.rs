@@ -2,8 +2,9 @@
 
 use ordered_float::OrderedFloat;
 use partiql_ast::ast::{
-    self, BinOp, BinOpKind, Call, CallAgg, CallArg, CallArgNamed, Case, CaseSensitivity, Expr,
-    Like, Lit, Path, PathStep, ProjectionKind, QuerySet, UniOpKind,
+    self, Between, BinOp, BinOpKind, Call, CallAgg, CallArg, CallArgNamed, Case, CaseSensitivity,
+    Expr, In, IsType, Like, Lit, Overlaps, Path, PathStep, ProjectionKind, Query, QuerySet, Struct,
+    UniOp, UniOpKind,
 };
 use partiql_ast_passes::error::AstTransformError;
 use partiql_ast_passes::graph::{analyze_graph_match, element_call_outside_graph_table, GraphForm};
@@ -35,198 +36,189 @@ impl Lowerer<'_> {
     /// `cx.coerce` says whether the position expects a single value; each operator sets it for
     /// its operands, and it decides whether a SQL `SELECT` subquery is coerced to a scalar.
     pub(super) fn lower_expr(&mut self, expr: &Expr, cx: Cx<'_>) -> Result<ValueExpr> {
-        // SQL/PGQ §9.12 SR 9)b)ii)5)
-        if self.position == Position::ElementProperty {
-            match expr {
-                Expr::Query(_) => self.refuse_in_property_graph("a subquery")?,
-                Expr::CallAgg(_) => self.refuse_in_property_graph("an aggregate")?,
-                _ => {}
-            }
-        }
-        Ok(match expr {
-            Expr::Lit(lit) => {
-                let lit = lit_to_lit(&lit.node).unwrap_or_else(|err| {
-                    self.errors.push(err);
-                    logical::Lit::Missing
-                });
-                ValueExpr::Lit(Box::new(lit))
-            }
+        self.check_property_expr(expr)?;
+        // Lowering recurses here once per level of the query, so each arm is only a call: what an
+        // arm needs is then on the stack only while that arm runs.
+        match expr {
+            Expr::Lit(lit) => self.lower_lit(&lit.node),
             // A reference to an element variable of a GRAPH_TABLE reads the current match.
             Expr::VarRef(var) if self.graph_element_vars.contains_key(&var.id) => {
-                ValueExpr::VarRef(
-                    symprim_to_binding(&var.node.name)?,
-                    VarRefType::GraphElement,
-                )
+                symprim_to_binding(&var.node.name)
+                    .map(|name| ValueExpr::VarRef(name, VarRefType::GraphElement))
             }
-            Expr::VarRef(var) => self.resolve_var(&var.node, &cx)?,
-            Expr::BinOp(bin_op) => self.lower_bin_op(&bin_op.node, cx)?,
-            Expr::UniOp(uni_op) => {
-                let op = match uni_op.node.kind {
-                    UniOpKind::Pos => logical::UnaryOp::Pos,
-                    UniOpKind::Neg => logical::UnaryOp::Neg,
-                    UniOpKind::Not => logical::UnaryOp::Not,
-                    _ => return Err(nyi("Unsupported unary operator")),
-                };
-                let operand = self.lower_expr(&uni_op.node.expr, cx.coerce(true))?;
-                match (op, operand) {
-                    // `x IS NOT STRING` parses as `NOT (x IS STRING)`. One node, as for `IS NOT DATE`
-                    (logical::UnaryOp::Not, ValueExpr::IsTypeExpr(is))
-                        if !is.not && is_named_type(&is.is_type) =>
-                    {
-                        ValueExpr::IsTypeExpr(IsTypeExpr { not: true, ..is })
-                    }
-                    (op, operand) => ValueExpr::UnExpr(op, Box::new(operand)),
-                }
-            }
-            Expr::Like(like) => self.lower_like(&like.node, cx.coerce(true))?,
-            Expr::Between(between) => {
-                let cx = cx.coerce(true);
-                ValueExpr::BetweenExpr(BetweenExpr {
-                    value: Box::new(self.lower_expr(&between.node.value, cx)?),
-                    from: Box::new(self.lower_expr(&between.node.from, cx)?),
-                    to: Box::new(self.lower_expr(&between.node.to, cx)?),
-                })
-            }
-            Expr::Overlaps(overlaps) => {
-                // Each side is a period, a collection of two values, not a single value.
-                let cx = cx.coerce(false);
-                ValueExpr::OverlapsExpr(OverlapsExpr::new(
-                    Box::new(self.lower_expr(&overlaps.node.lhs, cx)?),
-                    Box::new(self.lower_expr(&overlaps.node.rhs, cx)?),
-                ))
-            }
-            Expr::In(in_expr) => {
-                // The right side is a collection; neither side is coerced.
-                let cx = cx.coerce(false);
-                let lhs = self.lower_expr(&in_expr.node.lhs, cx)?;
-                let rhs = self.lower_expr(&in_expr.node.rhs, cx)?;
-                ValueExpr::BinaryExpr(logical::BinaryOp::In, Box::new(lhs), Box::new(rhs))
-            }
-            Expr::Case(case) => self.lower_case(&case.node, cx.coerce(false))?,
-            Expr::Struct(tuple) => {
-                let cx = cx.coerce(false);
-                let mut attrs = Vec::with_capacity(tuple.node.fields.len());
-                let mut values = Vec::with_capacity(tuple.node.fields.len());
-                for field in &tuple.node.fields {
-                    attrs.push(self.lower_expr(&field.first, cx)?);
-                    values.push(self.lower_expr(&field.second, cx)?);
-                }
-                ValueExpr::TupleExpr(TupleExpr { attrs, values })
-            }
-            Expr::Bag(bag) => ValueExpr::BagExpr(BagExpr {
-                elements: self.lower_exprs(&bag.node.values, cx.coerce(false))?,
-            }),
-            Expr::List(list) => ValueExpr::ListExpr(ListExpr {
-                elements: self.lower_exprs(&list.node.values, cx.coerce(false))?,
-            }),
-            Expr::Path(path) => self.lower_path(&path.node, cx.coerce(false))?,
-            Expr::Call(call) => self.lower_call(&call.node, cx.coerce(false))?,
+            Expr::VarRef(var) => self.resolve_var(&var.node, &cx),
+            Expr::BinOp(bin_op) => self.lower_bin_op(&bin_op.node, cx),
+            Expr::UniOp(uni_op) => self.lower_uni_op(&uni_op.node, cx.coerce(true)),
+            Expr::Like(like) => self.lower_like(&like.node, cx.coerce(true)),
+            Expr::Between(between) => self.lower_between(&between.node, cx.coerce(true)),
+            // Each side is a period, a collection of two values, not a single value.
+            Expr::Overlaps(overlaps) => self.lower_overlaps(&overlaps.node, cx.coerce(false)),
+            // The right side is a collection; neither side is coerced.
+            Expr::In(in_expr) => self.lower_in(&in_expr.node, cx.coerce(false)),
+            Expr::Case(case) => self.lower_case(&case.node, cx.coerce(false)),
+            Expr::Struct(tuple) => self.lower_struct(&tuple.node, cx.coerce(false)),
+            Expr::Bag(bag) => self
+                .lower_exprs(&bag.node.values, cx.coerce(false))
+                .map(|elements| ValueExpr::BagExpr(BagExpr { elements })),
+            Expr::List(list) => self
+                .lower_exprs(&list.node.values, cx.coerce(false))
+                .map(|elements| ValueExpr::ListExpr(ListExpr { elements })),
+            Expr::Path(path) => self.lower_path(&path.node, cx.coerce(false)),
+            Expr::Call(call) => self.lower_call(&call.node, cx.coerce(false)),
             Expr::CallAgg(call) => match self.graph_aggregates.get(&call.id).cloned() {
-                Some((name, index)) => self.lower_graph_aggregate(&call.node, name, index, cx)?,
-                None => self.lower_call_agg(&call.node, cx.coerce(false))?,
+                Some((name, index)) => self.lower_graph_aggregate(&call.node, name, index, cx),
+                None => self.lower_call_agg(&call.node, cx.coerce(false)),
             },
             Expr::GraphMatch(graph_match) => {
-                self.lower_graph_match(&graph_match.node, cx, GraphForm::Match)?
+                self.lower_graph_match(&graph_match.node, cx, GraphForm::Match)
             }
-            Expr::GraphElementCall(call) => self.lower_graph_element_call(&call.node)?,
-            Expr::Query(query) => {
-                let subquery = self.lower_subquery(&query.node, cx.scope)?;
-                // A SQL-style `SELECT` (a list or `*`) in a single-value position is coerced to
-                // its single value (spec section 9.1); `SELECT VALUE` builds a collection.
-                let is_sql_select = matches!(
-                    &query.node.set.node,
-                    QuerySet::Select(select) if matches!(
-                        select.node.project.node.kind,
-                        ProjectionKind::ProjectStar | ProjectionKind::ProjectList(_)
-                    )
-                );
-                if cx.coerce && is_sql_select {
-                    ValueExpr::Call(logical::CallExpr {
-                        name: logical::CallName::CollToScalar,
-                        arguments: vec![subquery],
-                    })
-                } else {
-                    subquery
-                }
+            Expr::GraphElementCall(call) => self.lower_graph_element_call(&call.node),
+            Expr::Query(query) => self.lower_query_expr(&query.node, cx),
+            // As for `IS NULL`, the operand is not coerced.
+            Expr::IsType(is_type) => self.lower_is_type(&is_type.node, cx.coerce(false)),
+            Expr::Json(json) => self.lower_json(&json.node, cx),
+            Expr::Error => Err(AstTransformError::IllegalState(
+                "error node in expression".into(),
+            )),
+            _ => Err(nyi("Unsupported expression")),
+        }
+    }
+
+    fn lower_lit(&mut self, lit: &Lit) -> Result<ValueExpr> {
+        let lit = lit_to_lit(lit).unwrap_or_else(|err| {
+            self.errors.push(err);
+            logical::Lit::Missing
+        });
+        Ok(ValueExpr::Lit(Box::new(lit)))
+    }
+
+    fn lower_uni_op(&mut self, uni_op: &UniOp, cx: Cx<'_>) -> Result<ValueExpr> {
+        let op = match uni_op.kind {
+            UniOpKind::Pos => logical::UnaryOp::Pos,
+            UniOpKind::Neg => logical::UnaryOp::Neg,
+            UniOpKind::Not => logical::UnaryOp::Not,
+            _ => return Err(nyi("Unsupported unary operator")),
+        };
+        let mut operand = self.lower_expr(&uni_op.expr, cx)?;
+        // `x IS NOT STRING` parses as `NOT (x IS STRING)`. One node, as for `IS NOT DATE`
+        if let (logical::UnaryOp::Not, ValueExpr::IsTypeExpr(is)) = (&op, &mut operand) {
+            if !is.not && is_named_type(&is.is_type) {
+                is.not = true;
+                return Ok(operand);
             }
-            Expr::IsType(is_type) => {
-                // As for `IS NULL`, the operand is not coerced.
-                let expr = self.lower_expr(&is_type.node.value, cx.coerce(false))?;
-                let is_type_ty = match datetime::is_type(&is_type.node.ty) {
-                    Ok(ty) => ty,
-                    Err(DatetimeError::NotYetImplemented(what)) => return Err(nyi(&what)),
-                    // The parser rejects these forms; a query error, should one get here.
-                    Err(DatetimeError::Invalid(why)) => {
-                        return Err(AstTransformError::Unknown(why.to_string()))
-                    }
-                };
-                ValueExpr::IsTypeExpr(IsTypeExpr {
-                    not: is_type.node.not,
-                    expr: Box::new(expr),
-                    is_type: is_type_ty,
-                })
-            }
-            Expr::Json(json) => self.lower_json(&json.node, cx)?,
-            Expr::Error => {
-                return Err(AstTransformError::IllegalState(
-                    "error node in expression".into(),
-                ))
-            }
-            _ => return Err(nyi("Unsupported expression")),
+        }
+        Ok(ValueExpr::UnExpr(op, Box::new(operand)))
+    }
+
+    fn lower_between(&mut self, between: &Between, cx: Cx<'_>) -> Result<ValueExpr> {
+        Ok(ValueExpr::BetweenExpr(BetweenExpr {
+            value: Box::new(self.lower_expr(&between.value, cx)?),
+            from: Box::new(self.lower_expr(&between.from, cx)?),
+            to: Box::new(self.lower_expr(&between.to, cx)?),
+        }))
+    }
+
+    fn lower_overlaps(&mut self, overlaps: &Overlaps, cx: Cx<'_>) -> Result<ValueExpr> {
+        Ok(ValueExpr::OverlapsExpr(OverlapsExpr::new(
+            Box::new(self.lower_expr(&overlaps.lhs, cx)?),
+            Box::new(self.lower_expr(&overlaps.rhs, cx)?),
+        )))
+    }
+
+    fn lower_in(&mut self, in_expr: &In, cx: Cx<'_>) -> Result<ValueExpr> {
+        let lhs = Box::new(self.lower_expr(&in_expr.lhs, cx)?);
+        let rhs = Box::new(self.lower_expr(&in_expr.rhs, cx)?);
+        Ok(ValueExpr::BinaryExpr(logical::BinaryOp::In, lhs, rhs))
+    }
+
+    fn lower_struct(&mut self, tuple: &Struct, cx: Cx<'_>) -> Result<ValueExpr> {
+        let mut attrs = Vec::with_capacity(tuple.fields.len());
+        let mut values = Vec::with_capacity(tuple.fields.len());
+        for field in &tuple.fields {
+            attrs.push(self.lower_expr(&field.first, cx)?);
+            values.push(self.lower_expr(&field.second, cx)?);
+        }
+        Ok(ValueExpr::TupleExpr(TupleExpr { attrs, values }))
+    }
+
+    fn lower_query_expr(&mut self, query: &Query, cx: Cx<'_>) -> Result<ValueExpr> {
+        let subquery = self.lower_subquery(query, cx.scope)?;
+        // A SQL-style `SELECT` (a list or `*`) in a single-value position is coerced to
+        // its single value (spec section 9.1); `SELECT VALUE` builds a collection.
+        let is_sql_select = matches!(
+            &query.set.node,
+            QuerySet::Select(select) if matches!(
+                select.node.project.node.kind,
+                ProjectionKind::ProjectStar | ProjectionKind::ProjectList(_)
+            )
+        );
+        Ok(if cx.coerce && is_sql_select {
+            ValueExpr::Call(logical::CallExpr {
+                name: logical::CallName::CollToScalar,
+                arguments: vec![subquery],
+            })
+        } else {
+            subquery
         })
+    }
+
+    fn lower_is_type(&mut self, is_type: &IsType, cx: Cx<'_>) -> Result<ValueExpr> {
+        let expr = Box::new(self.lower_expr(&is_type.value, cx)?);
+        let ty = match datetime::is_type(&is_type.ty) {
+            Ok(ty) => ty,
+            Err(DatetimeError::NotYetImplemented(what)) => return Err(nyi(&what)),
+            // The parser rejects these forms; a query error, should one get here.
+            Err(DatetimeError::Invalid(why)) => {
+                return Err(AstTransformError::Unknown(why.to_string()))
+            }
+        };
+        Ok(ValueExpr::IsTypeExpr(IsTypeExpr {
+            not: is_type.not,
+            expr,
+            is_type: ty,
+        }))
+    }
+
+    /// Refuses what a property expression of a stored graph definition cannot hold (SQL/PGQ
+    /// §9.12 SR 9)b)ii)5)).
+    fn check_property_expr(&self, expr: &Expr) -> Result<()> {
+        match expr {
+            _ if self.position != Position::ElementProperty => Ok(()),
+            Expr::Query(_) => self.refuse_in_property_graph("a subquery"),
+            Expr::CallAgg(_) => self.refuse_in_property_graph("an aggregate"),
+            _ => Ok(()),
+        }
     }
 
     fn lower_exprs(&mut self, exprs: &[Box<Expr>], cx: Cx<'_>) -> Result<Vec<ValueExpr>> {
         exprs.iter().map(|e| self.lower_expr(e, cx)).collect()
     }
 
+    /// Lowers a binary operator. A chain such as `a + b + c` nests to the left, so its left
+    /// operands are lowered in a loop: a long chain takes no more stack than a short one.
     fn lower_bin_op(&mut self, bin_op: &BinOp, cx: Cx<'_>) -> Result<ValueExpr> {
+        let (mut first, mut chain) = (&bin_op.lhs, vec![bin_op]);
+        while let Expr::BinOp(lhs) = &**first {
+            chain.push(&lhs.node);
+            first = &lhs.node.lhs;
+        }
         // Operands are single-value contexts, except for the `IS` type predicate.
-        let cx = cx.coerce(bin_op.kind != BinOpKind::Is);
-        if let (BinOpKind::Is, Some(is_type)) = (&bin_op.kind, named_type_test(&bin_op.rhs)) {
-            return Ok(ValueExpr::IsTypeExpr(IsTypeExpr {
-                not: false,
-                expr: Box::new(self.lower_expr(&bin_op.lhs, cx)?),
-                is_type,
-            }));
+        let coerce = |op: &BinOp| op.kind != BinOpKind::Is;
+        let innermost = chain.last().is_none_or(|op| coerce(op));
+        let mut lhs = self.lower_expr(first, cx.coerce(innermost))?;
+        while let Some(op) = chain.pop() {
+            if let (BinOpKind::Is, Some(is_type)) = (&op.kind, named_type_test(&op.rhs)) {
+                lhs = ValueExpr::IsTypeExpr(IsTypeExpr {
+                    not: false,
+                    expr: Box::new(lhs),
+                    is_type,
+                });
+                continue;
+            }
+            let rhs = self.lower_expr(&op.rhs, cx.coerce(coerce(op)))?;
+            lhs = bin_op_expr(&op.kind, lhs, rhs)?;
         }
-        let lhs = self.lower_expr(&bin_op.lhs, cx)?;
-        let rhs = self.lower_expr(&bin_op.rhs, cx)?;
-        if bin_op.kind == BinOpKind::Is {
-            let is_type = match &rhs {
-                ValueExpr::Lit(lit) => match lit.as_ref() {
-                    logical::Lit::Null => logical::Type::NullType,
-                    logical::Lit::Missing => logical::Type::MissingType,
-                    _ => return Err(nyi("Unsupported rhs literal for `IS`")),
-                },
-                _ => return Err(nyi("Unsupported rhs for `IS`")),
-            };
-            return Ok(ValueExpr::IsTypeExpr(IsTypeExpr {
-                not: false,
-                expr: Box::new(lhs),
-                is_type,
-            }));
-        }
-        let op = match bin_op.kind {
-            BinOpKind::Add => logical::BinaryOp::Add,
-            BinOpKind::Div => logical::BinaryOp::Div,
-            BinOpKind::Exp => logical::BinaryOp::Exp,
-            BinOpKind::Mod => logical::BinaryOp::Mod,
-            BinOpKind::Mul => logical::BinaryOp::Mul,
-            BinOpKind::Sub => logical::BinaryOp::Sub,
-            BinOpKind::And => logical::BinaryOp::And,
-            BinOpKind::Or => logical::BinaryOp::Or,
-            BinOpKind::Concat => logical::BinaryOp::Concat,
-            BinOpKind::Eq => logical::BinaryOp::Eq,
-            BinOpKind::Gt => logical::BinaryOp::Gt,
-            BinOpKind::Gte => logical::BinaryOp::Gteq,
-            BinOpKind::Lt => logical::BinaryOp::Lt,
-            BinOpKind::Lte => logical::BinaryOp::Lteq,
-            BinOpKind::Ne => logical::BinaryOp::Neq,
-            BinOpKind::Ampersand => logical::BinaryOp::BitwiseAnd,
-            _ => return Err(nyi("Unsupported binary operator")),
-        };
-        Ok(ValueExpr::BinaryExpr(op, Box::new(lhs), Box::new(rhs)))
+        Ok(lhs)
     }
 
     fn lower_like(&mut self, like: &Like, cx: Cx<'_>) -> Result<ValueExpr> {
@@ -317,28 +309,7 @@ impl Lowerer<'_> {
                     // The parser writes no other step after a dot
                     _ => return Err(nyi("Unsupported path step")),
                 },
-                PathStep::PathIndex(step) => {
-                    let is_key = is_key(&step.index);
-                    match self.lower_expr(&step.index, cx)? {
-                        ValueExpr::Lit(lit) => match (*lit, is_key) {
-                            (logical::Lit::String(key), true) => {
-                                PathComponent::Key(BindingsName::CaseSensitive(Cow::Owned(key)))
-                            }
-                            (logical::Lit::Int8(i), false) => PathComponent::Index(i.into()),
-                            (logical::Lit::Int16(i), false) => PathComponent::Index(i.into()),
-                            (logical::Lit::Int32(i), false) => PathComponent::Index(i.into()),
-                            (logical::Lit::Int64(i), false) => PathComponent::Index(i),
-                            (lit, true) => {
-                                PathComponent::KeyExpr(Box::new(ValueExpr::Lit(lit.into())))
-                            }
-                            (lit, false) => {
-                                PathComponent::IndexExpr(Box::new(ValueExpr::Lit(lit.into())))
-                            }
-                        },
-                        expr if is_key => PathComponent::KeyExpr(Box::new(expr)),
-                        expr => PathComponent::IndexExpr(Box::new(expr)),
-                    }
-                }
+                PathStep::PathIndex(step) => self.lower_index(&step.index, cx)?,
                 PathStep::PathForEach => return Err(nyi("PathStep::PathForEach")),
                 PathStep::PathUnpivot => return Err(nyi("PathStep::PathUnpivot")),
                 _ => return Err(nyi("Unsupported path step")),
@@ -346,6 +317,28 @@ impl Lowerer<'_> {
             steps.push(step);
         }
         Ok(ValueExpr::Path(Box::new(root), steps))
+    }
+
+    fn lower_index(&mut self, index: &Expr, cx: Cx<'_>) -> Result<PathComponent> {
+        let is_key = is_key(index);
+        let index = self.lower_expr(index, cx)?;
+        if let ValueExpr::Lit(lit) = &index {
+            match (&**lit, is_key) {
+                (logical::Lit::String(key), true) => {
+                    let key = Cow::Owned(key.clone());
+                    return Ok(PathComponent::Key(BindingsName::CaseSensitive(key)));
+                }
+                (logical::Lit::Int8(i), false) => return Ok(PathComponent::Index((*i).into())),
+                (logical::Lit::Int16(i), false) => return Ok(PathComponent::Index((*i).into())),
+                (logical::Lit::Int32(i), false) => return Ok(PathComponent::Index((*i).into())),
+                (logical::Lit::Int64(i), false) => return Ok(PathComponent::Index(*i)),
+                _ => {}
+            }
+        }
+        Ok(match is_key {
+            true => PathComponent::KeyExpr(Box::new(index)),
+            false => PathComponent::IndexExpr(Box::new(index)),
+        })
     }
 
     fn lower_call_args(
@@ -442,19 +435,23 @@ impl Lowerer<'_> {
     fn lower_cast(&mut self, operand: &Expr, target: &CallArg, cx: Cx<'_>) -> Result<ValueExpr> {
         // As a scalar position, a SQL `SELECT` subquery operand is coerced to its single value.
         let expr = self.lower_expr(operand, cx.coerce(true))?;
+        Ok(self.cast_to(expr, target))
+    }
+
+    fn cast_to(&mut self, expr: ValueExpr, target: &CallArg) -> ValueExpr {
         // a length outside 1 to 2147483647 is a lowering error (`Unknown`: no variant is added
         // to the public `AstTransformError` for it)
         // TODO: once MAP key and value types are lowered (`cast::target` reports them as not
         // implemented), a character string length of 0 in them must be this lowering error too.
         if let Some(why) = cast::invalid_char_length(target) {
             self.errors.push(AstTransformError::Unknown(why));
-            return Ok(ValueExpr::Lit(Box::new(logical::Lit::Missing)));
+            return ValueExpr::Lit(Box::new(logical::Lit::Missing));
         }
         // RFC 0107's CAST table, from SQL:2023 §6.13: only a value of type JSON casts to JSON, unchanged, and a NULL
         // literal gives SQL NULL of type JSON. A value of type JSON casts to nothing else. A cast whose types are
         // known here is decided here, and the others when the query runs (`Type::JsonType`).
         if cast::is_json(target) {
-            return Ok(match (&expr, json::known_type(&expr)) {
+            return match (&expr, json::known_type(&expr)) {
                 (_, Some(json::Known::Json)) => expr,
                 (ValueExpr::Lit(lit), _) if matches!(**lit, logical::Lit::Null) => ValueExpr::Json(
                     logical::JsonExpr::Parse(logical::JsonParseExpr::new(Box::new(expr), false)),
@@ -468,9 +465,9 @@ impl Lowerer<'_> {
                     ValueExpr::Lit(Box::new(logical::Lit::Missing))
                 }
                 (_, None) => ValueExpr::CastExpr(CastExpr::new(Box::new(expr), Type::JsonType)),
-            });
+            };
         }
-        Ok(match cast::target(target) {
+        match cast::target(target) {
             Ok(as_type) if json::is_known_json(&expr) => {
                 self.errors.push(json::undefined_cast(
                     "JSON",
@@ -484,7 +481,7 @@ impl Lowerer<'_> {
                 self.errors.push(AstTransformError::NotYetImplemented(what));
                 ValueExpr::Lit(Box::new(logical::Lit::Missing))
             }
-        })
+        }
     }
 
     /// An aggregate over a group variable of a graph match, such as `SUM(e.w)`: a collection
@@ -737,6 +734,45 @@ impl Lowerer<'_> {
             call
         })
     }
+}
+
+/// `lhs <kind> rhs`, of lowered operands.
+fn bin_op_expr(kind: &BinOpKind, lhs: ValueExpr, rhs: ValueExpr) -> Result<ValueExpr> {
+    if *kind == BinOpKind::Is {
+        let is_type = match &rhs {
+            ValueExpr::Lit(lit) => match lit.as_ref() {
+                logical::Lit::Null => logical::Type::NullType,
+                logical::Lit::Missing => logical::Type::MissingType,
+                _ => return Err(nyi("Unsupported rhs literal for `IS`")),
+            },
+            _ => return Err(nyi("Unsupported rhs for `IS`")),
+        };
+        return Ok(ValueExpr::IsTypeExpr(IsTypeExpr {
+            not: false,
+            expr: Box::new(lhs),
+            is_type,
+        }));
+    }
+    let op = match kind {
+        BinOpKind::Add => logical::BinaryOp::Add,
+        BinOpKind::Div => logical::BinaryOp::Div,
+        BinOpKind::Exp => logical::BinaryOp::Exp,
+        BinOpKind::Mod => logical::BinaryOp::Mod,
+        BinOpKind::Mul => logical::BinaryOp::Mul,
+        BinOpKind::Sub => logical::BinaryOp::Sub,
+        BinOpKind::And => logical::BinaryOp::And,
+        BinOpKind::Or => logical::BinaryOp::Or,
+        BinOpKind::Concat => logical::BinaryOp::Concat,
+        BinOpKind::Eq => logical::BinaryOp::Eq,
+        BinOpKind::Gt => logical::BinaryOp::Gt,
+        BinOpKind::Gte => logical::BinaryOp::Gteq,
+        BinOpKind::Lt => logical::BinaryOp::Lt,
+        BinOpKind::Lte => logical::BinaryOp::Lteq,
+        BinOpKind::Ne => logical::BinaryOp::Neq,
+        BinOpKind::Ampersand => logical::BinaryOp::BitwiseAnd,
+        _ => return Err(nyi("Unsupported binary operator")),
+    };
+    Ok(ValueExpr::BinaryExpr(op, Box::new(lhs), Box::new(rhs)))
 }
 
 pub(super) fn lit_to_lit(lit: &Lit) -> Result<logical::Lit> {

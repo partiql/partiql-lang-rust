@@ -84,6 +84,10 @@ pub enum EvaluationError {
     /// text parser and a feature it doesn't support stop a PERMISSIVE query too.
     #[error("{0}")]
     Json(partiql_json::JsonError),
+
+    /// The total of SUM or AVG is out of the range of a DECIMAL: SQL:2023's 22003. It stops a PERMISSIVE query too.
+    #[error("arithmetic error: the total is out of range")]
+    TotalOutOfRange,
 }
 
 impl From<GraphError> for EvaluationError {
@@ -121,7 +125,8 @@ impl EvaluationError {
         match self {
             EvaluationError::GraphBindingLimitExceeded { .. }
             | EvaluationError::GraphAggregateLimitExceeded { .. }
-            | EvaluationError::GraphTooLarge { .. } => true,
+            | EvaluationError::GraphTooLarge { .. }
+            | EvaluationError::TotalOutOfRange => true,
             EvaluationError::Graph(error) => error.is_fatal(),
             EvaluationError::Json(error) => error.is_fatal(),
             _ => false,

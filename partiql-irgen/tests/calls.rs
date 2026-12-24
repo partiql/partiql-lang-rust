@@ -9,6 +9,7 @@ use partiql_catalog::typed::{
 };
 use partiql_ir::{Plan, Rex, RexOp};
 use partiql_irgen::{Collector, Planner, ProblemCode};
+use partiql_parser::{LexicalError, ParseError, Parser, MAX_NESTING};
 use partiql_types::{BagType, PartiqlShape, ShapeKind, Static, StructField, StructType};
 
 fn int() -> PartiqlShape {
@@ -1601,19 +1602,20 @@ fn interval_qualifiers_and_literal_strings_are_checked() {
     );
 }
 
-/// A type nests as deep as the text does: the check of its interval qualifiers does not
-/// recurse, so a deeply nested `MAP` type plans (and its innermost qualifier is still checked).
+/// A `MAP` type nested as deep as the parser takes plans, and the qualifier inside it is still
+/// checked. One level more is a parse error.
 #[test]
 fn interval_qualifiers_in_deeply_nested_map_types_are_checked() {
-    const LEVELS: usize = 10_000;
-    let nested = |innermost: &str| {
+    // The bracket of the CAST is a level too
+    const LEVELS: usize = MAX_NESTING - 1;
+    let nested = |innermost: &str, levels: usize| {
         format!(
             "CAST(1 AS {}{innermost}{})",
-            "MAP<INT, ".repeat(LEVELS),
-            " >".repeat(LEVELS)
+            "MAP<INT, ".repeat(levels),
+            " >".repeat(levels)
         )
     };
-    let problems = plan_messages(&nested("INTERVAL YEAR TO DAY"));
+    let problems = plan_messages(&nested("INTERVAL YEAR TO DAY", LEVELS));
     assert_eq!(
         problems,
         [(
@@ -1621,6 +1623,13 @@ fn interval_qualifiers_in_deeply_nested_map_types_are_checked() {
             "interval qualifier YEAR TO DAY mixes year-month and day-time fields".to_string()
         )]
     );
-    let (_, problems) = plan(&nested("INT"));
+    let (_, problems) = plan(&nested("INT", LEVELS));
     assert_eq!(problems, [ProblemCode::NotImplemented]);
+    let sql = nested("INT", LEVELS + 1);
+    let too_deep = Parser::default().parse(&sql);
+    let errors = too_deep.expect_err("nested too deeply").errors;
+    let [ParseError::LexicalError(error)] = &errors[..] else {
+        panic!("{errors:?}");
+    };
+    assert_eq!(error.inner, LexicalError::NestingTooDeep);
 }
