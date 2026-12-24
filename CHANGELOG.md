@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-graph (EXPERIMENTAL): `GraphHost` names nodes and edges by `u64` keys, and `GraphAccess` is gone. `SimpleGraphEngine::new` borrows its graph, and `GraphEvaluator::eval` and `element::call` take what reads properties ([#966](https://github.com/partiql/partiql-lang-rust/pull/966)).
 - *BREAKING* partiql-value (EXPERIMENTAL): `GElemBinding` holds an element key and its payload, and `GPathBinding` has no lifetime and no `graph()`. The label, id and edge-end reads moved to `GraphStore` ([#966](https://github.com/partiql/partiql-lang-rust/pull/966)).
 - partiql-vm: a query whose graph store or table function panics gives no more rows, if the caller catches the panic ([#966](https://github.com/partiql/partiql-lang-rust/pull/966)).
+- *BREAKING* partiql-eval, partiql-vm: in strict mode, a non-boolean operand of `AND` or `OR` is an error, as is one of `NOT` in partiql-vm. This holds on the right too when the left operand decides, as in `FALSE AND 1` ([#968](https://github.com/partiql/partiql-lang-rust/pull/968)).
+- *BREAKING* partiql-eval: in permissive mode, `FALSE AND 1`, `1 AND FALSE`, `TRUE OR 1` and `1 OR TRUE` are `MISSING`, as in partiql-vm ([#968](https://github.com/partiql/partiql-lang-rust/pull/968)).
+- pqlite: a planner error prints its text, not its Rust debug form.
 - pqlite (EXPERIMENTAL): `_property_graphs` is a system table name. A table that already has it can be read but not inserted into, and its file cannot have property graphs.
 - partiql-eval: ORDER BY evaluates each row's sort keys at most once, the first time the sort compares them, where it evaluated them in every comparison ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
 - partiql-vm: a query stops at its first error, so reading on after it gives no more rows ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
@@ -118,6 +121,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - partiql-graph-store (EXPERIMENTAL): a new crate with `GraphStore`, the trait a graph that PartiQL does not own implements. Its `testkit` feature has `check_store`, which checks a store against the trait's rules ([#966](https://github.com/partiql/partiql-lang-rust/pull/966)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): graph matching runs over a graph store, bound as `Graph::Store` or `GraphHandle::Store`. A store that fails is a fatal error in both modes ([#966](https://github.com/partiql/partiql-lang-rust/pull/966)).
+- partiql-logical: `ValueExpr::is_always_boolean` tells whether an expression can only be a boolean, `NULL` or `MISSING` ([#968](https://github.com/partiql/partiql-lang-rust/pull/968)).
 - pqlite (EXPERIMENTAL): `CREATE PROPERTY GRAPH` and `DROP PROPERTY GRAPH` run, and `MATCH` reads the graph by name, built from its tables' rows for each statement. The first one stamps schema version 5.
 - partiql-logical, partiql-logical-planner (EXPERIMENTAL): `LogicalStatement::CreatePropertyGraph` and `DropPropertyGraph` plan the two statements, and `PropertyGraphDef` holds the checked definition.
 - partiql-graph (EXPERIMENTAL): `materialize` builds the graph of a `PropertyGraphDef` from rows, with errors 22004, 22G0L and 22000 for rows that make no graph.
@@ -239,7 +243,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - partiql-eval: `MISSING OR TRUE` is `TRUE`, `MISSING AND FALSE` is `FALSE` and `NOT MISSING` is `NULL`, as with `NULL`. `NULL AND 1` and `NULL OR 1` are now `MISSING` ([#958](https://github.com/partiql/partiql-lang-rust/pull/958)).
-- partiql-vm (EXPERIMENTAL): in strict mode, `AND` and `OR` skip the right operand when the left one decides the result, as in partiql-eval ([#958](https://github.com/partiql/partiql-lang-rust/pull/958)).
+- partiql-vm (EXPERIMENTAL): `AND` and `OR` skip a comparison or another predicate on the right when the left operand decides the result, as in partiql-eval ([#958](https://github.com/partiql/partiql-lang-rust/pull/958)).
 - partiql-ast: pretty-printing `SELECT DISTINCT` and `SELECT ALL` no longer panics.
 - partiql-vm, pqlite: a field a row doesn't have reads as MISSING, not as the previous row's value ([#957](https://github.com/partiql/partiql-lang-rust/pull/957)).
 - partiql-vm: a clone of a compiled plan reads its own string constants, not those of the plan it was cloned from, which could be freed first ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).

@@ -140,13 +140,13 @@ impl TryFrom<&UnaryOp> for EvalOpUnary {
     }
 }
 
-impl TryFrom<&BinaryOp> for EvalOpBinary {
-    type Error = BindError;
-
-    fn try_from(op: &BinaryOp) -> Result<Self, Self::Error> {
+impl EvalOpBinary {
+    /// The operator `op`, whose right operand is `rhs`.
+    fn try_new(op: &BinaryOp, rhs: &ValueExpr) -> Result<Self, BindError> {
+        let skip = rhs.is_always_boolean();
         Ok(match op {
-            BinaryOp::And => EvalOpBinary::And,
-            BinaryOp::Or => EvalOpBinary::Or,
+            BinaryOp::And => EvalOpBinary::And { skip },
+            BinaryOp::Or => EvalOpBinary::Or { skip },
             BinaryOp::Concat => EvalOpBinary::Concat,
             BinaryOp::Eq => EvalOpBinary::Eq,
             BinaryOp::Neq => EvalOpBinary::Neq,
@@ -686,7 +686,7 @@ impl<'c> EvaluatorPlanner<'c> {
             ),
             ValueExpr::BinaryExpr(op, lhs, rhs) => (
                 "binary operator",
-                EvalOpBinary::try_from(op)
+                EvalOpBinary::try_new(op, rhs)
                     .and_then(|op| op.bind::<{ STRICT }>(plan_args(&[lhs, rhs]))),
             ),
             ValueExpr::Lit(lit) => (
