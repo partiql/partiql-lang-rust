@@ -13,8 +13,9 @@ pub(crate) struct Sorter {
     /// Which bank in the VM this sorter's data lives in.
     pub bank_id: usize,
     /// The values of every record, one record after another in blocks of [`BLOCK`] records, so that a record needs
-    /// no allocation of its own and adding one copies no earlier block. A record is its GROUP BY keys' `eqg` keys, which the records are sorted and grouped by, and then its
-    /// fields, which keep the values as written. They point into the sorter's bank.
+    /// no allocation of its own and adding one copies no earlier block. A record is its GROUP BY keys' `eqg` keys,
+    /// which the records are sorted and grouped by, and then its fields, which keep the values as written. They
+    /// point into the sorter's bank.
     blocks: Vec<Vec<ValueRef<'static>>>,
     /// How many values a record has.
     width: usize,
