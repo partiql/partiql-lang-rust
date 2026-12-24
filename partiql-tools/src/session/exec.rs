@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use partiql_ast::ast;
+use partiql_ast_passes::error::AstTransformationError;
+use partiql_common::quote::quoted_name;
 use partiql_logical::{BindingsOp, LogicalPlan, LogicalStatement, PropertyGraphDef};
 use partiql_vm::value::{RegisterReader, Shape};
 
@@ -208,8 +210,7 @@ pub(super) fn execute_statement_silent(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut capture = DebugCapture::default();
     let catalog = common::create_planner_catalog(Some(Arc::clone(&db)));
-    let statement =
-        common::lower_statement(&*catalog, stmt).map_err(|e| format!("Lower error: {:?}", e))?;
+    let statement = common::lower_statement(&*catalog, stmt).map_err(|e| lower_error(&e))?;
 
     let graphs = GraphSettings::default();
     let mut ctx = StatementCtx {
@@ -248,8 +249,7 @@ fn dispatch(
     let catalog = common::create_planner_catalog(db.cloned());
 
     let lower_start = Instant::now();
-    let statement =
-        common::lower_statement(&*catalog, stmt).map_err(|e| format!("Lower error: {:?}", e))?;
+    let statement = common::lower_statement(&*catalog, stmt).map_err(|e| lower_error(&e))?;
     let lower_time = lower_start.elapsed();
 
     let mut ctx = StatementCtx {
@@ -365,6 +365,11 @@ fn exec_ctas(
     })
 }
 
+fn lower_error(e: &AstTransformationError) -> String {
+    let errors: Vec<_> = e.errors.iter().map(ToString::to_string).collect();
+    format!("Lower error: {}", errors.join("; "))
+}
+
 fn exec_insert(
     table_name: partiql_value::BindingsName<'static>,
     query: LogicalPlan<BindingsOp>,
@@ -373,7 +378,11 @@ fn exec_insert(
     let key = canonical_table_key(&table_name);
 
     if storage::is_system_table(&key) {
-        return Err(format!("Error: cannot INSERT into system table '{key}'").into());
+        return Err(format!(
+            "Error: cannot INSERT into system table {}",
+            quoted_name(&key)
+        )
+        .into());
     }
 
     // Resolve --db before compile + VM setup so a missing flag fails
