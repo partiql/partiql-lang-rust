@@ -702,10 +702,19 @@ pub enum Inst {
     // === Aggregation Instructions ===
     /// Update accumulator register with a new input value.
     /// For Count, `input_reg` is ignored (counts rows, not values).
+    ///
+    /// With `scan_of`, the input comes straight from a scan's row, for the aggregation of that sorter: an Ion
+    /// variant is decoded first, and an error of the aggregate waits in the sorter for `AggCheck`.
     AggStep {
         func: AggFunc,
         accum_reg: u16,
         input_reg: u16,
+        scan_of: Option<u16>,
+    },
+
+    /// Raise the first error that `AggStep` left in the sorter, once every row has been read.
+    AggCheck {
+        sorter_id: u16,
     },
 
     /// Finalize the accumulator and write the result to `dst_reg`.
@@ -2061,6 +2070,7 @@ impl Program {
             | Inst::ScratchEnter
             | Inst::ScratchLeave
             | Inst::AggStep { .. }
+            | Inst::AggCheck { .. }
             | Inst::AggFinal { .. }
             | Inst::AggReset { .. }
             | Inst::Gosub { .. }
