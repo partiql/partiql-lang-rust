@@ -238,6 +238,14 @@ fn a_column_copies_the_text_of_its_own_row_or_a_constant() {
         run("SELECT CASE WHEN t.k <> 3 THEN t.s ELSE 'none' END AS c, t.s FROM t"),
         ["s1 s1", "- -", "none s3", "- -"]
     );
+    // Every row has `t.k`, so strict mode reads all of them, and each needs a text of its own
+    let query = "SELECT t.k, CAST(t.k AS STRING) AS c, CASE WHEN t.k = 3 THEN 'none' ELSE 'some' END AS d FROM t";
+    assert_eq!(
+        try_run(query, EvaluationMode::Strict).expect("rows"),
+        ["1 1 some", "2 2 some", "3 3 none", "4 4 some"]
+    );
+    // Row 2 has no `t.s`
+    assert!(try_run("SELECT t.s FROM t", EvaluationMode::Strict).is_err());
 }
 
 /// With one group and nothing that needs the rows again, each row is aggregated before the next one replaces its text.

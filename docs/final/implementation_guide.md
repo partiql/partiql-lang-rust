@@ -782,7 +782,7 @@ pub struct Program {
 pub enum Inst {
     LoadConst { dst: u16, const_idx: u16 },
     LoadSlot { dst: u16, slot: SlotId },
-    StoreSlot { slot: SlotId, src: u16 },
+    Copy { dst: u16, src: u16 },
     
     // Arithmetic (i64)
     AddI64 { dst: u16, a: u16, b: u16 },
@@ -867,8 +867,8 @@ impl Program {
                 let value = obj.get(key)?;
                 regs[dst as usize] = value;
             }
-            Inst::StoreSlot { slot, src } => {
-                regs[slot as usize] = regs[src as usize];
+            Inst::Copy { dst, src } => {
+                regs[dst as usize] = regs[src as usize];
             }
             Inst::CallUdf { dst, func_idx, ref args } => {
                 let func_name = &self.keys[func_idx as usize];
@@ -902,7 +902,7 @@ fn compile_add_example(slot_count: usize) -> Program {
             // Register 2 = register 0 + register 1
             Inst::AddI64 { dst: 2, a: 1, b: 1 },
             // Store result in slot 0
-            Inst::StoreSlot { slot: 0, src: 2 },
+            Inst::Copy { dst: 0, src: 2 },
         ],
         consts: vec![ValueOwned::I64(42)],
         keys: vec![],

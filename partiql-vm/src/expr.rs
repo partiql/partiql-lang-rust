@@ -2056,8 +2056,7 @@ impl Program {
                 regs[*dst as usize] = ValueRef::Tuple(arena.alloc_tuple(fields));
             }
 
-            // Relational instructions are handled by the VM dispatch loop,
-            // not by eval_inst. If we reach them here, it's a bug.
+            // The interpreter loop runs these itself, so reaching one here is a bug
             Inst::OpenCursor { .. }
             | Inst::NextRow { .. }
             | Inst::Position { .. }
@@ -2105,34 +2104,11 @@ impl Program {
             | Inst::GraphCall { .. }
             | Inst::GraphYield => {
                 return Err(EngineError::IllegalState(
-                    "relational instruction encountered in scalar eval_inst".to_string(),
+                    "an instruction of the interpreter loop reached eval_inst".to_string(),
                 ));
             }
         }
 
-        Ok(())
-    }
-
-    /// Evaluate the program using borrowed registers from the VM
-    ///
-    /// # Arguments
-    /// * `frame` - Row frame with arena for value storage
-    /// * `regs` - Pre-allocated register array from VM (first N are slots, rest are temporaries)
-    /// * `udf` - Optional UDF registry for function calls
-    ///
-    /// The register array is borrowed from PartiQLVM and reused across all rows,
-    /// eliminating heap allocations during expression evaluation.
-    /// The first `slot_count` registers are reserved for slot data.
-    #[allow(dead_code)]
-    pub(crate) fn eval<'a>(
-        &self,
-        arena: &'a Arena,
-        regs: &mut [ValueRef<'a>],
-        udf: Option<&dyn UdfRegistry>,
-    ) -> Result<()> {
-        for inst in &self.insts {
-            self.eval_inst(inst, arena, regs, udf)?
-        }
         Ok(())
     }
 }
