@@ -670,8 +670,10 @@ fn text_member<'a>(
             return None;
         }
     }
-    // More than the evaluator can charge: two steps for each key, one for each member it examines, which takes at
-    // least 5 bytes of text, and one for each 64 bytes of a key it compares. Its sequences hold one item each, so
+    // At least what the evaluator can charge in `member_into` (`path/eval/run.rs`), so change the two together. It
+    // charges each key's member step 1, and this counts 2. It charges 1 for each member it examines, which takes at
+    // least 5 bytes of text, and 1 for each `BYTES_PER_STEP` bytes of a key it compares. One step for each 4 bytes of
+    // text covers both. Its sequences hold one item each, so
     // they can't reach the default byte limit. Whether they reach a lower one depends on the buffers earlier rows
     // left in the scratch, so a call with a lower limit runs the evaluator.
     let steps = (text.len() / 4).saturating_add(keys.len().saturating_mul(2));
@@ -1199,6 +1201,7 @@ pub fn json_exists<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::path::compile;
 
     #[test]
     fn offsets_are_inside_or_none() {
@@ -1208,6 +1211,26 @@ mod tests {
         assert_eq!(offset_in(&outer[1..], &outer[..2]), None);
         assert_eq!(offset_in(&outer[..2], &outer[1..3]), None);
         assert_eq!(offset_in(&outer, &outer[2..2]), None);
+    }
+
+    #[test]
+    fn a_site_skips_member_reads_after_a_row_it_gives_up_on() {
+        let path = compile("lax $.a", &[]).expect("a path");
+        let site = JsonOpSite::new(&path, &[], vec![]).expect("a site");
+        let cx = OpCx::new(PathLimits::default(), UNUSED_DATE);
+        let mut scratch = OpScratch::new();
+        let mut read = |input: SqlIn<'_>| {
+            text_member(&site, &input, &[], &mut scratch, &cx, Want::Existence).is_some()
+        };
+        assert!(read(SqlIn::String(r#"{"a":1}"#)));
+        // A lax member step on an array.
+        assert!(!read(SqlIn::String(r#"[{"a":1}]"#)));
+        for _ in 0..SKIP_AFTER_GIVING_UP {
+            // An input that isn't text is not a skipped read.
+            assert!(!read(SqlIn::Null));
+            assert!(!read(SqlIn::String(r#"{"a":1}"#)));
+        }
+        assert!(read(SqlIn::String(r#"{"a":1}"#)));
     }
 
     #[test]

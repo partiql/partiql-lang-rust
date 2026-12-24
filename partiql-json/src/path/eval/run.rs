@@ -695,7 +695,8 @@ impl<'a, 'm> Run<'a, 'm> {
                 Some(k) => {
                     // UA075: the first member with the key. Each member examined beyond the first costs a step,
                     // and each key compare one step per 64 bytes. The scan is charged when it ends: one scan
-                    // reads at most one object, which the tape cap bounds.
+                    // reads at most one object, which the tape cap bounds. `text_member` in `ops/run.rs` bounds these
+                    // charges without running this, so change the two together.
                     let found = obj.find(k.as_bytes());
                     self.tick(u64::try_from(found.examined.saturating_sub(1)).unwrap_or(u64::MAX))?;
                     let per_key = k.len() / BYTES_PER_STEP;

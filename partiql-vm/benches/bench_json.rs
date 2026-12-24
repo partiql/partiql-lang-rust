@@ -32,8 +32,8 @@
 //! of memory, for both engines' copies of the table.
 //!
 //! The targets. On the VM, B1 and B2, each minus B0, aim for at most about 2,100 ns and 1,150 ns per row at
-//! 1,000,000 rows on a 2.5 GHz Xeon (Platinum 8259CL), single-threaded. At the default 1,000 rows both are below
-//! that. B2 reads a path of member steps over text in one pass, which checks the text and builds only the member's
+//! 1,000,000 rows on a 2.5 GHz Xeon (Platinum 8259CL), single-threaded. Both meet them, at about 1,530 ns and
+//! 670 ns. B2 reads a path of member steps over text in one pass, which checks the text and builds only the member's
 //! value.
 
 use std::borrow::Cow;

@@ -11,8 +11,8 @@
 //!   surrogate. So this module never makes an error, and the exact path reports it, with its offset.
 //! - A lax member step on an array, which unwraps it and can give several items.
 //!
-//! A repeated key takes the first member, as the evaluator's member step does. A key with an escape is compared after it is
-//! decoded. Nothing recurses: the containers inside a skipped value are on a stack of flags.
+//! A repeated key takes the first member, as the evaluator's member step does. A key with an escape is compared after
+//! it is decoded. Nothing recurses: the containers inside a skipped value are on a stack of flags.
 //!
 //! It allows indexing and arithmetic for the reasons `parse.rs` gives.
 
