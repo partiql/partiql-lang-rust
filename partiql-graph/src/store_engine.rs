@@ -268,6 +268,20 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
             return heads;
         }
         let mut found = Heads::default();
+        // The nodes of one label come from the store's list of them, when it keeps one. They
+        // have the label, so only the WHERE is left to test.
+        if let LabelFilter::Named(label) = spec.label {
+            let unlabeled = NodeFilter {
+                label: LabelFilter::Always,
+                filter: spec.filter.clone(),
+            };
+            let read = self.store.for_each_labeled_node(label, |node| {
+                self.visit_head(binder, &unlabeled, node, &mut found)
+            });
+            if let Some(read) = read {
+                return self.finish_heads(binder, &unlabeled, read, found);
+            }
+        }
         let read = self
             .store
             .for_each_node(|node| self.visit_head(binder, spec, node, &mut found));

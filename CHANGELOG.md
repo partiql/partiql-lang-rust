@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-eval, partiql-vm (EXPERIMENTAL): a node pattern with one label, such as `(t:Table)`, starts from the graph's list of that label's nodes. Nodes without the label are no longer charged, so `used()` drops.
+- *BREAKING* partiql-graph (EXPERIMENTAL): `kernel::NodePayloads` gives a property by its position, and `kernel::property_facts` tells its kind and position over every node of a label.
 - *BREAKING* partiql-logical-planner: a string in brackets, as in `t['Id']`, matches only an attribute of that case, as `t."Id"` does. It matched any case ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - *BREAKING* partiql-vm (EXPERIMENTAL): `DataSourceMetadata::resolve` and `ScanSourceType::FieldPath` take a `BindingsName`, which says whether case matters. `source::field_matches` compares one with a field, and a source calls `RegisterWriter::mark_null_row` for a NULL row ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - *BREAKING* partiql-json-item (EXPERIMENTAL): a real datetime past what an SQL/JSON item holds is `BuildError::DatetimeRange`. It was `Datetime`, which now means a date or time that is not a real one ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
@@ -123,6 +125,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-graph-store (EXPERIMENTAL): a store that lists the nodes of each label gives them in `GraphStore::for_each_labeled_node`. The default lists none.
+- partiql-value: `Tuple::value_at` and `GraphTopology::labeled_nodes`.
 - partiql-vm: `CASE`, searched and simple. A branch runs only when it is taken ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - partiql-logical-planner, partiql-eval, partiql-vm: `<expr> IS [NOT] STRING`, `STRUCT` and `LIST` ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - partiql-graph-store (EXPERIMENTAL): a new crate with `GraphStore`, the trait a graph that PartiQL does not own implements. Its `testkit` feature has `check_store`, which checks a store against the trait's rules ([#966](https://github.com/partiql/partiql-lang-rust/pull/966)).

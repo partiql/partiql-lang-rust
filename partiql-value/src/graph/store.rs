@@ -104,6 +104,19 @@ impl GraphStore for GraphTopology {
     }
 
     #[inline]
+    fn for_each_labeled_node<F>(&self, label: GLabelId, mut f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(GNodeId) -> ControlFlow<()>,
+    {
+        for node in self.labeled_nodes(label) {
+            if f(*node).is_break() {
+                break;
+            }
+        }
+        Some(Ok(()))
+    }
+
+    #[inline]
     fn for_each_neighbor<F>(
         &self,
         node: GNodeId,
@@ -225,6 +238,13 @@ impl GraphStore for SimpleGraph {
         F: FnMut(GNodeId) -> ControlFlow<()>,
     {
         GraphStore::for_each_node(&**self.topology(), f)
+    }
+
+    fn for_each_labeled_node<F>(&self, label: GLabelId, f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(GNodeId) -> ControlFlow<()>,
+    {
+        GraphStore::for_each_labeled_node(&**self.topology(), label, f)
     }
 
     fn for_each_neighbor<F>(

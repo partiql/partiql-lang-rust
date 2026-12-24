@@ -70,6 +70,13 @@ impl Tuple {
         self.find_value(attr).map(|i| &self.vals[i])
     }
 
+    /// The value of the attribute at position `at`, in the order of [`Self::pairs`].
+    #[inline]
+    #[must_use]
+    pub fn value_at(&self, at: usize) -> Option<&Value> {
+        self.vals.get(at)
+    }
+
     #[inline]
     #[must_use]
     pub fn take_val(self, attr: &BindingsName<'_>) -> Option<Value> {

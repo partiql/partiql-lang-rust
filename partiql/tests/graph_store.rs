@@ -219,7 +219,8 @@ fn queries(query: &str) -> [String; 2] {
 
 #[test]
 fn a_store_gives_what_the_same_graph_in_memory_gives() {
-    let store = graph_value(GraphStoreHandle::new(store()));
+    // A graph in memory lists the nodes of each label, so a store that does the same work does too.
+    let store = handle(store().with_label_lists());
     let memory = graph_value(in_memory());
     let whole = "SELECT VALUE r FROM (g MATCH (x:Person) -[e]-> (y)) AS r".to_string();
     for query in QUERIES.iter().flat_map(|q| queries(q)).chain([whole]) {
@@ -264,6 +265,7 @@ fn every_kind_of_graph_keeps_the_rules_of_a_store() {
     let labels = ["Person", "Admin", "City", "Knows", "Inside", "Of", "Nobody"];
     let keys = [SeedKey::Int(25), SeedKey::Int(1), SeedKey::Str("Ann")];
     check_store(&store(), &labels, &keys).expect("the store");
+    check_store(&store().with_label_lists(), &labels, &keys).expect("the store with label lists");
     check_store(&store().with_seeds(), &labels, &keys).expect("the store with an index");
     check_store(&GraphStoreHandle::new(store().with_seeds()), &labels, &keys).expect("a handle");
     let broken = check_store(&backward_store(), &labels, &keys);
@@ -292,6 +294,29 @@ fn every_kind_of_graph_keeps_the_rules_of_a_store() {
     check_store(&**graph.topology(), &labels, &keys).expect("a topology");
 }
 
+/// A store that lists the nodes of a label gives the rows of one that does not, for one unit less
+/// for each node without the label.
+#[test]
+fn a_label_list_of_the_store_saves_a_scan() {
+    let scanned = handle(store());
+    let listed = handle(store().with_label_lists());
+    // A conjunction and a union are read by a scan in both.
+    for (label, without) in [
+        ("Person", 2),
+        ("City", 5),
+        ("Knows", 6),
+        ("Person&Admin", 0),
+    ] {
+        let text = rows(&format!("MATCH (x:{label}) COLUMNS (ELEMENT_ID(x) AS i)"));
+        for strict in [false, true] {
+            let (expected, scan) = both(&scanned, strict, usize::MAX, &text);
+            let (found, used) = both(&listed, strict, usize::MAX, &text);
+            assert_eq!(found, expected, "{text}");
+            assert_eq!(used + without, scan, "{text}");
+        }
+    }
+}
+
 /// Wherever the store fails, the query is an error on each engine and never a short answer.
 #[test]
 fn a_store_failure_is_an_error_at_every_call() {
@@ -316,10 +341,11 @@ fn a_store_failure_is_an_error_at_every_call() {
     ];
     for text in &texts {
         for strict in [false, true] {
-            let expected = both(&handle(store().with_seeds()), strict, usize::MAX, text).0;
+            let indexed = || store().with_seeds().with_label_lists();
+            let expected = both(&handle(indexed()), strict, usize::MAX, text).0;
             for vm in [false, true] {
                 let run = |calls| {
-                    let graph = handle(store().with_seeds().failing_after(calls));
+                    let graph = handle(indexed().failing_after(calls));
                     match vm {
                         false => eval(&graph, strict, usize::MAX, text).0,
                         true => vm_runner::run_vm(&graph, strict, usize::MAX, text).result,

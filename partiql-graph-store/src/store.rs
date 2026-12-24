@@ -270,6 +270,20 @@ pub trait GraphStore: 'static {
     where
         F: FnMut(Self::Node) -> ControlFlow<()>;
 
+    /// Calls `f` with every node that has `label`, each once and in the order
+    /// [`Self::for_each_node`] gives them, from a list the store keeps. `None`, with `f` not
+    /// called, when the store keeps none; matching then reads every node and tests its label.
+    ///
+    /// Matching does not test the label of a node given here, and charges nothing for the nodes
+    /// not given. A store gives `None` for every call or for none. The default is `None`.
+    fn for_each_labeled_node<F>(&self, label: Self::Label, f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(Self::Node) -> ControlFlow<()>,
+    {
+        let _ = (label, f);
+        None
+    }
+
     /// Calls `f` with each edge at `node` in direction `dir`, and the node at its other end:
     /// `node` itself for a self-loop. With a `label`, only the edges that have it. Each edge
     /// comes once.

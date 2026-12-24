@@ -88,6 +88,8 @@ pub struct ShardedTestStore {
     /// Whether [`GraphStore::seed`] answers, and whether it breaks its order.
     seeds: bool,
     seeds_backwards: bool,
+    /// Whether [`GraphStore::for_each_labeled_node`] answers.
+    label_lists: bool,
 }
 
 impl ShardedTestStore {
@@ -103,6 +105,7 @@ impl ShardedTestStore {
             all_labeled: false,
             seeds: false,
             seeds_backwards: false,
+            label_lists: false,
         }
     }
 
@@ -116,6 +119,12 @@ impl ShardedTestStore {
     pub fn with_backward_seeds(mut self) -> Self {
         self.seeds_backwards = true;
         self.with_seeds()
+    }
+
+    /// The store with a list of the nodes of each label.
+    pub fn with_label_lists(mut self) -> Self {
+        self.label_lists = true;
+        self
     }
 
     /// The store, failing every call after the first `calls`.
@@ -297,6 +306,26 @@ impl GraphStore for ShardedTestStore {
         Ok(())
     }
 
+    fn for_each_labeled_node<F>(&self, label: u32, mut f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(u64) -> ControlFlow<()>,
+    {
+        if !self.label_lists {
+            return None;
+        }
+        // The list is made here, in one call. A store would keep it.
+        let mut nodes = vec![];
+        for shard in 0..self.shards.len() {
+            for (at, node) in self.shard(shard).nodes.iter().enumerate() {
+                if node.labels.contains(&label) {
+                    nodes.push(key(shard, at));
+                }
+            }
+        }
+        let _ = nodes.into_iter().try_for_each(&mut f);
+        Some(self.call())
+    }
+
     fn for_each_neighbor<F>(
         &self,
         node: u64,
@@ -472,6 +501,7 @@ pub fn check_store<S: GraphStore>(
         );
     }
     check_labels(store, &elems, labels)?;
+    check_label_lists(store, &nodes, labels)?;
     check_props(store, &elems, &nodes, values)
 }
 
@@ -498,6 +528,44 @@ fn check_labels<S: GraphStore>(
             !labeled,
             if labeled { "one" } else { "none" }
         );
+    }
+    Ok(())
+}
+
+fn check_label_lists<S: GraphStore>(
+    store: &S,
+    nodes: &[S::Node],
+    labels: &[&str],
+) -> Result<(), String> {
+    for name in labels {
+        let Some(label) = ok(store.label(name, ElemKind::Node))? else {
+            continue;
+        };
+        let mut listed = vec![];
+        let Some(read) = store.for_each_labeled_node(label, |n| {
+            listed.push(n);
+            ControlFlow::Continue(())
+        }) else {
+            continue;
+        };
+        ok(read)?;
+        let mut expected = vec![];
+        for node in nodes {
+            if ok(store.has_label(Elem::Node(*node), label))? {
+                expected.push(*node);
+            }
+        }
+        ensure!(
+            listed == expected,
+            "the nodes listed for {name} are {listed:?}, not {expected:?} in node order"
+        );
+        let mut calls = 0;
+        let read = store.for_each_labeled_node(label, |_| {
+            calls += 1;
+            ControlFlow::Break(())
+        });
+        read.map_or(Ok(()), ok)?;
+        ensure!(calls <= 1, "for_each_labeled_node goes on after a break");
     }
     Ok(())
 }
@@ -744,6 +812,10 @@ mod tests {
     #[test]
     fn the_sharded_store_keeps_the_rules() {
         assert_eq!(check_store(&store(), LABELS, VALUES), Ok(()));
+        let listed = || store().with_label_lists();
+        assert_eq!(check_store(&listed(), LABELS, VALUES), Ok(()));
+        let handle = GraphStoreHandle::new(listed());
+        assert_eq!(check_store(&handle, LABELS, VALUES), Ok(()));
         // And so does a handle to it.
         let handle = GraphStoreHandle::new(store());
         assert_eq!(check_store(&handle, LABELS, VALUES), Ok(()));

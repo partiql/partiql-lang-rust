@@ -27,6 +27,10 @@ pub struct GraphTopology {
     /// element position `i`, sorted and distinct.
     elem_label_offsets: Box<[u32]>,
     elem_labels: Box<[GLabelId]>,
+    /// `label_nodes[label_node_offsets[l]..label_node_offsets[l + 1]]` are the nodes that have
+    /// label `l`, in order.
+    label_node_offsets: Box<[u32]>,
+    label_nodes: Box<[GNodeId]>,
     /// The ends of each edge, by edge position.
     ends: Box<[EdgeEnds]>,
     index: GraphIndex,
@@ -41,6 +45,33 @@ const _: () = {
 /// A `u32` offset into an array whose length the builder checked against `u32::MAX`.
 fn offset(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// The nodes of each of `labels` labels, by a counting sort of the nodes' labels: the offsets of
+/// each label's nodes, and the nodes. `offsets` are those of the nodes in `elem_labels`.
+fn nodes_by_label(
+    labels: usize,
+    offsets: &[u32],
+    elem_labels: &[GLabelId],
+) -> (Box<[u32]>, Box<[GNodeId]>) {
+    let of_nodes = &elem_labels[..offsets.last().map_or(0, |end| *end as usize)];
+    let mut starts = vec![0u32; labels + 1];
+    for label in of_nodes {
+        starts[label.index() + 1] += 1;
+    }
+    for l in 0..labels {
+        starts[l + 1] += starts[l];
+    }
+    let mut next = starts.clone();
+    let mut nodes = vec![GNodeId(0); of_nodes.len()];
+    for (node, ends) in offsets.windows(2).enumerate() {
+        for label in &of_nodes[ends[0] as usize..ends[1] as usize] {
+            let at = &mut next[label.index()];
+            nodes[*at as usize] = GNodeId(offset(node));
+            *at += 1;
+        }
+    }
+    (starts.into_boxed_slice(), nodes.into_boxed_slice())
 }
 
 impl GraphTopology {
@@ -104,6 +135,11 @@ impl GraphTopology {
             elem_labels.truncate(kept);
             elem_label_offsets.push(offset(elem_labels.len()));
         }
+        let (label_node_offsets, label_nodes) = nodes_by_label(
+            names.len(),
+            &elem_label_offsets[..=nodes as usize],
+            &elem_labels,
+        );
         drop(names);
         drop(elems);
 
@@ -115,6 +151,8 @@ impl GraphTopology {
             label_offsets: label_offsets.into_boxed_slice(),
             elem_label_offsets: elem_label_offsets.into_boxed_slice(),
             elem_labels: elem_labels.into_boxed_slice(),
+            label_node_offsets,
+            label_nodes,
             ends: ends.into_boxed_slice(),
             index: GraphIndex::empty(),
             order: CanonicalOrder::default(),
@@ -211,6 +249,17 @@ impl GraphTopology {
             }
         }
         None
+    }
+
+    /// The nodes that have `label`, in order. Empty for a label that no node has.
+    pub fn labeled_nodes(&self, label: GLabelId) -> &[GNodeId] {
+        let l = label.index();
+        let range = || {
+            let start = *self.label_node_offsets.get(l)?;
+            let end = *self.label_node_offsets.get(l + 1)?;
+            self.label_nodes.get(start as usize..end as usize)
+        };
+        range().unwrap_or_default()
     }
 
     /// The ends of `edge`, or `None` for an edge the graph does not have.

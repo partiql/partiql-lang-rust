@@ -173,15 +173,29 @@ impl VmGraph {
             Some(ValueOwned::Tuple(t)) => &t.fields,
             Some(_) => return NodeField::NotStruct,
         };
-        let found = match key {
-            BindingsName::CaseSensitive(n) => fields.iter().find(|f| f.name == n.as_ref()),
-            BindingsName::CaseInsensitive(n) => fields
-                .iter()
-                .find(|f| UniCase::new(f.name.as_str()) == UniCase::new(n.as_ref())),
-            // A kind of name this code does not know: a step that finds nothing
+        field_position(fields, key)
+            .and_then(|at| fields.get(at))
+            .map_or(NodeField::Absent, |f| NodeField::Value(&f.value))
+    }
+
+    /// The fields of `node`'s payload, when it is a struct.
+    fn node_fields(&self, node: GNodeId) -> Option<&[TupleFieldOwned]> {
+        match self.payload(GElemRef::Node(node))? {
+            ValueOwned::Tuple(t) => Some(&t.fields),
             _ => None,
-        };
-        found.map_or(NodeField::Absent, |f| NodeField::Value(&f.value))
+        }
+    }
+}
+
+/// The position of the first field that `key` matches, as [`VmGraph::node_field`] says.
+fn field_position(fields: &[TupleFieldOwned], key: &BindingsName<'_>) -> Option<usize> {
+    match key {
+        BindingsName::CaseSensitive(n) => fields.iter().position(|f| f.name == n.as_ref()),
+        BindingsName::CaseInsensitive(n) => fields
+            .iter()
+            .position(|f| UniCase::new(f.name.as_str()) == UniCase::new(n.as_ref())),
+        // A kind of name this code does not know: a step that finds nothing
+        _ => None,
     }
 }
 
@@ -190,13 +204,19 @@ impl NodePayloads for VmGraph {
         &self.topology
     }
 
-    fn node_property(&self, node: GNodeId, key: &BindingsName<'_>) -> Option<NodeProperty<'_>> {
-        match self.node_field(node, key) {
-            NodeField::Value(ValueOwned::I64(i)) => Some(NodeProperty::Int(*i)),
-            NodeField::Value(ValueOwned::String(s)) => Some(NodeProperty::Str(s)),
-            NodeField::Value(_) => Some(NodeProperty::Other),
-            _ => None,
-        }
+    #[inline]
+    fn property_position(&self, node: GNodeId, key: &BindingsName<'_>) -> Option<usize> {
+        field_position(self.node_fields(node)?, key)
+    }
+
+    #[inline]
+    fn property_at(&self, node: GNodeId, at: usize) -> Option<NodeProperty<'_>> {
+        Some(match &self.node_fields(node)?.get(at)?.value {
+            ValueOwned::I64(i) => NodeProperty::Int(*i),
+            ValueOwned::String(s) => NodeProperty::Str(s),
+            ValueOwned::Decimal(_) => NodeProperty::Decimal,
+            _ => NodeProperty::Other,
+        })
     }
 
     fn derived<T: Any + Default + Send + Sync>(&self) -> Arc<T> {

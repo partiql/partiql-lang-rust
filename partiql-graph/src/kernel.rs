@@ -33,9 +33,20 @@ pub trait NodePayloads {
     /// The graph's ids, labels, edge ends and order.
     fn topology(&self) -> &GraphTopology;
 
+    /// The position of property `key` in `node`'s payload, found as a path step finds it: the
+    /// first attribute that matches, when the payload is a struct that has one.
+    fn property_position(&self, node: GNodeId, key: &BindingsName<'_>) -> Option<usize>;
+
+    /// The property at position `at` of `node`'s payload, whatever its name, when the payload is
+    /// a struct with that many attributes.
+    fn property_at(&self, node: GNodeId, at: usize) -> Option<NodeProperty<'_>>;
+
     /// Property `key` of `node`'s payload, found as a path step finds it, when the payload is
     /// a struct that has it.
-    fn node_property(&self, node: GNodeId, key: &BindingsName<'_>) -> Option<NodeProperty<'_>>;
+    #[inline]
+    fn node_property(&self, node: GNodeId, key: &BindingsName<'_>) -> Option<NodeProperty<'_>> {
+        self.property_at(node, self.property_position(node, key)?)
+    }
 
     /// The `T` kept with this graph value, as [`SimpleGraph::derived`] keeps it.
     fn derived<T: Any + Default + Send + Sync>(&self) -> Arc<T>;
@@ -46,6 +57,7 @@ pub trait NodePayloads {
 pub enum NodeProperty<'a> {
     Int(i64),
     Str(&'a str),
+    Decimal,
     /// NULL, MISSING or a value of another type.
     Other,
 }
@@ -57,13 +69,23 @@ impl NodePayloads for SimpleGraph {
     }
 
     #[inline]
-    fn node_property(&self, node: GNodeId, key: &BindingsName<'_>) -> Option<NodeProperty<'_>> {
+    fn property_position(&self, node: GNodeId, key: &BindingsName<'_>) -> Option<usize> {
         let Some(Value::Tuple(tuple)) = self.payload(GElemRef::Node(node)) else {
             return None;
         };
-        Some(match tuple.get(key)? {
+        let matcher = key.matcher();
+        tuple.pairs().position(|(name, _)| matcher.matches(name))
+    }
+
+    #[inline]
+    fn property_at(&self, node: GNodeId, at: usize) -> Option<NodeProperty<'_>> {
+        let Some(Value::Tuple(tuple)) = self.payload(GElemRef::Node(node)) else {
+            return None;
+        };
+        Some(match tuple.value_at(at)? {
             Value::Integer(i) => NodeProperty::Int(*i),
             Value::String(s) => NodeProperty::Str(s.as_str()),
+            Value::Decimal(_) => NodeProperty::Decimal,
             _ => NodeProperty::Other,
         })
     }
@@ -145,11 +167,12 @@ pub enum Kernel {
 }
 
 impl Kernel {
-    /// Every property the kernel reads, with the kind of literal it compares it with.
-    fn reads<'k>(&'k self, out: &mut Vec<(&'k BindingsName<'static>, PropertyKind)>) {
+    /// Adds every property the kernel reads to `out`, each once.
+    fn reads<'k>(&'k self, out: &mut Vec<&'k BindingsName<'static>>) {
         match self {
             Kernel::Bool(_) | Kernel::Labeled(_) => {}
-            Kernel::Cmp { key, lit, .. } => out.push((key, lit.kind())),
+            Kernel::Cmp { key, .. } if out.contains(&key) => {}
+            Kernel::Cmp { key, .. } => out.push(key),
             Kernel::Not(k) => k.reads(out),
             Kernel::And(l, r) | Kernel::Or(l, r) => {
                 l.reads(out);
@@ -165,6 +188,9 @@ pub enum Proven {
     Bool(bool),
     Cmp {
         key: BindingsName<'static>,
+        /// Where the property is in every payload the proof covers, when it is at one position
+        /// in all of them.
+        at: Option<usize>,
         op: CmpOp,
         lit: Scalar,
     },
@@ -175,15 +201,29 @@ pub enum Proven {
 }
 
 impl Proven {
-    pub fn new<G: NodePayloads + ?Sized>(kernel: &Kernel, graph: &G) -> Option<Proven> {
-        let new = |k: &Kernel| Proven::new(k, graph).map(Box::new);
+    /// `kernel` over `graph`, where `fact` gives what is known of each property it reads. `None`
+    /// when a fact does not prove a comparison.
+    fn new<G: NodePayloads + ?Sized>(
+        kernel: &Kernel,
+        graph: &G,
+        fact: &impl Fn(&BindingsName<'static>) -> Option<PropertyFact>,
+    ) -> Option<Proven> {
+        let new = |k: &Kernel| Proven::new(k, graph, fact).map(Box::new);
         Some(match kernel {
             Kernel::Bool(b) => Proven::Bool(*b),
-            Kernel::Cmp { key, op, lit } => Proven::Cmp {
-                key: key.clone(),
-                op: *op,
-                lit: lit.clone(),
-            },
+            Kernel::Cmp { key, op, lit } => {
+                let PropertyFact { kind, at } = fact(key)?;
+                // With no node admitted, the comparison is never run.
+                if kind.is_some_and(|kind| kind != lit.kind()) {
+                    return None;
+                }
+                Proven::Cmp {
+                    key: key.clone(),
+                    at,
+                    op: *op,
+                    lit: lit.clone(),
+                }
+            }
             Kernel::Labeled(label) => Proven::Labeled(resolve(label, graph)?),
             Kernel::Not(k) => Proven::Not(new(k)?),
             Kernel::And(l, r) => Proven::And(new(l)?, new(r)?),
@@ -200,8 +240,12 @@ impl Proven {
     pub fn test<G: NodePayloads + ?Sized>(&self, graph: &G, node: GNodeId) -> Option<bool> {
         Some(match self {
             Proven::Bool(b) => *b,
-            Proven::Cmp { key, op, lit } => {
-                let order = match (graph.node_property(node, key)?, lit) {
+            Proven::Cmp { key, at, op, lit } => {
+                let property = match at {
+                    Some(at) => graph.property_at(node, *at),
+                    None => graph.node_property(node, key),
+                };
+                let order = match (property?, lit) {
                     (NodeProperty::Int(i), Scalar::Int(lit)) => i.cmp(lit),
                     (NodeProperty::Str(s), Scalar::Str(lit)) => s.cmp(lit.as_str()),
                     _ => return None,
@@ -223,22 +267,72 @@ pub enum PropertyKind {
     Int,
     /// A payload struct whose property is a string.
     Str,
+    /// A payload struct whose property is a decimal.
+    Decimal,
     /// No such property, or a value of another kind, NULL or MISSING.
     Other,
 }
 
-/// The kind of property `key` at `node`: `Other` when the node has no struct payload, or the
-/// property is absent, NULL, MISSING or of another kind.
-fn kind_at<G: NodePayloads + ?Sized>(
-    graph: &G,
-    node: GNodeId,
-    key: &BindingsName<'_>,
-) -> PropertyKind {
-    match graph.node_property(node, key) {
-        Some(NodeProperty::Int(_)) => PropertyKind::Int,
-        Some(NodeProperty::Str(_)) => PropertyKind::Str,
-        _ => PropertyKind::Other,
+/// What holds for one property at every node a label admits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PropertyFact {
+    /// The kind of its value at every one of them, `Other` when they differ, or `None` when the
+    /// label admits no node.
+    pub kind: Option<PropertyKind>,
+    /// Its position in the payload struct of every one of them, as
+    /// [`NodePayloads::property_position`] finds it. `None` when a node does not have it, when it
+    /// is at another position in some, or when the label admits no node.
+    pub at: Option<usize>,
+}
+
+impl PropertyFact {
+    /// The fact of the nodes seen so far and `node`.
+    fn and<G: NodePayloads + ?Sized>(
+        self,
+        graph: &G,
+        node: GNodeId,
+        key: &BindingsName<'_>,
+    ) -> PropertyFact {
+        let at = graph.property_position(node, key);
+        let kind = match at.and_then(|at| graph.property_at(node, at)) {
+            Some(NodeProperty::Int(_)) => PropertyKind::Int,
+            Some(NodeProperty::Str(_)) => PropertyKind::Str,
+            Some(NodeProperty::Decimal) => PropertyKind::Decimal,
+            Some(NodeProperty::Other) | None => PropertyKind::Other,
+        };
+        match self.kind {
+            None => PropertyFact {
+                kind: Some(kind),
+                at,
+            },
+            Some(before) => PropertyFact {
+                kind: Some(if before == kind {
+                    kind
+                } else {
+                    PropertyKind::Other
+                }),
+                at: self.at.filter(|before| Some(*before) == at),
+            },
+        }
     }
+
+    /// Whether no other node can change it.
+    fn is_final(self) -> bool {
+        self.kind == Some(PropertyKind::Other) && self.at.is_none()
+    }
+}
+
+/// What holds for each of `keys` at every node `label` admits in `graph`, or `None` for a label
+/// expression this does not know. The facts are kept with the graph value, so a pass over the
+/// nodes is made only for those not kept yet.
+pub fn property_facts<G: NodePayloads + ?Sized>(
+    graph: &G,
+    label: &LabelFilter<StringGraphTypes>,
+    keys: &[&BindingsName<'static>],
+) -> Option<Vec<PropertyFact>> {
+    let resolved = resolve(label, graph)?;
+    let written = LabelKey::of(label);
+    Some(ShapeFacts::of(graph, written.as_ref(), &resolved, keys))
 }
 
 /// `label` with its names resolved in `graph`, as the engine resolves a pattern's labels: a
@@ -350,23 +444,22 @@ pub const MAX_SHAPE_FACTS: usize = 64;
 /// hold a copy of it.
 pub const MAX_FACT_KEY_SIZE: usize = 1024;
 
-/// The shape facts of one graph value: whether every node a label admits has a given kind of
-/// value for a given property. They are kept with the graph value
+/// The shape facts of one graph value: what kind of value every node a label admits has for a
+/// given property, and at which position. They are kept with the graph value
 /// ([`SimpleGraph::derived`]), so every plan over the value shares them. A fact depends on the
 /// payloads, which graph values that share a topology need not share, so it is kept with the
 /// value, not the topology. It does not depend on the mode or the plan.
 #[derive(Default)]
 pub struct ShapeFacts {
-    facts: Mutex<FxHashMap<FactKey, bool>>,
+    facts: Mutex<FxHashMap<FactKey, PropertyFact>>,
 }
 
-/// One shape fact: at every node `label` admits, property `read` has a value of `kind`.
+/// What one shape fact is about: property `read` at every node `label` admits.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FactKey {
     label: LabelKey,
     /// The property, compared as name lookup compares it ([`SeedRead`]).
     read: SeedRead,
-    kind: PropertyKind,
 }
 
 impl FactKey {
@@ -433,63 +526,69 @@ impl LabelKey {
 }
 
 impl ShapeFacts {
-    /// Whether each of `needed` holds at every node `label` admits in `graph`, where `written`
-    /// is the label's key, if it has one: the kept facts,
-    /// and one pass over the nodes for the others, which are then kept while there is room.
-    fn holds<G: NodePayloads + ?Sized>(
+    /// The fact of each of `needed` at every node `label` admits in `graph`, where `written`
+    /// is the label's key, if it has one: the kept facts, and one pass over the nodes for the
+    /// others, which are then kept while there is room.
+    fn of<G: NodePayloads + ?Sized>(
         graph: &G,
         written: Option<&LabelKey>,
         label: &LabelFilter<SimpleGraphTypes>,
-        needed: &[(&BindingsName<'static>, PropertyKind)],
-    ) -> Vec<bool> {
+        needed: &[&BindingsName<'static>],
+    ) -> Vec<PropertyFact> {
         let facts = graph.derived::<ShapeFacts>();
         let keys: Option<Vec<FactKey>> = written.map(|label| {
             needed
                 .iter()
-                .map(|(key, kind)| FactKey {
+                .map(|key| FactKey {
                     label: label.clone(),
                     read: SeedRead::Property((*key).clone()),
-                    kind: *kind,
                 })
                 .collect()
         });
-        let mut holds: Vec<Option<bool>> = match &keys {
+        let known: Vec<Option<PropertyFact>> = match &keys {
             Some(keys) => {
                 let kept = facts.facts.lock().unwrap_or_else(PoisonError::into_inner);
                 keys.iter().map(|k| kept.get(k).copied()).collect()
             }
             None => vec![None; needed.len()],
         };
-        if holds.iter().any(Option::is_none) {
-            // One pass for the facts not kept, with the lock released.
-            count_pass();
-            let mut pass: Vec<bool> = holds.iter().map(Option::is_none).collect();
-            for node in graph.topology().nodes() {
-                if !pass.contains(&true) {
-                    break;
-                }
-                if !node_has(label, graph, node) {
-                    continue;
-                }
-                for (((key, want), ok), unknown) in needed.iter().zip(pass.iter_mut()).zip(&holds) {
-                    if unknown.is_none() && *ok && kind_at(graph, node, key) != *want {
-                        *ok = false;
-                    }
+        if known.iter().all(Option::is_some) {
+            return known.into_iter().flatten().collect();
+        }
+        // One pass for the facts not kept, with the lock released.
+        count_pass();
+        let mut pass: Vec<PropertyFact> = known.iter().map(|k| k.unwrap_or_default()).collect();
+        let mut more = |node| {
+            let mut more = false;
+            for ((key, fact), known) in needed.iter().zip(&mut pass).zip(&known) {
+                if known.is_none() && !fact.is_final() {
+                    *fact = fact.and(graph, node, key);
+                    more = true;
                 }
             }
+            more
+        };
+        let topology = graph.topology();
+        // Each stops at the first node that no fact needs.
+        let _ = match label {
+            LabelFilter::Named(label) => topology.labeled_nodes(*label).iter().all(|n| more(*n)),
+            _ => topology
+                .nodes()
+                .filter(|n| node_has(label, graph, *n))
+                .all(more),
+        };
+        if let Some(keys) = keys {
             let mut kept = facts.facts.lock().unwrap_or_else(PoisonError::into_inner);
-            for (i, fact) in holds.iter_mut().enumerate() {
-                if fact.is_none() {
-                    *fact = Some(pass[i]);
-                    if let Some(keys) = &keys {
-                        if kept.len() < MAX_SHAPE_FACTS && keys[i].size() <= MAX_FACT_KEY_SIZE {
-                            kept.insert(keys[i].clone(), pass[i]);
-                        }
-                    }
+            for ((key, fact), known) in keys.into_iter().zip(&pass).zip(&known) {
+                if known.is_none()
+                    && kept.len() < MAX_SHAPE_FACTS
+                    && key.size() <= MAX_FACT_KEY_SIZE
+                {
+                    kept.insert(key, *fact);
                 }
             }
         }
-        holds.into_iter().map(|h| h.unwrap_or(false)).collect()
+        pass
     }
 }
 
@@ -515,30 +614,18 @@ pub fn prove<G: NodePayloads + ?Sized>(
         let Some(label) = resolve(&group[0].label, graph) else {
             continue;
         };
-        let mut needed: Vec<(&BindingsName<'static>, PropertyKind)> = vec![];
+        let mut needed: Vec<&BindingsName<'static>> = vec![];
         for hint in &group {
-            let mut reads = vec![];
-            hint.kernel.reads(&mut reads);
-            for read in reads {
-                if !needed.contains(&read) {
-                    needed.push(read);
-                }
-            }
+            hint.kernel.reads(&mut needed);
         }
-        let holds = ShapeFacts::holds(graph, key.as_ref(), &label, &needed);
+        let facts = ShapeFacts::of(graph, key.as_ref(), &label, &needed);
+        let fact = |key: &BindingsName<'static>| {
+            let i = needed.iter().position(|n| *n == key)?;
+            facts.get(i).copied()
+        };
         for hint in group {
-            let mut reads = vec![];
-            hint.kernel.reads(&mut reads);
-            let proven = reads.iter().all(|read| {
-                needed
-                    .iter()
-                    .position(|n| n == read)
-                    .is_some_and(|i| holds[i])
-            });
             let slot = table.get_mut(hint.filter.0 as usize);
-            if let (true, Some(slot), Some(kernel)) =
-                (proven, slot, Proven::new(&hint.kernel, graph))
-            {
+            if let (Some(slot), Some(kernel)) = (slot, Proven::new(&hint.kernel, graph, &fact)) {
                 *slot = Some(ProvenWhere {
                     label: label.clone(),
                     kernel,
@@ -633,15 +720,15 @@ mod tests {
         assert_eq!(proven(&g, hint(lt(), "A")), Some(true));
         assert_eq!(passes() - before, 1);
         assert_eq!(proven(&g, hint(lt(), "A")), Some(true));
-        // Another comparison of the same property and kind reads the same fact.
+        // Another comparison of the same property reads the same fact.
         let eq = cmp("W", CmpOp::Eq, Scalar::Int(7));
         assert_eq!(proven(&g, hint(eq, "A")), Some(true));
         assert_eq!(passes() - before, 1);
-        // Another label or kind is another fact.
+        // Another label is another fact. A literal of another kind reads the same one.
         assert_eq!(proven(&g, hint(lt(), "B")), Some(true));
         let s = cmp("w", CmpOp::Eq, Scalar::Str("x".into()));
         assert_eq!(proven(&g, hint(s, "A")), None);
-        assert_eq!(passes() - before, 3);
+        assert_eq!(passes() - before, 2);
         // A case-sensitive read is its own fact: it reads only that name.
         let sensitive = Kernel::Cmp {
             key: BindingsName::CaseSensitive("w".into()),
@@ -649,7 +736,7 @@ mod tests {
             lit: Scalar::Int(50),
         };
         assert_eq!(proven(&g, hint(sensitive, "A")), Some(true));
-        assert_eq!(passes() - before, 4);
+        assert_eq!(passes() - before, 3);
     }
 
     /// The facts `g` keeps.
@@ -786,6 +873,60 @@ mod tests {
         assert_eq!(proven(&g, hint(lt(), "A")), None);
     }
 
+    /// The position of a property is used only when it is the same in every admitted payload.
+    #[test]
+    fn a_position_is_that_of_every_admitted_payload() {
+        let first = |w: i64| Some(Value::from(tuple![("w", w), ("s", "x")]));
+        let second = |w: i64| Some(Value::from(tuple![("s", "x"), ("w", w)]));
+        let other_case = |w: i64| Some(Value::from(tuple![("W", 99), ("w", w)]));
+        let twice = |w: i64| Some(Value::from(tuple![("w", w), ("w", 99)]));
+        let any = key("w");
+        let exact = BindingsName::CaseSensitive("w".into());
+        // The payloads of nodes 0 and 2, the `A` nodes, and where each name finds `w`.
+        for (a, c, at_any, at_exact) in [
+            (first(10), first(60), Some(0), Some(0)),
+            (second(10), second(60), Some(1), Some(1)),
+            (first(10), second(60), None, None),
+            (first(10), twice(60), Some(0), Some(0)),
+            // `w` finds the integer `W` before it, and `"w"` does not.
+            (other_case(10), second(60), None, Some(1)),
+            (other_case(10), other_case(60), Some(0), Some(1)),
+        ] {
+            let g = graph(vec![a, None, c]);
+            let label = LabelFilter::Named("A".into());
+            let facts = property_facts(&*g, &label, &[&any, &exact]).expect("facts");
+            let fact = |at| PropertyFact {
+                kind: Some(PropertyKind::Int),
+                at,
+            };
+            assert_eq!(facts, [fact(at_any), fact(at_exact)]);
+            // With or without a position, the kernel reads what a path step reads.
+            for name in [&any, &exact] {
+                let lt = Kernel::Cmp {
+                    key: name.clone(),
+                    op: CmpOp::Lt,
+                    lit: Scalar::Int(50),
+                };
+                let table = prove(&*g, &[hint(lt, "A")], 1);
+                let kernel = table[0].as_ref().expect("proven");
+                for node in [GNodeId::new(0), GNodeId::new(2)] {
+                    let Some(NodeProperty::Int(w)) = g.node_property(node, name) else {
+                        panic!("an integer");
+                    };
+                    assert_eq!(kernel.test(&*g, node), Some(w < 50));
+                }
+            }
+        }
+        // A node without the property leaves neither a position nor a kind.
+        let g = graph(vec![first(10), None, Some(Value::from(tuple![("s", "x")]))]);
+        let facts = property_facts(&*g, &LabelFilter::Named("A".into()), &[&any]);
+        let absent = PropertyFact {
+            kind: Some(PropertyKind::Other),
+            at: None,
+        };
+        assert_eq!(facts, Some(vec![absent]));
+    }
+
     #[test]
     fn a_proven_kernel_answers_at_admitted_nodes_only() {
         let g = graph(vec![ints(10), ints(60), ints(40)]);
@@ -803,6 +944,8 @@ mod tests {
         let node = GNodeId::new(0);
         let t = || Box::new(cmp("w", CmpOp::Eq, Scalar::Int(5)));
         let f = || Box::new(cmp("s", CmpOp::Lt, Scalar::Str("a".into())));
+        // The facts of a label that admits no node let every comparison through.
+        let unproven = |_: &BindingsName<'static>| Some(PropertyFact::default());
         for (kernel, expected) in [
             (Kernel::Not(t()), false),
             (Kernel::And(t(), f()), false),
@@ -814,12 +957,12 @@ mod tests {
             (Kernel::Labeled(LabelFilter::Named("B".into())), false),
             (Kernel::Labeled(LabelFilter::Named("Nope".into())), false),
         ] {
-            let p = Proven::new(&kernel, &*g).expect("resolves");
+            let p = Proven::new(&kernel, &*g, &unproven).expect("resolves");
             assert_eq!(p.test(&*g, node), Some(expected), "{kernel:?}");
         }
         // A leaf the node breaks gives `None`, and so does an `AND` that reads it.
         let missing = Box::new(cmp("nope", CmpOp::Eq, Scalar::Int(1)));
-        let p = Proven::new(&Kernel::And(t(), missing), &*g).expect("resolves");
+        let p = Proven::new(&Kernel::And(t(), missing), &*g, &unproven).expect("resolves");
         assert_eq!(p.test(&*g, node), None);
     }
 
