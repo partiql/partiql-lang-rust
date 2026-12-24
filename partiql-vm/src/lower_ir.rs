@@ -30,6 +30,7 @@ use partiql_graph::kernel::KernelHint;
 use partiql_graph::lower::{self as graph_lower, LowerError, WhereLowering, WhereSite};
 use partiql_graph::plan::{FilterId, PathPatternMatch};
 use partiql_graph::reach as graph_reach;
+use partiql_graph::store_read::StoreReads;
 use partiql_graph::string_graph::StringGraphTypes;
 use partiql_logical::{
     BagOp, BagOperator, BindingsOp, CallName, DBRef, GroupBy, JoinKind, LogicalPlan, OpId, OrderBy,
@@ -322,6 +323,7 @@ pub(crate) struct GraphSite {
     pub(crate) var_regs: Vec<SlotId>,
     pub(crate) read: Rc<[Cell<bool>]>,
     pub(crate) paths: Vec<(usize, usize)>,
+    pub(crate) reads: StoreReads,
     pub(crate) depth: u16,
 }
 
@@ -1295,6 +1297,7 @@ impl<'a> Lowerer<'a> {
             var_regs,
             read,
             paths: gm.paths.iter().map(|p| (p.variable, p.pattern)).collect(),
+            reads: StoreReads::of(gm),
             depth: self.graph_scopes.len() as u16,
         };
         self.push_graph_subquery(SubqueryBody::Graph(Box::new(site)))

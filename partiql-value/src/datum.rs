@@ -215,7 +215,7 @@ pub trait RefTupleView<'a, DV: DatumValue<DV>>: TupleDatum + Debug {
     /// What the path variable `var` of a graph match is bound to, for `PATH_LENGTH`
     /// (SQL/PGQ §6.10). Only the bindings of a match have path variables; every other view has
     /// none. A path is never a value: it is reached only through this borrow.
-    fn graph_path(&self, _var: GraphVarIndex) -> Option<GPathBinding<'a>> {
+    fn graph_path(&self, _var: GraphVarIndex) -> Option<GPathBinding> {
         None
     }
 }
@@ -305,7 +305,7 @@ impl<'a> RefTupleView<'a, Value> for DatumTupleRef<'a> {
         }
     }
 
-    fn graph_path(&self, var: GraphVarIndex) -> Option<GPathBinding<'a>> {
+    fn graph_path(&self, var: GraphVarIndex) -> Option<GPathBinding> {
         match self {
             DatumTupleRef::Dynamic(dynamic) => dynamic.graph_path(var),
             _ => None,

@@ -76,7 +76,7 @@ fn is_ws(b: u8) -> bool {
 /// The next byte at or after `pos` that isn't whitespace, with `pos` moved to it. `None` at the end of the text,
 /// or at a control character that isn't whitespace.
 #[inline(always)]
-fn skip_ws(s: &[u8], pos: &mut usize) -> Option<u8> {
+pub(super) fn skip_ws(s: &[u8], pos: &mut usize) -> Option<u8> {
     let b = *s.get(*pos)?;
     if b > b' ' {
         return Some(b);
@@ -99,7 +99,7 @@ fn skip_ws_slow(s: &[u8], pos: &mut usize) -> Option<u8> {
 }
 
 /// Where a string's text is, after [`string`].
-enum Body {
+pub(super) enum Body {
     /// `start..end` of the text: the string has no escape.
     Raw(usize, usize),
     /// The scratch buffer holds its unescaped text.
@@ -110,6 +110,37 @@ enum Body {
 /// key sets hold a partial parse, which the caller clears.
 pub(super) fn parse(p: &mut JsonTextParser, text: &str, unique_keys: bool) -> Option<()> {
     let s = text.as_bytes();
+    let mut pos = 0;
+    let b = skip_ws(s, &mut pos)?;
+    pos = value_in(p, text, unique_keys, pos, b, MAX_DEPTH)?;
+    // Only whitespace may follow the root value.
+    (skip_ws(s, &mut pos).is_none() && pos == s.len()).then_some(())
+}
+
+/// Writes the value that starts with `b` at `pos` to the parser's builder, or gives up with `None`. The value may
+/// nest `max_depth` levels. The parser must be clean. Returns where the value ends.
+#[inline(never)]
+pub(super) fn value(
+    p: &mut JsonTextParser,
+    text: &str,
+    pos: usize,
+    b: u8,
+    max_depth: usize,
+) -> Option<usize> {
+    value_in(p, text, false, pos, b, max_depth)
+}
+
+/// [`value`], inlined in optimized builds, so [`parse`] is one function with a constant depth.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn value_in(
+    p: &mut JsonTextParser,
+    text: &str,
+    unique_keys: bool,
+    mut pos: usize,
+    mut b: u8,
+    max_depth: usize,
+) -> Option<usize> {
+    let s = text.as_bytes();
     let JsonTextParser {
         builder,
         frames,
@@ -117,8 +148,6 @@ pub(super) fn parse(p: &mut JsonTextParser, text: &str, unique_keys: bool) -> Op
         scratch,
         ..
     } = p;
-    let mut pos = 0;
-    let mut b = skip_ws(s, &mut pos)?;
     // Whether the innermost open container is an object.
     let mut in_object = false;
     loop {
@@ -127,7 +156,7 @@ pub(super) fn parse(p: &mut JsonTextParser, text: &str, unique_keys: bool) -> Op
             b'{' | b'[' => {
                 in_object = b == b'{';
                 // The exact path's depth check, which is an error there.
-                if frames.len() >= MAX_DEPTH {
+                if frames.len() >= max_depth {
                     return None;
                 }
                 frames.push(Frame {
@@ -196,8 +225,7 @@ pub(super) fn parse(p: &mut JsonTextParser, text: &str, unique_keys: bool) -> Op
         // After a value: a comma and the next value, or the ends of containers.
         loop {
             if frames.is_empty() {
-                // The root is complete. Only whitespace may follow.
-                return (skip_ws(s, &mut pos).is_none() && pos == s.len()).then_some(());
+                return Some(pos);
             }
             b = skip_ws(s, &mut pos)?;
             if b == b',' {
@@ -297,7 +325,13 @@ fn check_unique(s: &[u8], a: usize, z: usize, frames: &mut [Frame], keys: &KeySe
 /// escape is unescaped into `scratch`. `None` for a control character, a bad or lone surrogate escape, or a string
 /// over `max` UTF-16 units.
 #[inline(always)]
-fn string(s: &[u8], text: &str, pos: &mut usize, max: usize, scratch: &mut String) -> Option<Body> {
+pub(super) fn string(
+    s: &[u8],
+    text: &str,
+    pos: &mut usize,
+    max: usize,
+    scratch: &mut String,
+) -> Option<Body> {
     let start = *pos + 1;
     let p = find_stop(s, start);
     if s.get(p) == Some(&b'"') {
@@ -446,9 +480,16 @@ fn double(
     s: &[u8],
     text: &str,
     start: usize,
-    mut p: usize,
+    p: usize,
     builder: &mut JsonBuilder,
 ) -> Option<usize> {
+    let (d, end) = exponent(s, text, start, p)?;
+    builder.double(d).ok()?;
+    Some(end)
+}
+
+/// The value of a number with an exponent, and where it ends. `p` is past its `e`.
+pub(super) fn exponent(s: &[u8], text: &str, start: usize, mut p: usize) -> Option<(f64, usize)> {
     if matches!(s.get(p), Some(b'-' | b'+')) {
         p += 1;
     }
@@ -461,11 +502,7 @@ fn double(
         return None;
     }
     let d: f64 = text[start..p].parse().ok()?;
-    if d.is_infinite() {
-        return None;
-    }
-    builder.double(d).ok()?;
-    Some(p)
+    d.is_finite().then_some((d, p))
 }
 
 /// The value of the 4 hex digits at `at`.

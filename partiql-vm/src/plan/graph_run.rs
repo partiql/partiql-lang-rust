@@ -15,10 +15,10 @@ use super::{Exit, QueryIterator};
 use crate::arena::{Arena, SlotId};
 use crate::compare::type_name;
 use crate::error::{EngineError, Result};
-use crate::graph_match::{GraphFunc, GraphSiteCode, Routine, SiteOutput};
+use crate::graph_match::{GraphFunc, GraphSiteCode, Routine, SeedHint, SiteOutput};
 use crate::plan::{copy_value_ref_to_bank, EvaluationMode};
+use crate::value::{from_value, GraphHandle, NodeField, ValueOwned, VmGraph};
 use crate::value::{variant, ValueRef};
-use crate::value::{GraphHandle, NodeField, ValueOwned, VmGraph};
 use crate::value::{TupleField, TupleRef};
 use partiql_graph::element::{self, ElementError, ElementValue};
 use partiql_graph::evaluator::GraphEvaluator;
@@ -26,19 +26,30 @@ use partiql_graph::kernel::{self, ProvenKernels};
 use partiql_graph::plan::FilterId;
 use partiql_graph::result::GraphElement;
 use partiql_graph::seed::{SeedIndexes, SeedKey, SeedRead, SeedValue};
-use partiql_graph::simple_graph::engine::SimpleGraphEngine;
-use partiql_graph::simple_graph::types::SimpleGraphTypes;
+use partiql_graph::store_engine::StoreEngine;
+use partiql_graph::store_read::StoreReader;
+use partiql_graph::store_types::StoreTypes;
 use partiql_graph::{GraphError, GraphHost, GraphWork};
-use partiql_value::{GElemRef, GNodeId, GraphPayload};
+use partiql_graph_store::{Elem, ElemKey, GraphStore, StoreError, StoreKey};
+use partiql_value::{GNodeId, GraphPayload};
+use rustc_hash::FxHashMap;
 use std::cell::{Cell, RefCell};
+use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::Arc;
 
 /// The variables of one graph match being run: the graph, and what each declared variable
 /// binds where an expression of the match is evaluated.
 pub(crate) struct GraphFrame {
-    graph: Arc<VmGraph>,
+    graph: FrameGraph,
     vars: Vec<FrameVar>,
+}
+
+/// The graph of a match.
+#[derive(Clone)]
+enum FrameGraph {
+    Value(Arc<VmGraph>),
+    Store(Arc<StoreReader>),
 }
 
 /// What a declared variable binds, as `partiql-eval`'s match bindings have it.
@@ -46,9 +57,9 @@ pub(crate) struct GraphFrame {
 enum FrameVar {
     /// Declared, but not bound here (an element WHERE sees only its own element).
     Unbound,
-    One(GElemRef),
+    One(ElemKey),
     /// A variable under a quantifier, seen from outside it: its elements in path order.
-    Group(Vec<GElemRef>),
+    Group(Vec<ElemKey>),
     /// A path variable: the number of edges of its path.
     Path(usize),
 }
@@ -125,7 +136,12 @@ impl QueryIterator<'_> {
         let counted = matches!(code.output, SiteOutput::Count);
         let graph = match variant::lower(regs[src as usize], &self.vm.banks[1])? {
             ValueRef::Graph(g) => match g.to_handle() {
-                GraphHandle::Value(g) => g,
+                GraphHandle::Value(g) => FrameGraph::Value(g),
+                GraphHandle::Store(store) => {
+                    let work = Some(&*self.vm.graph_work);
+                    let reader = StoreReader::new(store.as_ref().clone(), &code.reads, work);
+                    FrameGraph::Store(Arc::new(reader.map_err(EngineError::Graph)?))
+                }
             },
             // A value that is no graph is one row when counted, as a FROM clause reads it
             ValueRef::Null | ValueRef::Missing if counted => {
@@ -167,69 +183,86 @@ impl QueryIterator<'_> {
         let bank = self.site_bank(site);
         self.vm.banks[bank].reset();
         self.vm.graph_frames.push(GraphFrame {
-            graph: Arc::clone(&graph),
+            graph: graph.clone(),
             vars: vec![FrameVar::Unbound; code.declared.len()],
         });
-        let work = Rc::clone(&self.vm.graph_work);
-        let outcome = {
-            let cx = RefCell::new(Cx {
-                it: &mut *self,
-                regs: &mut *regs,
-            });
-            let host = VmHost {
-                cx: &cx,
-                code,
-                work: &work,
-                error: RefCell::new(None),
-                failed: Cell::new(false),
-                kept: RefCell::new(vec![None; code.filters.len()]),
-                nodes: graph.topology().node_count(),
-                graph: &graph,
-                proven: match code.kernels.is_empty() {
-                    true => ProvenKernels::default(),
-                    false => kernel::prove(&*graph, &code.kernels, code.filters.len()),
-                },
-                strict,
-            };
-            let engine = SimpleGraphEngine::over_topology(Arc::clone(graph.topology()), &host);
-            let evaluator = GraphEvaluator::new(engine);
-            let mut rows: Vec<ValueRef<'static>> = vec![];
-            let mut count = None;
-            let matched = match counted {
-                true => {
-                    count = evaluator.count_rows(&code.plan);
-                    count.is_some()
-                }
-                false => evaluator.visit_rows(&code.plan, |named, groups, lengths| {
-                    if host.failed.get() {
-                        return;
-                    }
-                    let made = cx.borrow_mut().row(code, bank, named, groups, lengths);
-                    match made {
-                        Ok(row) => rows.push(row),
-                        Err(e) => host.fail(e),
-                    }
-                }),
-            };
-            let stopped = evaluator.engine().stop_error();
-            (host.error.into_inner(), stopped, matched, (rows, count))
+        let outcome = match &graph {
+            FrameGraph::Value(g) => self.run_match(regs, code, &**g.topology(), &graph, bank),
+            FrameGraph::Store(s) => self.run_match(regs, code, s.store(), &graph, bank),
         };
         self.vm.graph_frames.pop();
-        match outcome {
-            (Some(error), ..) => Err(error),
-            (None, Some(stopped), ..) => Err(EngineError::Graph(stopped)),
-            (None, None, false, _) => Err(EngineError::IllegalState(
+        regs[dst as usize] = outcome?;
+        Ok(())
+    }
+
+    /// Matches `code` over `store`, whose elements' payloads `graph` reads, and gives the bag of
+    /// the rows, made in `bank`, or their number.
+    fn run_match<S: GraphStore>(
+        &mut self,
+        regs: &mut [ValueRef<'static>],
+        code: &GraphSiteCode,
+        store: &S,
+        graph: &FrameGraph,
+        bank: usize,
+    ) -> Result<ValueRef<'static>> {
+        let work = Rc::clone(&self.vm.graph_work);
+        let strict = self.vm.compiled.mode == EvaluationMode::Strict;
+        let cx = RefCell::new(Cx {
+            it: &mut *self,
+            regs: &mut *regs,
+        });
+        let host = VmHost {
+            cx: &cx,
+            code,
+            work: &work,
+            error: RefCell::new(None),
+            failed: Cell::new(false),
+            kept: RefCell::new(vec![None; code.filters.len()]),
+            graph,
+            proven: match graph {
+                FrameGraph::Value(g) if !code.kernels.is_empty() => {
+                    kernel::prove(&**g, &code.kernels, code.filters.len())
+                }
+                _ => ProvenKernels::default(),
+            },
+            strict,
+        };
+        let evaluator = GraphEvaluator::new(StoreEngine::new(store, &host));
+        let mut rows: Vec<ValueRef<'static>> = vec![];
+        let mut count = None;
+        let matched = match code.output {
+            SiteOutput::Count => {
+                count = evaluator.count_rows(&code.plan);
+                count.is_some()
+            }
+            _ => evaluator.visit_rows(&code.plan, |named, groups, lengths| {
+                if host.failed.get() {
+                    return;
+                }
+                let made = cx.borrow_mut().row(code, bank, named, groups, lengths);
+                match made {
+                    Ok(row) => rows.push(row),
+                    Err(e) => host.fail(e),
+                }
+            }),
+        };
+        let stopped = evaluator.engine().stop_error();
+        if let Some(error) = host.error.take() {
+            return Err(error);
+        }
+        match (stopped, matched, count) {
+            (Some(stopped), ..) => Err(EngineError::Graph(stopped)),
+            (None, false, _) => Err(EngineError::IllegalState(
                 "a graph match stopped with no error".to_string(),
             )),
-            (None, None, true, (_, Some(count))) => {
-                // At most 2^32 rows (`MAX_COUNTED_ROWS`)
-                regs[dst as usize] = ValueRef::I64(i64::try_from(count).unwrap_or(i64::MAX));
-                Ok(())
+            // At most 2^32 rows (`MAX_COUNTED_ROWS`)
+            (None, true, Some(count)) => {
+                Ok(ValueRef::I64(i64::try_from(count).unwrap_or(i64::MAX)))
             }
-            (None, None, true, (rows, None)) => {
-                let bank = &self.vm.banks[bank];
-                regs[dst as usize] = to_static(ValueRef::Bag(bank.alloc_slice(&rows)));
-                Ok(())
+            (None, true, None) => {
+                let cx = cx.borrow();
+                let bank = &cx.it.vm.banks[bank];
+                Ok(to_static(ValueRef::Bag(bank.alloc_slice(&rows))))
             }
         }
     }
@@ -287,7 +320,13 @@ impl QueryIterator<'_> {
             let frame = &mut self.vm.graph_frames[depth];
             frame.vars[code.var] = FrameVar::One(*element);
             if let Some(reg) = code.var_reg {
-                regs[reg as usize] = to_static(payload_ref(frame, *element, &self.vm.banks[1]));
+                match payload_ref(frame, &code.name, *element, &self.vm.banks[1]) {
+                    Ok(payload) => regs[reg as usize] = to_static(payload),
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
             }
             match self.call_routine(regs, code.routine) {
                 Ok(value) => values.push(to_static(copy_value_ref_to_bank(
@@ -355,12 +394,29 @@ impl QueryIterator<'_> {
                         _ => return Err(no_binding(name)),
                     });
                 }
-                let graph = &frame.graph;
-                let has_property = |elem| match property {
-                    Some(name) => graph.payload(elem).is_some_and(|p| p.has_field(name)),
-                    None => false,
+                let result = match &frame.graph {
+                    FrameGraph::Value(graph) => {
+                        let has_property = |elem| match (property, Elem::from_key(elem)) {
+                            (Some(name), Some(elem)) => {
+                                graph.payload(elem).is_some_and(|p| p.has_field(name))
+                            }
+                            _ => false,
+                        };
+                        element::call(func, &**graph.topology(), &elems, has_property)
+                    }
+                    FrameGraph::Store(reader) => {
+                        // `PROPERTY_EXISTS` reads its one argument
+                        let has = match (property, code.args.first(), elems.first()) {
+                            (Some(property), Some((var, _)), Some(Some(elem))) => reader
+                                .payload(var, *elem)
+                                .map_err(EngineError::Graph)?
+                                .is_some_and(|p| p.has_field(property)),
+                            _ => false,
+                        };
+                        element::call(func, reader.store(), &elems, |_| has)
+                    }
                 };
-                match element::call(func, graph.topology(), &elems, has_property) {
+                match result {
                     Ok(ElementValue::Bool(b)) => ValueRef::Bool(b),
                     Ok(ElementValue::Id(id)) => {
                         let bytes = self.vm.banks[1].alloc_slice(id.as_bytes());
@@ -376,6 +432,9 @@ impl QueryIterator<'_> {
                     Err(ElementError::Unbound(i)) => {
                         return Err(no_binding(code.args.get(i).map_or("argument", |a| &a.0)))
                     }
+                    Err(ElementError::Store(e)) => {
+                        return Err(EngineError::Graph(GraphError::StoreReadFailed(e)))
+                    }
                     Err(_) => return Err(no_binding("argument")),
                 }
             }
@@ -385,12 +444,48 @@ impl QueryIterator<'_> {
     }
 }
 
-/// The payload of `element`, as a value of `scratch`: MISSING when it has none.
-fn payload_ref<'a>(frame: &'a GraphFrame, element: GElemRef, scratch: &'a Arena) -> ValueRef<'a> {
-    match frame.graph.payload(element) {
-        Some(payload) => ValueRef::from_owned(payload, scratch),
-        None => ValueRef::Missing,
-    }
+/// The payload the variable `var` reads at `element`, as a value of `scratch`: MISSING when it
+/// has none.
+fn payload_ref<'a>(
+    frame: &'a GraphFrame,
+    var: &str,
+    element: ElemKey,
+    scratch: &'a Arena,
+) -> Result<ValueRef<'a>> {
+    let reader = match &frame.graph {
+        FrameGraph::Value(graph) => {
+            let payload = Elem::from_key(element).and_then(|e| graph.payload(e));
+            return Ok(match payload {
+                Some(payload) => ValueRef::from_owned(payload, scratch),
+                None => ValueRef::Missing,
+            });
+        }
+        FrameGraph::Store(reader) => reader,
+    };
+    let Some(payload) = reader.payload(var, element).map_err(EngineError::Graph)? else {
+        return Ok(ValueRef::Missing);
+    };
+    let payload =
+        from_value(&payload).map_err(|why| EngineError::Graph(GraphError::StoreValue(why)))?;
+    // The store's value lives only here, so its text is copied to the arena
+    Ok(copy_value_ref_to_bank(
+        ValueRef::from_owned(&payload, scratch),
+        scratch,
+    ))
+}
+
+/// The list of the payloads the group variable `var` reads at `elements`.
+fn payload_list<'a>(
+    frame: &'a GraphFrame,
+    var: &str,
+    elements: &[ElemKey],
+    scratch: &'a Arena,
+) -> Result<ValueRef<'a>> {
+    let payloads: Vec<ValueRef<'_>> = elements
+        .iter()
+        .map(|e| payload_ref(frame, var, *e, scratch))
+        .collect::<Result<_>>()?;
+    Ok(ValueRef::List(scratch.alloc_slice(&payloads)))
 }
 
 /// The VM while a graph match runs: the iterator and its registers, which the host and the
@@ -407,8 +502,8 @@ impl Cx<'_, '_> {
     fn bind<'n>(
         &mut self,
         code: &GraphSiteCode,
-        singles: impl IntoIterator<Item = (&'n str, GElemRef)>,
-        groups: &[(&str, Vec<GElemRef>)],
+        singles: impl IntoIterator<Item = (&'n str, ElemKey)>,
+        groups: &[(&str, Vec<ElemKey>)],
         lengths: &[Option<usize>],
     ) {
         let Some(frame) = self.it.vm.graph_frames.last_mut() else {
@@ -439,28 +534,23 @@ impl Cx<'_, '_> {
     /// Write the payload of each variable an expression reads by name into its register:
     /// an element's payload, MISSING for an unbound variable or an element with none, and
     /// for a group the list of its payloads, MISSING for an element with none.
-    fn write_vars(&mut self, code: &GraphSiteCode) {
+    fn write_vars(&mut self, code: &GraphSiteCode) -> Result<()> {
         let vm = &mut *self.it.vm;
         let (Some(frame), scratch) = (vm.graph_frames.last(), &vm.banks[1]) else {
-            return;
+            return Ok(());
         };
-        for (var, reg) in frame.vars.iter().zip(&code.var_regs) {
+        for ((var, reg), name) in frame.vars.iter().zip(&code.var_regs).zip(&code.declared) {
             let Some(reg) = reg else {
                 continue;
             };
             let value = match var {
-                FrameVar::One(element) => payload_ref(frame, *element, scratch),
-                FrameVar::Group(elements) => {
-                    let payloads: Vec<ValueRef<'_>> = elements
-                        .iter()
-                        .map(|e| payload_ref(frame, *e, scratch))
-                        .collect();
-                    ValueRef::List(scratch.alloc_slice(&payloads))
-                }
+                FrameVar::One(element) => payload_ref(frame, name, *element, scratch)?,
+                FrameVar::Group(elements) => payload_list(frame, name, elements, scratch)?,
                 FrameVar::Unbound | FrameVar::Path(_) => ValueRef::Missing,
             };
             self.regs[*reg as usize] = to_static(value);
         }
+        Ok(())
     }
 
     /// Whether each WHERE of `filters` is true, in order, for a candidate.
@@ -468,17 +558,18 @@ impl Cx<'_, '_> {
         &mut self,
         code: &GraphSiteCode,
         filters: &[FilterId],
-        singles: &[(&str, GElemRef)],
-        groups: &[(&str, &[GElemRef])],
+        singles: &[(&str, ElemKey)],
+        groups: &[(&str, &[ElemKey])],
     ) -> Result<bool> {
-        let groups: Vec<(&str, Vec<GElemRef>)> = groups
+        let groups: Vec<(&str, Vec<ElemKey>)> = groups
             .iter()
             .map(|(name, elements)| (*name, elements.to_vec()))
             .collect();
         self.bind(code, singles.iter().copied(), &groups, &[]);
         let mark = self.it.vm.banks[1].mark();
-        self.write_vars(code);
-        let pass = self.filters_pass(code, filters);
+        let pass = self
+            .write_vars(code)
+            .and_then(|()| self.filters_pass(code, filters));
         self.it.vm.banks[1].rewind(mark);
         pass
     }
@@ -509,15 +600,14 @@ impl Cx<'_, '_> {
         code: &GraphSiteCode,
         id: FilterId,
         variable: &str,
-        node: GNodeId,
+        node: u64,
     ) -> Option<bool> {
         let routine = *code.filters.get(id.0 as usize)?;
-        self.bind(code, [(variable, GElemRef::Node(node))], &[], &[]);
+        self.bind(code, [(variable, ElemKey::Node(node))], &[], &[]);
         let mark = self.it.vm.banks[1].mark();
-        self.write_vars(code);
         let answer = self
-            .it
-            .call_routine(self.regs, routine)
+            .write_vars(code)
+            .and_then(|()| self.it.call_routine(self.regs, routine))
             .and_then(|value| variant::lower(value, &self.it.vm.banks[1]))
             .ok()
             .map(|value| matches!(value, ValueRef::Bool(true)));
@@ -526,19 +616,19 @@ impl Cx<'_, '_> {
     }
 
     /// One match's row, made in `bank`.
-    fn row(
+    fn row<S: GraphStore>(
         &mut self,
         code: &GraphSiteCode,
         bank: usize,
-        named: &[(&str, GraphElement<'_, SimpleGraphTypes>)],
-        groups: &[(&str, Vec<GraphElement<'_, SimpleGraphTypes>>)],
+        named: &[(&str, GraphElement<'_, StoreTypes<S>>)],
+        groups: &[(&str, Vec<GraphElement<'_, StoreTypes<S>>>)],
         lengths: &[Option<usize>],
     ) -> Result<ValueRef<'static>> {
-        let groups: Vec<(&str, Vec<GElemRef>)> = groups
+        let groups: Vec<(&str, Vec<ElemKey>)> = groups
             .iter()
-            .map(|(name, elements)| (*name, elements.iter().map(GElemRef::from).collect()))
+            .map(|(name, elements)| (*name, elements.iter().map(ElemKey::from).collect()))
             .collect();
-        let singles = named.iter().map(|(name, e)| (*name, GElemRef::from(e)));
+        let singles = named.iter().map(|(name, e)| (*name, ElemKey::from(e)));
         self.bind(code, singles, &groups, lengths);
         let mark = self.it.vm.banks[1].mark();
         let mut fields: Vec<(&str, ValueRef<'_>)> = vec![];
@@ -552,26 +642,24 @@ impl Cx<'_, '_> {
                     return Err(EngineError::IllegalState("no graph frame".to_string()));
                 };
                 for (name, element) in named {
-                    let value = payload_ref(frame, GElemRef::from(element), scratch);
+                    let value = payload_ref(frame, name, ElemKey::from(element), scratch)
+                        .inspect_err(|_| scratch.rewind(mark))?;
                     if !matches!(value, ValueRef::Missing) {
                         fields.push((name, to_static(value)));
                     }
                 }
                 for (name, elements) in &groups {
-                    let payloads: Vec<ValueRef<'_>> = elements
-                        .iter()
-                        .map(|e| payload_ref(frame, *e, scratch))
-                        .collect();
-                    fields.push((
-                        name,
-                        to_static(ValueRef::List(scratch.alloc_slice(&payloads))),
-                    ));
+                    let list = payload_list(frame, name, elements, scratch)
+                        .inspect_err(|_| scratch.rewind(mark))?;
+                    fields.push((name, to_static(list)));
                 }
             }
             SiteOutput::Count => {}
             SiteOutput::Columns { routine, columns } => {
-                self.write_vars(code);
-                if let Err(e) = self.it.call_routine(self.regs, *routine) {
+                let ran = self
+                    .write_vars(code)
+                    .and_then(|()| self.it.call_routine(self.regs, *routine));
+                if let Err(e) = ran {
                     self.it.vm.banks[1].rewind(mark);
                     return Err(e);
                 }
@@ -612,9 +700,8 @@ struct VmHost<'h, 'c, 'vm> {
     error: RefCell<Option<EngineError>>,
     failed: Cell<bool>,
     /// For each node WHERE whose result can be kept, what it gave at each node so far.
-    kept: RefCell<Vec<Option<Box<[Kept]>>>>,
-    nodes: usize,
-    graph: &'h Arc<VmGraph>,
+    kept: RefCell<Vec<Option<KeptTable>>>,
+    graph: &'h FrameGraph,
     /// The node WHERE expressions whose kernel is proven over this graph, by `FilterId`.
     proven: ProvenKernels,
     strict: bool,
@@ -629,6 +716,15 @@ enum Kept {
     False,
     /// It raises an error at this node, so it is evaluated at every test.
     Errors,
+}
+
+/// What one node WHERE gave at each node so far.
+#[derive(Debug, Clone)]
+enum KeptTable {
+    /// By the position of the node, for a graph value.
+    Dense(Box<[Kept]>),
+    /// By the node's key, for a store.
+    Sparse(FxHashMap<u64, Kept>),
 }
 
 impl VmHost<'_, '_, '_> {
@@ -650,16 +746,22 @@ impl VmHost<'_, '_, '_> {
     /// What kept WHERE `id` gives at `node`, bound to `variable`, as `partiql-eval` answers
     /// it: from its proven kernel, from its table, or by testing it once. `None` when it
     /// raises an error at `node`; the caller then evaluates it in place, which reports it.
-    fn kept_test(&self, id: FilterId, variable: &str, node: GNodeId) -> Option<bool> {
-        if let Some(Some(kernel)) = self.proven.get(id.0 as usize) {
-            if let Some(result) = kernel.test(&**self.graph, node) {
+    fn kept_test(&self, id: FilterId, variable: &str, node: u64) -> Option<bool> {
+        if let (Some(Some(kernel)), FrameGraph::Value(graph), Some(node)) = (
+            self.proven.get(id.0 as usize),
+            self.graph,
+            GNodeId::from_u64(node),
+        ) {
+            if let Some(result) = kernel.test(&**graph, node) {
                 return Some(result);
             }
         }
         let index = id.0 as usize;
-        let known = self.kept.borrow()[index]
-            .as_ref()
-            .map_or(Kept::Unknown, |table| table[node.index()]);
+        let known = match &self.kept.borrow()[index] {
+            Some(KeptTable::Dense(table)) => table[node as usize],
+            Some(KeptTable::Sparse(table)) => table.get(&node).copied().unwrap_or(Kept::Unknown),
+            None => Kept::Unknown,
+        };
         let kept = match known {
             Kept::Unknown => {
                 let answer = self
@@ -672,9 +774,19 @@ impl VmHost<'_, '_, '_> {
                     None => Kept::Errors,
                 };
                 let mut tables = self.kept.borrow_mut();
-                let table = tables[index]
-                    .get_or_insert_with(|| vec![Kept::Unknown; self.nodes].into_boxed_slice());
-                table[node.index()] = kept;
+                let table = tables[index].get_or_insert_with(|| match self.graph {
+                    FrameGraph::Value(graph) => {
+                        let nodes = graph.topology().node_count();
+                        KeptTable::Dense(vec![Kept::Unknown; nodes].into_boxed_slice())
+                    }
+                    FrameGraph::Store(_) => KeptTable::Sparse(FxHashMap::default()),
+                });
+                match table {
+                    KeptTable::Dense(table) => table[node as usize] = kept,
+                    KeptTable::Sparse(table) => {
+                        table.insert(node, kept);
+                    }
+                }
                 kept
             }
             known => known,
@@ -686,17 +798,27 @@ impl VmHost<'_, '_, '_> {
         }
     }
 
+    /// The seed of WHERE `filter` when `variable` is the head it reads, unless the match has
+    /// failed.
+    fn seed_hint(&self, variable: &str, filter: FilterId) -> Option<&SeedHint> {
+        if self.failed.get() {
+            return None;
+        }
+        let hint = self.code.seeds.iter().find(|hint| hint.filter == filter)?;
+        hint.var.matcher().matches(variable).then_some(hint)
+    }
+
     /// What seed read `read` gives at `node`, as the VM's path step reads it with only the
     /// head bound: the index is exact only where the step raises no error.
-    fn seed_value(&self, read: &SeedRead, node: GNodeId) -> SeedValue {
+    fn seed_value(&self, graph: &VmGraph, read: &SeedRead, node: GNodeId) -> SeedValue {
         let field = match read {
             SeedRead::ElementId => {
-                return match self.graph.topology().id(GElemRef::Node(node)) {
+                return match graph.topology().id(Elem::Node(node)) {
                     Some(id) => SeedValue::Key(SeedKey::Str(id.to_string())),
                     None => SeedValue::Inexact,
                 }
             }
-            SeedRead::Property(key) => self.graph.node_field(node, key),
+            SeedRead::Property(key) => graph.node_field(node, key),
         };
         match field {
             NodeField::Value(ValueOwned::I64(i)) => SeedValue::Key(SeedKey::Int(*i)),
@@ -731,15 +853,15 @@ impl GraphHost for VmHost<'_, '_, '_> {
     fn filter(
         &self,
         filters: &[FilterId],
-        singles: &[(&str, GElemRef)],
-        groups: &[(&str, &[GElemRef])],
+        singles: &[(&str, ElemKey)],
+        groups: &[(&str, &[ElemKey])],
     ) -> bool {
         if self.failed.get() {
             return false;
         }
         // A node bound alone: a WHERE that reads only it gives what it gave at the node
         // before, as in `partiql-eval`
-        if let ([(name, GElemRef::Node(node))], []) = (singles, groups) {
+        if let ([(name, ElemKey::Node(node))], []) = (singles, groups) {
             for (at, id) in filters.iter().enumerate() {
                 let answer = match self.keeps(*id, name) {
                     true => self.kept_test(*id, name, *node),
@@ -783,7 +905,7 @@ impl GraphHost for VmHost<'_, '_, '_> {
         self.failed.get()
     }
 
-    fn node_where(&self, variable: &str, filters: &[FilterId], node: GNodeId) -> Option<bool> {
+    fn node_where(&self, variable: &str, filters: &[FilterId], node: u64) -> Option<bool> {
         if self.failed.get() {
             return None;
         }
@@ -799,19 +921,36 @@ impl GraphHost for VmHost<'_, '_, '_> {
         Some(true)
     }
 
-    fn seed(&self, variable: &str, filter: FilterId) -> Option<Vec<GNodeId>> {
-        if self.failed.get() {
+    fn seed(&self, variable: &str, filter: FilterId) -> Option<Vec<u64>> {
+        let FrameGraph::Value(graph) = self.graph else {
             return None;
-        }
-        let hint = self.code.seeds.iter().find(|hint| hint.filter == filter)?;
-        if !hint.var.matcher().matches(variable) {
-            return None;
-        }
-        let index = SeedIndexes::answer(&**self.graph, &hint.read, self.strict, |node| {
-            self.seed_value(&hint.read, node)
+        };
+        let hint = self.seed_hint(variable, filter)?;
+        let index = SeedIndexes::answer(&**graph, &hint.read, self.strict, |node| {
+            self.seed_value(graph, &hint.read, node)
         })
         .index()?;
-        index.lookup(&hint.key).map(<[GNodeId]>::to_vec)
+        index
+            .lookup(&hint.key)
+            .map(|nodes| nodes.iter().map(|n| n.to_u64()).collect())
+    }
+
+    /// Only in permissive mode: a strict read of a property that a node does not have is an
+    /// error, which the scan reports.
+    fn store_seed(
+        &self,
+        variable: &str,
+        filter: FilterId,
+        each: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Option<std::result::Result<(), StoreError>> {
+        let FrameGraph::Store(reader) = self.graph else {
+            return None;
+        };
+        let hint = self.seed_hint(variable, filter)?;
+        match &hint.read {
+            SeedRead::Property(name) if !self.strict => reader.seed(name, &hint.key, each),
+            _ => None,
+        }
     }
 }
 

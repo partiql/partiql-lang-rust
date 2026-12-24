@@ -32,9 +32,9 @@
 //! of memory, for both engines' copies of the table.
 //!
 //! The targets. On the VM, B1 and B2, each minus B0, aim for at most about 2,100 ns and 1,150 ns per row at
-//! 1,000,000 rows on a 2.5 GHz Xeon (Platinum 8259CL), single-threaded. B1 meets its target, at about 1,540 ns.
-//! B2 misses it, at about 1,870 ns, because it builds the whole document before it reads the member. A member-only
-//! path over text, which checks the text and reads the member in one pass, is the planned fix.
+//! 1,000,000 rows on a 2.5 GHz Xeon (Platinum 8259CL), single-threaded. At the default 1,000 rows both are below
+//! that. B2 reads a path of member steps over text in one pass, which checks the text and builds only the member's
+//! value.
 
 use std::borrow::Cow;
 use std::hint::black_box;
@@ -141,6 +141,7 @@ impl Table {
     }
 }
 
+/// The rows of B0 to B5. A value that isn't a count of rows is an error, so a typo never times the default.
 fn rows() -> usize {
     match std::env::var("PARTIQL_JSON_BENCH_ROWS") {
         Ok(n) => match n.parse() {

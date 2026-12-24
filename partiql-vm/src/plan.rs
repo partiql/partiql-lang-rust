@@ -726,10 +726,14 @@ impl<'vm> QueryIterator<'vm> {
         // The registers are a buffer of their own, which nothing but the dispatch loop reaches
         // while it runs, so a pointer to them stays valid while it borrows the rest of the VM.
         let registers: *mut [ValueRef<'static>] = self.vm.registers.as_mut_slice();
+        // A graph store or a table function may panic. A caller that catches it must not read on:
+        // a register may still refer to memory that the panic left freed.
+        self.vm.halted = true;
         // SAFETY: as above; the loop and the graph routines it runs reborrow this one slice.
         let exit = self.dispatch(unsafe { &mut *registers }, false)?;
         let error = match exit {
             Ok(Exit::Row) => {
+                self.vm.halted = false;
                 // SAFETY: as above; the row is read before the next call
                 let regs = unsafe { &*registers };
                 return Some(Ok(RegisterReader::new(&regs[0..self.vm.slot_count])));
@@ -739,9 +743,8 @@ impl<'vm> QueryIterator<'vm> {
             }
             Err(e) => e,
         };
-        // An error stops the query: the instruction that failed wrote no result, so reading on would use the
-        // previous row's, and could give a row that a refused comparison should have blocked
-        self.vm.halted = true;
+        // An error stops the query, which is still halted: the instruction that failed wrote no result, so reading on
+        // would use the previous row's, and could give a row that a refused comparison should have blocked
         Some(Err(error))
     }
 
