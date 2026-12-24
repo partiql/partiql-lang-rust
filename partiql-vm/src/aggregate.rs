@@ -135,7 +135,8 @@ pub(crate) fn over_collection<'a>(
         ValueRef::Missing => return Ok(ValueRef::Missing),
         other if strict => {
             return Err(EngineError::TypeError(format!(
-                "{func:?} of a value that is no collection: {}",
+                "{} of a value that is no collection: {}",
+                name(func),
                 type_name(&other)
             )))
         }

@@ -101,8 +101,11 @@ pub enum BuildError {
     DecimalSize { what: &'static str, max: usize },
     /// A DOUBLE is NaN or an infinity, which JSON text can't write.
     NonFinite,
-    /// A date, time or offset is out of range or not a real calendar date.
+    /// A date or a time is not a real one, such as February 30 or hour 25.
     Datetime(&'static str),
+    /// A date, or a time zone offset, that is real but outside what an item holds: a year past ±9999, or an offset past
+    /// ±18:00.
+    DatetimeRange(&'static str),
     /// The calls are in an order that doesn't make an SQL/JSON item, or an argument breaks the method's contract.
     Misuse(&'static str),
     /// [`JsonBuilder::item`](crate::JsonBuilder::item) was handed bytes that are not a valid node.
@@ -123,6 +126,9 @@ impl fmt::Display for BuildError {
             }
             BuildError::NonFinite => f.write_str("an SQL/JSON item can't hold NaN or an infinity"),
             BuildError::Datetime(reason) => write!(f, "invalid datetime: {reason}"),
+            BuildError::DatetimeRange(reason) => {
+                write!(f, "a datetime that an SQL/JSON item can't hold: {reason}")
+            }
             BuildError::Misuse(reason) => write!(f, "invalid builder call: {reason}"),
             BuildError::Tape(_) => f.write_str("the copied item is not a valid tape"),
         }

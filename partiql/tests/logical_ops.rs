@@ -271,11 +271,8 @@ fn only_an_operand_that_can_be_no_boolean_is_evaluated_after_the_result_is_decid
         );
         both(&query, true, None);
     }
-    // Both read an absent field even so, which is an error in strict partiql-eval.
-    // TODO: partiql-vm reads it as MISSING. Expect an error there too once it checks path steps
+    // Strict mode reads an absent field even so, which is an error
     let query = "SELECT VALUE (FALSE AND t.c) FROM <<{'b': 1}>> AS t";
     both(query, false, Some(partiql_value::bag![no].into()));
-    let [(_, eval), (_, vm)] = run(query, &Value::from(list![1]), true);
-    assert_eq!(eval, None);
-    assert_eq!(vm, Some(partiql_value::bag![false].into()));
+    both(query, true, None);
 }

@@ -137,6 +137,8 @@ pub enum SqlIn<'a> {
     Timestamp(JsonDate, JsonTime, Option<i16>),
     /// A value of type JSON.
     Json(JsonView<'a>),
+    /// A datetime that an SQL/JSON item can't hold, such as one whose time zone offset has seconds, by its type name.
+    UnsupportedDatetime(&'static str),
     /// A value of another type, such as an interval, a tuple or a collection, by its type name.
     Other(&'static str),
 }
@@ -158,7 +160,7 @@ impl SqlIn<'_> {
             SqlIn::Timestamp(_, _, None) => "TIMESTAMP",
             SqlIn::Timestamp(_, _, Some(_)) => "TIMESTAMP WITH TIME ZONE",
             SqlIn::Json(_) => "JSON",
-            SqlIn::Other(name) => name,
+            SqlIn::UnsupportedDatetime(name) | SqlIn::Other(name) => name,
         }
     }
 }
@@ -393,9 +395,12 @@ fn not_supported(feature: &'static str) -> Fail {
     Fail::Raise(JsonError::FeatureNotSupported { feature })
 }
 
+/// A datetime past what an SQL/JSON item holds.
+const DATETIME_RANGE: &str = "a datetime or a time zone offset that an SQL/JSON item can't hold";
+
 /// A builder error for an item this module builds. The tape cap and the depth cap are limits. A DECIMAL past the
-/// tape's 1,000 digits, or a datetime outside the tape's range, such as a time zone offset past 18 hours, is not
-/// supported.
+/// tape's 1,000 digits, or a datetime past its range, such as a time zone offset past 18 hours, is not supported. A
+/// date or a time that is not a real one is a bug of the engine that passed it.
 fn build_error(e: BuildError) -> Fail {
     Fail::Raise(match e {
         BuildError::TapeSize { max } => JsonError::JsonLimitExceeded {
@@ -409,8 +414,8 @@ fn build_error(e: BuildError) -> Fail {
         BuildError::DecimalSize { .. } => JsonError::FeatureNotSupported {
             feature: "a DECIMAL of more than 1,000 digits or scale in an SQL/JSON item",
         },
-        BuildError::Datetime(_) => JsonError::FeatureNotSupported {
-            feature: "a datetime or a time zone offset that an SQL/JSON item can't hold",
+        BuildError::DatetimeRange(_) => JsonError::FeatureNotSupported {
+            feature: DATETIME_RANGE,
         },
         other => JsonError::internal(format!(
             "an SQL/JSON query operator made an invalid builder call: {other}"
@@ -641,6 +646,7 @@ fn push_scalar(b: &mut JsonBuilder, v: &SqlIn<'_>, width: Option<IntWidth>) -> R
         SqlIn::Date(d) => b.date(d),
         SqlIn::Time(t, offset) => b.time(t, offset),
         SqlIn::Timestamp(d, t, offset) => b.timestamp(d, t, offset),
+        SqlIn::UnsupportedDatetime(_) => return Err(not_supported(DATETIME_RANGE)),
         SqlIn::Missing | SqlIn::Null | SqlIn::Json(_) | SqlIn::Other(_) => return Ok(false),
     }
     .map_err(build_error)?;
