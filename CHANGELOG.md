@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - partiql-eval, partiql-vm (EXPERIMENTAL): a path that starts with a label and an equality, such as `(a:Person WHERE a.id = 4)`, finds its start in the index too.
 - partiql-eval, partiql-vm (EXPERIMENTAL): a node pattern with one label, such as `(t:Table)`, starts from the graph's list of that label's nodes. Nodes without the label are no longer charged, so `used()` drops.
-- *BREAKING* partiql-graph (EXPERIMENTAL): `kernel::NodePayloads` gives a property by its position, and `kernel::property_facts` tells its kind and position over every node of a label.
+- *BREAKING* partiql-graph (EXPERIMENTAL): `kernel::NodePayloads` gives a property by its position, in `property_position` and `property_at`.
 - *BREAKING* partiql-parser: a query that nests more than `MAX_NESTING` (200) levels deep, or has a chain past `MAX_CHAIN` (6,144 operators, 1,024 `UNION`s, or 256 joins, `INTERSECT`s or `EXCEPT`s), is a parse error ([#827](https://github.com/partiql/partiql-lang-rust/issues/827)).
 - *BREAKING* partiql-graph (EXPERIMENTAL): `And` and `Or` of `kernel::Kernel` and `kernel::Proven` hold a list of operands, not two ([#972](https://github.com/partiql/partiql-lang-rust/pull/972)).
 - *BREAKING* partiql-ast, partiql-logical: `BinOp` and `ValueExpr` implement `Drop`, so their fields cannot be moved out of them. Match them by reference, or clone the fields ([#972](https://github.com/partiql/partiql-lang-rust/pull/972)).

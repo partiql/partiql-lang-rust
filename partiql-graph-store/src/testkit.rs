@@ -90,9 +90,24 @@ pub struct ShardedTestStore {
     seeds_backwards: bool,
     /// Whether [`GraphStore::for_each_labeled_node`] answers.
     label_lists: bool,
+    /// How its lists by label break a rule.
+    wrong_lists: Option<WrongList>,
     /// Whether the store counts its elements by label, and whether it counts one too many.
     counts: bool,
     miscounts: Option<ElemKind>,
+}
+
+/// How a [`ShardedTestStore`] lists the nodes of a label wrongly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrongList {
+    /// It leaves out the first node.
+    Short,
+    /// It gives the nodes in the reverse order.
+    Backward,
+    /// It goes on after a break.
+    Unstoppable,
+    /// It has no list for the label `Q`.
+    Partial,
 }
 
 impl ShardedTestStore {
@@ -109,6 +124,7 @@ impl ShardedTestStore {
             seeds: false,
             seeds_backwards: false,
             label_lists: false,
+            wrong_lists: None,
             counts: false,
             miscounts: None,
         }
@@ -130,6 +146,12 @@ impl ShardedTestStore {
     pub fn with_label_lists(mut self) -> Self {
         self.label_lists = true;
         self
+    }
+
+    /// The store with lists by label that break a rule.
+    pub fn with_wrong_label_lists(mut self, wrong: WrongList) -> Self {
+        self.wrong_lists = Some(wrong);
+        self.with_label_lists()
     }
 
     /// The store with counts of its elements by label. It gives a group per element, so the same
@@ -329,7 +351,9 @@ impl GraphStore for ShardedTestStore {
     where
         F: FnMut(u64) -> ControlFlow<()>,
     {
-        if !self.label_lists {
+        let wrong = self.wrong_lists;
+        let partial = wrong == Some(WrongList::Partial) && self.names[label as usize] == "Q";
+        if !self.label_lists || partial {
             return None;
         }
         // The list is made here, in one call. A store would keep it.
@@ -341,7 +365,16 @@ impl GraphStore for ShardedTestStore {
                 }
             }
         }
-        let _ = nodes.into_iter().try_for_each(&mut f);
+        match wrong {
+            Some(WrongList::Short) => drop(nodes.drain(..1.min(nodes.len()))),
+            Some(WrongList::Backward) => nodes.reverse(),
+            _ => {}
+        }
+        for node in nodes {
+            if f(node).is_break() && wrong != Some(WrongList::Unstoppable) {
+                break;
+            }
+        }
         Some(self.call())
     }
 
@@ -603,15 +636,21 @@ fn check_label_lists<S: GraphStore>(
     nodes: &[S::Node],
     labels: &[&str],
 ) -> Result<(), String> {
+    let mut lists = None;
     for name in labels {
         let Some(label) = ok(store.label(name, ElemKind::Node))? else {
             continue;
         };
         let mut listed = vec![];
-        let Some(read) = store.for_each_labeled_node(label, |n| {
+        let read = store.for_each_labeled_node(label, |n| {
             listed.push(n);
             ControlFlow::Continue(())
-        }) else {
+        });
+        ensure!(
+            *lists.get_or_insert(read.is_some()) == read.is_some(),
+            "for_each_labeled_node lists the nodes of some labels and not of {name}, or the reverse"
+        );
+        let Some(read) = read else {
             continue;
         };
         ok(read)?;
@@ -962,6 +1001,16 @@ mod tests {
                 error.contains(&format!("the counts of {what} by label")),
                 "{error}"
             );
+        }
+        for (wrong, what) in [
+            (WrongList::Short, "the nodes listed for"),
+            (WrongList::Backward, "the nodes listed for"),
+            (WrongList::Unstoppable, "goes on after a break"),
+            (WrongList::Partial, "lists the nodes of some labels"),
+        ] {
+            let store = store().with_wrong_label_lists(wrong);
+            let error = check_store(&store, LABELS, VALUES).expect_err("a broken rule");
+            assert!(error.contains(what), "{wrong:?}: {error}");
         }
         let error = check_store(&store().failing_after(40), LABELS, VALUES);
         assert_eq!(error, Err("the graph store failed".to_string()));

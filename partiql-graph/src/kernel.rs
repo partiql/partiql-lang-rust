@@ -57,7 +57,6 @@ pub trait NodePayloads {
 pub enum NodeProperty<'a> {
     Int(i64),
     Str(&'a str),
-    Decimal,
     /// NULL, MISSING or a value of another type.
     Other,
 }
@@ -85,7 +84,6 @@ impl NodePayloads for SimpleGraph {
         Some(match tuple.value_at(at)? {
             Value::Integer(i) => NodeProperty::Int(*i),
             Value::String(s) => NodeProperty::Str(s.as_str()),
-            Value::Decimal(_) => NodeProperty::Decimal,
             _ => NodeProperty::Other,
         })
     }
@@ -280,25 +278,29 @@ pub enum PropertyKind {
     Int,
     /// A payload struct whose property is a string.
     Str,
-    /// A payload struct whose property is a decimal.
-    Decimal,
     /// No such property, or a value of another kind, NULL or MISSING.
     Other,
 }
 
 /// What holds for one property at every node a label admits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PropertyFact {
+struct PropertyFact {
     /// The kind of its value at every one of them, `Other` when they differ, or `None` when the
     /// label admits no node.
-    pub kind: Option<PropertyKind>,
+    kind: Option<PropertyKind>,
     /// Its position in the payload struct of every one of them, as
-    /// [`NodePayloads::property_position`] finds it. `None` when a node does not have it, when it
-    /// is at another position in some, or when the label admits no node.
-    pub at: Option<usize>,
+    /// [`NodePayloads::property_position`] finds it. `None` when the kind is `Other`, when it is at
+    /// another position in some, or when the label admits no node.
+    at: Option<usize>,
 }
 
 impl PropertyFact {
+    /// It proves no comparison, and no other node can change it.
+    const OTHER: PropertyFact = PropertyFact {
+        kind: Some(PropertyKind::Other),
+        at: None,
+    };
+
     /// The fact of the nodes seen so far and `node`.
     fn and<G: NodePayloads + ?Sized>(
         self,
@@ -310,42 +312,21 @@ impl PropertyFact {
         let kind = match at.and_then(|at| graph.property_at(node, at)) {
             Some(NodeProperty::Int(_)) => PropertyKind::Int,
             Some(NodeProperty::Str(_)) => PropertyKind::Str,
-            Some(NodeProperty::Decimal) => PropertyKind::Decimal,
             Some(NodeProperty::Other) | None => PropertyKind::Other,
         };
         match self.kind {
+            _ if kind == PropertyKind::Other => PropertyFact::OTHER,
             None => PropertyFact {
                 kind: Some(kind),
                 at,
             },
-            Some(before) => PropertyFact {
-                kind: Some(if before == kind {
-                    kind
-                } else {
-                    PropertyKind::Other
-                }),
+            Some(before) if before == kind => PropertyFact {
+                kind: Some(kind),
                 at: self.at.filter(|before| Some(*before) == at),
             },
+            Some(_) => PropertyFact::OTHER,
         }
     }
-
-    /// Whether no other node can change it.
-    fn is_final(self) -> bool {
-        self.kind == Some(PropertyKind::Other) && self.at.is_none()
-    }
-}
-
-/// What holds for each of `keys` at every node `label` admits in `graph`, or `None` for a label
-/// expression this does not know. The facts are kept with the graph value, so a pass over the
-/// nodes is made only for those not kept yet.
-pub fn property_facts<G: NodePayloads + ?Sized>(
-    graph: &G,
-    label: &LabelFilter<StringGraphTypes>,
-    keys: &[&BindingsName<'static>],
-) -> Option<Vec<PropertyFact>> {
-    let resolved = resolve(label, graph)?;
-    let written = LabelKey::of(label);
-    Some(ShapeFacts::of(graph, written.as_ref(), &resolved, keys))
 }
 
 /// `label` with its names resolved in `graph`, as the engine resolves a pattern's labels: a
@@ -574,7 +555,7 @@ impl ShapeFacts {
         let mut more = |node| {
             let mut more = false;
             for ((key, fact), known) in needed.iter().zip(&mut pass).zip(&known) {
-                if known.is_none() && !fact.is_final() {
+                if known.is_none() && *fact != PropertyFact::OTHER {
                     *fact = fact.and(graph, node, key);
                     more = true;
                 }
@@ -886,6 +867,12 @@ mod tests {
         assert_eq!(proven(&g, hint(lt(), "A")), None);
     }
 
+    /// What holds for each of `keys` at every node with the label `A`.
+    fn facts(graph: &SimpleGraph, keys: &[&BindingsName<'static>]) -> Vec<PropertyFact> {
+        let label = resolve(&LabelFilter::Named("A".into()), graph).expect("a label");
+        ShapeFacts::of(graph, None, &label, keys)
+    }
+
     /// The position of a property is used only when it is the same in every admitted payload.
     #[test]
     fn a_position_is_that_of_every_admitted_payload() {
@@ -906,13 +893,11 @@ mod tests {
             (other_case(10), other_case(60), Some(0), Some(1)),
         ] {
             let g = graph(vec![a, None, c]);
-            let label = LabelFilter::Named("A".into());
-            let facts = property_facts(&*g, &label, &[&any, &exact]).expect("facts");
             let fact = |at| PropertyFact {
                 kind: Some(PropertyKind::Int),
                 at,
             };
-            assert_eq!(facts, [fact(at_any), fact(at_exact)]);
+            assert_eq!(facts(&g, &[&any, &exact]), [fact(at_any), fact(at_exact)]);
             // With or without a position, the kernel reads what a path step reads.
             for name in [&any, &exact] {
                 let lt = Kernel::Cmp {
@@ -930,14 +915,12 @@ mod tests {
                 }
             }
         }
-        // A node without the property leaves neither a position nor a kind.
-        let g = graph(vec![first(10), None, Some(Value::from(tuple![("s", "x")]))]);
-        let facts = property_facts(&*g, &LabelFilter::Named("A".into()), &[&any]);
-        let absent = PropertyFact {
-            kind: Some(PropertyKind::Other),
-            at: None,
-        };
-        assert_eq!(facts, Some(vec![absent]));
+        // A node without the property leaves neither a position nor a kind. Nor does a value of
+        // another kind at the same position.
+        for last in [tuple![("s", "x")], tuple![("w", "x"), ("s", "x")]] {
+            let g = graph(vec![first(10), None, Some(Value::from(last))]);
+            assert_eq!(facts(&g, &[&any]), [PropertyFact::OTHER]);
+        }
     }
 
     #[test]

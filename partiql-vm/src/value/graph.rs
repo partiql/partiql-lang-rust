@@ -214,7 +214,6 @@ impl NodePayloads for VmGraph {
         Some(match &self.node_fields(node)?.get(at)?.value {
             ValueOwned::I64(i) => NodeProperty::Int(*i),
             ValueOwned::String(s) => NodeProperty::Str(s),
-            ValueOwned::Decimal(_) => NodeProperty::Decimal,
             _ => NodeProperty::Other,
         })
     }
