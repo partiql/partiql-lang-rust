@@ -758,14 +758,12 @@ pub(crate) fn symprim_to_binding(sym: &SymbolPrimitive) -> Result<BindingsName<'
 }
 
 /// The name a SELECT-list item or GROUP BY key without `AS` gets from its expression:
-/// `a` for `a`, `e` for `b.c.d.e`.
+/// `a` for `a`, `e` for `b.c.d.e`. A step in brackets gives none, as in partiql-lang-kotlin.
 fn infer_alias(expr: &Expr) -> Option<SymbolPrimitive> {
     match expr {
         Expr::VarRef(var) => Some(var.node.name.clone()),
         Expr::Path(path) => match path.node.steps.last() {
-            Some(ast::PathStep::PathProject(step) | ast::PathStep::PathIndex(step)) => {
-                infer_alias(&step.index)
-            }
+            Some(ast::PathStep::PathProject(step)) => infer_alias(&step.index),
             _ => None,
         },
         _ => None,
@@ -791,10 +789,6 @@ fn infer_id(expr: &ValueExpr) -> Option<SymbolPrimitive> {
         ValueExpr::DBRef(db_ref) => db_ref.path.last().and_then(symbol),
         ValueExpr::Path(_root, steps) => match steps.last() {
             Some(PathComponent::Key(name)) => symbol(name),
-            Some(PathComponent::KeyExpr(key)) => match &**key {
-                ValueExpr::VarRef(name, _) => symbol(name),
-                _ => None,
-            },
             _ => None,
         },
         ValueExpr::DynamicLookup(lookups) => lookups.first().and_then(infer_id),

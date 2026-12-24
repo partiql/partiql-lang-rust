@@ -473,24 +473,28 @@ fn implicit_column_name(expr: &Expr) -> Option<SymbolPrimitive> {
     match expr {
         Expr::VarRef(var) => Some(var.node.name.clone()),
         Expr::Path(path) => match (&*path.node.root, path.node.steps.as_slice()) {
-            (Expr::VarRef(_), [PathStep::PathProject(step) | PathStep::PathIndex(step)]) => {
-                key_name(&step.index)
-            }
+            (Expr::VarRef(_), [step]) => key_name(step),
             _ => None,
         },
         _ => None,
     }
 }
 
-/// The attribute name of a path step `.name`, `."Name"`, `['name']` or `[name]`.
-fn key_name(index: &Expr) -> Option<SymbolPrimitive> {
-    match index {
-        Expr::VarRef(var) => Some(var.node.name.clone()),
-        Expr::Lit(lit) => match &lit.node {
-            ast::Lit::CharStringLit(s) => Some(SymbolPrimitive {
-                value: s.clone(),
-                case: CaseSensitivity::CaseInsensitive,
-            }),
+/// The attribute name of a path step `.name`, `."Name"` or `['name']`. `[name]` is a position.
+fn key_name(step: &PathStep) -> Option<SymbolPrimitive> {
+    match step {
+        PathStep::PathProject(step) => match &*step.index {
+            Expr::VarRef(var) => Some(var.node.name.clone()),
+            _ => None,
+        },
+        PathStep::PathIndex(step) => match &*step.index {
+            Expr::Lit(lit) => match &lit.node {
+                ast::Lit::CharStringLit(s) => Some(SymbolPrimitive {
+                    value: s.clone(),
+                    case: CaseSensitivity::CaseInsensitive,
+                }),
+                _ => None,
+            },
             _ => None,
         },
         _ => None,
@@ -1034,7 +1038,7 @@ impl<'ast> Visitor<'ast> for OutsideRefs<'_, '_> {
 
     fn enter_path(&mut self, path: &'ast ast::Path) -> Traverse {
         for step in &path.steps {
-            if let PathStep::PathProject(step) | PathStep::PathIndex(step) = step {
+            if let PathStep::PathProject(step) = step {
                 if let Expr::VarRef(var) = &*step.index {
                     self.attribute_names.insert(var.id);
                 }
@@ -1199,7 +1203,7 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
 
     fn enter_path(&mut self, path: &'ast ast::Path) -> Traverse {
         for step in &path.steps {
-            if let PathStep::PathProject(step) | PathStep::PathIndex(step) = step {
+            if let PathStep::PathProject(step) = step {
                 if let Expr::VarRef(var) = &*step.index {
                     self.attribute_names.insert(var.id);
                 }
@@ -1207,10 +1211,8 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
         }
         // The positions where an element variable may appear: the root of a path whose first
         // step names a property. Further kinds (such as function arguments) can be added here.
-        if let (Expr::VarRef(root), Some(PathStep::PathProject(step) | PathStep::PathIndex(step))) =
-            (&*path.root, path.steps.first())
-        {
-            if key_name(&step.index).is_some() {
+        if let (Expr::VarRef(root), Some(step)) = (&*path.root, path.steps.first()) {
+            if key_name(step).is_some() {
                 self.property_roots.insert(root.id);
             }
         }

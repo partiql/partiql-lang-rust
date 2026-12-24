@@ -311,26 +311,29 @@ impl Lowerer<'_> {
         let mut steps = Vec::with_capacity(path.steps.len());
         for step in &path.steps {
             let step = match step {
-                PathStep::PathProject(step) | PathStep::PathIndex(step) => match &*step.index {
-                    // In `a.b` and `a[b]`, `b` is an attribute name, not a variable.
+                PathStep::PathProject(step) => match &*step.index {
+                    // In `a.b`, `b` is an attribute name, not a variable.
                     Expr::VarRef(var) => PathComponent::Key(symprim_to_binding(&var.node.name)?),
-                    index => match self.lower_expr(index, cx)? {
-                        ValueExpr::Lit(lit) => match *lit {
-                            logical::Lit::Int8(idx) => PathComponent::Index(idx.into()),
-                            logical::Lit::Int16(idx) => PathComponent::Index(idx.into()),
-                            logical::Lit::Int32(idx) => PathComponent::Index(idx.into()),
-                            logical::Lit::Int64(idx) => PathComponent::Index(idx),
-                            logical::Lit::String(key) => {
-                                PathComponent::Key(BindingsName::CaseSensitive(Cow::Owned(key)))
-                            }
-                            lit => {
-                                PathComponent::IndexExpr(Box::new(ValueExpr::Lit(Box::new(lit))))
-                            }
-                        },
-                        ValueExpr::VarRef(name, _) => PathComponent::Key(name),
-                        // TODO if type is statically STRING, then use KeyExpr
-                        expr => PathComponent::IndexExpr(Box::new(expr)),
+                    _ => return Err(nyi("Unsupported path step")),
+                },
+                // In `a[e]`, the form of `e` decides: a string literal or an explicit `CAST` to STRING names an
+                // attribute, and anything else is a position, a variable included, even if it turns out to be a
+                // string (the specification's section on tuple navigation with array notation).
+                PathStep::PathIndex(step) => match self.lower_expr(&step.index, cx)? {
+                    ValueExpr::Lit(lit) => match *lit {
+                        logical::Lit::Int8(idx) => PathComponent::Index(idx.into()),
+                        logical::Lit::Int16(idx) => PathComponent::Index(idx.into()),
+                        logical::Lit::Int32(idx) => PathComponent::Index(idx.into()),
+                        logical::Lit::Int64(idx) => PathComponent::Index(idx),
+                        logical::Lit::String(key) => {
+                            PathComponent::Key(BindingsName::CaseSensitive(Cow::Owned(key)))
+                        }
+                        lit => PathComponent::IndexExpr(Box::new(ValueExpr::Lit(Box::new(lit)))),
                     },
+                    ValueExpr::CastExpr(cast) if cast.as_type == Type::StringType => {
+                        PathComponent::KeyExpr(Box::new(ValueExpr::CastExpr(cast)))
+                    }
+                    expr => PathComponent::IndexExpr(Box::new(expr)),
                 },
                 PathStep::PathForEach => return Err(nyi("PathStep::PathForEach")),
                 PathStep::PathUnpivot => return Err(nyi("PathStep::PathUnpivot")),

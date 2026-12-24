@@ -8,7 +8,7 @@ use partiql_eval::eval::DEFAULT_MAX_GRAPH_BINDINGS;
 use partiql_extension_ion::Encoding;
 use partiql_logical::graph::PathPatternMatch;
 use partiql_logical::{BindingsOp, LogicalPlan, ValueExpr};
-use partiql_value::{tuple, Bag, Graph, GraphBuilder, Value};
+use partiql_value::{bag, tuple, Bag, Graph, GraphBuilder, Value};
 
 mod common;
 mod vm_runner;
@@ -487,6 +487,39 @@ fn match_over_a_value_that_is_not_a_graph() {
     );
 }
 
+/// Steps in brackets in and over a match: a string literal or a CAST to STRING names a property, and anything else is
+/// a position.
+#[test]
+fn steps_in_brackets() {
+    let contents =
+        r#"$graph::{ nodes: [{ id: n1, payload: { owner: "Ann", tags: [10, 20] } }], edges: [] }"#;
+    let table = |rest: &str| {
+        format!("SELECT VALUE r.v FROM <<1>> AS i, GRAPH_TABLE (g MATCH (x) {rest}) AS r")
+    };
+    for (query, want) in [
+        (table("COLUMNS (x['owner'] AS v)"), Value::from("Ann")),
+        (table("COLUMNS (x.tags[1] AS v)"), 20.into()),
+        (table("COLUMNS (x.tags[i] AS v)"), 20.into()),
+        (
+            table("WHERE x.tags[i] = 20 COLUMNS (x.owner AS v)"),
+            "Ann".into(),
+        ),
+        (
+            "SELECT VALUE r.x[CAST('ow' || 'ner' AS STRING)] FROM (g MATCH (x)) AS r".to_string(),
+            "Ann".into(),
+        ),
+        (
+            "SELECT VALUE r.x.tags[i] FROM <<1>> AS i, (g MATCH (x)) AS r".to_string(),
+            20.into(),
+        ),
+    ] {
+        for strict in [false, true] {
+            let rows = run_graph_query(contents, mode(strict), &query).expect(&query);
+            assert_eq!(rows, bag![want.clone()].into(), "strict {strict}: {query}");
+        }
+    }
+}
+
 /// The rules of GRAPH_TABLE that are checked before evaluation, each with its exact message.
 #[test]
 fn graph_table_errors() {
@@ -510,6 +543,11 @@ fn graph_table_errors() {
         ),
         (
             "SELECT * FROM << {'k': 'owner'} >> AS t, GRAPH_TABLE (g MATCH (x) COLUMNS (x[t.k] AS v)) AS r",
+            e2,
+        ),
+        // A name in brackets is a variable, not a property.
+        (
+            "SELECT * FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x[owner] AS v)) AS r",
             e2,
         ),
         (
