@@ -1,5 +1,5 @@
 use crate::compare::{comparison_refused, contains_json, eqg_cmp, eqg_rows};
-use crate::error::Result;
+use crate::error::{EngineError, Result};
 use crate::plan::{SortKeys, SortOrder};
 use crate::value::ValueRef;
 use std::cmp::Ordering;
@@ -27,6 +27,9 @@ pub(crate) struct Sorter {
     group_starts: Vec<usize>,
     /// ORDER BY: whether any record has a key that holds a value of type JSON.
     json_keys: bool,
+    /// Aggregation without the sorter's records: the first error of an aggregate, raised after the last row, as an
+    /// error in reading any row comes first.
+    pub agg_error: Option<EngineError>,
 }
 
 impl Sorter {
@@ -38,6 +41,7 @@ impl Sorter {
             position: 0,
             group_starts: Vec::new(),
             json_keys: false,
+            agg_error: None,
         }
     }
 
@@ -48,6 +52,7 @@ impl Sorter {
         self.position = 0;
         self.group_starts.clear();
         self.json_keys = false;
+        self.agg_error = None;
     }
 
     /// How many of a record's leading fields are GROUP BY keys, compared by their `eqg` keys.

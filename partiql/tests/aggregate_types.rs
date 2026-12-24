@@ -127,14 +127,104 @@ fn arithmetic_refuses_a_value_that_is_not_a_number() {
                     let query = format!("SELECT VALUE {expr} FROM <<0>> AS z");
                     let want = [Ok(missing.clone()), Ok(missing.clone())];
                     assert_eq!(both(&query, false), want, "{expr}");
-                    for result in both(&query, true) {
-                        let error = result.expect_err(&expr);
-                        let mismatch = error.contains("arithmetic takes numbers")
-                            || error.contains("expected `(");
-                        assert!(mismatch, "{expr}: {error}");
-                    }
+                    let [legacy, vm] = both(&query, true).map(|r| r.expect_err(&expr));
+                    assert!(
+                        legacy.contains("expected `("),
+                        "partiql-eval: {expr}: {legacy}"
+                    );
+                    assert!(
+                        vm.contains("arithmetic takes numbers"),
+                        "partiql-vm: {expr}: {vm}"
+                    );
                 }
             }
+        }
+    }
+}
+
+/// Without GROUP BY, partiql-vm aggregates each row as it reads it, and an error of an aggregate still waits for the
+/// last row: an error in reading any row comes first. partiql-eval reports every error, so only the VM's is checked.
+#[test]
+fn an_error_in_a_row_comes_before_an_error_of_an_aggregate() {
+    const MAX: i64 = i64::MAX;
+    let not_a_number = "type error: CAST to INT: the text 'x' is not a number";
+    let bad_row = "CASE WHEN v = 1 THEN 'a' ELSE CAST('x' AS INT) END";
+    let any_first = "type error: ANY cannot aggregate a value of type INT";
+    let sum = "type error: SUM or AVG cannot aggregate a value of type STRING";
+    for (query, error) in [
+        (format!("SUM({bad_row}) AS s FROM [1, 2] AS v"), not_a_number),
+        (format!("ANY({bad_row}) AS s FROM [1, 2] AS v"), not_a_number),
+        (
+            format!("SUM(CASE WHEN v = 1 THEN CAST('x' AS INT) ELSE v END) AS s FROM [{MAX}, 2, 1] AS v"),
+            not_a_number,
+        ),
+        // Then the first row's error, and in one row the first aggregate's
+        ("SUM(v) AS s, ANY(v) AS a FROM [1, true] AS v".to_string(), any_first),
+        ("SUM(v) AS s, ANY(v) AS a FROM ['a', 1] AS v".to_string(), sum),
+        (format!("SUM(v) AS s FROM [{MAX}, 1, 'a'] AS v"), "arithmetic error: overflow"),
+        // An aggregate inside a row has errors of its own
+        (
+            "SUM(v) AS s, COUNT((SELECT SUM(w) AS x FROM <<1>> AS w)) AS c FROM ['a', 1] AS v".to_string(),
+            sum,
+        ),
+        (
+            format!("SUM(v) AS s, COUNT((SELECT SUM(w + v) AS x FROM [{MAX}] AS w)) AS c FROM [-1, true, 1] AS v"),
+            "type error: arithmetic takes numbers, not INT and BOOL",
+        ),
+    ] {
+        let query = format!("SELECT {query}");
+        assert_eq!(vm(&query, true), Err(error.to_string()), "{query}");
+    }
+    // An overflow is an error in permissive mode too
+    let query = format!("SELECT AVG(v) AS s, COUNT(*) AS c FROM [{MAX}, 1] AS v");
+    assert_eq!(
+        vm(&query, false),
+        Err("arithmetic error: overflow".to_string())
+    );
+}
+
+#[test]
+fn aggregates_without_group_by() {
+    let all = "COUNT(*) AS n, COUNT(v) AS c, SUM(v) AS s, AVG(v) AS a, ANY(v) AS y, EVERY(v) AS e";
+    let none = "'c': 0, 's': NULL, 'a': NULL, 'y': NULL, 'e': NULL";
+    for (query, expected) in [
+        (format!("SELECT {all} FROM <<>> AS v"), format!("<<{{'n': 0, {none}}}>>")),
+        (format!("SELECT {all} FROM <<NULL, NULL>> AS v"), format!("<<{{'n': 2, {none}}}>>")),
+        (format!("SELECT {all} FROM <<MISSING, MISSING>> AS v"), format!("<<{{'n': 2, {none}}}>>")),
+        (
+            "SELECT COUNT(*) AS n, COUNT(v) AS c, SUM(v) AS s FROM <<NULL, 1, MISSING, 2.5, 3e0>> AS v".to_string(),
+            "<<{'n': 5, 'c': 3, 's': 6.5}>>".to_string(),
+        ),
+        // An Ion value counts as the value it holds
+        (
+            "SELECT COUNT(v) AS c, SUM(v) AS s, AVG(v) AS a FROM <<`1`, `null`, `2.5`, 4>> AS v".to_string(),
+            "<<{'c': 3, 's': 7.5, 'a': 2.5}>>".to_string(),
+        ),
+        // Each run starts again
+        (
+            "SELECT VALUE COLL_SUM(SELECT VALUE x.s FROM (SELECT SUM(w) AS s FROM v AS w) AS x) \
+             FROM [[1, 2], [], [4]] AS v"
+                .to_string(),
+            "<<3, NULL, 4>>".to_string(),
+        ),
+        // Beside an aggregate that needs the rows again
+        (
+            "SELECT COUNT(*) AS n, SUM(v) AS s, SUM(DISTINCT v) AS d, MAX(v) AS m FROM <<1, 2, 1>> AS v".to_string(),
+            "<<{'n': 3, 's': 4, 'd': 3, 'm': 2}>>".to_string(),
+        ),
+        // Over other operators
+        (
+            "SELECT SUM(x.v) AS s FROM (SELECT v AS v FROM <<3, 1, 2>> AS v ORDER BY v LIMIT 2) AS x".to_string(),
+            "<<{'s': 3}>>".to_string(),
+        ),
+        (
+            "SELECT COUNT(b) AS c, COUNT(*) AS n FROM <<1, 2>> AS a LEFT JOIN <<2>> AS b ON a = b".to_string(),
+            "<<{'c': 1, 'n': 2}>>".to_string(),
+        ),
+    ] {
+        for strict in [false, true] {
+            let want = legacy(&expected, false);
+            assert_eq!(both(&query, strict), [want.clone(), want], "{query}, strict: {strict}");
         }
     }
 }

@@ -1420,14 +1420,43 @@ impl<'vm> QueryIterator<'vm> {
                     func,
                     accum_reg,
                     input_reg,
+                    scan_of,
                 } => {
                     let accum = regs[*accum_reg as usize];
-                    let input = regs[*input_reg as usize];
+                    let mut input = regs[*input_reg as usize];
+                    if scan_of.is_some() {
+                        input = match variant::lower(input, &banks[1]) {
+                            Ok(value) => value,
+                            Err(e) => return Some(Err(e)),
+                        };
+                        // The next aggregate step of the same input, AVG's count, doesn't decode it again
+                        regs[*input_reg as usize] = input;
+                    }
                     let strict = self.vm.compiled.mode == EvaluationMode::Strict;
-                    regs[*accum_reg as usize] = match aggregate::step(*func, accum, input, strict) {
-                        Ok(value) => value,
-                        Err(e) => return Some(Err(e)),
-                    };
+                    match (aggregate::step(*func, accum, input, strict), scan_of) {
+                        (Ok(value), _) => regs[*accum_reg as usize] = value,
+                        (Err(e), None) => return Some(Err(e)),
+                        (Err(e), Some(sorter_id)) => {
+                            match self.vm.sorters.get_mut(*sorter_id as usize) {
+                                Some(Some(s)) => {
+                                    s.agg_error.get_or_insert(e);
+                                }
+                                _ => {
+                                    return Some(Err(EngineError::IllegalState(format!(
+                                        "sorter {sorter_id} not bound"
+                                    ))))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Inst::AggCheck { sorter_id } => {
+                    if let Some(Some(s)) = self.vm.sorters.get_mut(*sorter_id as usize) {
+                        if let Some(e) = s.agg_error.take() {
+                            return Some(Err(e));
+                        }
+                    }
                 }
 
                 Inst::AggFinal {
@@ -1474,6 +1503,15 @@ impl<'vm> QueryIterator<'vm> {
 
                 Inst::Copy { dst, src } => {
                     regs[*dst as usize] = regs[*src as usize];
+                }
+
+                Inst::LoadConst { dst, const_idx } => {
+                    let Some(value) = program.constant(*const_idx) else {
+                        return Some(Err(EngineError::IllegalState(
+                            "invalid const index".to_string(),
+                        )));
+                    };
+                    regs[*dst as usize] = value;
                 }
 
                 Inst::Json {
