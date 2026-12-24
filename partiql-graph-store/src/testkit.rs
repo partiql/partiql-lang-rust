@@ -88,7 +88,8 @@ pub struct ShardedTestStore {
     /// Whether [`GraphStore::seed`] answers, and whether it breaks its order.
     seeds: bool,
     seeds_backwards: bool,
-    one_way: bool,
+    /// Whether [`GraphStore::degree`] answers.
+    degrees: bool,
     /// Whether the store counts its elements by label, and whether it counts one too many.
     counts: bool,
     miscounts: Option<ElemKind>,
@@ -107,7 +108,7 @@ impl ShardedTestStore {
             all_labeled: false,
             seeds: false,
             seeds_backwards: false,
-            one_way: false,
+            degrees: false,
             counts: false,
             miscounts: None,
         }
@@ -125,9 +126,9 @@ impl ShardedTestStore {
         self.with_seeds()
     }
 
-    /// Says that the store does not read edges backward fast.
-    pub fn one_way(mut self) -> Self {
-        self.one_way = true;
+    /// The store with the number of edges of each node.
+    pub fn with_degrees(mut self) -> Self {
+        self.degrees = true;
         self
     }
 
@@ -382,8 +383,20 @@ impl GraphStore for ShardedTestStore {
         Ok(())
     }
 
-    fn reads_backward(&self) -> bool {
-        !self.one_way
+    fn degree(
+        &self,
+        node: u64,
+        dir: Adjacent,
+        label: Option<u32>,
+    ) -> Option<Result<u64, StoreError>> {
+        self.degrees.then(|| {
+            let mut steps = 0;
+            self.for_each_neighbor(node, dir, label, |_, _| {
+                steps += 1;
+                ControlFlow::Continue(())
+            })?;
+            Ok(steps)
+        })
     }
 
     fn element_id(&self, elem: ElemKey) -> Result<Cow<'_, str>, StoreError> {

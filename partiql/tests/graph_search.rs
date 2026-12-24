@@ -7,7 +7,7 @@
 //! `SHORTEST k` keep the k shortest (the `ANY k` of this crate is shortest-first), and `SHORTEST k GROUP`
 //! every path of the k smallest lengths.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use partiql_catalog::catalog::PartiqlCatalog;
 use partiql_catalog::context::SystemContext;
@@ -685,9 +685,84 @@ fn searching_from_both_ends_returns_the_same_paths() {
         found += usize::from(lengths[2] > 0);
         tied += usize::from(lengths[2] > 1);
     }
-    println!("{found} found, {tied} tied, {shorter} with less work");
     assert!(
         found > 500 && tied > 200 && shorter > 500,
         "{found}, {tied}, {shorter}"
     );
+}
+
+/// What the search for a shortest path from `s` to `t` over the directed edges `ends` charges,
+/// from both ends and from `s` alone. It leaves out the units that finding `s` and `t` costs.
+/// Nodes whose name starts with `_` have no label.
+fn search_work(step: &str, ends: &[(String, String)]) -> (usize, usize) {
+    let id = |s: &str| Some(Value::from(tuple![("id", s)]));
+    let names: BTreeSet<&String> = ends.iter().flat_map(|(from, to)| [from, to]).collect();
+    let graph = |ends: &[(String, String)]| {
+        let mut g = GraphBuilder::new();
+        for name in &names {
+            let labels: &[&str] = if name.starts_with('_') { &[] } else { &["L"] };
+            g = g.node(name.as_str(), labels.to_vec(), id(name));
+        }
+        for (i, (from, to)) in ends.iter().enumerate() {
+            let name = format!("e{i}");
+            let (from, to, directed) = (from.as_str(), to.as_str(), EdgeDirection::Directed);
+            g = g.edge(name.as_str(), from, to, vec!["X"], id(&name), directed);
+        }
+        Value::from(Graph::from(g.build().expect("graph")))
+    };
+    let (nodes, graph) = (graph(&[]), graph(ends));
+    let query = format!("SELECT VALUE m FROM (g MATCH ALL SHORTEST (a WHERE a.id = 's') {step}+ (b WHERE b.id = 't')) AS m");
+    let find = ordered_on(&nodes, &query, SearchPath::FromSources).1;
+    let (rows, used) = ordered_on(&graph, &query, SearchPath::Auto);
+    let (expected, from_source) = ordered_on(&graph, &query, SearchPath::FromSources);
+    assert_eq!(rows, expected);
+    assert_eq!(rows.len(), 1);
+    (used - find, from_source - find)
+}
+
+#[test]
+fn searching_from_both_ends_has_a_bound_on_its_work() {
+    let path = ["s", "a", "b", "c", "t"].windows(2);
+    let path: Vec<(String, String)> = path.map(|w| (w[0].into(), w[1].into())).collect();
+    // `count` more edges that start or end at `node`, each with a node of its own.
+    let out = |node: &str, far: &str, count: usize| -> Vec<(String, String)> {
+        let edge = |i| (node.to_string(), format!("{far}{i}"));
+        (0..count).map(edge).collect()
+    };
+    let into = |node: &str, far: &str, count: usize| -> Vec<(String, String)> {
+        let edge = |i| (format!("{far}{i}"), node.to_string());
+        (0..count).map(edge).collect()
+    };
+    let (s, t) = (out("s", "p", 500), into("t", "q", 499));
+    let (from_b, into_b) = (out("b", "u", 500), into("b", "v", 500));
+    // Here `t` is alone in its level and `s` leads to two nodes, but `t` has far more edges.
+    let few = [("s", "x"), ("s", "y"), ("x", "t")]
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .to_vec();
+    let hubs: [&[_]; 8] = [
+        &[&few, &t],
+        &[&path, &t],
+        &[&path, &s],
+        &[&path, &into_b],
+        &[&path, &from_b],
+        &[&path, &into_b, &from_b],
+        &[&path, &s, &t],
+        &[&path, &s, &t, &into_b, &from_b],
+    ];
+    for (i, hub) in hubs.into_iter().enumerate() {
+        let edges: Vec<_> = hub.iter().copied().flatten().cloned().collect();
+        let (used, from_source) = search_work("-[e]->", &edges);
+        assert!(used <= from_source, "hub {i}: {used} and {from_source}");
+    }
+    // The most it can cost: the search from `s` reads 4 times as many edges, but a label rejects
+    // each one, for 2 units, where the other side keeps each one, for up to 6. With no direction,
+    // an edge that a label rejects costs more.
+    let edges = [path, out("s", "_p", 2_000), into("t", "q", 499)].concat();
+    for (step, percent) in [("((x:L) -[e]-> (y:L))", 175), ("((x:L) -[e]- (y:L))", 100)] {
+        let (used, from_source) = search_work(step, &edges);
+        let most = from_source * percent / 100;
+        assert!(used <= most, "{step}: {used} and {from_source}");
+        // It is close to that, so this is still the worst case.
+        assert!(used > most * 9 / 10, "{step}: {used} and {from_source}");
+    }
 }

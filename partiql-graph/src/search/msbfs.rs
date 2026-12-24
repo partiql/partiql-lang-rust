@@ -14,7 +14,8 @@
 //! run on other threads. Work is charged per lane: what a search from that source alone would
 //! read, so the budget does not depend on how sources are batched.
 //!
-//! One source and one target can be searched from both ends instead: see [`meet`].
+//! One source and one target can be searched from both ends instead: see [`meet`]. That search
+//! is charged for what it reads itself, so a pair can cost less than it does in a batch.
 
 use super::{Op, PathProgram, HEAD};
 use crate::engine::{GraphEngine, Stop};
@@ -625,11 +626,12 @@ pub(super) fn run<GT: GraphTypes, G: GraphEngine<GT>>(
 ) -> Result<Vec<PathPatternNodes<GT>>, Stop> {
     let mut rows = vec![];
     if let Some((source, target)) = one_pair(heads, targets) {
-        if let Some(meet) = Meet::new(program, graph) {
+        if let Some(meet) = Meet::new(program) {
             let mut batch = Batch::<'_, GT, G, u64>::new(program, graph, kind, 1);
-            batch.meet(&meet, source, target)?;
-            batch.rows(0, source, &mut rows)?;
-            return Ok(rows);
+            if batch.meet(&meet, source, target)? {
+                batch.rows(0, source, &mut rows)?;
+                return Ok(rows);
+            }
         }
     }
     if heads.len() <= NARROW_LANES {

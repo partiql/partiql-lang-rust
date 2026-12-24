@@ -376,8 +376,39 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
         Ok(result)
     }
 
-    fn expands_backward(&self) -> bool {
-        self.store.reads_backward()
+    fn steps_to_read(
+        &self,
+        from: &S::Node,
+        step: &TripleStepMatch<StoreTypes<S>>,
+    ) -> Option<Result<usize, Stop>> {
+        // The slots and the label `expand` reads.
+        let label = match &step.spec.triple.e.label {
+            LabelFilter::Never => return Some(Ok(0)),
+            LabelFilter::Named(label) => Some(*label),
+            _ => None,
+        };
+        let (in_, undirected, out) = slots(&step.spec.dir);
+        let mut steps = 0usize;
+        for (wanted, adjacent) in [
+            (undirected, Adjacent::Undirected),
+            (out, Adjacent::Out),
+            (in_, Adjacent::In),
+        ] {
+            if !wanted {
+                continue;
+            }
+            let degree = self.store.degree(*from, adjacent, label)?;
+            if let Err(stop) = self.charge(STEP_COUNT_COST) {
+                return Some(Err(stop));
+            }
+            match degree {
+                Ok(degree) => {
+                    steps = steps.saturating_add(usize::try_from(degree).unwrap_or(usize::MAX));
+                }
+                Err(e) => return Some(Err(self.store_failed(e))),
+            }
+        }
+        Some(Ok(steps))
     }
 
     fn work_done(&self) -> usize {

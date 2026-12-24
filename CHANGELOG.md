@@ -8,8 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- partiql-graph: `ANY`, `ANY SHORTEST` and `ALL SHORTEST` between two fixed nodes over one quantified edge search from both ends. Results are unchanged and `used()` drops.
-- partiql-graph-store (EXPERIMENTAL): `GraphStore::reads_backward`, `true` by default, says whether a store reads incoming edges fast. If not, such a search starts from the first node alone.
+- partiql-graph: `ANY`, `ANY SHORTEST` and `ALL SHORTEST` between two fixed nodes over one quantified edge search from both ends when the graph can count a node's edges. Results are unchanged, and `used()` usually drops ([#986](https://github.com/partiql/partiql-lang-rust/pull/986)).
+- partiql-graph-store (EXPERIMENTAL): a store that answers `GraphStore::degree` opts in to that search, which may read edges backward. An engine opts in with the new `GraphExpand::steps_to_read` ([#986](https://github.com/partiql/partiql-lang-rust/pull/986)).
 - *BREAKING* partiql-eval, partiql-vm: SUM and AVG of integers use the exact total, and SUM is a DECIMAL when the total does not fit an INTEGER. A total out of the range of a DECIMAL is an error in both modes, and COLL_AVG of floats is a float ([#982](https://github.com/partiql/partiql-lang-rust/pull/982)).
 - *BREAKING* partiql-logical-planner: a bare variable in brackets, as in `t[v]`, is a list index, where it read the field named `v`. To read a field, write `t.v`, `t['v']` or `t[CAST(v AS STRING)]` ([#975](https://github.com/partiql/partiql-lang-rust/pull/975)).
 - *BREAKING* partiql-logical-planner, partiql-ast-passes: `SELECT t[v]` without `AS` names its column `_1`, not `v`. `x[name]` on a graph element variable is an error ([#975](https://github.com/partiql/partiql-lang-rust/pull/975)).

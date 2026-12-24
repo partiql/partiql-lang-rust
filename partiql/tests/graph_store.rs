@@ -235,7 +235,8 @@ fn queries(query: &str) -> [String; 2] {
 #[test]
 fn a_store_gives_what_the_same_graph_in_memory_gives() {
     let counting = handle(store().with_label_counts());
-    let store = handle(store());
+    // Graphs in memory count the edges of a node, which changes the work of a search.
+    let store = handle(store().with_degrees());
     let memory = graph_value(in_memory());
     let whole = "SELECT VALUE r FROM (g MATCH (x:Person) -[e]-> (y)) AS r".to_string();
     for query in QUERIES.iter().flat_map(|q| queries(q)).chain([whole]) {
@@ -285,6 +286,7 @@ fn every_kind_of_graph_keeps_the_rules_of_a_store() {
     check_store(&store(), &labels, &keys).expect("the store");
     check_store(&store().with_seeds(), &labels, &keys).expect("the store with an index");
     check_store(&store().with_label_counts(), &labels, &keys).expect("the store with counts");
+    check_store(&store().with_degrees(), &labels, &keys).expect("the store with degrees");
     check_store(&GraphStoreHandle::new(store().with_seeds()), &labels, &keys).expect("a handle");
     let broken = check_store(&backward_store(), &labels, &keys);
     assert!(broken.is_err(), "an index in the wrong order");
@@ -335,8 +337,9 @@ fn a_store_failure_is_an_error_at_every_call() {
         "SELECT COUNT(*) AS n FROM (g MATCH (x:Person)) AS r".to_string(),
         "SELECT COUNT(*) AS n FROM (g MATCH (x) -[:Knows]-> (y)) AS r".to_string(),
         "SELECT VALUE r FROM (g MATCH (x:Person) -[e]-> (y)) AS r".to_string(),
+        "SELECT VALUE r FROM (g MATCH ANY SHORTEST (x WHERE x.name = 'Ann') -[e]->+ (y WHERE y.name = 'Cy')) AS r".to_string(),
     ];
-    let store = || store().with_seeds().with_label_counts();
+    let store = || store().with_seeds().with_label_counts().with_degrees();
     for text in &texts {
         for strict in [false, true] {
             let expected = both(&handle(store()), strict, usize::MAX, text).0;
@@ -675,7 +678,7 @@ fn a_search_from_both_ends_returns_the_path_of_one_from_the_source() {
         }
         store
     };
-    let (store, one_way) = (tied(), tied().one_way());
+    let (store, uncounted) = (tied().with_degrees(), tied());
     let mut ids = HashMap::new();
     let mut nodes = vec![];
     let read = store.for_each_node(|node| {
@@ -705,16 +708,14 @@ fn a_search_from_both_ends_returns_the_path_of_one_from_the_source() {
             let on = |store, path| edges_on(store, ends, &pattern, path);
             let expected = on(&store, SearchPath::FromSources);
             assert_eq!(expected.0.len(), paths);
-            assert_eq!(on(&store, SearchPath::Auto).0, expected.0);
-            // A store that does not read edges backward gets the search from the source, unless
-            // the pattern asks for incoming edges anyway.
-            let alone = on(&one_way, SearchPath::Auto);
-            assert_eq!(alone.0, expected.0);
-            if matches!(dir, DirectionFilter::R) {
-                assert_eq!(alone.1, expected.1);
-            } else if to == ids["n32"] {
-                assert_ne!(alone.1, expected.1);
+            let both = on(&store, SearchPath::Auto);
+            assert_eq!(both.0, expected.0);
+            // It did search from both ends, which reads less when the path is long enough.
+            if ends.contains(&ids["n32"]) {
+                assert!(both.1 < expected.1, "{} and {}", both.1, expected.1);
             }
+            // A store that cannot count a node's edges gets the search from the source.
+            assert_eq!(on(&uncounted, SearchPath::Auto), expected);
         }
     }
 }
