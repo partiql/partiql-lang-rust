@@ -32,7 +32,7 @@ pub enum Expr {
     Neq(Box<Expr>, Box<Expr>),
     Compare(Comparison, Box<Expr>, Box<Expr>),
     /// `left AND right` (`dominant` false) or `left OR right` (`dominant` true). If `skip`, `right`
-    /// is not evaluated when `left` is `dominant` (see `ValueExpr::is_always_boolean`).
+    /// is not evaluated when `left` is `dominant` (see `ValueExpr::is_boolean_or_unknown`).
     Logical {
         dominant: bool,
         left: Box<Expr>,
@@ -82,8 +82,8 @@ pub enum Expr {
     Bag {
         elements: Vec<Expr>,
     },
-    /// The value of subquery `id` (an index into the query's subqueries), which the emitter
-    /// evaluates into register `dst` before the expression that reads it.
+    /// The value of subquery `id` (an index into the query's subqueries), which is run into
+    /// register `dst` where the expression reads it, so not at all in an operand that is skipped.
     Subquery {
         id: u32,
         dst: SlotId,
@@ -93,8 +93,7 @@ pub enum Expr {
     /// NULLIF(a, b): NULL when `a = b` is true, else `a`.
     NullIf(Box<Expr>, Box<Expr>),
     /// COALESCE: the first value that is neither NULL nor MISSING, else NULL. Each argument
-    /// is evaluated only if those before it are absent; the subqueries an argument reads,
-    /// though, run with the expression's others, before any of its code.
+    /// is evaluated only if those before it are absent.
     Coalesce(Vec<Expr>),
     /// `v BETWEEN lo AND hi`, each evaluated once.
     Between(Box<Expr>, Box<Expr>, Box<Expr>),
@@ -116,89 +115,6 @@ pub enum PathStep {
     /// its case rule, and in strict mode a step that finds no value in anything but NULL is an
     /// error.
     Property(BindingsName<'static>),
-}
-
-impl Expr {
-    /// Call `f` with the id of each subquery in the expression, in evaluation order.
-    pub(crate) fn for_each_subquery(&self, f: &mut dyn FnMut(u32)) {
-        match self {
-            Expr::Subquery { id, .. } => f(*id),
-            Expr::Literal(_) | Expr::SlotRef(_) | Expr::GraphCall(_) => {}
-            Expr::Like { value, .. } => value.for_each_subquery(f),
-            Expr::Add(..)
-            | Expr::Sub(..)
-            | Expr::Mul(..)
-            | Expr::Div(..)
-            | Expr::Mod(..)
-            | Expr::Exp(..)
-            | Expr::Eq(..)
-            | Expr::Neq(..)
-            | Expr::Compare(..)
-            | Expr::Logical { .. }
-            | Expr::Concat(..)
-            | Expr::In(..)
-            | Expr::BitwiseAnd(..) => {
-                // A chain nests to the left, so its left operands are read in a loop
-                let (mut first, mut rest) = (self, vec![]);
-                while let Some((left, right)) = operands(first) {
-                    rest.push(right);
-                    first = left;
-                }
-                first.for_each_subquery(f);
-                rest.iter().rev().for_each(|e| e.for_each_subquery(f));
-            }
-            Expr::Path(base, steps) => {
-                base.for_each_subquery(f);
-                for step in steps {
-                    if let PathStep::Index(index) = step {
-                        index.for_each_subquery(f);
-                    }
-                }
-            }
-            Expr::Not(e)
-            | Expr::Neg(e)
-            | Expr::Pos(e)
-            | Expr::CollToScalar(e)
-            | Expr::IsNull(e)
-            | Expr::IsMissing(e)
-            | Expr::IsDatetime { expr: e, .. }
-            | Expr::Cast(e, _) => e.for_each_subquery(f),
-            Expr::NullIf(a, b) | Expr::Overlaps(a, b) => {
-                a.for_each_subquery(f);
-                b.for_each_subquery(f);
-            }
-            Expr::Coalesce(exprs) => exprs.iter().for_each(|e| e.for_each_subquery(f)),
-            Expr::Between(v, lo, hi) => {
-                for e in [v, lo, hi] {
-                    e.for_each_subquery(f);
-                }
-            }
-            Expr::LikeDynamic {
-                value,
-                pattern,
-                escape,
-            } => {
-                for e in [value, pattern, escape] {
-                    e.for_each_subquery(f);
-                }
-            }
-            Expr::UdfCall { args: exprs, .. }
-            | Expr::List { elements: exprs }
-            | Expr::Bag { elements: exprs } => {
-                exprs.iter().for_each(|e| e.for_each_subquery(f));
-            }
-            Expr::Tuple { attrs, values } => {
-                attrs
-                    .iter()
-                    .chain(values)
-                    .for_each(|e| e.for_each_subquery(f));
-            }
-            Expr::Json(call) => {
-                call.input.for_each_subquery(f);
-                call.passing.iter().for_each(|e| e.for_each_subquery(f));
-            }
-        }
-    }
 }
 
 // TODO: Implement fully
@@ -2156,6 +2072,16 @@ pub trait SlotResolver {
     }
 }
 
+/// A `Gosub` to a subquery, whose operands only the emitter knows.
+pub(crate) struct SubqueryCall {
+    pub(crate) id: u32,
+    /// Its position in the instructions.
+    pub(crate) at: usize,
+    /// The first register that holds no temporary of the expression at the call. The subquery's
+    /// own temporaries start here or above, because the expression still reads those below.
+    pub(crate) free_reg: SlotId,
+}
+
 #[derive(Default)]
 pub struct ProgramBuilder {
     pub(crate) insts: Vec<Inst>,
@@ -2163,13 +2089,13 @@ pub struct ProgramBuilder {
     /// The index of each constant that is shared rather than pushed again.
     shared_consts: FxHashMap<ValueOwned, u16>,
     keys: Vec<String>,
-    next_reg: u16,
+    /// The next free temporary.
+    pub(crate) next_reg: u16,
     /// Registers used: the high-water mark of `next_reg`.
     reg_count: u16,
     slot_count: u16,
-    /// Set while the emitter compiles an expression whose subqueries it has just run, so
-    /// that reading a subquery's register before it ran fails to compile.
-    pub(crate) subqueries_run: bool,
+    /// The calls of subqueries in the expression being compiled, for the emitter to complete.
+    pub(crate) calls: Vec<SubqueryCall>,
     /// Strict mode: an operator given values it can't take fails, rather than giving MISSING.
     pub(crate) strict: bool,
     /// The graph matches, group aggregates and graph functions the program runs.
@@ -2188,7 +2114,7 @@ impl ProgramBuilder {
             next_reg: slot_count,
             reg_count: slot_count,
             slot_count,
-            subqueries_run: false,
+            calls: Vec::new(),
             strict: false,
             graph: GraphCode::default(),
             json_sites: Vec::new(),
@@ -2368,11 +2294,7 @@ impl ExprCompiler<'_> {
             Expr::Bag { elements } => self.compile_elements(elements, |dst, element_regs| {
                 Inst::MakeBag { dst, element_regs }
             }),
-            // The emitter has already evaluated the subquery into its register
-            Expr::Subquery { dst, .. } if self.builder.subqueries_run => Ok(*dst),
-            Expr::Subquery { id, .. } => Err(EngineError::IllegalState(format!(
-                "subquery {id} read without running it"
-            ))),
+            Expr::Subquery { id, dst } => Ok(self.compile_subquery(*id, *dst)),
             Expr::NullIf(a, b) => self.compile_null_if(a, b),
             Expr::Coalesce(exprs) => self.compile_coalesce(exprs),
             Expr::Between(value, lo, hi) => self.compile_between(value, lo, hi),
@@ -2430,8 +2352,7 @@ impl ExprCompiler<'_> {
     }
 
     /// Compiles an [`Expr::Logical`] whose left operand is in register `a`. A `right` that is
-    /// skipped raises no error, as in partiql-eval: `FALSE AND CAST('a' AS INT) = 1` is FALSE. A
-    /// subquery in `right` has already run.
+    /// skipped raises no error, as in partiql-eval: `FALSE AND CAST('a' AS INT) = 1` is FALSE.
     fn compile_logical(
         &mut self,
         a: u16,
@@ -2637,6 +2558,20 @@ impl ExprCompiler<'_> {
             }
             PathStep::Property(name) => self.compile_property(base, name),
         })
+    }
+
+    /// Append a call of subquery `id`, which the emitter completes.
+    fn compile_subquery(&mut self, id: u32, dst: SlotId) -> u16 {
+        self.builder.calls.push(SubqueryCall {
+            id,
+            at: self.builder.insts.len(),
+            free_reg: self.builder.next_reg,
+        });
+        self.builder.insts.push(Inst::Gosub {
+            ret_reg: 0,
+            target: 0,
+        });
+        dst
     }
 
     fn compile_property(&mut self, base: u16, name: &BindingsName<'_>) -> Result<u16> {
@@ -3098,7 +3033,7 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
         let (first, chain) = expr.operator_chain();
         let mut left = self.lower_expr(first)?;
         for (op, right) in chain.into_iter().rev() {
-            let skip = right.is_always_boolean();
+            let skip = right.is_boolean_or_unknown();
             left = binary_expr(op, left, self.lower_expr(right)?, skip)?;
         }
         Ok(left)
