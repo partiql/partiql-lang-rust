@@ -55,8 +55,8 @@ impl QueryHandle {
         std::mem::take(&mut self.debug)
     }
 
-    /// Drive the query to completion. The renderer receives a row-counting
-    /// iterator plus the shape; whatever it returns comes back paired with a
+    /// Drive the query to completion. The renderer receives the counted
+    /// rows plus the shape; whatever it returns comes back paired with a
     /// finalized `QueryFooter`. Session owns the exec-time clock. After the
     /// renderer returns `Ok`, any rows it did NOT consume are drained here so
     /// `row_count` is authoritative — a lazy renderer cannot silently under-
@@ -80,7 +80,7 @@ impl QueryHandle {
         let user_result = render(&mut counter, &self.shape)?;
         // Post-drain: if the renderer stopped early, finish consuming the
         // iterator so row_count is complete and any late row error surfaces.
-        for row in counter.by_ref() {
+        while let Some(row) = counter.next() {
             row.map_err(|e| format!("Execution error: {:?}", e))?;
         }
         let row_count = counter.count;
@@ -105,16 +105,17 @@ pub struct QueryFooter {
     pub timing: StatementTiming,
 }
 
-/// Row iterator adapter: session owns the counter, renderer just pulls rows.
+/// The rows of a query, counted: session owns the counter, renderer just pulls rows.
 pub struct CountingRows<'vm> {
     inner: partiql_vm::QueryIterator<'vm>,
     count: u64,
 }
 
-impl<'vm> Iterator for CountingRows<'vm> {
-    type Item = Result<RegisterReader<'vm>, partiql_vm::EngineError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+impl CountingRows<'_> {
+    /// The next row, which borrows the rows, so read or copy it before the next one.
+    // Not `Iterator::next`: the row borrows `self`
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Option<partiql_vm::Result<RegisterReader<'_>>> {
         let item = self.inner.next()?;
         if item.is_ok() {
             self.count += 1;
@@ -227,7 +228,7 @@ pub(super) fn execute_statement_silent(
         LogicalStatement::Query(plan) => {
             let handle = compile_query(plan, &mut ctx)?;
             handle.drain(|rows, _shape| {
-                for row in rows {
+                while let Some(row) = rows.next() {
                     row.map_err(|e| format!("Execution error: {:?}", e))?;
                 }
                 Ok(())

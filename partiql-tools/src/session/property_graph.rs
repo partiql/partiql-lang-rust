@@ -605,8 +605,8 @@ fn build_one(
         let mut vm = PartiQLVM::new(compiled, &context).map_err(unreadable)?;
         let shape = vm.shape().clone();
         let columns = Materializer::columns(table);
-        let ExecutionResult::Query(rows) = vm.execute().map_err(unreadable)?;
-        for row in rows {
+        let ExecutionResult::Query(mut rows) = vm.execute().map_err(unreadable)?;
+        while let Some(row) = rows.next() {
             let room = graphs.left().saturating_mul(ROW_BYTES_PER_UNIT);
             let row = row_to_columns(&row.map_err(unreadable)?, &shape, columns, room);
             let row = row.map_err(|why| match why.0 == TOO_LARGE {
@@ -650,7 +650,7 @@ mod tests {
             Ok(RunOutcome::Statement(_)) => {}
             Ok(RunOutcome::Query(handle)) => {
                 let drained = handle.drain(|rows, _| {
-                    for row in rows {
+                    while let Some(row) = rows.next() {
                         row.map_err(|e| std::io::Error::other(e.to_string()))?;
                         count += 1;
                     }

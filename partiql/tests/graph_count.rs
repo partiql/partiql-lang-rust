@@ -9,11 +9,12 @@
 //!
 //! Three counts replace matching, and charge the work they do, not the work of the paths they
 //! count. A node pattern with no WHERE, and one step with nothing tested but its edge's label,
-//! read the graph's counts of its elements by label, for one unit per group. A last step with nothing to test is counted per path it extends, for one unit each: the
-//! step count it reads. A two-step series from every node with nothing tested but the middle
-//! node's label is counted per middle node, for three units per node. For those the results and
-//! errors are the reference's at every budget that fits that work, the work used is that
-//! charge, and below it the count stops with the budget error at that budget.
+//! read the graph's counts of its elements by label, for one unit per group. A last step with
+//! nothing to test is counted per path it extends, for one unit each: the step count it reads.
+//! A two-step series from every node with nothing tested but the middle node's label is counted
+//! per middle node, for three units per node. For those the results and errors are the
+//! reference's at every budget that fits that work, the work used is that charge, and below it
+//! the count stops with the budget error at that budget.
 
 use std::any::Any;
 use std::borrow::Cow;

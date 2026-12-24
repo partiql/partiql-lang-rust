@@ -168,6 +168,7 @@ impl Arena {
     /// Rewinds the allocation cursor; chunks are retained. Callers must drop
     /// every reference handed out by this arena before calling `reset` — the
     /// next allocation overwrites those bytes.
+    #[inline]
     pub fn reset(&self) {
         self.rewind(ArenaMark::default());
     }
@@ -177,23 +178,36 @@ impl Arena {
         ArenaMark {
             chunk: self.current.get(),
             offset: self.offset.get(),
-            // SAFETY: a length read; no reference into the list escapes
-            graphs: unsafe { (*self.graphs.get()).len() },
+            graphs: self.graph_count(),
         }
+    }
+
+    fn graph_count(&self) -> usize {
+        // SAFETY: a length read; no reference into the list escapes
+        unsafe { (*self.graphs.get()).len() }
     }
 
     /// Free what was allocated since `mark` was taken; what was allocated before stays
     /// valid. Like [`Arena::reset`], callers must drop every reference to the freed part.
+    #[inline]
     pub(crate) fn rewind(&self, mark: ArenaMark) {
         self.current.set(mark.chunk);
         self.offset.set(mark.offset);
+        if mark.graphs < self.graph_count() {
+            self.free_graphs(mark.graphs);
+        }
+    }
+
+    /// Free the graphs after the first `kept`. Out of line, because it is long and every row rewinds an arena,
+    /// while few arenas hold a graph.
+    #[cold]
+    #[inline(never)]
+    fn free_graphs(&self, kept: usize) {
         // SAFETY: as in `alloc_graph`. Dropping an `Arc` here may drop a graph whose payloads
         // hold graphs, or run the `Drop` of a graph store. Neither reaches this arena: it is
         // private to the crate, and a store is `'static`, so it holds no reference into it.
         let graphs = unsafe { &mut *self.graphs.get() };
-        if mark.graphs < graphs.len() {
-            graphs.truncate(mark.graphs);
-        }
+        graphs.truncate(kept);
     }
 }
 

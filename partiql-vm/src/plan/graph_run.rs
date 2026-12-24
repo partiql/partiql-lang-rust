@@ -119,6 +119,7 @@ impl QueryIterator<'_> {
     /// `GraphMatch`: match the graph in `src` into `dst`. A value that is no graph gives what
     /// `partiql-eval` gives: MISSING stays MISSING, NULL stays NULL, and anything else is
     /// MISSING, or an error in STRICT mode.
+    #[inline(never)]
     pub(super) fn graph_match(
         &mut self,
         regs: &mut [ValueRef<'static>],
@@ -288,6 +289,7 @@ impl QueryIterator<'_> {
     /// `GraphGroup`: the list of an aggregate's argument for each element of a group
     /// variable, into `dst`. Each aggregate pays for the length of its list, as in
     /// `partiql-eval`.
+    #[inline(never)]
     pub(super) fn graph_group(
         &mut self,
         regs: &mut [ValueRef<'static>],
@@ -370,6 +372,7 @@ impl QueryIterator<'_> {
     }
 
     /// `GraphCall`: a graph function or predicate of the current match, into `dst`.
+    #[inline(never)]
     pub(super) fn graph_call(
         &mut self,
         regs: &mut [ValueRef<'static>],
@@ -1119,9 +1122,9 @@ mod tests {
             panic!("one column");
         };
         let c = *c;
-        let ExecutionResult::Query(rows) = vm.execute().expect("execute");
+        let ExecutionResult::Query(mut rows) = vm.execute().expect("execute");
         let mut out = vec![];
-        for row in rows {
+        while let Some(row) = rows.next() {
             let row = row.expect("a row");
             let view = row.get_value_view(c).expect("column c");
             out.push(match view.get_type() {

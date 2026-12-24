@@ -14,7 +14,7 @@ use partiql_catalog::catalog::{MutableCatalog, PartiqlCatalog, TypeEnvEntry};
 use partiql_common::catalog::EntryId;
 use partiql_logical_planner::{LogicalPlanner, VarRefResolution};
 use partiql_types::{PartiqlShapeBuilder, StructConstraint, StructType};
-use partiql_value::BindingsName;
+use partiql_value::{list, tuple, BindingsName, Value};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
@@ -160,7 +160,8 @@ fn run(query: &str) -> Vec<String> {
     try_run(query, EvaluationMode::Permissive).expect("rows")
 }
 
-fn try_run(query: &str, mode: EvaluationMode) -> crate::Result<Vec<String>> {
+/// A VM for `query` over the table `t`.
+fn vm(query: &str, mode: EvaluationMode) -> PartiQLVM {
     let mut catalog = PartiqlCatalog::default();
     let mut shapes = PartiqlShapeBuilder::default();
     let open = shapes.new_struct(StructType::new(
@@ -184,13 +185,17 @@ fn try_run(query: &str, mode: EvaluationMode) -> crate::Result<Vec<String>> {
     sources.prepare(&compiled.scans_for_catalog(id));
     let mut execution = ExecutionContext::new();
     execution.add_catalog(id, Box::new(sources));
-    let mut vm = PartiQLVM::new(compiled, &execution).expect("VM");
+    PartiQLVM::new(compiled, &execution).expect("VM")
+}
+
+fn try_run(query: &str, mode: EvaluationMode) -> crate::Result<Vec<String>> {
+    let mut vm = vm(query, mode);
     let RowShape::Struct(fields) = vm.shape().row_shape().clone() else {
         panic!("rows of columns");
     };
-    let ExecutionResult::Query(rows) = vm.execute().expect("execute");
+    let ExecutionResult::Query(mut rows) = vm.execute().expect("execute");
     let mut out = vec![];
-    for row in rows {
+    while let Some(row) = rows.next() {
         let row = row?;
         let columns: Vec<String> = fields
             .iter()
@@ -217,6 +222,55 @@ fn an_absent_field_is_missing() {
             "3 s3 - - -",
             "4 - - - -"
         ]
+    );
+}
+
+/// The row's text is freed before the next row, so a column that copies it must be written again for each row.
+#[test]
+fn a_column_copies_the_text_of_its_own_row_or_a_constant() {
+    assert_eq!(
+        run("SELECT CASE WHEN t.k <> 3 THEN t.s ELSE 'none' END AS c, t.s FROM t"),
+        ["s1 s1", "- -", "none s3", "- -"]
+    );
+}
+
+/// Copies of rows keep their values after the next row, and after the VM is dropped.
+#[test]
+fn copied_rows_keep_their_values() {
+    let mut vm = vm(
+        "SELECT t.k, t.s, t.l, t.j FROM t",
+        EvaluationMode::Permissive,
+    );
+    let shape = vm.shape().row_shape().clone();
+    let ExecutionResult::Query(mut rows) = vm.execute().expect("execute");
+    let mut copies = vec![];
+    while let Some(row) = rows.next() {
+        let row = row.expect("a row");
+        copies.push(row.to_value(&shape).expect("a value"));
+        let no_such = RowShape::Register(99, PhysicalType::Dynamic);
+        let err = row.to_value(&no_such).expect_err("no such register");
+        assert!(
+            matches!(err, crate::EngineError::IllegalState(_)),
+            "{err:?}"
+        );
+    }
+    drop(rows);
+    drop(vm);
+    let json = partiql_json::parse(r#"["j"]"#, false).expect("JSON text");
+    assert_eq!(
+        copies,
+        [
+            tuple![
+                ("k", 1),
+                ("s", "s1"),
+                ("l", list!["l1"]),
+                ("j", Value::from(json))
+            ],
+            tuple![("k", 2)],
+            tuple![("k", 3), ("s", "s3")],
+            tuple![("k", 4)],
+        ]
+        .map(Value::from)
     );
 }
 

@@ -339,11 +339,12 @@ pub trait GraphStore: 'static {
 
     /// Calls `f` with the labels of a group of nodes and the number of nodes in it, for groups
     /// that hold each node once. The nodes of a group have exactly the labels given, each listed
-    /// once, and none in a group of nodes with no label. Two groups may have the same labels.
+    /// once. A group with no labels holds the nodes that have none. Two groups may have the same
+    /// labels.
     ///
     /// `None`, with `f` not called, when the store does not keep such counts; a count of nodes
-    /// then reads every node. A query is charged for each group, so a store with a group per
-    /// node gives `None`. The default is `None`.
+    /// then reads every node. A query is charged for each group, so a store that would give about
+    /// as many groups as it has nodes gains nothing, and may give `None`. The default is `None`.
     fn count_nodes_by_labels<F>(&self, f: F) -> Option<Result<(), StoreError>>
     where
         F: FnMut(&[Self::Label], u64) -> ControlFlow<()>,

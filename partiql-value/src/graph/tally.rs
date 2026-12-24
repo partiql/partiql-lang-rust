@@ -27,10 +27,10 @@ pub(super) struct EdgeGroup {
 impl LabelTally {
     pub(super) fn build(topology: &GraphTopology) -> Self {
         let nodes = topology.nodes().map(|n| topology.labels(GElemRef::Node(n)));
-        let edges = topology.edges().filter_map(|e| {
-            let ends = topology.ends(e)?;
+        let edges = topology.edges().map(|e| {
+            let ends = topology.ends(e).expect("each edge of a topology has ends");
             let labels = topology.labels(GElemRef::Edge(e));
-            Some((labels, ends.direction, ends.from == ends.to))
+            (labels, ends.direction, ends.from == ends.to)
         });
         LabelTally {
             nodes: count_equal(nodes)
