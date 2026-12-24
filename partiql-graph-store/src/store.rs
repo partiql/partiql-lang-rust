@@ -298,7 +298,9 @@ pub trait GraphStore: 'static {
     /// matches then reads no edge of its last step, or none at all. The query's budget is charged
     /// one unit for each answer, whatever the store reads for it.
     ///
-    /// A store gives `None` for every call or for none. The default is `None`.
+    /// A store gives `None` for every call or for none. The default is `None`. Matching takes an
+    /// answer to mean that the store has an index of the node's edges in `dir`, and may read edges
+    /// backward to save work.
     fn degree(
         &self,
         node: Self::Node,
