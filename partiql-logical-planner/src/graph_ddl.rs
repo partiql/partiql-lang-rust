@@ -30,7 +30,13 @@ pub(crate) fn element_name(table: &ast::ElementTable) -> Option<&ast::SymbolPrim
 }
 
 /// The clauses `table` lacks, as one message each.
-fn missing_clauses(graph: &str, kind: &str, table: &ast::ElementTable, errors: &mut Vec<String>) {
+fn missing_clauses(
+    graph: &str,
+    is_edge: bool,
+    table: &ast::ElementTable,
+    errors: &mut Vec<String>,
+) {
+    let kind = if is_edge { "edge" } else { "vertex" };
     // `?` names a hand-built subquery element table without an alias.
     let name = element_name(table).map_or_else(|| "?".to_string(), quoted);
     if table.key.is_none() {
@@ -41,7 +47,6 @@ fn missing_clauses(graph: &str, kind: &str, table: &ast::ElementTable, errors: &
     }
     // The parser gives every edge table both ends and no vertex table either; a hand-built
     // tree may not.
-    let is_edge = kind == "edge";
     match (&table.ends, is_edge) {
         (Some(_), false) => errors.push(format!(
             "property graph {graph}: vertex table {name} cannot have SOURCE or DESTINATION"
@@ -73,10 +78,10 @@ pub(crate) fn lower_create_property_graph(
     let graph = quoted(&create.name);
     let mut messages = vec![];
     for table in &create.vertex_tables {
-        missing_clauses(&graph, "vertex", table, &mut messages);
+        missing_clauses(&graph, false, table, &mut messages);
     }
     for table in &create.edge_tables {
-        missing_clauses(&graph, "edge", table, &mut messages);
+        missing_clauses(&graph, true, table, &mut messages);
     }
     if messages.is_empty() {
         return lower_property_graph(catalog, create);
@@ -270,10 +275,10 @@ mod tests {
             errors("DROP PROPERTY GRAPH \"a\u{1b}[31mb\""),
             ["DROP PROPERTY GRAPH \"a\\u{1b}[31mb\" needs RESTRICT"]
         );
-        // a double quote is doubled, so it cannot end the quote
+        // a double quote is doubled, so it cannot end the quote, and a backslash is itself
         assert_eq!(
-            errors("DROP PROPERTY GRAPH \"a\"\" needs RESTRICT; \"\"b's\""),
-            ["DROP PROPERTY GRAPH \"a\"\" needs RESTRICT; \"\"b's\" needs RESTRICT"]
+            errors("DROP PROPERTY GRAPH \"a\"\" needs RESTRICT; \"\"b's\\\""),
+            ["DROP PROPERTY GRAPH \"a\"\" needs RESTRICT; \"\"b's\\\" needs RESTRICT"]
         );
     }
 

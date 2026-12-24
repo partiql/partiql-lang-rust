@@ -1236,7 +1236,6 @@ mod tests {
             }
         }
 
-        // The pretty-printed predicate parses back to the same operator.
         #[test]
         fn distinct_pretty_round_trip() {
             assert_round_trip("SELECT DISTINCT a, b FROM t");
@@ -1245,6 +1244,7 @@ mod tests {
             assert_round_trip("SELECT ALL a FROM t");
         }
 
+        // The pretty-printed predicate parses back to the same operator.
         #[test]
         fn overlaps_pretty_round_trip() {
             for q in [
