@@ -209,6 +209,23 @@ fn low_path_limits_agree() {
             }
         }
     }
+    // The smallest texts, where the reader's bound on the evaluator's steps has the least room.
+    for text in [
+        "1",
+        "{}",
+        "[]",
+        r#""""#,
+        r#"{"":1}"#,
+        r#"{"a":1}"#,
+        r#"{"a":{}}"#,
+        r#"{"a":{"b":1}}"#,
+    ] {
+        for site in &self::sites(&["$.a", "$.a.b", "$.a.b.c", "$.\"\""]) {
+            for n in 0..12 {
+                ways.check(site, text, PathLimits::default().with_max_steps(n));
+            }
+        }
+    }
     // A key of 64 bytes costs steps to compare.
     for len in [63, 64, 200] {
         let key = "k".repeat(len);
