@@ -235,16 +235,31 @@ impl QueryIterator<'_> {
                 count = evaluator.count_rows(&code.plan);
                 count.is_some()
             }
-            _ => evaluator.visit_rows(&code.plan, |named, groups, lengths| {
-                if host.failed.get() {
-                    return;
+            _ => {
+                let mut add = |named: &[_], groups: &[_], lengths: &[_], matches| {
+                    if host.failed.get() {
+                        return;
+                    }
+                    let made = cx
+                        .borrow_mut()
+                        .row(code, bank, named, groups, lengths, matches);
+                    match made {
+                        Ok(row) => rows.push(row),
+                        Err(e) => host.fail(e),
+                    }
+                };
+                match &code.group {
+                    Some(group) => {
+                        evaluator.visit_groups(&code.plan, &group.variable, |element, matches| {
+                            let named = [(group.variable.as_str(), element)];
+                            add(&named, &[], &[], Some((group.matches.as_str(), matches)));
+                        })
+                    }
+                    None => evaluator.visit_rows(&code.plan, |named, groups, lengths| {
+                        add(named, groups, lengths, None);
+                    }),
                 }
-                let made = cx.borrow_mut().row(code, bank, named, groups, lengths);
-                match made {
-                    Ok(row) => rows.push(row),
-                    Err(e) => host.fail(e),
-                }
-            }),
+            }
         };
         let stopped = evaluator.engine().stop_error();
         if let Some(error) = host.error.take() {
@@ -615,7 +630,8 @@ impl Cx<'_, '_> {
         answer
     }
 
-    /// One match's row, made in `bank`.
+    /// One match's row, made in `bank`. With `matches`, it is the row of that many matches, whose
+    /// number it holds under that name.
     fn row<S: GraphStore>(
         &mut self,
         code: &GraphSiteCode,
@@ -623,6 +639,7 @@ impl Cx<'_, '_> {
         named: &[(&str, GraphElement<'_, StoreTypes<S>>)],
         groups: &[(&str, Vec<GraphElement<'_, StoreTypes<S>>>)],
         lengths: &[Option<usize>],
+        matches: Option<(&str, usize)>,
     ) -> Result<ValueRef<'static>> {
         let groups: Vec<(&str, Vec<ElemKey>)> = groups
             .iter()
@@ -671,6 +688,11 @@ impl Cx<'_, '_> {
                     }
                 }
             }
+        }
+        if let Some((name, matches)) = matches {
+            // At most 2^32 matches (`MAX_COUNTED_ROWS`)
+            let matches = i64::try_from(matches).unwrap_or(i64::MAX);
+            fields.push((name, ValueRef::I64(matches)));
         }
         let bank = &self.it.vm.banks[bank];
         let fields: Vec<TupleField<'_>> = fields

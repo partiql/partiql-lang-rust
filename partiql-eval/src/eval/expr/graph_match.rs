@@ -8,6 +8,7 @@ use crate::eval::graph::plan::PathPatternMatch;
 use crate::eval::graph::seed::{SeedHint, SeedMemo};
 use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::EvalContext;
+use partiql_graph::lower::MatchGroup;
 use partiql_graph::result::GraphElement;
 use partiql_graph::store_engine::StoreEngine;
 use partiql_graph::store_read::{StoreReader, StoreReads};
@@ -15,7 +16,7 @@ use partiql_graph::store_types::StoreTypes;
 use partiql_graph::{FilterId, GraphError};
 use partiql_graph_store::GraphStore;
 use partiql_value::datum::RefTupleView;
-use partiql_value::{BindingsName, ElemKey, Graph, Tuple, Value};
+use partiql_value::{Bag, BindingsName, ElemKey, Graph, Tuple, Value};
 use std::borrow::Cow;
 use std::fmt::Debug;
 use std::rc::Rc;
@@ -40,6 +41,8 @@ pub(crate) struct EvalGraphMatch {
     kernels: Vec<KernelHint>,
     /// What the expressions read of each variable, for a graph in a store.
     reads: StoreReads,
+    /// Set when the match gives a row per element of one variable, not per match.
+    group: Option<MatchGroup>,
 }
 
 /// How each match becomes a row.
@@ -96,6 +99,7 @@ impl EvalGraphMatch {
             node_wheres: NodeWheres::default(),
             kernels: vec![],
             reads: StoreReads::default(),
+            group: None,
         }
     }
 
@@ -118,6 +122,13 @@ impl EvalGraphMatch {
     /// This match with `kernels`, its node WHERE expressions that have a proven kernel.
     pub(crate) fn with_kernels(mut self, kernels: Vec<KernelHint>) -> Self {
         self.kernels = kernels;
+        self
+    }
+
+    /// This match with a row per element that `group` names, when there is one. Every column
+    /// then reads only that element.
+    pub(crate) fn with_group(mut self, group: Option<MatchGroup>) -> Self {
+        self.group = group;
         self
     }
 
@@ -151,6 +162,7 @@ impl EvalGraphMatch {
             kernels: self.kernels,
             kernel_cache: KernelCache::default(),
             reads: self.reads,
+            group: self.group,
         })
     }
 
@@ -220,6 +232,7 @@ struct BoundGraphMatch<const STRICT: bool> {
     /// The kernels proven over the last graph, checked once per graph value.
     kernel_cache: KernelCache,
     reads: StoreReads,
+    group: Option<MatchGroup>,
 }
 
 /// The evaluator [`BoundGraphMatch::with_graph`] runs a match over a store `S` with.
@@ -367,6 +380,24 @@ impl<const STRICT: bool> MatchRun for Rows<'_, '_, STRICT> {
             }
             GraphOutput::Columns(columns) => columns,
         };
+        if let Some(group) = &of.group {
+            let mut rows = vec![];
+            let matched =
+                evaluator.visit_groups(&of.pattern, &group.variable, |element, matches| {
+                    let mut element_bindings =
+                        MatchBindings::new(graph, &of.declared, self.bindings);
+                    element_bindings.bind(&group.variable, ElemKey::from(&element));
+                    let mut row = column_row(columns, &element_bindings, self.ctx);
+                    // At most 2^32 matches in all.
+                    let matches = i64::try_from(matches).unwrap_or(i64::MAX);
+                    row.insert(&group.matches, Value::from(matches));
+                    rows.push(Value::from(row));
+                });
+            return match matched {
+                true => Value::from(Bag::from(rows)),
+                false => Value::Missing,
+            };
+        }
         evaluator.eval_rows(&of.pattern, |named, groups, lengths| {
             let lists: Vec<Vec<ElemKey>> = groups
                 .iter()
@@ -386,17 +417,26 @@ impl<const STRICT: bool> MatchRun for Rows<'_, '_, STRICT> {
                     match_bindings.bind_path(*variable, *edges);
                 }
             }
-            let mut row = Tuple::new();
-            for (name, expr) in columns {
-                let value = expr.evaluate(&match_bindings, self.ctx);
-                // A MISSING value leaves its attribute out, as in SELECT.
-                if !matches!(value.as_ref(), Value::Missing) {
-                    row.insert(name, value.into_owned());
-                }
-            }
-            Value::from(row)
+            Value::from(column_row(columns, &match_bindings, self.ctx))
         })
     }
+}
+
+/// The row of `columns` where the match binds `bindings`.
+fn column_row(
+    columns: &[(String, Box<dyn EvalExpr>)],
+    bindings: &MatchBindings<'_>,
+    ctx: &dyn EvalContext,
+) -> Tuple {
+    let mut row = Tuple::new();
+    for (name, expr) in columns {
+        let value = expr.evaluate(bindings, ctx);
+        // A MISSING value leaves its attribute out, as in SELECT.
+        if !matches!(value.as_ref(), Value::Missing) {
+            row.insert(name, value.into_owned());
+        }
+    }
+    row
 }
 
 /// The number of rows of a match with this pattern.
