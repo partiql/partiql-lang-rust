@@ -15,7 +15,9 @@ use partiql_types::{
     ShapeBuilderExtensions,
 };
 use partiql_value::Value::{Boolean, Missing, Null};
-use partiql_value::{BinaryAnd, Comparable, EqualityValue, NullableEq, NullableOrd, Value};
+use partiql_value::{
+    BinaryAnd, BinaryOr, Comparable, EqualityValue, NullableEq, NullableOrd, Value,
+};
 
 use std::borrow::{Borrow, Cow};
 use std::fmt::{Debug, Formatter};
@@ -118,9 +120,10 @@ impl BindEvalExpr for EvalOpUnary {
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum EvalOpBinary {
-    // Logical ops
-    And,
-    Or,
+    // Logical ops. The left operand skips the right one when it decides the result, if `skip`
+    // (see `ValueExpr::is_always_boolean`).
+    And { skip: bool },
+    Or { skip: bool },
 
     // Equality ops
     Eq,
@@ -144,20 +147,22 @@ pub(crate) enum EvalOpBinary {
     Concat,
 }
 
-/// An [`ArgChecker`] for `AND` and `OR`: an operand equal to `TARGET` decides the result alone, so
-/// the operands after it are not evaluated. The operator itself handles every other operand,
-/// `NULL` and `MISSING` included: `MISSING OR TRUE` is `TRUE`, as `NULL OR TRUE` is.
+/// An [`ArgChecker`] for `AND` and `OR`: a non-boolean is a mismatch, whatever the other operand
+/// is. If `SKIP`, an operand equal to `TARGET` decides the result alone, so the operands after it
+/// are not evaluated. The operator itself handles `NULL` and `MISSING`: `MISSING OR TRUE` is
+/// `TRUE`, as `NULL OR TRUE` is.
 #[derive(Debug)]
-struct BoolShortCircuitArgChecker<const TARGET: bool> {}
+struct LogicalArgChecker<const TARGET: bool, const SKIP: bool> {}
 
-impl<const TARGET: bool> ArgChecker for BoolShortCircuitArgChecker<TARGET> {
+impl<const TARGET: bool, const SKIP: bool> ArgChecker for LogicalArgChecker<TARGET, SKIP> {
     fn arg_check<'a>(
         _typ: &PartiqlShape,
         arg: Cow<'a, Value>,
     ) -> ArgCheckControlFlow<Value, Cow<'a, Value>> {
         match arg.borrow() {
-            Boolean(b) if b == &TARGET => ArgCheckControlFlow::ShortCircuit(Value::Boolean(*b)),
-            _ => ArgCheckControlFlow::Continue(arg),
+            Boolean(b) if SKIP && *b == TARGET => ArgCheckControlFlow::ShortCircuit(Boolean(*b)),
+            Boolean(_) | Null | Missing => ArgCheckControlFlow::Continue(arg),
+            _ => ArgCheckControlFlow::ErrorOrShortCircuit(Missing),
         }
     }
 }
@@ -214,8 +219,8 @@ impl BindEvalExpr for EvalOpBinary {
         self,
         args: Vec<Box<dyn EvalExpr>>,
     ) -> Result<Box<dyn EvalExpr>, BindError> {
-        type AndCheck = BoolShortCircuitArgChecker<false>;
-        type OrCheck = BoolShortCircuitArgChecker<true>;
+        type AndCheck<const SKIP: bool> = LogicalArgChecker<false, SKIP>;
+        type OrCheck<const SKIP: bool> = LogicalArgChecker<true, SKIP>;
         type InCheck<const STRICT: bool> =
             JsonRefusingArgChecker<DefaultArgChecker<STRICT, PropagateNull<false>>, InJson>;
         type ConcatCheck<const STRICT: bool> =
@@ -269,8 +274,10 @@ impl BindEvalExpr for EvalOpBinary {
         }
 
         match self {
-            EvalOpBinary::And => logical!(AndCheck, partiql_value::BinaryAnd::and),
-            EvalOpBinary::Or => logical!(OrCheck, partiql_value::BinaryOr::or),
+            EvalOpBinary::And { skip: true } => logical!(AndCheck<true>, BinaryAnd::and),
+            EvalOpBinary::And { skip: false } => logical!(AndCheck<false>, BinaryAnd::and),
+            EvalOpBinary::Or { skip: true } => logical!(OrCheck<true>, BinaryOr::or),
+            EvalOpBinary::Or { skip: false } => logical!(OrCheck<false>, BinaryOr::or),
             EvalOpBinary::Eq => equality!(|lhs, rhs| {
                 let wrap = EqualityValue::<false, false, Value>;
                 NullableEq::eq(&wrap(lhs), &wrap(rhs))
