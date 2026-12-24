@@ -790,7 +790,7 @@ impl Lowerer<'_> {
         })()
     }
 
-    /// Lowers the `PASSING` values, and compiles the path with the `PASSING` names, as PLK's
+    /// Takes the lowered `PASSING` values from `others`, and compiles the path with the `PASSING` names, as PLK's
     /// `jsonCommon` checks it when the query compiles (`RexConverter.kt:1142-1173`). A name binds the variable
     /// spelled the same, quoted or not.
     fn lower_json_api(
