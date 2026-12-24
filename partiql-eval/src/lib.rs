@@ -554,6 +554,14 @@ mod tests {
             Value::from(false),
         );
         eval_bin_op(BinaryOp::In, Value::from(1), Value::from(1), Null);
+        for absent in [Null, Missing] {
+            eval_bin_op(
+                BinaryOp::In,
+                absent,
+                Value::from(list![]),
+                Value::from(false),
+            );
+        }
         eval_bin_op(
             BinaryOp::In,
             Value::from(1),
