@@ -17,6 +17,7 @@ use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 use std::fmt::{self, Write};
+use std::mem::replace;
 
 #[derive(Clone, Debug)]
 pub enum Expr {
@@ -3359,6 +3360,41 @@ fn operands(expr: &Expr) -> Option<(&Expr, &Expr)> {
     }
 }
 
+/// The left operand of a binary operator, or `None` for any other expression.
+fn left_operand(expr: &mut Expr) -> Option<&mut Expr> {
+    match expr {
+        Expr::Compare(_, left, _)
+        | Expr::Add(left, _)
+        | Expr::Sub(left, _)
+        | Expr::Mul(left, _)
+        | Expr::Div(left, _)
+        | Expr::Mod(left, _)
+        | Expr::Exp(left, _)
+        | Expr::Eq(left, _)
+        | Expr::Neq(left, _)
+        | Expr::Logical { left, .. }
+        | Expr::BitwiseAnd(left, _)
+        | Expr::Concat(left, _)
+        | Expr::In(left, _)
+        | Expr::Overlaps(left, _) => Some(left),
+        _ => None,
+    }
+}
+
+/// Drops a chain of operators in a loop, as `ValueExpr` does.
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let Some(left) = left_operand(self) else {
+            return;
+        };
+        while let Some(next) = left_operand(left) {
+            // `SlotRef` owns nothing
+            let next = replace(next, Expr::SlotRef(0));
+            *left = next;
+        }
+    }
+}
+
 fn path(base: Expr, steps: Vec<PathStep>) -> Expr {
     match steps.is_empty() {
         true => base,
@@ -3799,4 +3835,26 @@ fn resolve_alias_info<R: SlotResolver>(
 /// The comparison `op` of two lowered operands.
 fn compare(op: Comparison, left: Expr, right: Expr) -> Expr {
     Expr::Compare(op, left.into(), right.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Comparison, Expr};
+
+    #[test]
+    fn long_chains_drop() {
+        let chain = || {
+            (0..50_000).fold(Expr::SlotRef(0), |left, _| {
+                let sum = Expr::Add(left.into(), Expr::SlotRef(1).into());
+                Expr::Logical {
+                    dominant: false,
+                    left: Expr::Compare(Comparison::Lt, sum.into(), Expr::SlotRef(2).into()).into(),
+                    right: Expr::Not(Expr::SlotRef(3).into()).into(),
+                    skip: false,
+                }
+            })
+        };
+        // Takes far more than a test thread's stack if each link takes a frame
+        drop(Expr::Eq(chain().into(), chain().into()));
+    }
 }
