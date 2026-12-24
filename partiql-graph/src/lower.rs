@@ -486,7 +486,8 @@ fn function_name(func: &logical::GraphElementFn) -> &'static str {
 /// fail ([`column_cannot_fail`]), and `group` has no keys and no `GROUP AS`, and only `COUNT`
 /// aggregates of literals that are not NULL or MISSING. Such columns raise no error and do no
 /// work, so not building them changes nothing but the time. A `(g MATCH ...)` row only reads
-/// payloads, which the count then does not ask the graph store for.
+/// payloads. The count does not ask a graph store for them, so it gives a number where building
+/// the rows would fail on a payload that the store cannot read.
 pub fn counted_graph_match<'p>(
     scan: &'p BindingsOp,
     group: &BindingsOp,

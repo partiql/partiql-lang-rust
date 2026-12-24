@@ -90,7 +90,7 @@ pub struct ShardedTestStore {
     seeds_backwards: bool,
     /// Whether the store counts its elements by label, and whether it counts one too many.
     counts: bool,
-    miscounts: bool,
+    miscounts: Option<ElemKind>,
 }
 
 impl ShardedTestStore {
@@ -107,7 +107,7 @@ impl ShardedTestStore {
             seeds: false,
             seeds_backwards: false,
             counts: false,
-            miscounts: false,
+            miscounts: None,
         }
     }
 
@@ -124,15 +124,16 @@ impl ShardedTestStore {
     }
 
     /// The store with counts of its elements by label. It gives a group per element, so the same
-    /// labels come many times.
+    /// labels come many times. A real store that could do no better would keep no counts.
     pub fn with_label_counts(mut self) -> Self {
         self.counts = true;
         self
     }
 
-    /// The store with counts by label that are wrong, which breaks a rule.
-    pub fn with_wrong_label_counts(mut self) -> Self {
-        self.miscounts = true;
+    /// The store with counts by label that are wrong for `kind`, which breaks a rule: it counts
+    /// each node twice, or takes each self-loop for another edge and the reverse.
+    pub fn with_wrong_label_counts(mut self, kind: ElemKind) -> Self {
+        self.miscounts = Some(kind);
         self.with_label_counts()
     }
 
@@ -421,7 +422,7 @@ impl GraphStore for ShardedTestStore {
         if let Err(e) = self.call() {
             return Some(Err(e));
         }
-        let each = 1 + u64::from(self.miscounts);
+        let each = 1 + u64::from(self.miscounts == Some(ElemKind::Node));
         for shard in 0..self.shards.len() {
             for node in &self.shard(shard).nodes {
                 if f(&node.labels, each).is_break() {
@@ -442,11 +443,12 @@ impl GraphStore for ShardedTestStore {
         if let Err(e) = self.call() {
             return Some(Err(e));
         }
+        let wrong = self.miscounts == Some(ElemKind::Edge);
         for shard in 0..self.shards.len() {
             for (from, label, to) in &self.shard(shard).edges {
                 let shape = EdgeShape {
                     direction: EdgeDirection::Directed,
-                    self_loop: from == to,
+                    self_loop: (from == to) != wrong,
                 };
                 if f(&[*label], shape, 1).is_break() {
                     return Some(Ok(()));
@@ -881,9 +883,14 @@ mod tests {
         let backwards = store().with_backward_seeds();
         let error = check_store(&backwards, LABELS, VALUES).expect_err("a broken rule");
         assert!(error.contains("the seed of k = Int(1)"), "{error}");
-        let miscounts = store().with_wrong_label_counts();
-        let error = check_store(&miscounts, LABELS, VALUES).expect_err("a broken rule");
-        assert!(error.contains("the counts of nodes by label"), "{error}");
+        for (kind, what) in [(ElemKind::Node, "nodes"), (ElemKind::Edge, "edges")] {
+            let miscounts = store().with_wrong_label_counts(kind);
+            let error = check_store(&miscounts, LABELS, VALUES).expect_err("a broken rule");
+            assert!(
+                error.contains(&format!("the counts of {what} by label")),
+                "{error}"
+            );
+        }
         let error = check_store(&store().failing_after(40), LABELS, VALUES);
         assert_eq!(error, Err("the graph store failed".to_string()));
         let mut labeled = store();

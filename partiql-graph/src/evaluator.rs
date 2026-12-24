@@ -123,10 +123,11 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// ([`count_edges`](crate::engine::GraphExpand::count_edges)).
     ///
     /// A series of steps with no filter on the whole path counts its last level instead of
-    /// keeping it, since a series yields distinct paths: [`expand`](crate::engine::GraphExpand::expand) returns each
-    /// `(edge, node)` step once. Other patterns match as for [`Self::eval_rows`], and only the rows are not
-    /// built. Both do the same work, keep the same counts and stop at the same point as
-    /// [`Self::eval_rows`], except where a count replaces matching: the counts by label above, a last step that
+    /// keeping it, since a series yields distinct paths:
+    /// [`expand`](crate::engine::GraphExpand::expand) returns each `(edge, node)` step once.
+    /// Other patterns match as for [`Self::eval_rows`], and only the rows are not built. Both do
+    /// the same work, keep the same counts and stop at the same point as [`Self::eval_rows`],
+    /// except where a count replaces matching: the counts by label above, a last step that
     /// [`count_steps`](crate::engine::GraphExpand::count_steps) counts per path, and a
     /// two-step series that [`count_two_steps`](crate::engine::GraphExpand::count_two_steps)
     /// counts per middle node, and one quantified edge that [`Unrolled`] counts level by level.
