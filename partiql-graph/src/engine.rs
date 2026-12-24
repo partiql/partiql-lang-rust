@@ -26,7 +26,8 @@ pub type Steps<GT> = Vec<(<GT as GraphTypes>::EdgeId, <GT as GraphTypes>::NodeId
 pub(crate) const STEP_READ_COST: usize = 1;
 
 /// The work of reading how many steps a node has in one slot of the index, which
-/// [`GraphExpand::count_steps`] charges once per call.
+/// [`GraphExpand::count_steps`] charges once per call, unless the store reads each step to count
+/// them ([`GraphStore::degree_reads_edges`](partiql_graph_store::GraphStore::degree_reads_edges)).
 pub(crate) const STEP_COUNT_COST: usize = 1;
 
 /// The work per node of [`GraphExpand::count_two_steps`]: one unit for the node, and one for
@@ -87,9 +88,9 @@ pub trait GraphExpand<GT: GraphTypes> {
     fn expand(&self, from: &GT::NodeId, step: &TripleStepMatch<GT>) -> Result<Steps<GT>, Stop>;
 
     /// The number of steps [`Self::expand`] reads from the graph for `from` and `step`, before
-    /// any test, for one unit of work per slot of the index read. `None`, with nothing charged,
-    /// when the graph cannot tell without reading them. A search for a path between two nodes
-    /// then starts from the first node alone.
+    /// any test, for one unit of work per slot of the index read, or per step where the store
+    /// reads each to count them. `None`, with nothing charged, when the graph cannot tell. A
+    /// search for a path between two nodes then starts from the first node alone.
     fn steps_to_read(
         &self,
         _from: &GT::NodeId,
