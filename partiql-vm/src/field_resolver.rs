@@ -160,7 +160,11 @@ impl<'a> ExprFieldExtractor<'a> {
             }
             ValueExpr::Lit(_) | ValueExpr::DBRef(_) => {}
             ValueExpr::UnExpr(_, e) => self.walk(e),
-            ValueExpr::BinaryExpr(_, lhs, rhs) => self.walk_all([&**lhs, &**rhs]),
+            ValueExpr::BinaryExpr(..) => {
+                let (first, chain) = expr.operator_chain();
+                self.walk(first);
+                self.walk_all(chain.into_iter().rev().map(|(_, right)| right));
+            }
             ValueExpr::DynamicLookup(lookups) => self.walk_all(lookups.iter()),
             ValueExpr::TupleExpr(t) => self.walk_all(t.attrs.iter().chain(&t.values)),
             ValueExpr::ListExpr(l) => self.walk_all(&l.elements),

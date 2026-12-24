@@ -915,7 +915,7 @@ fn test_static_at_names_the_binding_in_from() {
     };
 
     let plan = lower("SELECT VALUE v FROM a, a.arr AS v");
-    assert_matches!(path_base(&plan), ValueExpr::DBRef(db)
+    assert_matches!(&path_base(&plan), ValueExpr::DBRef(db)
         if db.path == vec![BindingsName::CaseInsensitive("a".into())]);
     let plan = lower("SELECT VALUE v FROM a, @a.arr AS v");
     assert_eq!(
@@ -1204,8 +1204,10 @@ fn datetime_and_interval_literals() {
     use partiql_value::{DateTime, Interval};
     use std::num::NonZeroU8;
     let lit = |s: &str| match lower_expr_query(s) {
-        Ok(ValueExpr::Lit(l)) => Ok(*l),
-        Ok(other) => panic!("not a literal: {other:?}"),
+        Ok(expr) => match &expr {
+            ValueExpr::Lit(l) => Ok((**l).clone()),
+            other => panic!("not a literal: {other:?}"),
+        },
         Err(errs) => Err(errs),
     };
     let lit_ok = |s: &str| lit(s).unwrap_or_else(|e| panic!("{s}: {e:?}"));
@@ -1400,9 +1402,9 @@ fn is_datetime_type_lowers_to_a_type_test() {
     ] {
         let lowered = lower_item(expr).unwrap_or_else(|e| panic!("{expr}: {e:?}"));
         assert_matches!(
-            lowered,
+            &lowered,
             ValueExpr::IsTypeExpr(logical::IsTypeExpr { not: n, is_type: t, .. })
-                if n == not && t == is_type,
+                if *n == not && *t == is_type,
             "{expr}"
         );
     }

@@ -83,6 +83,55 @@ impl ExecuteEvalExpr<0> for Value {
     }
 }
 
+/// A chain of operators such as `a + b + c`. Each operator takes the value of the one before it as
+/// its first operand, so a long chain takes no more stack than a short one.
+#[derive(Debug)]
+pub(crate) struct EvalChain {
+    pub(crate) first: Box<dyn EvalExpr>,
+    /// The operators after the first, whose first operand is a [`ChainOperand`].
+    pub(crate) links: Vec<Box<dyn EvalExpr>>,
+}
+
+impl EvalExpr for EvalChain {
+    fn evaluate<'a, 'c, 'o>(
+        &'a self,
+        bindings: &'a dyn RefTupleView<'a, Value>,
+        ctx: &'c dyn EvalContext,
+    ) -> Cow<'o, Value>
+    where
+        'c: 'a,
+        'a: 'o,
+    {
+        let mut value: Cow<'a, Value> = self.first.evaluate(bindings, ctx);
+        for link in &self.links {
+            value = link.evaluate_with_first(value, bindings, ctx);
+        }
+        value
+    }
+}
+
+/// Stands for the first operand of an operator in an [`EvalChain`], which gives it the value. It is
+/// never evaluated, so doing that is an error.
+#[derive(Debug)]
+pub(crate) struct ChainOperand;
+
+impl EvalExpr for ChainOperand {
+    fn evaluate<'a, 'c, 'o>(
+        &'a self,
+        _bindings: &'a dyn RefTupleView<'a, Value>,
+        ctx: &'c dyn EvalContext,
+    ) -> Cow<'o, Value>
+    where
+        'c: 'a,
+        'a: 'o,
+    {
+        ctx.add_error(EvaluationError::IllegalState(
+            "an operator of a chain did not take its first operand".to_string(),
+        ));
+        Cow::Owned(Missing)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum EvalOpUnary {
     Pos,

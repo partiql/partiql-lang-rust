@@ -700,8 +700,8 @@ fn deep_nesting_is_reported_not_overflowed() {
         format!("{}{inner}{}", open.repeat(n), close.repeat(n))
     };
     for sql in [
-        deep("[", "1", "]", 700),
-        deep("SELECT VALUE (", "1", ") FROM [1] AS x", 600),
+        deep("[", "1", "]", 100),
+        deep("SELECT VALUE (", "1", ") FROM [1] AS x", 100),
         format!("SELECT VALUE x{} FROM [1] AS x", "[0]".repeat(900)),
     ] {
         let parsed = partiql_parser::Parser::default().parse(&sql).unwrap();

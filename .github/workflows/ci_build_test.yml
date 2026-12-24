@@ -202,14 +202,14 @@ jobs:
           echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
       - name: Build for wasm32-unknown-unknown
         run: cargo build --target wasm32-unknown-unknown -p partiql-graph -p partiql-vm -p partiql-eval
-      - name: Graph tests on wasm32-wasip1
+      - name: Graph and nesting tests on wasm32-wasip1
         run: |
           export CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime --dir=$PWD::$PWD --env INSTA_WORKSPACE_ROOT=$PWD --env INSTA_UPDATE=no"
           cargo test --target wasm32-wasip1 -p partiql-graph -p partiql-vm -p partiql-eval
           cargo test --target wasm32-wasip1 -p partiql-value --lib -- graph::
-          # Every partiql/tests/graph*.rs, so a new graph test file runs here too
+          # nesting, and every partiql/tests/graph*.rs, so a new graph test file runs here too
           tests=$(for f in partiql/tests/graph*.rs; do printf -- '--test %s ' "$(basename "$f" .rs)"; done)
-          cargo test --target wasm32-wasip1 -p partiql $tests
+          cargo test --target wasm32-wasip1 -p partiql --test nesting $tests
   # Miri checks the VM arena's unsafe code, which hands out references to graphs it owns, and that no
   # register outlives the row it points into.
   # The nightly is pinned so that a new Miri cannot fail CI on its own.

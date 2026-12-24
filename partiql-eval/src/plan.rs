@@ -6,13 +6,14 @@ use crate::eval::evaluable::{
     EvalOuterUnion, EvalSubQueryExpr, Evaluable, Every, GraphCountSource, Max, Min, Sum, Takes,
 };
 use crate::eval::expr::{
-    is_cast_target, BindError, BindEvalExpr, EvalBagExpr, EvalBetweenExpr, EvalCastExpr,
-    EvalCollFn, EvalDynamicLookup, EvalExpr, EvalExtractFn, EvalFnAbs, EvalFnBaseTableExpr,
-    EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnOverlay, EvalFnPosition,
-    EvalFnSubstring, EvalGraphElementCall, EvalGraphGroup, EvalGraphMatch, EvalIsTypeExpr,
-    EvalJsonOp, EvalJsonParse, EvalLikeMatch, EvalLikeNonStringNonLiteralMatch, EvalListExpr,
-    EvalLitExpr, EvalOpBinary, EvalOpUnary, EvalOverlapsExpr, EvalPath, EvalPathLength,
-    EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn, EvalTupleExpr, EvalVarRef, JsonOpKind,
+    is_cast_target, BindError, BindEvalExpr, ChainOperand, EvalBagExpr, EvalBetweenExpr,
+    EvalCastExpr, EvalChain, EvalCollFn, EvalDynamicLookup, EvalExpr, EvalExtractFn, EvalFnAbs,
+    EvalFnBaseTableExpr, EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnOverlay,
+    EvalFnPosition, EvalFnSubstring, EvalGraphElementCall, EvalGraphGroup, EvalGraphMatch,
+    EvalIsTypeExpr, EvalJsonOp, EvalJsonParse, EvalLikeMatch, EvalLikeNonStringNonLiteralMatch,
+    EvalListExpr, EvalLitExpr, EvalOpBinary, EvalOpUnary, EvalOverlapsExpr, EvalPath,
+    EvalPathLength, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn, EvalTupleExpr, EvalVarRef,
+    JsonOpKind,
 };
 use crate::eval::graph::kernel::KernelHint;
 use crate::eval::graph::plan::FilterId;
@@ -30,6 +31,7 @@ use partiql_graph::lower::{
     MatchGroup, WhereLowering, WhereSite,
 };
 use partiql_graph::store_read::StoreReads;
+use partiql_json::ops::{JsonOpSite, JsonQueryOptions, JsonValueOptions, PassingSpec};
 use partiql_logical as logical;
 use partiql_logical::{
     AggFunc, BagOperator, BinaryOp, BindingsOp, CallName, GraphMatchExpr, GraphMatchOutput,
@@ -509,8 +511,7 @@ impl<'c> EvaluatorPlanner<'c> {
 
     #[inline]
     fn err_nyi(&mut self, feature: &str) -> Box<ErrorNode> {
-        let msg = format!("{feature} not yet implemented in evaluator");
-        self.err(PlanningError::NotYetImplemented(msg))
+        self.err(not_yet_implemented(feature))
     }
 
     #[inline]
@@ -621,77 +622,12 @@ impl<'c> EvaluatorPlanner<'c> {
     /// `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS`. The node is checked again first, as lowering checks it,
     /// since the plan may not come from `partiql-logical-planner`: a deserialized plan is untrusted.
     fn plan_json_op<const STRICT: bool>(&mut self, json: &logical::JsonExpr) -> Box<dyn EvalExpr> {
-        use logical::JsonExpr;
-        use partiql_json::ops::{JsonOpSite, JsonQueryOptions, JsonValueOptions, PassingSpec};
-        if let Err(e) = json.validate() {
-            return self.err(PlanningError::InvalidPlan(format!(
-                "{}: {e}",
-                e.code().name()
-            )));
-        }
-        let api = match json {
-            JsonExpr::Value(v) => &v.api,
-            JsonExpr::Query(q) => &q.api,
-            JsonExpr::Exists(e) => &e.api,
-            JsonExpr::Parse(_) => return self.err_nyi("JSON(...) as a query operator"),
-            _ => return self.err_nyi("this JSON operator"),
+        let (kind, site, api) = match json_op(json) {
+            Ok(op) => op,
+            Err(e) => return self.err(e),
         };
-        let names: Vec<&str> = api.passing.iter().map(|p| p.name.as_str()).collect();
-        let specs = api
-            .passing
-            .iter()
-            .map(|p| PassingSpec::new(p.format_json, p.typed_json, p.int_width))
-            .collect();
-        let site = match JsonOpSite::new(&api.path.path, &names, specs) {
-            Ok(site) => site,
-            Err(e) => return self.err(PlanningError::InvalidPlan(e.to_string())),
-        };
-        let kind = match json {
-            JsonExpr::Value(v) => {
-                let default = |on: &logical::JsonValueOn| match on {
-                    logical::JsonValueOn::Default(lit) => match plan_lit(lit) {
-                        // A CHAR(n) default is kept unpadded in the plan: pad it once here, with the bound
-                        // `padded_default` checks.
-                        Ok(Value::String(s)) => {
-                            match partiql_json::cast::padded_default(*s, &v.returning) {
-                                Ok(s) => Ok(Value::from(s)),
-                                Err(e) => Err(PlanningError::InvalidPlan(e.to_string())),
-                            }
-                        }
-                        other => other,
-                    },
-                    _ => Ok(Value::Null),
-                };
-                let (on_empty, on_error) = match (default(&v.on_empty), default(&v.on_error)) {
-                    (Ok(a), Ok(b)) => (a, b),
-                    (Err(e), _) | (_, Err(e)) => return self.err(e),
-                };
-                JsonOpKind::Value {
-                    options: JsonValueOptions::new(
-                        v.returning,
-                        matches!(v.on_empty, logical::JsonValueOn::Default(_)),
-                        matches!(v.on_error, logical::JsonValueOn::Default(_)),
-                    ),
-                    on_empty,
-                    on_error,
-                }
-            }
-            JsonExpr::Query(q) => JsonOpKind::Query(JsonQueryOptions::new(
-                q.returning,
-                q.wrapper,
-                q.quotes,
-                q.on_empty,
-                q.on_error,
-            )),
-            JsonExpr::Exists(e) => JsonOpKind::Exists(e.on_error),
-            _ => return self.err_nyi("this JSON operator"),
-        };
-        let input = self.plan_value::<{ STRICT }>(api.input.as_ref());
-        let passing = api
-            .passing
-            .iter()
-            .map(|p| self.plan_value::<{ STRICT }>(&p.value))
-            .collect();
+        let input = self.plan_value::<{ STRICT }>(&api.input);
+        let passing = self.plan_values::<{ STRICT }, _>(api.passing.iter().map(|p| &p.value));
         Box::new(EvalJsonOp::new(kind, site, input, passing, STRICT))
     }
 
@@ -703,575 +639,587 @@ impl<'c> EvaluatorPlanner<'c> {
             .collect_vec()
     }
 
+    /// The evaluator of `ve`.
+    ///
+    /// This recurses once per level of the query, so each arm is only a call: what an arm needs
+    /// is then on the stack only while that arm runs.
     fn plan_value<const STRICT: bool>(&mut self, ve: &ValueExpr) -> Box<dyn EvalExpr> {
-        let mut plan_args = |arguments: &[&ValueExpr]| {
-            self.plan_values::<{ STRICT }, _>(arguments.iter().map(std::ops::Deref::deref))
-        };
-
-        let (name, bind) = match ve {
-            ValueExpr::UnExpr(op, operand) => (
-                "unary operator",
-                EvalOpUnary::try_from(op)
-                    .and_then(|op| op.bind::<{ STRICT }>(plan_args(&[operand]))),
-            ),
-            ValueExpr::BinaryExpr(op, lhs, rhs) => (
-                "binary operator",
-                EvalOpBinary::try_new(op, rhs)
-                    .and_then(|op| op.bind::<{ STRICT }>(plan_args(&[lhs, rhs]))),
-            ),
-            ValueExpr::Lit(lit) => (
-                "literal",
-                match plan_lit(lit.as_ref()) {
-                    Ok(lit) => EvalLitExpr::new(lit).bind::<{ STRICT }>(vec![]),
-                    Err(e) => Ok(self.err(e) as Box<dyn EvalExpr>),
-                },
-            ),
-            ValueExpr::Path(expr, components) => {
-                let expr = self.plan_value::<{ STRICT }>(expr);
-                let mut planned_components = Vec::with_capacity(components.len());
-                for c in components {
-                    planned_components.push(match c {
-                        PathComponent::Key(k) => eval::expr::EvalPathComponent::Key(k.clone()),
-                        PathComponent::Index(i) => eval::expr::EvalPathComponent::Index(*i),
-                        PathComponent::KeyExpr(k) => {
-                            eval::expr::EvalPathComponent::KeyExpr(self.plan_value::<{ STRICT }>(k))
-                        }
-                        PathComponent::IndexExpr(i) => eval::expr::EvalPathComponent::IndexExpr(
-                            self.plan_value::<{ STRICT }>(i),
-                        ),
-                        _ => return self.err_nyi("path component"),
-                    });
-                }
-                (
-                    "path",
-                    EvalPath {
-                        expr,
-                        components: planned_components,
-                    }
-                    .bind::<{ STRICT }>(vec![]),
-                )
-            }
-            ValueExpr::VarRef(name, var_ref_type) => (
-                "var ref",
-                match var_ref_type {
-                    VarRefType::Global => EvalVarRef::Global(name.clone()),
-                    VarRefType::Local | VarRefType::GraphElement => EvalVarRef::Local(name.clone()),
-                    _ => return self.err_nyi("variable reference type"),
-                }
-                .bind::<{ STRICT }>(vec![]),
-            ),
-            ValueExpr::DBRef(_) => {
-                // TODO: Convert DBReg to VarRef for legacy evaluator.
-                // DBRef should be resolved at compile time by PlanCompiler, not during evaluation
-                self.errors.push(PlanningError::IllegalState(
-                    "DBRef expressions must be resolved by PlanCompiler before evaluation planning"
-                        .to_string(),
-                ));
-                return Box::new(ErrorNode::new());
-            }
+        match ve {
+            ValueExpr::UnExpr(op, operand) => self.plan_unary::<{ STRICT }>(op, operand),
+            ValueExpr::BinaryExpr(..) => self.plan_binary::<{ STRICT }>(ve),
+            ValueExpr::Lit(lit) => self.plan_literal::<{ STRICT }>(lit),
+            ValueExpr::Path(expr, components) => self.plan_path::<{ STRICT }>(expr, components),
+            ValueExpr::VarRef(name, scope) => self.plan_var_ref::<{ STRICT }>(name, scope),
+            // TODO: Convert DBReg to VarRef for legacy evaluator.
+            // DBRef should be resolved at compile time by PlanCompiler, not during evaluation
+            ValueExpr::DBRef(_) => self.err(PlanningError::IllegalState(
+                "DBRef expressions must be resolved by PlanCompiler before evaluation planning"
+                    .to_string(),
+            )),
             ValueExpr::TupleExpr(expr) => {
-                let attrs: Vec<Box<dyn EvalExpr>> = expr
-                    .attrs
-                    .iter()
-                    .map(|attr| self.plan_value::<{ STRICT }>(attr))
-                    .collect();
-                let vals: Vec<Box<dyn EvalExpr>> = expr
-                    .values
-                    .iter()
-                    .map(|attr| self.plan_value::<{ STRICT }>(attr))
-                    .collect();
-                (
-                    "tuple expr",
-                    Ok(Box::new(EvalTupleExpr { attrs, vals }) as Box<dyn EvalExpr>),
-                )
+                let attrs = self.plan_values::<{ STRICT }, _>(expr.attrs.iter());
+                let vals = self.plan_values::<{ STRICT }, _>(expr.values.iter());
+                Box::new(EvalTupleExpr { attrs, vals })
             }
             ValueExpr::ListExpr(expr) => {
-                let elements: Vec<Box<dyn EvalExpr>> = expr
-                    .elements
-                    .iter()
-                    .map(|elem| self.plan_value::<{ STRICT }>(elem))
-                    .collect();
-                (
-                    "list expr",
-                    Ok(Box::new(EvalListExpr { elements }) as Box<dyn EvalExpr>),
-                )
+                let elements = self.plan_values::<{ STRICT }, _>(expr.elements.iter());
+                Box::new(EvalListExpr { elements })
             }
             ValueExpr::BagExpr(expr) => {
-                let elements: Vec<Box<dyn EvalExpr>> = expr
-                    .elements
-                    .iter()
-                    .map(|elem| self.plan_value::<{ STRICT }>(elem))
-                    .collect();
-                (
-                    "bag expr",
-                    Ok(Box::new(EvalBagExpr { elements }) as Box<dyn EvalExpr>),
-                )
+                let elements = self.plan_values::<{ STRICT }, _>(expr.elements.iter());
+                Box::new(EvalBagExpr { elements })
             }
-            ValueExpr::BetweenExpr(logical::BetweenExpr { value, from, to }) => {
-                let args = plan_args(&[value, from, to]);
-                ("between", EvalBetweenExpr {}.bind::<{ STRICT }>(args))
-            }
-            ValueExpr::Json(logical::JsonExpr::Parse(parse)) => (
-                "json parse",
-                Ok(Box::new(EvalJsonParse::new(
-                    self.plan_value::<{ STRICT }>(parse.input.as_ref()),
-                    parse.unique_keys,
-                    STRICT,
-                )) as Box<dyn EvalExpr>),
-            ),
-            ValueExpr::Json(json) => return self.plan_json_op::<{ STRICT }>(json),
-            ValueExpr::OverlapsExpr(o) => (
-                "overlaps",
-                Ok(Box::new(EvalOverlapsExpr {
-                    lhs: self.plan_value::<{ STRICT }>(o.lhs.as_ref()),
-                    rhs: self.plan_value::<{ STRICT }>(o.rhs.as_ref()),
+            ValueExpr::BetweenExpr(between) => self.plan_between::<{ STRICT }>(between),
+            ValueExpr::Json(json) => self.plan_json::<{ STRICT }>(json),
+            ValueExpr::OverlapsExpr(o) => {
+                let lhs = self.plan_value::<{ STRICT }>(&o.lhs);
+                let rhs = self.plan_value::<{ STRICT }>(&o.rhs);
+                Box::new(EvalOverlapsExpr {
+                    lhs,
+                    rhs,
                     strict: STRICT,
-                }) as Box<dyn EvalExpr>),
-            ),
-            ValueExpr::PatternMatchExpr(PatternMatchExpr { value, pattern }) => {
-                let expr = match pattern {
-                    Pattern::Like(logical::LikeMatch { pattern, escape }) => {
-                        match EvalLikeMatch::create(pattern, escape) {
-                            Ok(like) => like.bind::<{ STRICT }>(plan_args(&[value])),
-                            Err(err) => Ok(self.err(err) as Box<dyn EvalExpr>),
-                        }
-                    }
-                    Pattern::LikeNonStringNonLiteral(logical::LikeNonStringNonLiteralMatch {
-                        pattern,
-                        escape,
-                    }) => {
-                        let args = plan_args(&[value, pattern, escape]);
-                        EvalLikeNonStringNonLiteralMatch {}.bind::<{ STRICT }>(args)
-                    }
-                    _ => Err(BindError::NotYetImplemented("pattern variant".into())),
-                };
-
-                ("pattern expr", expr)
+                })
             }
+            ValueExpr::PatternMatchExpr(pm) => self.plan_pattern::<{ STRICT }>(pm),
             ValueExpr::GraphMatch(graph_match) => {
-                let expr = match self.plan_graph_match::<{ STRICT }>(graph_match) {
-                    Ok((graph_match, args)) => graph_match.bind::<{ STRICT }>(args),
-                    Err(error) => Ok(error),
-                };
-                ("graphmatch expr", expr)
+                self.plan_graph_match_expr::<{ STRICT }>(graph_match)
             }
-            ValueExpr::GraphElementCall(call) => {
-                if let Err(e) = check_element_args(call, self.graph_scopes.last().copied())
-                    .map_err(planning_error)
-                {
-                    return self.err(e);
-                }
-                if call.func == logical::GraphElementFn::PathLength {
-                    let Some(arg) = call.args.first() else {
-                        return self.err(PlanningError::IllegalState(
-                            "invalid graph plan: PATH_LENGTH has no argument".into(),
-                        ));
-                    };
-                    return Box::new(EvalPathLength::new(
-                        arg.name.clone(),
-                        GraphVarIndex(arg.index),
-                    ));
-                }
-                let args = call
-                    .args
-                    .iter()
-                    .map(|a| (a.name.clone(), GraphVarIndex(a.index)))
-                    .collect();
-                let mut property = None;
-                let func = match &call.func {
-                    logical::GraphElementFn::ElementId => ElementFn::ElementId,
-                    logical::GraphElementFn::Same => ElementFn::Same,
-                    logical::GraphElementFn::AllDifferent => ElementFn::AllDifferent,
-                    logical::GraphElementFn::PropertyExists(name) => {
-                        property = Some(name.clone());
-                        ElementFn::PropertyExists
-                    }
-                    logical::GraphElementFn::IsLabeled(label) => {
-                        match label_filter(label).map_err(planning_error) {
-                            Ok(label) => ElementFn::IsLabeled(label),
-                            Err(e) => return self.err(e),
-                        }
-                    }
-                    logical::GraphElementFn::IsDirected => ElementFn::IsDirected,
-                    logical::GraphElementFn::IsSourceOf => ElementFn::IsSourceOf,
-                    logical::GraphElementFn::IsDestinationOf => ElementFn::IsDestinationOf,
-                    _ => return self.err_nyi("graph element function"),
-                };
-                (
-                    "graph element function",
-                    Ok(Box::new(EvalGraphElementCall::new(func, property, args))
-                        as Box<dyn EvalExpr>),
-                )
+            ValueExpr::GraphElementCall(call) => self.plan_graph_call(call),
+            ValueExpr::GraphGroup(group) => self.plan_graph_group::<{ STRICT }>(group),
+            ValueExpr::SubQueryExpr(expr) => {
+                let plan = self.plan_eval::<{ STRICT }>(&expr.plan);
+                Box::new(EvalSubQueryExpr::new(plan))
             }
-            ValueExpr::GraphGroup(group) => {
-                if let Some(&(elements, _)) = self.graph_scopes.last() {
-                    if group.variable.index >= elements {
-                        return self.err(PlanningError::IllegalState(format!(
-                            "invalid graph plan: the aggregate over `{}` names a variable that is not an element variable",
-                            group.variable.name
-                        )));
-                    }
-                }
-                let element = self.plan_value::<{ STRICT }>(&group.element);
-                (
-                    "graph group",
-                    Ok(Box::new(EvalGraphGroup::new(
-                        group.variable.name.clone(),
-                        GraphVarIndex(group.variable.index),
-                        element,
-                    )) as Box<dyn EvalExpr>),
-                )
+            ValueExpr::SimpleCase(case) => self.plan_simple_case::<{ STRICT }>(case),
+            ValueExpr::SearchedCase(case) => self.plan_searched_case::<{ STRICT }>(case),
+            ValueExpr::IsTypeExpr(i) => {
+                let expr = self.plan_value::<{ STRICT }>(&i.expr);
+                Box::new(EvalIsTypeExpr::new(expr, i.is_type.clone(), i.not))
             }
-            ValueExpr::SubQueryExpr(expr) => (
-                "subquery",
-                Ok(Box::new(EvalSubQueryExpr::new(
-                    self.plan_eval::<{ STRICT }>(&expr.plan),
-                )) as Box<dyn EvalExpr>),
-            ),
-            ValueExpr::SimpleCase(e) => {
-                let cases = e
-                    .cases
-                    .iter()
-                    .map(|case| {
-                        (
-                            self.plan_value::<{ STRICT }>(&ValueExpr::BinaryExpr(
-                                BinaryOp::Eq,
-                                e.expr.clone(),
-                                case.0.clone(),
-                            )),
-                            self.plan_value::<{ STRICT }>(case.1.as_ref()),
-                        )
-                    })
-                    .collect();
-                let default = match &e.default {
-                    // If no `ELSE` clause is specified, use implicit `ELSE NULL` (see section 6.9, pg 142 of SQL-92 spec)
-                    None => self.unwrap_bind(
-                        "simple case default",
-                        EvalLitExpr::new(Value::Null).bind::<{ STRICT }>(vec![]),
-                    ),
-                    Some(def) => self.plan_value::<{ STRICT }>(def),
-                };
-                // Here, rewrite `SimpleCaseExpr`s as `SearchedCaseExpr`s
-                (
-                    "simple case",
-                    Ok(Box::new(EvalSearchedCaseExpr { cases, default }) as Box<dyn EvalExpr>),
-                )
+            ValueExpr::CastExpr(cast) => self.plan_cast::<{ STRICT }>(cast),
+            ValueExpr::NullIfExpr(nullif) => self.plan_null_if::<{ STRICT }>(nullif),
+            ValueExpr::CoalesceExpr(coalesce) => self.plan_coalesce::<{ STRICT }>(coalesce),
+            ValueExpr::DynamicLookup(candidates) => self.plan_lookup(candidates),
+            ValueExpr::Call(call) => {
+                let args = self.plan_call_args::<{ STRICT }>(call);
+                self.plan_call::<{ STRICT }>(&call.name, args)
             }
-            ValueExpr::SearchedCase(e) => {
-                let cases = e
-                    .cases
-                    .iter()
-                    .map(|case| {
-                        (
-                            self.plan_value::<{ STRICT }>(case.0.as_ref()),
-                            self.plan_value::<{ STRICT }>(case.1.as_ref()),
-                        )
-                    })
-                    .collect();
-                let default = match &e.default {
-                    // If no `ELSE` clause is specified, use implicit `ELSE NULL` (see section 6.9, pg 142 of SQL-92 spec)
-                    None => self.unwrap_bind(
-                        "searched case default",
-                        EvalLitExpr::new(Value::Null).bind::<{ STRICT }>(vec![]),
-                    ),
-                    Some(def) => self.plan_value::<{ STRICT }>(def.as_ref()),
-                };
-                (
-                    "searched case",
-                    Ok(Box::new(EvalSearchedCaseExpr { cases, default }) as Box<dyn EvalExpr>),
-                )
-            }
-            ValueExpr::IsTypeExpr(i) => (
-                "is type",
-                Ok(Box::new(EvalIsTypeExpr::new(
-                    self.plan_value::<{ STRICT }>(i.expr.as_ref()),
-                    i.is_type.clone(),
-                    i.not,
-                )) as Box<dyn EvalExpr>),
-            ),
-            ValueExpr::CastExpr(c) => {
-                if !is_cast_target(&c.as_type) {
-                    self.errors.push(PlanningError::IllegalState(format!(
-                        "there is no cast to {}",
-                        match c.as_type {
-                            Type::NullType => "NULL",
-                            _ => "MISSING",
-                        }
-                    )));
-                    return Box::new(ErrorNode::new());
-                }
-                (
-                    "cast",
-                    Ok(Box::new(EvalCastExpr {
-                        expr: self.plan_value::<{ STRICT }>(c.expr.as_ref()),
-                        as_type: c.as_type.clone(),
-                        strict: STRICT,
-                    }) as Box<dyn EvalExpr>),
-                )
-            }
-            ValueExpr::NullIfExpr(n) => {
-                // NULLIF can be rewritten using CASE WHEN expressions as per section 6.9 pg 142 of SQL-92 spec:
-                //     1) NULLIF (V1, V2) is equivalent to the following <case specification>:
-                //         CASE WHEN V1=V2 THEN NULL ELSE V1 END
-                let rewritten_as_case = ValueExpr::SearchedCase(SearchedCase {
-                    cases: vec![(
-                        Box::new(ValueExpr::BinaryExpr(
-                            BinaryOp::Eq,
-                            n.lhs.clone(),
-                            n.rhs.clone(),
-                        )),
-                        Box::new(ValueExpr::Lit(Box::new(logical::Lit::Null))),
-                    )],
-                    default: Some(n.lhs.clone()),
-                });
-                (
-                    "null if",
-                    Ok(self.plan_value::<{ STRICT }>(&rewritten_as_case)),
-                )
-            }
-            ValueExpr::CoalesceExpr(c) => {
-                // COALESCE can be rewritten using CASE WHEN expressions as per section 6.9 pg 142 of SQL-92 spec:
-                //     2) COALESCE (V1, V2) is equivalent to the following <case specification>:
-                //         CASE WHEN V1 IS NOT NULL THEN V1 ELSE V2 END
-                //
-                //     3) COALESCE (V1, V2, . . . ,n ), for n >= 3, is equivalent to the following <case specification>:
-                //         CASE WHEN V1 IS NOT NULL THEN V1 ELSE COALESCE (V2, . . . ,n )
-                //         END
-                if c.elements.is_empty() {
-                    self.errors.push(PlanningError::IllegalState(
-                        "Wrong number of arguments to coalesce".to_string(),
-                    ));
-                    return Box::new(ErrorNode::new());
-                }
-                fn as_case(v: &ValueExpr, elems: &[ValueExpr]) -> ValueExpr {
-                    let sc = SearchedCase {
-                        cases: vec![(
-                            Box::new(ValueExpr::IsTypeExpr(IsTypeExpr {
-                                not: true,
-                                expr: Box::new(v.clone()),
-                                is_type: Type::NullType,
-                            })),
-                            Box::new(v.clone()),
-                        )],
-                        default: elems.first().map(|v2| Box::new(as_case(v2, &elems[1..]))),
-                    };
-                    ValueExpr::SearchedCase(sc)
-                }
-                (
-                    "coalesce",
-                    Ok(self.plan_value::<{ STRICT }>(&as_case(
-                        c.elements.first().unwrap(),
-                        &c.elements[1..],
-                    ))),
-                )
-            }
-            ValueExpr::DynamicLookup(candidates) => {
-                // Each candidate is a probe: one that finds no value is skipped for the next,
-                // so its path steps must not raise STRICT errors. The candidates are variable
-                // references and paths of one key on them, which the planner builds. When none
-                // has a value the lookup is MISSING, with no error: it cannot tell a name that
-                // nothing binds from a variable bound to MISSING, as `v` in
-                // `SELECT VALUE v FROM << MISSING >> AS v`.
-                let lookups = candidates
-                    .iter()
-                    .map(|lookup| self.plan_value::<false>(lookup))
-                    .collect_vec();
-
-                (
-                    "dynamic lookup",
-                    Ok(Box::new(EvalDynamicLookup { lookups }) as Box<dyn EvalExpr>),
-                )
-            }
-            ValueExpr::Call(logical::CallExpr { name, arguments }) => {
-                let args = if *name == CallName::Exists {
-                    // The subquery of an `EXISTS` is read only for whether it has a row.
-                    arguments
-                        .iter()
-                        .map(|arg| {
-                            self.exists_subquery = matches!(arg, ValueExpr::SubQueryExpr(_));
-                            let arg = self.plan_value::<{ STRICT }>(arg);
-                            self.exists_subquery = false;
-                            arg
-                        })
-                        .collect()
-                } else {
-                    self.plan_values::<{ STRICT }, _>(arguments.iter())
-                };
-                match name {
-                    CallName::Lower => ("lower", EvalStringFn::Lower.bind::<{ STRICT }>(args)),
-                    CallName::Upper => ("upper", EvalStringFn::Upper.bind::<{ STRICT }>(args)),
-                    CallName::CharLength => (
-                        "char_length",
-                        EvalStringFn::CharLength.bind::<{ STRICT }>(args),
-                    ),
-                    CallName::OctetLength => (
-                        "octet_length",
-                        EvalStringFn::OctetLength.bind::<{ STRICT }>(args),
-                    ),
-                    CallName::BitLength => (
-                        "bit_length",
-                        EvalStringFn::BitLength.bind::<{ STRICT }>(args),
-                    ),
-                    CallName::LTrim => ("ltrim", EvalTrimFn::Start.bind::<{ STRICT }>(args)),
-                    CallName::BTrim => ("btrim", EvalTrimFn::Both.bind::<{ STRICT }>(args)),
-                    CallName::RTrim => ("rtrim", EvalTrimFn::End.bind::<{ STRICT }>(args)),
-                    CallName::Substring => {
-                        ("substring", EvalFnSubstring {}.bind::<{ STRICT }>(args))
-                    }
-                    CallName::Position => ("position", EvalFnPosition {}.bind::<{ STRICT }>(args)),
-                    CallName::Overlay => ("overlay", EvalFnOverlay {}.bind::<{ STRICT }>(args)),
-                    CallName::Exists => ("exists", EvalFnExists {}.bind::<{ STRICT }>(args)),
-                    CallName::Abs => ("abs", EvalFnAbs {}.bind::<{ STRICT }>(args)),
-                    CallName::Mod => ("mod", EvalOpBinary::Mod.bind::<{ STRICT }>(args)),
-                    CallName::Cardinality => {
-                        ("cardinality", EvalFnCardinality {}.bind::<{ STRICT }>(args))
-                    }
-                    CallName::CollToScalar => (
-                        "coll_to_scalar",
-                        EvalFnCollToScalar {}.bind::<{ STRICT }>(args),
-                    ),
-                    CallName::ExtractYear => {
-                        ("extract year", EvalExtractFn::Year.bind::<{ STRICT }>(args))
-                    }
-                    CallName::ExtractMonth => (
-                        "extract month",
-                        EvalExtractFn::Month.bind::<{ STRICT }>(args),
-                    ),
-                    CallName::ExtractDay => {
-                        ("extract day", EvalExtractFn::Day.bind::<{ STRICT }>(args))
-                    }
-                    CallName::ExtractHour => {
-                        ("extract hour", EvalExtractFn::Hour.bind::<{ STRICT }>(args))
-                    }
-                    CallName::ExtractMinute => (
-                        "extract minute",
-                        EvalExtractFn::Minute.bind::<{ STRICT }>(args),
-                    ),
-                    CallName::ExtractSecond => (
-                        "extract second",
-                        EvalExtractFn::Second.bind::<{ STRICT }>(args),
-                    ),
-                    CallName::ExtractTimezoneHour => (
-                        "extract timezone_hour",
-                        EvalExtractFn::TzHour.bind::<{ STRICT }>(args),
-                    ),
-                    CallName::ExtractTimezoneMinute => (
-                        "extract timezone_minute",
-                        EvalExtractFn::TzMinute.bind::<{ STRICT }>(args),
-                    ),
-
-                    CallName::CollAvg(setq) => (
-                        "coll_avg",
-                        setq.try_into()
-                            .and_then(|setq| EvalCollFn::Avg(setq).bind::<{ STRICT }>(args)),
-                    ),
-                    CallName::CollCount(setq) => (
-                        "coll_count",
-                        setq.try_into()
-                            .and_then(|setq| EvalCollFn::Count(setq).bind::<{ STRICT }>(args)),
-                    ),
-                    CallName::CollMax(setq) => (
-                        "coll_max",
-                        setq.try_into()
-                            .and_then(|setq| EvalCollFn::Max(setq).bind::<{ STRICT }>(args)),
-                    ),
-                    CallName::CollMin(setq) => (
-                        "coll_min",
-                        setq.try_into()
-                            .and_then(|setq| EvalCollFn::Min(setq).bind::<{ STRICT }>(args)),
-                    ),
-                    CallName::CollSum(setq) => (
-                        "coll_sum",
-                        setq.try_into()
-                            .and_then(|setq| EvalCollFn::Sum(setq).bind::<{ STRICT }>(args)),
-                    ),
-                    CallName::CollAny(setq) => (
-                        "coll_any",
-                        setq.try_into()
-                            .and_then(|setq| EvalCollFn::Any(setq).bind::<{ STRICT }>(args)),
-                    ),
-                    CallName::CollEvery(setq) => (
-                        "coll_every",
-                        setq.try_into()
-                            .and_then(|setq| EvalCollFn::Every(setq).bind::<{ STRICT }>(args)),
-                    ),
-                    CallName::ByName(name) => {
-                        let plan = match self.catalog.get_function(name) {
-                            None => {
-                                self.errors.push(PlanningError::IllegalState(format!(
-                                    "Function call spec {name} does not exist in catalog",
-                                )));
-
-                                Ok(Box::new(ErrorNode::new()) as Box<dyn EvalExpr>)
-                            }
-                            Some(function) => match function.entry() {
-                                FunctionEntryFunction::Scalar(_) => {
-                                    todo!("Scalar functions in catalog by name")
-                                }
-                                FunctionEntryFunction::Table(tbl_fn) => {
-                                    Ok(Box::new(EvalFnBaseTableExpr {
-                                        args,
-                                        expr: tbl_fn.plan_eval(),
-                                    }) as Box<dyn EvalExpr>)
-                                }
-                                FunctionEntryFunction::Aggregate() => {
-                                    todo!("Aggregate functions in catalog by name")
-                                }
-                                _ => Err(BindError::NotYetImplemented(
-                                    "catalog function variant".into(),
-                                )),
-                            },
-                        };
-                        (name.as_str(), plan)
-                    }
-                    CallName::ById(name, oid, overload_idx) => {
-                        let func = self.catalog.get_function_by_id(*oid);
-                        let plan = match func {
-                            Some(func) => match func.entry() {
-                                FunctionEntryFunction::Table(_) => {
-                                    todo!("table functions in catalog by id")
-                                }
-                                FunctionEntryFunction::Scalar(scfn) => {
-                                    match scfn.get(*overload_idx) {
-                                        None => {
-                                            self.errors.push(PlanningError::IllegalState(format!(
-                                                "Function call spec {name} overload #{overload_idx} does not exist in catalog",
-                                            )));
-
-                                            Ok(Box::new(ErrorNode::new()) as Box<dyn EvalExpr>)
-                                        }
-                                        Some(overload) => overload.clone().bind::<{ STRICT }>(args),
-                                    }
-                                }
-                                FunctionEntryFunction::Aggregate() => {
-                                    todo!("Aggregate functions in catalog by id")
-                                }
-                                _ => Err(BindError::NotYetImplemented(
-                                    "catalog function variant".into(),
-                                )),
-                            },
-                            None => {
-                                self.errors.push(PlanningError::IllegalState(format!(
-                                    "Function call spec {name} does not exist in catalog",
-                                )));
-
-                                Ok(Box::new(ErrorNode::new()) as Box<dyn EvalExpr>)
-                            }
-                        };
-                        (name.as_str(), plan)
-                    }
-                    _ => (
-                        "function",
-                        Err(BindError::NotYetImplemented("function variant".into())),
-                    ),
-                }
-            }
-            _ => (
+            _ => self.unwrap_bind(
                 "expression",
                 Err(BindError::NotYetImplemented("expression variant".into())),
             ),
-        };
+        }
+    }
 
+    fn plan_unary<const STRICT: bool>(
+        &mut self,
+        op: &UnaryOp,
+        operand: &ValueExpr,
+    ) -> Box<dyn EvalExpr> {
+        let args = vec![self.plan_value::<{ STRICT }>(operand)];
+        let bind = EvalOpUnary::try_from(op).and_then(|op| op.bind::<{ STRICT }>(args));
+        self.unwrap_bind("unary operator", bind)
+    }
+
+    /// The evaluator of a binary operator, or of a chain such as `a + b + c`, which nests to the
+    /// left: a long chain takes no more stack than a short one.
+    fn plan_binary<const STRICT: bool>(&mut self, expr: &ValueExpr) -> Box<dyn EvalExpr> {
+        let (first, chain) = expr.operator_chain();
+        let mut lhs = self.plan_value::<{ STRICT }>(first);
+        let mut links = Vec::with_capacity(chain.len());
+        for (op, rhs) in chain.into_iter().rev() {
+            let args = vec![lhs, self.plan_value::<{ STRICT }>(rhs)];
+            let bind = EvalOpBinary::try_new(op, rhs).and_then(|op| op.bind::<{ STRICT }>(args));
+            links.push(self.unwrap_bind("binary operator", bind));
+            lhs = Box::new(ChainOperand);
+        }
+        let first = links.remove(0);
+        if links.is_empty() {
+            first
+        } else {
+            Box::new(EvalChain { first, links })
+        }
+    }
+
+    fn plan_literal<const STRICT: bool>(&mut self, lit: &Lit) -> Box<dyn EvalExpr> {
+        match plan_lit(lit) {
+            Ok(lit) => {
+                let bind = EvalLitExpr::new(lit).bind::<{ STRICT }>(vec![]);
+                self.unwrap_bind("literal", bind)
+            }
+            Err(e) => self.err(e),
+        }
+    }
+
+    fn plan_path<const STRICT: bool>(
+        &mut self,
+        expr: &ValueExpr,
+        components: &[PathComponent],
+    ) -> Box<dyn EvalExpr> {
+        let expr = self.plan_value::<{ STRICT }>(expr);
+        let mut planned_components = Vec::with_capacity(components.len());
+        for c in components {
+            planned_components.push(match c {
+                PathComponent::Key(k) => eval::expr::EvalPathComponent::Key(k.clone()),
+                PathComponent::Index(i) => eval::expr::EvalPathComponent::Index(*i),
+                PathComponent::KeyExpr(k) => {
+                    eval::expr::EvalPathComponent::KeyExpr(self.plan_value::<{ STRICT }>(k))
+                }
+                PathComponent::IndexExpr(i) => {
+                    eval::expr::EvalPathComponent::IndexExpr(self.plan_value::<{ STRICT }>(i))
+                }
+                _ => return self.err_nyi("path component"),
+            });
+        }
+        let path = EvalPath {
+            expr,
+            components: planned_components,
+        };
+        self.unwrap_bind("path", path.bind::<{ STRICT }>(vec![]))
+    }
+
+    fn plan_var_ref<const STRICT: bool>(
+        &mut self,
+        name: &BindingsName<'static>,
+        scope: &VarRefType,
+    ) -> Box<dyn EvalExpr> {
+        let var = match scope {
+            VarRefType::Global => EvalVarRef::Global(name.clone()),
+            VarRefType::Local | VarRefType::GraphElement => EvalVarRef::Local(name.clone()),
+            _ => return self.err_nyi("variable reference type"),
+        };
+        self.unwrap_bind("var ref", var.bind::<{ STRICT }>(vec![]))
+    }
+
+    fn plan_between<const STRICT: bool>(
+        &mut self,
+        between: &logical::BetweenExpr,
+    ) -> Box<dyn EvalExpr> {
+        let logical::BetweenExpr { value, from, to } = between;
+        let args =
+            self.plan_values::<{ STRICT }, _>([value, from, to].into_iter().map(Box::as_ref));
+        self.unwrap_bind("between", EvalBetweenExpr {}.bind::<{ STRICT }>(args))
+    }
+
+    fn plan_json<const STRICT: bool>(&mut self, json: &logical::JsonExpr) -> Box<dyn EvalExpr> {
+        match json {
+            logical::JsonExpr::Parse(parse) => {
+                let input = self.plan_value::<{ STRICT }>(&parse.input);
+                Box::new(EvalJsonParse::new(input, parse.unique_keys, STRICT))
+            }
+            json => self.plan_json_op::<{ STRICT }>(json),
+        }
+    }
+
+    fn plan_pattern<const STRICT: bool>(&mut self, pm: &PatternMatchExpr) -> Box<dyn EvalExpr> {
+        let PatternMatchExpr { value, pattern } = pm;
+        let bind = match pattern {
+            Pattern::Like(logical::LikeMatch { pattern, escape }) => {
+                match EvalLikeMatch::create(pattern, escape) {
+                    Ok(like) => like.bind::<{ STRICT }>(vec![self.plan_value::<{ STRICT }>(value)]),
+                    Err(err) => Ok(self.err(err) as Box<dyn EvalExpr>),
+                }
+            }
+            Pattern::LikeNonStringNonLiteral(logical::LikeNonStringNonLiteralMatch {
+                pattern,
+                escape,
+            }) => {
+                let args = self.plan_values::<{ STRICT }, _>(
+                    [value, pattern, escape].into_iter().map(Box::as_ref),
+                );
+                EvalLikeNonStringNonLiteralMatch {}.bind::<{ STRICT }>(args)
+            }
+            _ => Err(BindError::NotYetImplemented("pattern variant".into())),
+        };
+        self.unwrap_bind("pattern expr", bind)
+    }
+
+    fn plan_graph_match_expr<const STRICT: bool>(
+        &mut self,
+        graph_match: &GraphMatchExpr,
+    ) -> Box<dyn EvalExpr> {
+        match self.plan_graph_match::<{ STRICT }>(graph_match) {
+            Ok((graph_match, args)) => {
+                self.unwrap_bind("graphmatch expr", graph_match.bind::<{ STRICT }>(args))
+            }
+            Err(error) => error,
+        }
+    }
+
+    fn plan_graph_call(&mut self, call: &logical::GraphElementCallExpr) -> Box<dyn EvalExpr> {
+        if let Err(e) =
+            check_element_args(call, self.graph_scopes.last().copied()).map_err(planning_error)
+        {
+            return self.err(e);
+        }
+        if call.func == logical::GraphElementFn::PathLength {
+            let Some(arg) = call.args.first() else {
+                return self.err(PlanningError::IllegalState(
+                    "invalid graph plan: PATH_LENGTH has no argument".into(),
+                ));
+            };
+            return Box::new(EvalPathLength::new(
+                arg.name.clone(),
+                GraphVarIndex(arg.index),
+            ));
+        }
+        let args = call
+            .args
+            .iter()
+            .map(|a| (a.name.clone(), GraphVarIndex(a.index)))
+            .collect();
+        let mut property = None;
+        let func = match &call.func {
+            logical::GraphElementFn::ElementId => ElementFn::ElementId,
+            logical::GraphElementFn::Same => ElementFn::Same,
+            logical::GraphElementFn::AllDifferent => ElementFn::AllDifferent,
+            logical::GraphElementFn::PropertyExists(name) => {
+                property = Some(name.clone());
+                ElementFn::PropertyExists
+            }
+            logical::GraphElementFn::IsLabeled(label) => {
+                match label_filter(label).map_err(planning_error) {
+                    Ok(label) => ElementFn::IsLabeled(label),
+                    Err(e) => return self.err(e),
+                }
+            }
+            logical::GraphElementFn::IsDirected => ElementFn::IsDirected,
+            logical::GraphElementFn::IsSourceOf => ElementFn::IsSourceOf,
+            logical::GraphElementFn::IsDestinationOf => ElementFn::IsDestinationOf,
+            _ => return self.err_nyi("graph element function"),
+        };
+        Box::new(EvalGraphElementCall::new(func, property, args))
+    }
+
+    fn plan_graph_group<const STRICT: bool>(
+        &mut self,
+        group: &logical::GraphGroupExpr,
+    ) -> Box<dyn EvalExpr> {
+        if let Some(&(elements, _)) = self.graph_scopes.last() {
+            if group.variable.index >= elements {
+                return self.err(PlanningError::IllegalState(format!(
+                    "invalid graph plan: the aggregate over `{}` names a variable that is not an element variable",
+                    group.variable.name
+                )));
+            }
+        }
+        let element = self.plan_value::<{ STRICT }>(&group.element);
+        Box::new(EvalGraphGroup::new(
+            group.variable.name.clone(),
+            GraphVarIndex(group.variable.index),
+            element,
+        ))
+    }
+
+    /// Here, rewrite `SimpleCaseExpr`s as `SearchedCaseExpr`s
+    fn plan_simple_case<const STRICT: bool>(
+        &mut self,
+        case: &logical::SimpleCase,
+    ) -> Box<dyn EvalExpr> {
+        let cases = case
+            .cases
+            .iter()
+            .map(|(when, then)| {
+                (
+                    self.plan_value::<{ STRICT }>(&ValueExpr::BinaryExpr(
+                        BinaryOp::Eq,
+                        case.expr.clone(),
+                        when.clone(),
+                    )),
+                    self.plan_value::<{ STRICT }>(then),
+                )
+            })
+            .collect();
+        let default = self.plan_case_default::<{ STRICT }>(case.default.as_deref());
+        Box::new(EvalSearchedCaseExpr { cases, default })
+    }
+
+    fn plan_searched_case<const STRICT: bool>(&mut self, case: &SearchedCase) -> Box<dyn EvalExpr> {
+        let cases = case
+            .cases
+            .iter()
+            .map(|(when, then)| {
+                (
+                    self.plan_value::<{ STRICT }>(when),
+                    self.plan_value::<{ STRICT }>(then),
+                )
+            })
+            .collect();
+        let default = self.plan_case_default::<{ STRICT }>(case.default.as_deref());
+        Box::new(EvalSearchedCaseExpr { cases, default })
+    }
+
+    /// If no `ELSE` clause is specified, use implicit `ELSE NULL` (see section 6.9, pg 142 of SQL-92 spec)
+    fn plan_case_default<const STRICT: bool>(
+        &mut self,
+        default: Option<&ValueExpr>,
+    ) -> Box<dyn EvalExpr> {
+        match default {
+            None => self.plan_literal::<{ STRICT }>(&Lit::Null),
+            Some(def) => self.plan_value::<{ STRICT }>(def),
+        }
+    }
+
+    fn plan_cast<const STRICT: bool>(&mut self, cast: &logical::CastExpr) -> Box<dyn EvalExpr> {
+        if !is_cast_target(&cast.as_type) {
+            return self.err(PlanningError::IllegalState(format!(
+                "there is no cast to {}",
+                match cast.as_type {
+                    Type::NullType => "NULL",
+                    _ => "MISSING",
+                }
+            )));
+        }
+        let expr = self.plan_value::<{ STRICT }>(&cast.expr);
+        Box::new(EvalCastExpr {
+            expr,
+            as_type: cast.as_type.clone(),
+            strict: STRICT,
+        })
+    }
+
+    /// NULLIF can be rewritten using CASE WHEN expressions as per section 6.9 pg 142 of SQL-92 spec:
+    ///     1) NULLIF (V1, V2) is equivalent to the following `<case specification>`:
+    ///         CASE WHEN V1=V2 THEN NULL ELSE V1 END
+    fn plan_null_if<const STRICT: bool>(&mut self, n: &logical::NullIfExpr) -> Box<dyn EvalExpr> {
+        let rewritten_as_case = ValueExpr::SearchedCase(SearchedCase {
+            cases: vec![(
+                Box::new(ValueExpr::BinaryExpr(
+                    BinaryOp::Eq,
+                    n.lhs.clone(),
+                    n.rhs.clone(),
+                )),
+                Box::new(ValueExpr::Lit(Box::new(Lit::Null))),
+            )],
+            default: Some(n.lhs.clone()),
+        });
+        self.plan_value::<{ STRICT }>(&rewritten_as_case)
+    }
+
+    fn plan_coalesce<const STRICT: bool>(
+        &mut self,
+        c: &logical::CoalesceExpr,
+    ) -> Box<dyn EvalExpr> {
+        // COALESCE can be rewritten using CASE WHEN expressions as per section 6.9 pg 142 of SQL-92 spec:
+        //     2) COALESCE (V1, V2) is equivalent to the following <case specification>:
+        //         CASE WHEN V1 IS NOT NULL THEN V1 ELSE V2 END
+        //
+        //     3) COALESCE (V1, V2, . . . ,n ), for n >= 3, is equivalent to the following <case specification>:
+        //         CASE WHEN V1 IS NOT NULL THEN V1 ELSE COALESCE (V2, . . . ,n )
+        //         END
+        fn as_case(v: &ValueExpr, elems: &[ValueExpr]) -> ValueExpr {
+            let sc = SearchedCase {
+                cases: vec![(
+                    Box::new(ValueExpr::IsTypeExpr(IsTypeExpr {
+                        not: true,
+                        expr: Box::new(v.clone()),
+                        is_type: Type::NullType,
+                    })),
+                    Box::new(v.clone()),
+                )],
+                default: elems.first().map(|v2| Box::new(as_case(v2, &elems[1..]))),
+            };
+            ValueExpr::SearchedCase(sc)
+        }
+        match c.elements.split_first() {
+            Some((first, rest)) => self.plan_value::<{ STRICT }>(&as_case(first, rest)),
+            None => self.err(PlanningError::IllegalState(
+                "Wrong number of arguments to coalesce".to_string(),
+            )),
+        }
+    }
+
+    fn plan_lookup(&mut self, candidates: &[ValueExpr]) -> Box<dyn EvalExpr> {
+        // Each candidate is a probe: one that finds no value is skipped for the next,
+        // so its path steps must not raise STRICT errors. The candidates are variable
+        // references and paths of one key on them, which the planner builds. When none
+        // has a value the lookup is MISSING, with no error: it cannot tell a name that
+        // nothing binds from a variable bound to MISSING, as `v` in
+        // `SELECT VALUE v FROM << MISSING >> AS v`.
+        let lookups = self.plan_values::<false, _>(candidates.iter());
+        Box::new(EvalDynamicLookup { lookups })
+    }
+
+    fn plan_call_args<const STRICT: bool>(
+        &mut self,
+        call: &logical::CallExpr,
+    ) -> Vec<Box<dyn EvalExpr>> {
+        if call.name != CallName::Exists {
+            return self.plan_values::<{ STRICT }, _>(call.arguments.iter());
+        }
+        // The subquery of an `EXISTS` is read only for whether it has a row.
+        call.arguments
+            .iter()
+            .map(|arg| {
+                self.exists_subquery = matches!(arg, ValueExpr::SubQueryExpr(_));
+                let arg = self.plan_value::<{ STRICT }>(arg);
+                self.exists_subquery = false;
+                arg
+            })
+            .collect()
+    }
+
+    /// The evaluator of a call of `name` on `args`, which are already planned.
+    fn plan_call<const STRICT: bool>(
+        &mut self,
+        name: &CallName,
+        args: Vec<Box<dyn EvalExpr>>,
+    ) -> Box<dyn EvalExpr> {
+        let (name, bind) = match name {
+            CallName::Lower => ("lower", EvalStringFn::Lower.bind::<{ STRICT }>(args)),
+            CallName::Upper => ("upper", EvalStringFn::Upper.bind::<{ STRICT }>(args)),
+            CallName::CharLength => (
+                "char_length",
+                EvalStringFn::CharLength.bind::<{ STRICT }>(args),
+            ),
+            CallName::OctetLength => (
+                "octet_length",
+                EvalStringFn::OctetLength.bind::<{ STRICT }>(args),
+            ),
+            CallName::BitLength => (
+                "bit_length",
+                EvalStringFn::BitLength.bind::<{ STRICT }>(args),
+            ),
+            CallName::LTrim => ("ltrim", EvalTrimFn::Start.bind::<{ STRICT }>(args)),
+            CallName::BTrim => ("btrim", EvalTrimFn::Both.bind::<{ STRICT }>(args)),
+            CallName::RTrim => ("rtrim", EvalTrimFn::End.bind::<{ STRICT }>(args)),
+            CallName::Substring => ("substring", EvalFnSubstring {}.bind::<{ STRICT }>(args)),
+            CallName::Position => ("position", EvalFnPosition {}.bind::<{ STRICT }>(args)),
+            CallName::Overlay => ("overlay", EvalFnOverlay {}.bind::<{ STRICT }>(args)),
+            CallName::Exists => ("exists", EvalFnExists {}.bind::<{ STRICT }>(args)),
+            CallName::Abs => ("abs", EvalFnAbs {}.bind::<{ STRICT }>(args)),
+            CallName::Mod => ("mod", EvalOpBinary::Mod.bind::<{ STRICT }>(args)),
+            CallName::Cardinality => ("cardinality", EvalFnCardinality {}.bind::<{ STRICT }>(args)),
+            CallName::CollToScalar => (
+                "coll_to_scalar",
+                EvalFnCollToScalar {}.bind::<{ STRICT }>(args),
+            ),
+            CallName::ExtractYear => ("extract year", EvalExtractFn::Year.bind::<{ STRICT }>(args)),
+            CallName::ExtractMonth => (
+                "extract month",
+                EvalExtractFn::Month.bind::<{ STRICT }>(args),
+            ),
+            CallName::ExtractDay => ("extract day", EvalExtractFn::Day.bind::<{ STRICT }>(args)),
+            CallName::ExtractHour => ("extract hour", EvalExtractFn::Hour.bind::<{ STRICT }>(args)),
+            CallName::ExtractMinute => (
+                "extract minute",
+                EvalExtractFn::Minute.bind::<{ STRICT }>(args),
+            ),
+            CallName::ExtractSecond => (
+                "extract second",
+                EvalExtractFn::Second.bind::<{ STRICT }>(args),
+            ),
+            CallName::ExtractTimezoneHour => (
+                "extract timezone_hour",
+                EvalExtractFn::TzHour.bind::<{ STRICT }>(args),
+            ),
+            CallName::ExtractTimezoneMinute => (
+                "extract timezone_minute",
+                EvalExtractFn::TzMinute.bind::<{ STRICT }>(args),
+            ),
+
+            CallName::CollAvg(setq) => (
+                "coll_avg",
+                setq.try_into()
+                    .and_then(|setq| EvalCollFn::Avg(setq).bind::<{ STRICT }>(args)),
+            ),
+            CallName::CollCount(setq) => (
+                "coll_count",
+                setq.try_into()
+                    .and_then(|setq| EvalCollFn::Count(setq).bind::<{ STRICT }>(args)),
+            ),
+            CallName::CollMax(setq) => (
+                "coll_max",
+                setq.try_into()
+                    .and_then(|setq| EvalCollFn::Max(setq).bind::<{ STRICT }>(args)),
+            ),
+            CallName::CollMin(setq) => (
+                "coll_min",
+                setq.try_into()
+                    .and_then(|setq| EvalCollFn::Min(setq).bind::<{ STRICT }>(args)),
+            ),
+            CallName::CollSum(setq) => (
+                "coll_sum",
+                setq.try_into()
+                    .and_then(|setq| EvalCollFn::Sum(setq).bind::<{ STRICT }>(args)),
+            ),
+            CallName::CollAny(setq) => (
+                "coll_any",
+                setq.try_into()
+                    .and_then(|setq| EvalCollFn::Any(setq).bind::<{ STRICT }>(args)),
+            ),
+            CallName::CollEvery(setq) => (
+                "coll_every",
+                setq.try_into()
+                    .and_then(|setq| EvalCollFn::Every(setq).bind::<{ STRICT }>(args)),
+            ),
+            CallName::ByName(name) => {
+                let plan = match self.catalog.get_function(name) {
+                    None => {
+                        self.errors.push(PlanningError::IllegalState(format!(
+                            "Function call spec {name} does not exist in catalog",
+                        )));
+
+                        Ok(Box::new(ErrorNode::new()) as Box<dyn EvalExpr>)
+                    }
+                    Some(function) => match function.entry() {
+                        FunctionEntryFunction::Scalar(_) => {
+                            todo!("Scalar functions in catalog by name")
+                        }
+                        FunctionEntryFunction::Table(tbl_fn) => Ok(Box::new(EvalFnBaseTableExpr {
+                            args,
+                            expr: tbl_fn.plan_eval(),
+                        })
+                            as Box<dyn EvalExpr>),
+                        FunctionEntryFunction::Aggregate() => {
+                            todo!("Aggregate functions in catalog by name")
+                        }
+                        _ => Err(BindError::NotYetImplemented(
+                            "catalog function variant".into(),
+                        )),
+                    },
+                };
+                (name.as_str(), plan)
+            }
+            CallName::ById(name, oid, overload_idx) => {
+                let func = self.catalog.get_function_by_id(*oid);
+                let plan = match func {
+                    Some(func) => match func.entry() {
+                        FunctionEntryFunction::Table(_) => {
+                            todo!("table functions in catalog by id")
+                        }
+                        FunctionEntryFunction::Scalar(scfn) => match scfn.get(*overload_idx) {
+                            None => {
+                                self.errors.push(PlanningError::IllegalState(format!(
+                                        "Function call spec {name} overload #{overload_idx} does not exist in catalog",
+                                    )));
+
+                                Ok(Box::new(ErrorNode::new()) as Box<dyn EvalExpr>)
+                            }
+                            Some(overload) => overload.clone().bind::<{ STRICT }>(args),
+                        },
+                        FunctionEntryFunction::Aggregate() => {
+                            todo!("Aggregate functions in catalog by id")
+                        }
+                        _ => Err(BindError::NotYetImplemented(
+                            "catalog function variant".into(),
+                        )),
+                    },
+                    None => {
+                        self.errors.push(PlanningError::IllegalState(format!(
+                            "Function call spec {name} does not exist in catalog",
+                        )));
+
+                        Ok(Box::new(ErrorNode::new()) as Box<dyn EvalExpr>)
+                    }
+                };
+                (name.as_str(), plan)
+            }
+            _ => (
+                "function",
+                Err(BindError::NotYetImplemented("function variant".into())),
+            ),
+        };
         self.unwrap_bind(name, bind)
     }
 
@@ -1382,6 +1330,81 @@ fn planning_error(e: LowerError) -> PlanningError {
         LowerError::NotYetImplemented(what) => PlanningError::NotYetImplemented(what),
         other => PlanningError::IllegalState(other.to_string()),
     }
+}
+
+fn not_yet_implemented(feature: &str) -> PlanningError {
+    PlanningError::NotYetImplemented(format!("{feature} not yet implemented in evaluator"))
+}
+
+/// The kind of the JSON query operator `json`, its path and options checked, and its operands.
+fn json_op(
+    json: &logical::JsonExpr,
+) -> Result<(JsonOpKind, JsonOpSite, &logical::JsonApiExpr), PlanningError> {
+    use logical::JsonExpr;
+    if let Err(e) = json.validate() {
+        return Err(PlanningError::InvalidPlan(format!(
+            "{}: {e}",
+            e.code().name()
+        )));
+    }
+    let api = match json {
+        JsonExpr::Value(v) => &v.api,
+        JsonExpr::Query(q) => &q.api,
+        JsonExpr::Exists(e) => &e.api,
+        JsonExpr::Parse(_) => return Err(not_yet_implemented("JSON(...) as a query operator")),
+        _ => return Err(not_yet_implemented("this JSON operator")),
+    };
+    let names: Vec<&str> = api.passing.iter().map(|p| p.name.as_str()).collect();
+    let specs = api
+        .passing
+        .iter()
+        .map(|p| PassingSpec::new(p.format_json, p.typed_json, p.int_width))
+        .collect();
+    let site = match JsonOpSite::new(&api.path.path, &names, specs) {
+        Ok(site) => site,
+        Err(e) => return Err(PlanningError::InvalidPlan(e.to_string())),
+    };
+    let kind = match json {
+        JsonExpr::Value(v) => {
+            let default = |on: &logical::JsonValueOn| match on {
+                logical::JsonValueOn::Default(lit) => match plan_lit(lit) {
+                    // A CHAR(n) default is kept unpadded in the plan: pad it once here, with the bound
+                    // `padded_default` checks.
+                    Ok(Value::String(s)) => {
+                        match partiql_json::cast::padded_default(*s, &v.returning) {
+                            Ok(s) => Ok(Value::from(s)),
+                            Err(e) => Err(PlanningError::InvalidPlan(e.to_string())),
+                        }
+                    }
+                    other => other,
+                },
+                _ => Ok(Value::Null),
+            };
+            let (on_empty, on_error) = match (default(&v.on_empty), default(&v.on_error)) {
+                (Ok(a), Ok(b)) => (a, b),
+                (Err(e), _) | (_, Err(e)) => return Err(e),
+            };
+            JsonOpKind::Value {
+                options: JsonValueOptions::new(
+                    v.returning,
+                    matches!(v.on_empty, logical::JsonValueOn::Default(_)),
+                    matches!(v.on_error, logical::JsonValueOn::Default(_)),
+                ),
+                on_empty,
+                on_error,
+            }
+        }
+        JsonExpr::Query(q) => JsonOpKind::Query(JsonQueryOptions::new(
+            q.returning,
+            q.wrapper,
+            q.quotes,
+            q.on_empty,
+            q.on_error,
+        )),
+        JsonExpr::Exists(e) => JsonOpKind::Exists(e.on_error),
+        _ => return Err(not_yet_implemented("this JSON operator")),
+    };
+    Ok((kind, site, api))
 }
 
 fn plan_lit(lit: &Lit) -> Result<Value, PlanningError> {
