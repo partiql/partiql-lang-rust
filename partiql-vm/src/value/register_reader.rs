@@ -51,9 +51,10 @@ impl<'a> RegisterReader<'a> {
     /// [`row_shape`](super::Shape::row_shape) of the query's shape.
     ///
     /// # Errors
-    /// [`EngineError::TypeError`] for a value that a [`Value`] made here cannot hold: an Ion
-    /// variant, or a date outside the years -9999 to 9999. [`EngineError::IllegalState`] for a
-    /// shape that names a register the row does not have.
+    /// [`EngineError::TypeError`] for a value that a [`Value`] made here cannot hold, at any
+    /// depth: an Ion variant, a date or timestamp outside the years -9999 to 9999, a value of
+    /// type JSON that is not an SQL/JSON item, or a graph with such a value.
+    /// [`EngineError::IllegalState`] for a shape that names a register the row does not have.
     pub fn to_value(&self, shape: &RowShape) -> Result<Value> {
         match shape {
             RowShape::Struct(fields) => {

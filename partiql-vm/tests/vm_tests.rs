@@ -343,6 +343,16 @@ impl ExecutionCatalog for TestExecutionCatalog {
 
 // --- Result extraction ---
 
+fn has_variant(value: &Value) -> bool {
+    match value {
+        Value::Variant(_) => true,
+        Value::Tuple(tuple) => tuple.values().any(has_variant),
+        Value::List(list) => list.iter().any(has_variant),
+        Value::Bag(bag) => bag.iter().any(has_variant),
+        _ => false,
+    }
+}
+
 fn row_to_value(row: &RegisterReader<'_>, shape: &Shape) -> Value {
     match shape.row_shape() {
         RowShape::Struct(fields) => {
@@ -591,8 +601,16 @@ fn try_eval_vm_mode(
                     let value = row_to_value(&row, &shape);
                     // A copy of the row is the same value, but an Ion variant can't be copied
                     match row.to_value(shape.row_shape()) {
-                        Ok(copy) => assert_eq!(copy, value, "a copy of a row of `{query}`"),
-                        Err(e) => assert!(e.to_string().contains("has an Ion value"), "{e}"),
+                        Ok(copy) => {
+                            assert_eq!(copy, value, "a copy of a row of `{query}`");
+                            // Equal numbers may differ in type or scale
+                            let (copy, value) = (format!("{copy:?}"), format!("{value:?}"));
+                            assert_eq!(copy, value, "a copy of a row of `{query}`");
+                        }
+                        Err(e) => {
+                            assert!(e.to_string().contains("has an Ion value"), "{e}");
+                            assert!(has_variant(&value), "no Ion variant in {value:?}: {e}");
+                        }
                     }
                     results.push(value);
                 }
