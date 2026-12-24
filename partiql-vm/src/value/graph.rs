@@ -21,6 +21,7 @@ use crate::arena::Arena;
 use crate::error::{EngineError, Result};
 use ordered_float::OrderedFloat;
 use partiql_graph::kernel::{NodePayloads, NodeProperty};
+use partiql_graph_store::GraphStoreHandle;
 use partiql_value::{
     BindingsName, Derived, GElemRef, GNodeId, Graph, GraphPayload, GraphTopology, SimpleGraph,
     Tuple, Value,
@@ -107,7 +108,6 @@ impl VmGraph {
         let i = match elem {
             GElemRef::Node(n) => n.index(),
             GElemRef::Edge(e) => self.topology.node_count().checked_add(e.index())?,
-            _ => return None,
         };
         self.payloads.get(i)?.as_ref()
     }
@@ -292,7 +292,7 @@ impl GraphPayload for ValueOwned {
 }
 
 /// A `partiql_value` value as a VM value, or why the VM cannot hold it exactly.
-fn from_value(value: &Value) -> std::result::Result<ValueOwned, String> {
+pub(crate) fn from_value(value: &Value) -> std::result::Result<ValueOwned, String> {
     Ok(match value {
         Value::Null => ValueOwned::Null,
         Value::Missing => ValueOwned::Missing,
@@ -332,6 +332,7 @@ fn from_value(value: &Value) -> std::result::Result<ValueOwned, String> {
                     other => format!("has a graph the VM cannot hold: {other}"),
                 })?,
             )),
+            Graph::Store(store) => ValueOwned::Graph(GraphHandle::from(store.clone())),
             _ => return Err("has a kind of graph the VM cannot hold".into()),
         },
         Value::Variant(_) => {
@@ -471,6 +472,9 @@ fn to_value(value: &ValueOwned) -> std::result::Result<Value, String> {
             })?;
             Value::from(Graph::Simple(Rc::new(simple)))
         }
+        ValueOwned::Graph(GraphHandle::Store(store)) => {
+            Value::from(Graph::Store(store.as_ref().clone()))
+        }
     })
 }
 
@@ -518,14 +522,13 @@ fn timestamp_to_value(ts: Timestamp) -> Option<partiql_value::DateTime> {
 }
 
 /// A graph value as the VM holds it, shared: a copy is an `Arc` clone.
-///
-/// Today every graph is a [`VmGraph`], made from a `partiql_value` graph. The enum is
-/// `#[non_exhaustive]` so that a graph read from an external store can be added beside it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum GraphHandle {
     /// A graph value with VM payloads.
     Value(Arc<VmGraph>),
+    /// A graph in a store, which matching reads. It equals only the same store.
+    Store(Arc<GraphStoreHandle>),
 }
 
 impl GraphHandle {
@@ -533,6 +536,7 @@ impl GraphHandle {
     pub fn as_value(&self) -> Option<&Arc<VmGraph>> {
         match self {
             GraphHandle::Value(g) => Some(g),
+            GraphHandle::Store(_) => None,
         }
     }
 
@@ -540,7 +544,9 @@ impl GraphHandle {
     pub(crate) fn as_ref(&self) -> GraphRef<'_> {
         match self {
             // SAFETY: the handle holds the `Arc` for `'_`
-            GraphHandle::Value(g) => GraphRef::Value(unsafe { ValuePtr::new(Arc::as_ptr(g)) }),
+            GraphHandle::Value(g) => GraphRef::Value(unsafe { ArcPtr::new(Arc::as_ptr(g)) }),
+            // SAFETY: as above
+            GraphHandle::Store(s) => GraphRef::Store(unsafe { ArcPtr::new(Arc::as_ptr(s)) }),
         }
     }
 
@@ -552,7 +558,9 @@ impl GraphHandle {
     pub(crate) unsafe fn as_ref_for<'b>(&self) -> GraphRef<'b> {
         match self {
             // SAFETY: the caller keeps the `Arc` alive for `'b`
-            GraphHandle::Value(g) => GraphRef::Value(unsafe { ValuePtr::new(Arc::as_ptr(g)) }),
+            GraphHandle::Value(g) => GraphRef::Value(unsafe { ArcPtr::new(Arc::as_ptr(g)) }),
+            // SAFETY: as above
+            GraphHandle::Store(s) => GraphRef::Store(unsafe { ArcPtr::new(Arc::as_ptr(s)) }),
         }
     }
 }
@@ -560,6 +568,13 @@ impl GraphHandle {
 impl From<Arc<VmGraph>> for GraphHandle {
     fn from(graph: Arc<VmGraph>) -> Self {
         GraphHandle::Value(graph)
+    }
+}
+
+impl From<GraphStoreHandle> for GraphHandle {
+    fn from(store: GraphStoreHandle) -> Self {
+        // `ArcPtr` needs a thin pointer to a sized value, which the handle's own `Arc<dyn _>` is not.
+        GraphHandle::Store(Arc::new(store))
     }
 }
 
@@ -574,36 +589,55 @@ impl From<Arc<VmGraph>> for GraphHandle {
 /// when the arena's list grows, and the graph does not.
 #[derive(Clone, Copy)]
 pub(crate) enum GraphRef<'a> {
-    Value(ValuePtr<'a>),
+    Value(ArcPtr<'a, VmGraph>),
+    Store(ArcPtr<'a, GraphStoreHandle>),
 }
 
-/// A pointer from `Arc::as_ptr` to a [`VmGraph`] whose `Arc` is alive for `'a`. It is a raw
-/// pointer, not a `&'a VmGraph`, so that it keeps the provenance of the whole allocation and
+/// A pointer from `Arc::as_ptr` to a `T` whose `Arc` is alive for `'a`. It is a raw pointer, not
+/// a `&'a T`, so that it keeps the provenance of the whole allocation and
 /// [`GraphRef::to_handle`] may add to the `Arc`'s count.
-#[derive(Clone, Copy)]
-pub(crate) struct ValuePtr<'a> {
-    ptr: *const VmGraph,
-    _graph: PhantomData<&'a VmGraph>,
+pub(crate) struct ArcPtr<'a, T> {
+    ptr: *const T,
+    _graph: PhantomData<&'a T>,
 }
 
-// SAFETY: a `ValuePtr` is a shared reference to a `VmGraph`, which is `Send + Sync`.
-unsafe impl Send for ValuePtr<'_> {}
-// SAFETY: as above.
-unsafe impl Sync for ValuePtr<'_> {}
+impl<T> Clone for ArcPtr<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
 
-impl<'a> ValuePtr<'a> {
+impl<T> Copy for ArcPtr<'_, T> {}
+
+// SAFETY: an `ArcPtr` stands for a `&T`, which is `Send` when `T: Sync`, and it can make an
+// `Arc<T>`, which is `Send` when `T: Send + Sync`.
+unsafe impl<T: Send + Sync> Send for ArcPtr<'_, T> {}
+// SAFETY: as above.
+unsafe impl<T: Send + Sync> Sync for ArcPtr<'_, T> {}
+
+impl<'a, T> ArcPtr<'a, T> {
     /// # Safety
     /// `ptr` must come from `Arc::as_ptr` of an `Arc` that stays alive for `'a`.
-    unsafe fn new(ptr: *const VmGraph) -> Self {
-        ValuePtr {
+    unsafe fn new(ptr: *const T) -> Self {
+        ArcPtr {
             ptr,
             _graph: PhantomData,
         }
     }
 
-    fn get(self) -> &'a VmGraph {
+    fn get(self) -> &'a T {
         // SAFETY: the `Arc` is alive for `'a` (see `new`)
         unsafe { &*self.ptr }
+    }
+
+    /// Another `Arc` to the same `T`.
+    fn to_arc(self) -> Arc<T> {
+        // SAFETY: `ptr` came from `Arc::as_ptr` of an `Arc` that is alive for `'a` (see `new`),
+        // so its count is at least one while this adds one.
+        unsafe {
+            Arc::increment_strong_count(self.ptr);
+            Arc::from_raw(self.ptr)
+        }
     }
 }
 
@@ -611,20 +645,19 @@ impl GraphRef<'_> {
     /// A new handle to the graph, which outlives whatever lent this reference.
     pub(crate) fn to_handle(self) -> GraphHandle {
         match self {
-            // SAFETY: `g.ptr` came from `Arc::as_ptr` of an `Arc` that is alive for `'a` (see
-            // `ValuePtr::new`), so its count is at least one while this adds one.
-            GraphRef::Value(g) => GraphHandle::Value(unsafe {
-                Arc::increment_strong_count(g.ptr);
-                Arc::from_raw(g.ptr)
-            }),
+            GraphRef::Value(g) => GraphHandle::Value(g.to_arc()),
+            GraphRef::Store(s) => GraphHandle::Store(s.to_arc()),
         }
     }
 
     /// Compares two graphs: structurally for graph values, by the rules of
-    /// [`partiql_value::SimpleGraph`].
+    /// [`partiql_value::SimpleGraph`], and by identity for stores, which come after them.
     pub(crate) fn cmp(self, other: GraphRef<'_>) -> Ordering {
         match (self, other) {
             (GraphRef::Value(a), GraphRef::Value(b)) => a.get().cmp(b.get()),
+            (GraphRef::Store(a), GraphRef::Store(b)) => a.get().cmp(b.get()),
+            (GraphRef::Value(_), GraphRef::Store(_)) => Ordering::Less,
+            (GraphRef::Store(_), GraphRef::Value(_)) => Ordering::Greater,
         }
     }
 
@@ -632,6 +665,7 @@ impl GraphRef<'_> {
     pub(crate) fn hash<H: Hasher>(self, state: &mut H) {
         match self {
             GraphRef::Value(g) => g.get().hash(state),
+            GraphRef::Store(s) => s.get().hash(state),
         }
     }
 }
@@ -640,6 +674,7 @@ impl fmt::Debug for GraphRef<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             GraphRef::Value(g) => fmt::Debug::fmt(g.get(), f),
+            GraphRef::Store(s) => fmt::Debug::fmt(s.get(), f),
         }
     }
 }
@@ -649,6 +684,8 @@ mod tests {
     use super::*;
     use crate::arena::Arena;
     use crate::value::{value_ref_to_owned, ValueRef};
+    use partiql_graph_store::testkit::ShardedTestStore;
+    use partiql_graph_store::GraphStore;
     use partiql_value::{bag, list, tuple, DateTime, EdgeDirection, GraphBuilder};
     use rust_decimal::Decimal;
     use std::collections::hash_map::DefaultHasher;
@@ -883,5 +920,25 @@ mod tests {
         );
         drop(owned);
         assert_eq!(Arc::strong_count(&g), 1);
+    }
+
+    /// The same for a store.
+    #[test]
+    fn arenas_own_their_stores() {
+        let store = Arc::new(ShardedTestStore::new(1).node("a", &[], &[]));
+        let handle = || GraphHandle::from(GraphStoreHandle::from(Arc::clone(&store)));
+        let arena = Arena::new(64);
+        let before = arena.mark();
+        let r = arena.alloc_graph(handle());
+        assert!(r.cmp(handle().as_ref()).is_eq());
+        let kept = r.to_handle();
+        arena.rewind(before);
+        assert_eq!(Arc::strong_count(&store), 2, "only the kept handle is left");
+        let GraphHandle::Store(kept_store) = &kept else {
+            panic!("a store");
+        };
+        assert_eq!(kept_store.node_count(), 1);
+        drop(kept);
+        assert_eq!(Arc::strong_count(&store), 1);
     }
 }

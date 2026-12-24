@@ -1,5 +1,6 @@
 use crate::string_graph::StringGraphTypes;
 use crate::types::GraphTypes;
+use partiql_graph_store::ElemKind;
 use partiql_logical::graph::bind_name::BindNameExt;
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -342,13 +343,13 @@ pub trait GraphPlanConvert<In: GraphTypes, Out: GraphTypes>: Debug {
     }
     fn convert_node_filter(&self, node: &NodeFilter<In>) -> NodeFilter<Out> {
         NodeFilter {
-            label: self.convert_label_filter(&node.label),
+            label: self.convert_label_filter(&node.label, ElemKind::Node),
             filter: node.filter.clone(),
         }
     }
     fn convert_edge_filter(&self, edge: &EdgeFilter<In>) -> EdgeFilter<Out> {
         EdgeFilter {
-            label: self.convert_label_filter(&edge.label),
+            label: self.convert_label_filter(&edge.label, ElemKind::Edge),
             filter: edge.filter.clone(),
         }
     }
@@ -359,7 +360,8 @@ pub trait GraphPlanConvert<In: GraphTypes, Out: GraphTypes>: Debug {
         }
     }
 
-    fn convert_label_filter(&self, node: &LabelFilter<In>) -> LabelFilter<Out>;
+    /// Converts the label expression of a node or an edge.
+    fn convert_label_filter(&self, label: &LabelFilter<In>, kind: ElemKind) -> LabelFilter<Out>;
     fn convert_binder(&self, binder: &BindSpec<In>) -> BindSpec<Out>;
 }
 

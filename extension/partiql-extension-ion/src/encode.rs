@@ -454,7 +454,6 @@ where
             let dir = match ends.direction {
                 EdgeDirection::Directed => "->",
                 EdgeDirection::Undirected => "--",
-                _ => return Err(IonEncodeError::UnsupportedType("edge direction")),
             };
             writer.set_field_name("ends");
             writer.step_in(IonType::SExp)?;

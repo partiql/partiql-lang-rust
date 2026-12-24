@@ -1,0 +1,26 @@
+[package]
+name = "partiql-graph-store"
+description = "The trait a graph store implements for PartiQL graph queries"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license = "Apache-2.0"
+readme = "../README.md"
+keywords = ["sql", "graph", "query", "compilers", "interpreters"]
+categories = ["database", "compilers"]
+exclude = [
+    "**/.git/**",
+    "**/.github/**",
+    "**/.travis.yml",
+    "**/.appveyor.yml",
+]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+bench = false
+
+[features]
+# A small sharded store and the checks every store must pass, for tests. Not for production.
+testkit = []

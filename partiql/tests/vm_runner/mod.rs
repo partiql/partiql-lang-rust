@@ -16,12 +16,15 @@ use partiql_vm::source::{
     BufferStability, CatalogScans, DataSource, DataSourceHandle, DataSourceMetadata, PhysicalType,
     RegisterWriter, ScanId, ScanLayout, ScanSource, ScanSourceType, ValueWriter,
 };
-use partiql_vm::value::{RegisterReader, RowShape, Shape, ValueType, ValueView, VmGraph};
+use partiql_vm::value::{
+    GraphHandle, RegisterReader, RowShape, Shape, ValueType, ValueView, VmGraph,
+};
 use partiql_vm::{
     CompilationCatalog, CompilationContext, EngineError, EvaluationMode, ExecutionCatalog,
     ExecutionContext, ExecutionResult, PartiQLVM, PlanCompiler,
 };
 use std::cell::RefCell;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
@@ -109,17 +112,28 @@ pub fn run_vm_rows(
         Err(e) => return fail(e.to_string()),
     };
     let shape = vm.shape().clone();
-    let ExecutionResult::Query(iter) = vm.execute().expect("execute");
+    let ExecutionResult::Query(mut iter) = vm.execute().expect("execute");
     let mut error = None;
-    for row in iter {
+    loop {
+        // A panic, such as a graph store's, ends the query. It goes on to the test after that.
+        let next = catch_unwind(AssertUnwindSafe(|| {
+            iter.next().map(|r| r.map(|r| row_to_value(&r, &shape)))
+        }));
+        let next = next.unwrap_or_else(|panic| {
+            let after = iter.next().map(|r| r.is_ok());
+            assert_eq!(after, None, "the query went on after a panic");
+            resume_unwind(panic)
+        });
+        let Some(row) = next else { break };
         match row {
-            Ok(row) => each(row_to_value(&row, &shape)),
+            Ok(row) => each(row),
             Err(e) => {
                 error = Some(e.to_string());
                 break;
             }
         }
     }
+    drop(iter);
     let result = match error {
         Some(e) => Err(e),
         None => Ok(shape),
@@ -598,9 +612,11 @@ thread_local! {
 /// A `partiql_value` graph as the VM holds it, sharing its topology. One graph value gives the
 /// same VM graph on every run, so what the VM keeps with it, such as its seed indexes, lasts
 /// as long as the value, as `partiql-eval`'s does with the value itself.
-fn vm_graph(graph: &partiql_value::Graph) -> partiql_vm::Result<Arc<VmGraph>> {
-    let partiql_value::Graph::Simple(g) = graph else {
-        return Err(EngineError::NotImplemented);
+fn vm_graph(graph: &partiql_value::Graph) -> partiql_vm::Result<GraphHandle> {
+    let g = match graph {
+        partiql_value::Graph::Simple(g) => g,
+        partiql_value::Graph::Store(store) => return Ok(GraphHandle::from(store.clone())),
+        _ => return Err(EngineError::NotImplemented),
     };
     VM_GRAPHS.with(|graphs| {
         let mut graphs = graphs.borrow_mut();
@@ -610,11 +626,11 @@ fn vm_graph(graph: &partiql_value::Graph) -> partiql_vm::Result<Arc<VmGraph>> {
             .iter()
             .find(|(value, _)| value.as_ptr() == Rc::as_ptr(g))
         {
-            return Ok(Arc::clone(vm));
+            return Ok(GraphHandle::from(Arc::clone(vm)));
         }
         let vm = VmGraph::try_from_simple(g)?;
         graphs.push((Rc::downgrade(g), Arc::clone(&vm)));
-        Ok(vm)
+        Ok(GraphHandle::from(vm))
     })
 }
 

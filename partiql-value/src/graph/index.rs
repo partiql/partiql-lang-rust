@@ -1,6 +1,6 @@
 //! Per-node adjacency of a graph.
 
-use super::{EdgeDirection, GEdgeId, GElemRef, GLabelId, GNodeId, GraphTopology};
+use super::{Adjacent, EdgeDirection, GEdgeId, GElemRef, GLabelId, GNodeId, GraphTopology};
 use std::collections::HashMap;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -20,27 +20,14 @@ fn count_build() {
     BUILDS.with(|b| b.set(b.get() + 1));
 }
 
-/// The edges at one node, seen from that node.
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
-#[non_exhaustive]
-pub enum Adjacent {
-    /// Directed edges whose source is the node.
-    Out,
-    /// Directed edges whose destination is the node.
-    In,
-    /// Undirected edges with the node as an endpoint.
-    Undirected,
-}
+const ADJACENT: [Adjacent; 3] = [Adjacent::Out, Adjacent::In, Adjacent::Undirected];
 
-impl Adjacent {
-    const ALL: [Adjacent; 3] = [Adjacent::Out, Adjacent::In, Adjacent::Undirected];
-
-    fn slot(self) -> usize {
-        match self {
-            Adjacent::Out => 0,
-            Adjacent::In => 1,
-            Adjacent::Undirected => 2,
-        }
+/// The position of `dir` among a node's ranges in [`GraphIndex`].
+fn slot(dir: Adjacent) -> usize {
+    match dir {
+        Adjacent::Out => 0,
+        Adjacent::In => 1,
+        Adjacent::Undirected => 2,
     }
 }
 
@@ -53,26 +40,15 @@ pub struct Step {
     pub other: GNodeId,
 }
 
-/// The endpoints and direction of an edge.
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct EdgeEnds {
-    /// The source of a directed edge; the first endpoint of an undirected one.
-    pub from: GNodeId,
-    /// The destination of a directed edge; the second endpoint of an undirected one.
-    pub to: GNodeId,
-    /// Whether the edge is directed.
-    pub direction: EdgeDirection,
-}
+/// The endpoints and direction of an edge of a [`GraphTopology`].
+pub type EdgeEnds = partiql_graph_store::EdgeEnds<GNodeId>;
 
-impl EdgeEnds {
-    /// The number of adjacency entries of the edge: one at each end, and one in all for an
-    /// undirected self-loop.
-    pub(super) fn entries(&self) -> u64 {
-        match self.direction {
-            EdgeDirection::Undirected if self.from == self.to => 1,
-            _ => 2,
-        }
+/// The number of adjacency entries of an edge: one at each end, and one in all for an
+/// undirected self-loop.
+pub(super) fn entries(ends: &EdgeEnds) -> u64 {
+    match ends.direction {
+        EdgeDirection::Undirected if ends.from == ends.to => 1,
+        _ => 2,
     }
 }
 
@@ -143,10 +119,10 @@ impl GraphIndex {
             }
         }
 
-        entries.sort_by_key(|(node, dir, step)| (node.0, dir.slot(), step.edge.0, step.other.0));
+        entries.sort_by_key(|(node, dir, step)| (node.0, slot(*dir), step.edge.0, step.other.0));
         let mut offsets = vec![0u32; 3 * nodes + 1];
         for (node, dir, _) in &entries {
-            offsets[3 * node.index() + dir.slot() + 1] += 1;
+            offsets[3 * node.index() + slot(*dir) + 1] += 1;
         }
         for i in 1..offsets.len() {
             offsets[i] += offsets[i - 1];
@@ -162,7 +138,7 @@ impl GraphIndex {
             })
             .collect();
         labeled.sort_by_key(|(node, dir, label, step)| {
-            (node.0, dir.slot(), label.0, step.edge.0, step.other.0)
+            (node.0, slot(*dir), label.0, step.edge.0, step.other.0)
         });
         let mut label_ranges = HashMap::new();
         let mut start = 0;
@@ -188,7 +164,7 @@ impl GraphIndex {
         let slot = node
             .index()
             .checked_mul(3)
-            .and_then(|i| i.checked_add(dir.slot()));
+            .and_then(|i| i.checked_add(slot(dir)));
         let range = slot.and_then(|i| {
             let start = *self.offsets.get(i)?;
             let end = *self.offsets.get(i.checked_add(1)?)?;
@@ -210,7 +186,7 @@ impl GraphIndex {
 
     /// The number of steps at `node`, over every direction.
     pub fn degree(&self, node: GNodeId) -> usize {
-        Adjacent::ALL
+        ADJACENT
             .iter()
             .map(|dir| self.steps(node, *dir).len())
             .sum()

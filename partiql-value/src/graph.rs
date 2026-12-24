@@ -1,5 +1,7 @@
 use crate::{BindingsName, Value};
+use partiql_graph_store::{Elem, ElemKey, GraphStoreHandle};
 use std::any::{Any, TypeId};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::rc::Rc;
@@ -7,13 +9,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
 
 pub use canonical::GraphPayload;
-pub use index::{Adjacent, EdgeEnds, GraphIndex, Step};
+pub use index::{EdgeEnds, GraphIndex, Step};
+pub use partiql_graph_store::{Adjacent, EdgeDirection};
+pub use store::property_value;
 pub use topology::GraphTopology;
 
 mod canonical;
 mod index;
 #[cfg(feature = "serde")]
 mod serde_impl;
+mod store;
 #[cfg(test)]
 mod tests;
 mod topology;
@@ -30,10 +35,10 @@ pub mod graph_test_support {
 
 /// A graph value.
 ///
-/// Equality, hashing and ordering are structural; they do not depend on the order in which
+/// Equality, hashing and ordering of a [`Graph::Simple`] are structural; they do not depend on the order in which
 /// elements or labels were added. See [`SimpleGraph`] for the rules.
 ///
-/// With the `serde` feature, a graph serializes in the shape of the Ion `$graph::` literal:
+/// With the `serde` feature, a [`Graph::Simple`] serializes in the shape of the Ion `$graph::` literal:
 ///
 /// ```json
 /// {"nodes": [{"id": "n1", "labels": ["A"], "payload": 1}],
@@ -50,12 +55,24 @@ pub mod graph_test_support {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Graph {
+    /// A graph in memory.
     Simple(Rc<SimpleGraph>),
+    /// A graph in a store of another kind, which graph patterns read as they match.
+    ///
+    /// It equals only the same store: two stores are compared by identity, never by what they
+    /// hold. It has no literal form, so it does not serialize.
+    Store(GraphStoreHandle),
 }
 
 impl From<SimpleGraph> for Graph {
     fn from(graph: SimpleGraph) -> Self {
         Graph::Simple(Rc::new(graph))
+    }
+}
+
+impl From<GraphStoreHandle> for Graph {
+    fn from(store: GraphStoreHandle) -> Self {
+        Graph::Store(store)
     }
 }
 
@@ -115,136 +132,80 @@ impl GLabelId {
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GraphVarIndex(pub usize);
 
-/// A node or an edge of a graph. Nodes order before edges.
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
+/// A node or an edge of a [`GraphTopology`], by its position among the graph's nodes or edges.
+/// Nodes order before edges.
+pub type GElemRef = Elem<GNodeId, GEdgeId>;
+
+/// The graph an element is in, as an expression of a match reads it.
+#[derive(Copy, Clone, Debug)]
 #[non_exhaustive]
-pub enum GElemRef {
-    /// A node, by its position among the graph's nodes.
-    Node(GNodeId),
-    /// An edge, by its position among the graph's edges.
-    Edge(GEdgeId),
+pub enum MatchedGraph<'a> {
+    /// The topology of a graph in memory.
+    Topology(&'a GraphTopology),
+    /// A graph in a store.
+    Store(&'a GraphStoreHandle),
 }
 
 /// What an element variable is bound to in one match of a graph pattern: an element of a
 /// graph, or nothing. It borrows the graph, and only lives while an expression is evaluated.
-#[derive(Copy, Clone)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct GElemBinding<'a> {
-    topology: &'a GraphTopology,
-    payload: Option<&'a Value>,
-    elem: Option<GElemRef>,
+    graph: MatchedGraph<'a>,
+    elem: Option<ElemKey>,
+    payload: Option<Cow<'a, Value>>,
 }
 
 impl<'a> GElemBinding<'a> {
-    /// `elem` of the graph with `topology`, with its `payload`, or no element (an unbound
-    /// variable) when `elem` is `None`.
+    /// `elem` of `graph`, with its `payload`, or no element (an unbound variable) when `elem` is
+    /// `None`.
     pub fn new(
-        topology: &'a GraphTopology,
-        elem: Option<GElemRef>,
-        payload: Option<&'a Value>,
+        graph: MatchedGraph<'a>,
+        elem: Option<ElemKey>,
+        payload: Option<Cow<'a, Value>>,
     ) -> Self {
         GElemBinding {
-            topology,
-            payload,
+            graph,
             elem,
-        }
-    }
-
-    /// `elem` of `graph`, with its payload, or no element when `elem` is `None`.
-    pub fn of(graph: &'a SimpleGraph, elem: Option<GElemRef>) -> Self {
-        let payload = elem.and_then(|e| graph.payload(e));
-        GElemBinding::new(graph.topology(), elem, payload)
-    }
-
-    /// The ends of the element when it is an edge. `None` for a node and for an unbound
-    /// variable.
-    pub fn edge_ends(&self) -> Option<EdgeEnds> {
-        match self.elem? {
-            GElemRef::Edge(edge) => self.topology.ends(edge),
-            GElemRef::Node(_) => None,
+            payload,
         }
     }
 
     /// The element, or `None` when the variable is not bound.
-    pub fn elem(&self) -> Option<GElemRef> {
+    pub fn elem(&self) -> Option<ElemKey> {
         self.elem
     }
 
-    /// The topology of the element's graph.
-    pub fn topology(&self) -> &'a GraphTopology {
-        self.topology
+    /// The element's graph.
+    pub fn graph(&self) -> MatchedGraph<'a> {
+        self.graph
     }
 
-    /// The id the caller gave the element.
-    pub fn id(&self) -> Option<&'a str> {
-        self.topology.id(self.elem?)
-    }
-
-    /// Whether the element has the label `name`. Labels compare exactly.
-    pub fn has_label(&self, name: &str) -> bool {
-        match (self.elem, self.topology.label_id(name)) {
-            (Some(elem), Some(label)) => self.topology.has_label(elem, label),
-            _ => false,
-        }
-    }
-
-    /// Whether the element has at least one label.
-    pub fn has_any_label(&self) -> bool {
-        self.elem
-            .is_some_and(|e| !self.topology.labels(e).is_empty())
-    }
-
-    /// The element's payload, if it has one.
-    pub fn payload(&self) -> Option<&'a Value> {
-        self.payload
+    /// The element's payload, if it has one. For a graph in a store, it may hold only the
+    /// properties that the match reads.
+    pub fn payload(&self) -> Option<&Cow<'a, Value>> {
+        self.payload.as_ref()
     }
 }
 
 /// What a path variable is bound to in one match of a graph pattern: the path its path pattern
-/// matched (SQL/PGQ §10.11). It borrows the graph, and only lives while an expression is
-/// evaluated. A path is never a value.
+/// matched (SQL/PGQ §10.11). A path is never a value.
 #[derive(Copy, Clone, Debug)]
 #[non_exhaustive]
-pub struct GPathBinding<'a> {
-    graph: &'a SimpleGraph,
+pub struct GPathBinding {
     edges: usize,
 }
 
-impl<'a> GPathBinding<'a> {
-    /// A path of `graph` with `edges` edges.
-    pub fn new(graph: &'a SimpleGraph, edges: usize) -> Self {
-        GPathBinding { graph, edges }
+impl GPathBinding {
+    /// A path with `edges` edges.
+    pub fn new(edges: usize) -> Self {
+        GPathBinding { edges }
     }
 
     /// The number of edges of the path (§6.10 GR 2).
     pub fn edge_count(&self) -> usize {
         self.edges
     }
-
-    /// The graph the path is in, which a function that reads the path's elements, rather than
-    /// only its length, needs.
-    pub fn graph(&self) -> &'a SimpleGraph {
-        self.graph
-    }
-}
-
-impl Debug for GElemBinding<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GElemBinding")
-            .field("elem", &self.elem)
-            .field("id", &self.id())
-            .finish()
-    }
-}
-
-/// Whether an edge is directed or undirected.
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
-#[non_exhaustive]
-pub enum EdgeDirection {
-    /// The edge goes from its first endpoint (the source) to its second (the destination).
-    Directed,
-    /// The edge connects its two endpoints with no direction; their order does not matter.
-    Undirected,
 }
 
 /// A 'simple' graph of nodes and edges in both directed and undirected graphs: a shared
@@ -661,7 +622,7 @@ impl<P> GraphBuilder<P> {
             ends.iter()
                 .zip(&self.edges)
                 .fold((0u64, 0u64), |(entries, labeled), (ends, edge)| {
-                    let n = ends.entries();
+                    let n = index::entries(ends);
                     let labels = count(edge.labels.len());
                     (
                         entries.saturating_add(n),
