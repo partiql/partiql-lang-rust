@@ -1,8 +1,8 @@
 //! [`GraphStoreHandle`], a shared store of any type.
 
 use crate::store::{
-    Adjacent, EdgeEnds, Elem, ElemKey, ElemKind, GraphStore, NoNative, PropRead, SeedKey,
-    StoreElem, StoreError, StoreKey,
+    Adjacent, EdgeEnds, EdgeShape, Elem, ElemKey, ElemKind, GraphStore, NoNative, PropRead,
+    SeedKey, StoreElem, StoreError, StoreKey,
 };
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -76,6 +76,9 @@ impl Debug for GraphStoreHandle {
     }
 }
 
+/// The callback of [`GraphStore::count_edges_by_labels`].
+type OnEdgeGroup<'f> = dyn FnMut(&[u64], EdgeShape, u64) -> ControlFlow<()> + 'f;
+
 /// [`GraphStore`] with 64-bit keys and no generic methods, which every store gives.
 trait DynStore: Send + Sync {
     fn node_count(&self) -> u64;
@@ -115,11 +118,23 @@ trait DynStore: Send + Sync {
         key: SeedKey<'_>,
         f: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Option<Result<(), StoreError>>;
+    fn count_nodes_by_labels(
+        &self,
+        f: &mut dyn FnMut(&[u64], u64) -> ControlFlow<()>,
+    ) -> Option<Result<(), StoreError>>;
+    fn count_edges_by_labels(&self, f: &mut OnEdgeGroup<'_>) -> Option<Result<(), StoreError>>;
 }
 
 /// The key of a number the store gave before.
 fn key<K: StoreKey>(raw: u64) -> Result<K, StoreError> {
     K::from_u64(raw).ok_or(StoreError::Contract("a key did not read back"))
+}
+
+/// The keys of `labels`, in `keys`.
+fn raw_labels<'k, L: StoreKey>(labels: &[L], keys: &'k mut Vec<u64>) -> &'k [u64] {
+    keys.clear();
+    keys.extend(labels.iter().map(|l| l.to_u64()));
+    keys
 }
 
 fn elem<S: GraphStore>(raw: ElemKey) -> Result<StoreElem<S>, StoreError> {
@@ -220,6 +235,21 @@ impl<S: GraphStore<Native = NoNative> + Send + Sync> DynStore for S {
             Err(e) => Some(Err(e)),
         }
     }
+
+    fn count_nodes_by_labels(
+        &self,
+        f: &mut dyn FnMut(&[u64], u64) -> ControlFlow<()>,
+    ) -> Option<Result<(), StoreError>> {
+        let mut keys = vec![];
+        GraphStore::count_nodes_by_labels(self, |labels, n| f(raw_labels(labels, &mut keys), n))
+    }
+
+    fn count_edges_by_labels(&self, f: &mut OnEdgeGroup<'_>) -> Option<Result<(), StoreError>> {
+        let mut keys = vec![];
+        GraphStore::count_edges_by_labels(self, |labels, shape, n| {
+            f(raw_labels(labels, &mut keys), shape, n)
+        })
+    }
 }
 
 impl GraphStore for GraphStoreHandle {
@@ -309,5 +339,19 @@ impl GraphStore for GraphStoreHandle {
         F: FnMut(u64) -> ControlFlow<()>,
     {
         self.0.seed(prop, key, &mut f)
+    }
+
+    fn count_nodes_by_labels<F>(&self, mut f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(&[u64], u64) -> ControlFlow<()>,
+    {
+        self.0.count_nodes_by_labels(&mut f)
+    }
+
+    fn count_edges_by_labels<F>(&self, mut f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(&[u64], EdgeShape, u64) -> ControlFlow<()>,
+    {
+        self.0.count_edges_by_labels(&mut f)
     }
 }

@@ -443,9 +443,10 @@ fn check(shape: &Shape, spec: &EdgeSpec, g: &TestGraph, strict: bool, budgets: O
     assert_eq!(result, expected, "strict {strict}: {pattern}");
     if let Ok(rows) = &expected {
         // The heads' work is that of the same head with a step the graph has no label for,
-        // which reads nothing.
+        // which reads nothing. It is quantified, since counts by label answer a plain step
+        // without finding the heads.
         let head_only = count(
-            &format!("{} {} -[:Nope]-> (b)", shape.mode, shape.head),
+            &format!("{} {} -[:Nope]->{{1,1}} (b)", shape.mode, shape.head),
             "1 AS k",
         );
         let (_, head_work) = outcome(&head_only, strict, &g.value, usize::MAX);
