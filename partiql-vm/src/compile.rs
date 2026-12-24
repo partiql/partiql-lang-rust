@@ -24,12 +24,12 @@
 use crate::arena::SlotId;
 use crate::catalog::CompilationContext;
 use crate::error::{count_u16, EngineError, Result};
-use crate::expr::{Expr, Inst, Program, ProgramBuilder, SubqueryCall};
+use crate::expr::{AggFunc, Expr, Inst, Program, ProgramBuilder, SubqueryCall};
 use crate::graph_match::{GraphSiteCode, GroupSiteCode, Routine, SiteOutput};
 use crate::lower_ir::{
-    self, Aggregate, Collect, Cond, Distinct, Filter, GraphSite, GroupSite, Join, JoinType, Limit,
-    Op, Open, Output, Project, Query, Root, ScanLoop, SetOp, SetOpKind, Sort, Subquery,
-    SubqueryBody,
+    self, Aggregate, Collect, Cond, Distinct, Filter, GraphSite, GroupAgg, GroupSite, Join,
+    JoinType, Limit, Op, Open, Output, Project, Query, Root, ScanLoop, SetOp, SetOpKind, Sort,
+    Subquery, SubqueryBody,
 };
 use crate::plan::{CompiledPlan, EvaluationMode};
 use crate::value::ValueOwned;
@@ -824,6 +824,14 @@ impl<'q> Emitter<'q> {
     /// Without keys the input is one group even when empty (`SELECT COUNT(*) FROM <<>>` is
     /// one row), so an empty sorter jumps to `last` rather than `done`. A group's keys are
     /// those of its first record (`1` and `1.0` are one group).
+    ///
+    /// When the aggregates need no record after its row (`needs_no_records`), the sorter keeps none:
+    /// ```text
+    ///         SorterReset; reset the accumulators
+    ///         for each input row: evaluate its record; AggStep each aggregate
+    ///         AggCheck                 // an aggregate's error comes after any error in reading a row
+    ///         Gosub OUTPUT
+    /// ```
     fn emit_aggregate(&mut self, agg: &'q Aggregate, row: Row<'_, 'q>) -> Result<()> {
         let sorter_id = agg.sorter;
         let mut reset_accums = vec![Inst::AggReset {
@@ -836,6 +844,24 @@ impl<'q> Emitter<'q> {
             });
         }
         self.asm.push(Inst::SorterReset { sorter_id });
+        if needs_no_records(agg) {
+            for inst in reset_accums {
+                self.asm.push(inst);
+            }
+            self.emit_op(&agg.input, &mut |e| {
+                for (dst, expr) in (agg.record..).zip(&agg.record_exprs) {
+                    e.emit_expr(expr, dst)?;
+                }
+                for group_agg in &agg.aggs {
+                    e.emit_agg_steps(group_agg, Some(sorter_id));
+                }
+                Ok(())
+            })?;
+            let output = self.emit_group_output(agg, row)?;
+            self.asm.push(Inst::AggCheck { sorter_id });
+            self.asm.gosub(agg.ret, output);
+            return Ok(());
+        }
         self.asm.load_const(agg.has_data, ValueOwned::Bool(false))?;
         for inst in &reset_accums {
             self.asm.push(inst.clone());
@@ -898,13 +924,7 @@ impl<'q> Emitter<'q> {
                 });
                 self.asm.jump_if_not_true(distinct.new, skip);
             }
-            for &(func, accum_reg) in &group_agg.steps {
-                self.asm.push(Inst::AggStep {
-                    func,
-                    accum_reg,
-                    input_reg: group_agg.input,
-                });
-            }
+            self.emit_agg_steps(group_agg, None);
             self.asm.bind(skip);
         }
         self.asm.load_const(agg.has_data, ValueOwned::Bool(true))?;
@@ -919,6 +939,17 @@ impl<'q> Emitter<'q> {
         self.asm.gosub(agg.ret, output);
         self.asm.bind(done);
         Ok(())
+    }
+
+    fn emit_agg_steps(&mut self, agg: &GroupAgg, scan_of: Option<u16>) {
+        for &(func, accum_reg) in &agg.steps {
+            self.asm.push(Inst::AggStep {
+                func,
+                accum_reg,
+                input_reg: agg.input,
+                scan_of,
+            });
+        }
     }
 
     /// ORDER BY. It reads all of its input into the sorter, then replays the records
@@ -1305,6 +1336,17 @@ impl<'q> Emitter<'q> {
         self.asm.resume(caller);
         Ok(output)
     }
+}
+
+/// Whether each row can be aggregated as it is read: there is one group, and what each aggregate keeps is a number or
+/// a boolean. MIN and MAX keep a value that may live only as long as its row, such as a string.
+fn needs_no_records(agg: &Aggregate) -> bool {
+    agg.key_count == 0
+        && agg.group_as.is_none()
+        && agg
+            .aggs
+            .iter()
+            .all(|a| a.distinct.is_none() && !matches!(a.finalize, AggFunc::Min | AggFunc::Max))
 }
 
 /// Every cursor an operator's subtree reads.

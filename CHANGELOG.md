@@ -21,9 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-vm: a query whose graph store or table function panics gives no more rows, if the caller catches the panic ([#966](https://github.com/partiql/partiql-lang-rust/pull/966)).
 - *BREAKING* partiql-eval, partiql-vm: in strict mode, a non-boolean operand of `AND` or `OR` is an error, as is one of `NOT` in partiql-vm. This holds on the right too when the left operand decides, as in `FALSE AND 1` ([#968](https://github.com/partiql/partiql-lang-rust/pull/968)).
 - *BREAKING* partiql-eval: in permissive mode, `FALSE AND 1`, `1 AND FALSE`, `TRUE OR 1` and `1 OR TRUE` are `MISSING`, as in partiql-vm ([#968](https://github.com/partiql/partiql-lang-rust/pull/968)).
+- *BREAKING* partiql-eval, partiql-vm: `NULL` or `MISSING` `IN` an empty collection is false and `NOT IN` is true, as in SQL:2023. Both were `NULL` ([#981](https://github.com/partiql/partiql-lang-rust/pull/981)).
 - pqlite: a planner error prints its text, not its Rust debug form.
 - partiql-json (EXPERIMENTAL): `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` read a path of member steps, such as `lax $.a.b`, from JSON text in one pass that still checks the whole text. Results and errors are unchanged ([#959](https://github.com/partiql/partiql-lang-rust/pull/959)).
 - pqlite (EXPERIMENTAL): `_property_graphs` is a system table name. A table that already has it can be read but not inserted into, and its file cannot have property graphs.
+- partiql-vm (EXPERIMENTAL): `COUNT`, `SUM`, `AVG`, `ANY` and `EVERY` without `GROUP BY` no longer keep the rows they read, unless the query also has `MIN`, `MAX` or a `DISTINCT` aggregate ([#980](https://github.com/partiql/partiql-lang-rust/pull/980)).
 - partiql-vm (EXPERIMENTAL): scans and filters run fewer instructions per row. Reading one integer field of a table takes about 18% fewer ([#977](https://github.com/partiql/partiql-lang-rust/pull/977)).
 - partiql-eval: ORDER BY evaluates each row's sort keys at most once, the first time the sort compares them, where it evaluated them in every comparison ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
 - partiql-vm: a query stops at its first error, so reading on after it gives no more rows ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
