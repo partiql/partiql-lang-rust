@@ -99,6 +99,7 @@ pub struct ShardedTestStore {
 
 /// How a [`ShardedTestStore`] lists the nodes of a label wrongly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WrongList {
     /// It leaves out the first node.
     Short,

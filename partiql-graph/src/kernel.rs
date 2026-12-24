@@ -72,8 +72,7 @@ impl NodePayloads for SimpleGraph {
         let Some(Value::Tuple(tuple)) = self.payload(GElemRef::Node(node)) else {
             return None;
         };
-        let matcher = key.matcher();
-        tuple.pairs().position(|(name, _)| matcher.matches(name))
+        tuple.attr_position(key)
     }
 
     #[inline]
@@ -181,7 +180,7 @@ impl Kernel {
 
 /// A kernel whose proof holds over one graph value, with its label names resolved there.
 #[derive(Debug)]
-pub enum Proven {
+enum Proven {
     Bool(bool),
     Cmp {
         key: BindingsName<'static>,
