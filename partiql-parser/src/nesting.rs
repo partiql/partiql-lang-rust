@@ -4,7 +4,7 @@
 //! its tokens, before anything recurses on it.
 
 use crate::error::LexError;
-use crate::lexer::Token;
+use crate::lexer::{ends_operand, Token};
 
 /// The most levels a query may nest. These are levels: an open bracket of any kind, an open
 /// `CASE`, a `SELECT`, `PIVOT` or `MATCH` in brackets, and an operator whose right operand is
@@ -25,8 +25,9 @@ pub const MAX_NESTING: usize = 200;
 /// A chain is a tree as deep as the chain is long: the first operator is in the left operand of
 /// the second, and so on. The limit is on the stack that the passes over that tree use. An
 /// operator counts as 1, a `UNION` as 6, and a `JOIN`, a comma in `FROM`, an `INTERSECT` and an
-/// `EXCEPT` as 24, so 256 joins fit. Each level of nesting around a chain or in its operands
-/// counts as 24 too, so a chain in brackets is shorter.
+/// `EXCEPT` as 24, so at most 256 joins fit. Each level of nesting around a chain or in its operands
+/// counts as 24 too, so a chain in brackets is shorter, as is one of joins with a comparison in
+/// `ON`.
 ///
 /// A later version may raise this limit or count an operator as less. That is not a breaking
 /// change.
@@ -235,7 +236,8 @@ impl Nesting {
             Token::Equal | Token::EqualEqual | Token::BangEqual | Token::LessGreater => {
                 self.chain(Precedence::Equality, 1);
             }
-            // The `> >` that ends a type such as `MAP<INT, MAP<INT, INT> >`
+            // Not a comparison, as no operand is before it: it ends a type, such as the last `>` of
+            // `MAP<INT, MAP<INT, INT> >`
             Token::GreaterThan if !after_operand => {}
             Token::LessThan | Token::LessEqual | Token::GreaterThan | Token::GreaterEqual => {
                 self.chain(Precedence::Order, 1);
@@ -252,28 +254,15 @@ impl Nesting {
             Token::Star if !after_operand => {}
             Token::Star | Token::Slash | Token::Percent => self.chain(Precedence::Product, 1),
             Token::Caret => self.chain(Precedence::Power, 1),
-            Token::UnquotedIdent(_)
-            | Token::QuotedIdent(_)
-            | Token::UnquotedAtIdentifier(_)
+            Token::CommentBlock(_) | Token::CommentLine(_) => self.after_operand = after_operand,
+            // The other names, which the lexer does not need to know as operands
+            Token::UnquotedAtIdentifier(_)
             | Token::QuotedAtIdentifier(_)
-            | Token::Any(_)
             | Token::Simple(_)
             | Token::Over(_)
             | Token::Partition(_)
-            | Token::To(_)
-            | Token::Int(_)
-            | Token::Real(_)
-            | Token::ExpReal(_)
-            | Token::String(_)
-            | Token::EmbeddedDoc(_)
-            | Token::EmbeddedDocQuote
-            | Token::EmptyEmbeddedDocQuote
-            | Token::True
-            | Token::False
-            | Token::Null
-            | Token::Missing => self.after_operand = true,
-            Token::CommentBlock(_) | Token::CommentLine(_) => self.after_operand = after_operand,
-            _ => {}
+            | Token::To(_) => self.after_operand = true,
+            _ => self.after_operand = ends_operand(tok),
         }
     }
 

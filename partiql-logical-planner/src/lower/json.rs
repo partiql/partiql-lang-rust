@@ -1001,7 +1001,7 @@ mod tests {
             Some(ValueExpr::Json(JsonExpr::Parse(_)))
         );
         assert_matches!(
-            expr_of("CAST(NULL AS JSON)"),
+            expr_of("CAST(NULL AS JSON)").as_ref(),
             Some(ValueExpr::Json(JsonExpr::Parse(p))) if matches!(*p.input, ValueExpr::Lit(_))
         );
         for text in [

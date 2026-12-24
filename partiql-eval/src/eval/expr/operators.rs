@@ -110,7 +110,8 @@ impl EvalExpr for EvalChain {
     }
 }
 
-/// Stands for the first operand of an operator in an [`EvalChain`], which gives it the value.
+/// Stands for the first operand of an operator in an [`EvalChain`], which gives it the value. It is
+/// never evaluated, so doing that is an error.
 #[derive(Debug)]
 pub(crate) struct ChainOperand;
 
@@ -118,12 +119,15 @@ impl EvalExpr for ChainOperand {
     fn evaluate<'a, 'c, 'o>(
         &'a self,
         _bindings: &'a dyn RefTupleView<'a, Value>,
-        _ctx: &'c dyn EvalContext,
+        ctx: &'c dyn EvalContext,
     ) -> Cow<'o, Value>
     where
         'c: 'a,
         'a: 'o,
     {
+        ctx.add_error(EvaluationError::IllegalState(
+            "an operator of a chain did not take its first operand".to_string(),
+        ));
         Cow::Owned(Missing)
     }
 }

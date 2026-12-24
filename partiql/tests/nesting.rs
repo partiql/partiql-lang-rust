@@ -375,6 +375,28 @@ fn long_chains_run() {
     });
 }
 
+/// Each kind of chain parses at its limit, and is an error with one link more.
+#[test]
+fn chains_end_at_their_limit() {
+    const UNIONS: usize = MAX_CHAIN / 6;
+    const JOINS: usize = MAX_CHAIN / 24;
+    for (first, next, most) in [
+        ("1", " + 1", MAX_CHAIN),
+        ("'a'", " || 'a'", MAX_CHAIN),
+        ("SELECT 1", " UNION SELECT 1", UNIONS),
+        ("SELECT 1", " OUTER UNION ALL SELECT 1", UNIONS),
+        ("SELECT 1", " EXCEPT SELECT 1", JOINS),
+        ("SELECT 1", " INTERSECT SELECT 1", JOINS),
+        ("SELECT 1 FROM g", ", g", JOINS),
+        ("SELECT 1 FROM g", " JOIN g ON true", JOINS),
+    ] {
+        let query = |links| format!("{first}{}", next.repeat(links));
+        let longest = query(most);
+        on_small_stack(move || drop(parse(&longest).expect("at the limit")));
+        assert_too_large(query(most + 1), LexicalError::ChainTooLong);
+    }
+}
+
 #[test]
 fn longer_chains_are_a_parse_error() {
     for links in [MAX_CHAIN + 1, 10_000, 100_000] {
@@ -403,7 +425,10 @@ fn the_chain_error_names_the_limit_and_the_position() {
     assert_eq!(
         error.errors[0].to_string(),
         format!(
-            "The query has a chain of more than {MAX_CHAIN} operators at `(b{at}..b{})`",
+            "The query has a chain past the limit ({MAX_CHAIN} operators, {} `UNION`s, or {} joins, \
+             `INTERSECT`s or `EXCEPT`s, and fewer where it nests) at `(b{at}..b{})`",
+            MAX_CHAIN / 6,
+            MAX_CHAIN / 24,
             at + 1
         )
     );

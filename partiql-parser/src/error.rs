@@ -30,12 +30,18 @@ pub enum LexError<'input> {
     #[error("Lexing error: unterminated comment")]
     UnterminatedComment,
     /// The query nests more than [`MAX_NESTING`] levels deep. The location is the token that
-    /// opens the first level past the limit.
+    /// opens the first level past the limit. This is an error of the token stream, like the
+    /// others here, because the tokens are checked before the parser reads them.
     #[error("The query nests more than {MAX_NESTING} levels deep")]
     NestingTooDeep,
-    /// The query has a chain of more than [`MAX_CHAIN`] operators. The location is the token
-    /// that takes it past the limit.
-    #[error("The query has a chain of more than {MAX_CHAIN} operators")]
+    /// The query has a chain of operators, joins or set operators past [`MAX_CHAIN`], which says
+    /// what each one counts as. The location is the token that takes it past the limit.
+    #[error(
+        "The query has a chain past the limit ({MAX_CHAIN} operators, {} `UNION`s, or {} joins, \
+         `INTERSECT`s or `EXCEPT`s, and fewer where it nests)",
+        MAX_CHAIN / 6,
+        MAX_CHAIN / 24
+    )]
     ChainTooLong,
     /// Any other lexing error.
     #[error("Lexing error: unknown error")]

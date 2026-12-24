@@ -290,23 +290,7 @@ impl Lowerer<'_> {
                 PathStep::PathProject(step) | PathStep::PathIndex(step) => match &*step.index {
                     // In `a.b` and `a[b]`, `b` is an attribute name, not a variable.
                     Expr::VarRef(var) => PathComponent::Key(symprim_to_binding(&var.node.name)?),
-                    index => match self.lower_expr(index, cx)? {
-                        ValueExpr::Lit(lit) => match *lit {
-                            logical::Lit::Int8(idx) => PathComponent::Index(idx.into()),
-                            logical::Lit::Int16(idx) => PathComponent::Index(idx.into()),
-                            logical::Lit::Int32(idx) => PathComponent::Index(idx.into()),
-                            logical::Lit::Int64(idx) => PathComponent::Index(idx),
-                            logical::Lit::String(key) => {
-                                PathComponent::Key(BindingsName::CaseInsensitive(Cow::Owned(key)))
-                            }
-                            lit => {
-                                PathComponent::IndexExpr(Box::new(ValueExpr::Lit(Box::new(lit))))
-                            }
-                        },
-                        ValueExpr::VarRef(name, _) => PathComponent::Key(name),
-                        // TODO if type is statically STRING, then use KeyExpr
-                        expr => PathComponent::IndexExpr(Box::new(expr)),
-                    },
+                    index => self.lower_index(index, cx)?,
                 },
                 PathStep::PathForEach => return Err(nyi("PathStep::PathForEach")),
                 PathStep::PathUnpivot => return Err(nyi("PathStep::PathUnpivot")),
@@ -315,6 +299,25 @@ impl Lowerer<'_> {
             steps.push(step);
         }
         Ok(ValueExpr::Path(Box::new(root), steps))
+    }
+
+    fn lower_index(&mut self, index: &Expr, cx: Cx<'_>) -> Result<PathComponent> {
+        let index = self.lower_expr(index, cx)?;
+        Ok(match &index {
+            ValueExpr::Lit(lit) => match &**lit {
+                logical::Lit::Int8(idx) => PathComponent::Index((*idx).into()),
+                logical::Lit::Int16(idx) => PathComponent::Index((*idx).into()),
+                logical::Lit::Int32(idx) => PathComponent::Index((*idx).into()),
+                logical::Lit::Int64(idx) => PathComponent::Index(*idx),
+                logical::Lit::String(key) => {
+                    PathComponent::Key(BindingsName::CaseInsensitive(Cow::Owned(key.clone())))
+                }
+                _ => PathComponent::IndexExpr(Box::new(index)),
+            },
+            ValueExpr::VarRef(name, _) => PathComponent::Key(name.clone()),
+            // TODO if type is statically STRING, then use KeyExpr
+            _ => PathComponent::IndexExpr(Box::new(index)),
+        })
     }
 
     fn lower_call_args(

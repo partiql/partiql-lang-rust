@@ -655,7 +655,8 @@ pub enum ScopeQualifier {
 /// A binary operator.
 ///
 /// A chain such as `a + b + c` nests to the left, so `BinOp` is cloned, visited and dropped with a
-/// loop over its left operands: a long chain takes no more stack than a short one.
+/// loop over its left operands: a long chain takes no more stack than a short one. That holds for a
+/// tree built without the parser too. `==` and `{:?}` are derived, and recurse on each operand.
 #[derive(Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct BinOp {
@@ -671,7 +672,7 @@ impl Drop for BinOp {
                 id: link.id,
                 node: Lit::Null,
             });
-            self.lhs = replace(&mut link.node.lhs, Box::new(leaf));
+            *self.lhs = replace(&mut *link.node.lhs, leaf);
         }
     }
 }

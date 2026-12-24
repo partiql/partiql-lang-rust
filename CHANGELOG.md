@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Changed
 - *BREAKING* partiql-parser: a query that nests more than `MAX_NESTING` (200) levels deep, or has a chain past `MAX_CHAIN` (6,144 operators, 1,024 `UNION`s, or 256 joins, `INTERSECT`s or `EXCEPT`s), is a parse error ([#827](https://github.com/partiql/partiql-lang-rust/issues/827)).
-- *BREAKING* partiql-ast: `BinOp` implements `Drop`, so its fields cannot be moved out of it ([#827](https://github.com/partiql/partiql-lang-rust/issues/827)).
+- *BREAKING* partiql-ast, partiql-logical: `BinOp` and `ValueExpr` implement `Drop`, so their fields cannot be moved out of them. Match them by reference, or clone the fields ([#972](https://github.com/partiql/partiql-lang-rust/pull/972)).
 - *BREAKING* partiql-graph (EXPERIMENTAL): `GraphHost` names nodes and edges by `u64` keys, and `GraphAccess` is gone. `SimpleGraphEngine::new` borrows its graph, and `GraphEvaluator::eval` and `element::call` take what reads properties ([#966](https://github.com/partiql/partiql-lang-rust/pull/966)).
 - *BREAKING* partiql-value (EXPERIMENTAL): `GElemBinding` holds an element key and its payload, and `GPathBinding` has no lifetime and no `graph()`. The label, id and edge-end reads moved to `GraphStore` ([#966](https://github.com/partiql/partiql-lang-rust/pull/966)).
 - partiql-vm: a query whose graph store or table function panics gives no more rows, if the caller catches the panic ([#966](https://github.com/partiql/partiql-lang-rust/pull/966)).

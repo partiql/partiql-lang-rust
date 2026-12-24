@@ -73,6 +73,7 @@ use rustc_hash::FxHashMap;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::fmt::{Debug, Display, Formatter};
+use std::mem::replace;
 
 /// Represents a `PartiQL` logical plan.
 #[derive(Debug, Clone, Eq, PartialEq, Default)]
@@ -562,6 +563,7 @@ impl ValueExpr {
     ///
     /// A chain nests to the left, so a pass that recurses only on what this returns takes no more
     /// stack for a long chain than for a short one.
+    #[doc(hidden)]
     #[must_use]
     pub fn operator_chain(&self) -> (&ValueExpr, Vec<(&BinaryOp, &ValueExpr)>) {
         let (mut first, mut chain) = (self, vec![]);
@@ -629,6 +631,21 @@ impl ValueExpr {
                     | GraphElementFn::IsDestinationOf
             ),
             _ => false,
+        }
+    }
+}
+
+/// Drops a chain such as `a + b + c` in a loop over its left operands, so that a long chain takes
+/// no more stack than a short one.
+impl Drop for ValueExpr {
+    fn drop(&mut self) {
+        let ValueExpr::BinaryExpr(_, left, _) = self else {
+            return;
+        };
+        while let ValueExpr::BinaryExpr(_, next, _) = &mut **left {
+            // Any expression that owns nothing
+            let leaf = ValueExpr::VarRef(BindingsName::CaseSensitive("".into()), VarRefType::Local);
+            **left = replace(&mut **next, leaf);
         }
     }
 }
@@ -1334,6 +1351,29 @@ pub enum VarRefType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chain of mixed operators drops on a small stack as the left or the right operand.
+    #[test]
+    fn long_chains_drop() {
+        let lit = || ValueExpr::Lit(Box::new(Lit::Null));
+        let binary = |op, left, right| ValueExpr::BinaryExpr(op, Box::new(left), Box::new(right));
+        let chain = || {
+            (0..50_000).fold(lit(), |left, _| {
+                let sum = binary(BinaryOp::Add, left, lit());
+                binary(
+                    BinaryOp::And,
+                    sum,
+                    ValueExpr::UnExpr(UnaryOp::Not, lit().into()),
+                )
+            })
+        };
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || drop(binary(BinaryOp::Or, chain(), chain())))
+            .expect("a thread")
+            .join()
+            .expect("the chains drop");
+    }
 
     #[test]
     fn test_plan() {
