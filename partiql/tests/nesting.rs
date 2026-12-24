@@ -648,6 +648,22 @@ fn long_chains_run() {
                 bag![expected],
             );
         }
+        // A filter of comparisons compiles in its own pass
+        for (next, expected) in [
+            (" AND x = 1", bag![1]),
+            (" AND x < 2", bag![1]),
+            (" AND x > 1", bag![]),
+        ] {
+            let chain = next.repeat(LINKS);
+            assert_result(
+                &format!("SELECT VALUE x FROM g AS x WHERE x = 1{chain}"),
+                expected.clone(),
+            );
+            assert_result(
+                &format!("SELECT VALUE x FROM g AS x JOIN g AS y ON y = 1{chain}"),
+                expected,
+            );
+        }
         // A graph match has its own passes over its WHERE
         for (first, next) in [
             ("ELEMENT_ID(a) = 'a'", " AND ELEMENT_ID(a) <> 'b'"),

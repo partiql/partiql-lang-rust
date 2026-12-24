@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-eval, partiql-vm (EXPERIMENTAL): a path that starts with a label and an equality, such as `(a:Person WHERE a.id = 4)`, finds its start in the index too ([#987](https://github.com/partiql/partiql-lang-rust/pull/987)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): a path whose first node has a WHERE that cannot raise an error, such as `t.w < 100` over integers, tests it with less work per node.
 - partiql-eval, partiql-vm (EXPERIMENTAL): a node pattern with one label, such as `(t:Table)`, starts from the graph's list of that label's nodes. Nodes without the label are no longer charged, so `used()` drops ([#987](https://github.com/partiql/partiql-lang-rust/pull/987)).
+- partiql-eval, partiql-vm: a `GROUP BY` that counts the matches of a graph pattern by columns of one element counts them per element while it matches, and reads each key once per element. `used()` usually drops ([#983](https://github.com/partiql/partiql-lang-rust/pull/983)).
+- partiql-graph: `ANY`, `ANY SHORTEST` and `ALL SHORTEST` between two fixed nodes over one quantified edge search from both ends when the graph can count a node's edges. Results are unchanged, and `used()` usually drops ([#986](https://github.com/partiql/partiql-lang-rust/pull/986)).
+- partiql-graph-store (EXPERIMENTAL): a store that answers `GraphStore::degree` opts in to that search, which may read edges backward. The budget charges each edge counted, unless `GraphStore::degree_reads_edges` says that the store reads none for it. An engine opts in with the new `GraphExpand::steps_to_read` ([#986](https://github.com/partiql/partiql-lang-rust/pull/986), [#988](https://github.com/partiql/partiql-lang-rust/pull/988)).
 - *BREAKING* partiql-parser: a query that nests more than `MAX_NESTING` (200) levels deep, or has a chain past `MAX_CHAIN` (6,144 operators, 1,024 `UNION`s, or 256 joins, `INTERSECT`s or `EXCEPT`s), is a parse error ([#827](https://github.com/partiql/partiql-lang-rust/issues/827)).
 - *BREAKING* partiql-graph (EXPERIMENTAL): `And` and `Or` of `kernel::Kernel` hold a list of operands, not two ([#972](https://github.com/partiql/partiql-lang-rust/pull/972)).
 - *BREAKING* partiql-ast, partiql-logical: `BinOp` and `ValueExpr` implement `Drop`, so their fields cannot be moved out of them. Match them by reference, or clone the fields ([#972](https://github.com/partiql/partiql-lang-rust/pull/972)).
@@ -33,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-json (EXPERIMENTAL): `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` read a path of member steps, such as `lax $.a.b`, from JSON text in one pass that still checks the whole text. Results and errors are unchanged ([#959](https://github.com/partiql/partiql-lang-rust/pull/959)).
 - pqlite (EXPERIMENTAL): `_property_graphs` is a system table name. A table that already has it can be read but not inserted into, and its file cannot have property graphs.
 - partiql-vm (EXPERIMENTAL): `COUNT`, `SUM`, `AVG`, `ANY` and `EVERY` without `GROUP BY` no longer keep the rows they read, unless the query also has `MIN`, `MAX` or a `DISTINCT` aggregate ([#980](https://github.com/partiql/partiql-lang-rust/pull/980)).
+- partiql-vm (EXPERIMENTAL): a comparison, and a `WHERE` or `ON` that is one comparison or an `AND` of them, runs fewer instructions per row. `WHERE t.a >= 0` on an integer takes about 43% fewer ([#985](https://github.com/partiql/partiql-lang-rust/pull/985)).
 - partiql-vm (EXPERIMENTAL): scans and filters run fewer instructions per row. Reading one integer field of a table takes about 18% fewer ([#977](https://github.com/partiql/partiql-lang-rust/pull/977)).
 - partiql-eval: ORDER BY evaluates each row's sort keys at most once, the first time the sort compares them, where it evaluated them in every comparison ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
 - partiql-vm: a query stops at its first error, so reading on after it gives no more rows ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
@@ -139,6 +143,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - partiql-value: `Tuple::attr_position`, `Tuple::value_at` and `GraphTopology::labeled_nodes` ([#987](https://github.com/partiql/partiql-lang-rust/pull/987)).
+- partiql-graph (EXPERIMENTAL): `lower::grouped_graph_match`, `MatchGroup`, `GroupedScan` and `GraphEvaluator::visit_groups`, so that an engine counts the matches of a `GROUP BY` per element ([#983](https://github.com/partiql/partiql-lang-rust/pull/983)).
 - partiql-vm (EXPERIMENTAL): `RegisterReader::to_value` copies a row to a `Value` that outlives it ([#976](https://github.com/partiql/partiql-lang-rust/pull/976)).
 - partiql-vm: `CASE`, searched and simple. A branch runs only when it is taken ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - partiql-logical-planner, partiql-eval, partiql-vm: `<expr> IS [NOT] STRING`, `STRUCT` and `LIST` ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
@@ -266,6 +271,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
+- partiql-vm (EXPERIMENTAL): an aggregation without `GROUP BY` whose sorter is not bound is an error, where it skipped the aggregate's error ([#985](https://github.com/partiql/partiql-lang-rust/pull/985)).
 - partiql-eval: SUM, AVG, ANY and EVERY of a value they don't take, such as `SUM(<<'a'>>)`, is MISSING, or an error in strict mode, as in partiql-vm. It could return the value itself ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - partiql-vm (EXPERIMENTAL): arithmetic on a value of the wrong type, such as `'a' + 1`, is MISSING in permissive mode, where it was an error. `+'a'`, which gave `'a'`, is MISSING, or an error in strict mode ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - *BREAKING* partiql-eval: a computed key in a logical plan (`PathComponent::KeyExpr`) matches only an attribute of its own case, as `t['Id']` does ([#973](https://github.com/partiql/partiql-lang-rust/pull/973)).
