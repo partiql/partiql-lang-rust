@@ -221,8 +221,7 @@ impl BindEvalExpr for EvalOpBinary {
     ) -> Result<Box<dyn EvalExpr>, BindError> {
         type AndCheck<const SKIP: bool> = LogicalArgChecker<false, SKIP>;
         type OrCheck<const SKIP: bool> = LogicalArgChecker<true, SKIP>;
-        type InCheck<const STRICT: bool> =
-            JsonRefusingArgChecker<DefaultArgChecker<STRICT, PropagateNull<false>>, InJson>;
+        type InCheck<const STRICT: bool> = JsonRefusingArgChecker<InArgChecker<STRICT>, InJson>;
         type ConcatCheck<const STRICT: bool> =
             JsonRefusingArgChecker<DefaultArgChecker<STRICT, PropagateMissing<true>>, ConcatJson>;
         type EqCheck<const STRICT: bool> =
@@ -335,11 +334,13 @@ impl BindEvalExpr for EvalOpBinary {
                             // - https://github.com/partiql/partiql-lang-kotlin/issues/524
                             // - https://github.com/partiql/partiql-lang-kotlin/pull/621#issuecomment-1147754213
 
-                            // TODO change the Null propagation if required.
-                            // Current implementation propagates `Null` as described in PartiQL spec section 8 [1]
-                            // and differs from `partiql-lang-kotlin` impl [2].
-                            // [1] https://github.com/partiql/partiql-lang-kotlin/issues/896
-                            // [2] https://partiql.org/assets/PartiQL-Specification.pdf#section.8
+                            // A NULL or MISSING `lhs` is compared with nothing in an empty collection, so
+                            // `IN` is false, as `= ANY` over no rows is (SQL:2023 part 2, 8.4 SR 5 and
+                            // 8.9 GR 2). Any comparison with it is unknown.
+                            Some(mut iter) if lhs.is_absent() => match iter.next() {
+                                None => Boolean(false),
+                                Some(_) => Null,
+                            },
                             Some(mut iter) => {
                                 // Each element is compared with `lhs` as `=` compares them: a NULL or MISSING
                                 // element is skipped, and a compared pair that holds a value of type JSON is
@@ -401,6 +402,25 @@ impl JsonOperands for InJson {
     fn refuses(typ: &PartiqlShape) -> bool {
         // The collection operand is the one with an expected type.
         !matches!(typ, PartiqlShape::Dynamic)
+    }
+}
+
+/// The [`ArgChecker`] of `x IN c`. A NULL or MISSING `x` is passed on, as the result then depends on whether `c` is
+/// empty. A `c` that is NULL, MISSING or no collection gives NULL.
+#[derive(Debug)]
+pub(crate) struct InArgChecker<const STRICT: bool>;
+
+impl<const STRICT: bool> ArgChecker for InArgChecker<STRICT> {
+    #[inline]
+    fn arg_check<'a>(
+        typ: &PartiqlShape,
+        arg: Cow<'a, Value>,
+    ) -> ArgCheckControlFlow<Value, Cow<'a, Value>> {
+        match typ {
+            // `x`: the collection operand is the one with an expected type.
+            PartiqlShape::Dynamic => ArgCheckControlFlow::Continue(arg),
+            _ => DefaultArgChecker::<{ STRICT }, PropagateNull<false>>::arg_check(typ, arg),
+        }
     }
 }
 

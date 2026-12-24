@@ -1597,14 +1597,18 @@ impl Program {
                 // A value of type JSON on the right is not iterated, as PLK has no overload for it
                 if matches!(coll, ValueRef::Json(_)) {
                     regs[*dst as usize] = undefined_on_json("IN", *strict)?;
-                // Null/Missing propagation for value
+                // A NULL or MISSING value has nothing to be compared with in an empty collection, so
+                // `IN` is false, as `= ANY` over no rows is (SQL:2023 part 2, 8.9 GR 2)
                 } else if matches!(val, ValueRef::Null | ValueRef::Missing) {
-                    regs[*dst as usize] = ValueRef::Null;
+                    regs[*dst as usize] = match coll {
+                        ValueRef::List([]) | ValueRef::Bag([]) => ValueRef::Bool(false),
+                        _ => ValueRef::Null,
+                    };
                 } else {
                     regs[*dst as usize] = match coll {
                         // True if an element `=` the value; else NULL if a comparison was
                         // NULL or MISSING (an element was absent: it might have been equal);
-                        // else false (spec section 8)
+                        // else false (SQL:2023 part 2, 8.4 SR 5 and 8.9 GR 2)
                         ValueRef::List(items) | ValueRef::Bag(items) => {
                             let val = compare::EqOperand::new(val, arena)?;
                             let mut result = ValueRef::Bool(false);
