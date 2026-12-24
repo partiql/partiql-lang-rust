@@ -4,6 +4,7 @@ use crate::compare;
 use crate::error::{count_u16, EngineError, Result};
 use crate::graph_match::{GraphCallCode, GraphCode, GraphFunc};
 use crate::overlaps;
+use crate::source::api::matches_any_case;
 use crate::value::{variant, ValueOwned, ValueRef};
 use partiql_json::{feature, JsonError};
 use partiql_logical::{CallExpr, CallName, DBRef, Lit, PathComponent, Type, ValueExpr, VarRefType};
@@ -12,7 +13,6 @@ use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
-use unicase::UniCase;
 
 #[derive(Clone, Debug)]
 pub enum Expr {
@@ -1863,13 +1863,7 @@ impl Program {
                             .iter()
                             .find(|f| match exact {
                                 true => f.name == key,
-                                // As `partiql-eval`'s `BindingsMatcher`, which folds Unicode case.
-                                // Two ASCII names, the usual case, need only the first test.
-                                false => {
-                                    f.name.eq_ignore_ascii_case(key)
-                                        || !(key_ascii && f.name.is_ascii())
-                                            && UniCase::new(f.name) == UniCase::new(key)
-                                }
+                                false => matches_any_case(key, key_ascii, f.name),
                             })
                             .map(|f| f.value)
                     }
