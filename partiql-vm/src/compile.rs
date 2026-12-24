@@ -256,6 +256,35 @@ impl Asm {
 // Emission
 // ---------------------------------------------------------------------------
 
+/// What an INTERSECT or an EXCEPT runs for each row of its build side.
+fn build_inst(set_op: &SetOp, table: u16) -> Inst {
+    let key = vec![set_op.row];
+    match set_op.distinct {
+        true => Inst::HashInsert {
+            table,
+            key,
+            new: set_op.found,
+        },
+        false => Inst::HashAdd { table, key },
+    }
+}
+
+/// What an INTERSECT or an EXCEPT runs for each row of its probe side, and whether the row is
+/// produced if that finds it.
+fn probe_inst(set_op: &SetOp, table: u16) -> (Inst, bool) {
+    match (set_op.kind, set_op.distinct) {
+        (SetOpKind::Except, true) => (build_inst(set_op, table), true),
+        (kind, _) => (
+            Inst::HashTake {
+                table,
+                key: vec![set_op.row],
+                found: set_op.found,
+            },
+            kind == SetOpKind::Intersect,
+        ),
+    }
+}
+
 /// Emits what runs for each row an operator produces: the operator above it.
 type Row<'r, 'q> = &'r mut dyn FnMut(&mut Emitter<'q>) -> Result<()>;
 
@@ -358,12 +387,12 @@ impl<'q> Emitter<'q> {
         })
     }
 
-    /// A bag operator, calling `row` (as subroutine OUT) for each of its rows. One input is
-    /// read whole into the hash table first (the build side), then the other streams past it
-    /// (the probe side):
+    /// A bag operator, calling `row` (as subroutine OUT) for each of its rows. INTERSECT
+    /// and EXCEPT read one input whole into the hash table first (the build side), then the
+    /// other streams past it (the probe side):
     /// ```text
-    ///   UNION ALL           for l in L: Gosub OUT;  for r in R: Gosub OUT
-    ///   UNION DISTINCT      for v in L, then R: HashInsert v → new; if new: Gosub OUT
+    ///   UNION ALL           for each input: for v in it: Gosub OUT
+    ///   UNION DISTINCT      for each input: for v in it: HashInsert v → new; if new: Gosub OUT
     ///   INTERSECT ALL       for l in L: HashAdd l;  for r in R: HashTake r → found; if found: Gosub OUT
     ///   INTERSECT DISTINCT  for l in L: HashInsert l;  for r in R: as INTERSECT ALL
     ///   EXCEPT ALL          for r in R: HashAdd r;  for l in L: HashTake l → found; if not found: Gosub OUT
@@ -374,57 +403,54 @@ impl<'q> Emitter<'q> {
     /// and the left side's duplicates.
     fn emit_set_op(&mut self, set_op: &'q SetOp, row: Row<'_, 'q>) -> Result<()> {
         let out = self.emit_subroutine(set_op.ret, row)?;
-        let key = vec![set_op.row];
-        let found = set_op.found;
-        let Some(table) = set_op.table else {
-            for side in [&set_op.left, &set_op.right] {
-                self.emit_op(side, &mut |e| {
+        match set_op.kind {
+            SetOpKind::Union => self.emit_union(set_op, out),
+            SetOpKind::Intersect | SetOpKind::Except => self.emit_intersect_or_except(set_op, out),
+        }
+    }
+
+    fn emit_union(&mut self, set_op: &'q SetOp, out: Label) -> Result<()> {
+        let table = set_op.table;
+        if let Some(table) = table {
+            self.asm.push(Inst::HashReset { table });
+        }
+        for input in &set_op.inputs {
+            self.emit_op(input, &mut |e| {
+                let Some(table) = table else {
                     e.asm.gosub(set_op.ret, out);
-                    Ok(())
-                })?;
-            }
-            return Ok(());
+                    return Ok(());
+                };
+                e.asm.push(Inst::HashInsert {
+                    table,
+                    key: vec![set_op.row],
+                    new: set_op.found,
+                });
+                e.emit_if_found(set_op.found, true, set_op.ret, out);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn emit_intersect_or_except(&mut self, set_op: &'q SetOp, out: Label) -> Result<()> {
+        let ([left, right], Some(table)) = (&set_op.inputs[..], set_op.table) else {
+            return Err(EngineError::IllegalState(
+                "INTERSECT and EXCEPT take two inputs and a table".to_string(),
+            ));
         };
         self.asm.push(Inst::HashReset { table });
-        let insert = Inst::HashInsert {
-            table,
-            key: key.clone(),
-            new: found,
+        let (build, probe) = match set_op.kind {
+            SetOpKind::Intersect => (left, right),
+            _ => (right, left),
         };
-        let add = Inst::HashAdd {
-            table,
-            key: key.clone(),
-        };
-        let take = Inst::HashTake {
-            table,
-            key: key.clone(),
-            found,
-        };
-        // (build side, how it is built, probe side, the probe, whether a hit is produced)
-        let (build, build_inst, probe, probe_inst, produce_hit) =
-            match (set_op.kind, set_op.distinct) {
-                (SetOpKind::Union, _) => {
-                    (&set_op.left, insert.clone(), &set_op.right, insert, true)
-                }
-                (SetOpKind::Intersect, false) => (&set_op.left, add, &set_op.right, take, true),
-                (SetOpKind::Intersect, true) => (&set_op.left, insert, &set_op.right, take, true),
-                (SetOpKind::Except, false) => (&set_op.right, add, &set_op.left, take, false),
-                (SetOpKind::Except, true) => {
-                    (&set_op.right, insert.clone(), &set_op.left, insert, true)
-                }
-            };
-        // UNION DISTINCT produces the build side's new rows too
-        let produce_built = matches!(set_op.kind, SetOpKind::Union);
         self.emit_op(build, &mut |e| {
-            e.asm.push(build_inst.clone());
-            if produce_built {
-                e.emit_if_found(found, true, set_op.ret, out);
-            }
+            e.asm.push(build_inst(set_op, table));
             Ok(())
         })?;
         self.emit_op(probe, &mut |e| {
-            e.asm.push(probe_inst.clone());
-            e.emit_if_found(found, produce_hit, set_op.ret, out);
+            let (inst, produce_hit) = probe_inst(set_op, table);
+            e.asm.push(inst);
+            e.emit_if_found(set_op.found, produce_hit, set_op.ret, out);
             Ok(())
         })
     }
@@ -1364,11 +1390,7 @@ fn cursors(op: &Op) -> Vec<u16> {
         Op::Sort(sort) => cursors(&sort.input),
         Op::Limit(limit) => cursors(&limit.input),
         Op::Distinct(distinct) => cursors(&distinct.input),
-        Op::SetOperator(set_op) => {
-            let mut ids = cursors(&set_op.left);
-            ids.extend(cursors(&set_op.right));
-            ids
-        }
+        Op::SetOperator(set_op) => set_op.inputs.iter().flat_map(cursors).collect(),
     }
 }
 

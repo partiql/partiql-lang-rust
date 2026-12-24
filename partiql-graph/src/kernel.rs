@@ -140,8 +140,10 @@ pub enum Kernel {
     /// `v IS LABELED label`.
     Labeled(LabelFilter<StringGraphTypes>),
     Not(Box<Kernel>),
-    And(Box<Kernel>, Box<Kernel>),
-    Or(Box<Kernel>, Box<Kernel>),
+    /// The operands of a chain of `AND`s, in order.
+    And(Vec<Kernel>),
+    /// The operands of a chain of `OR`s, in order.
+    Or(Vec<Kernel>),
 }
 
 impl Kernel {
@@ -151,10 +153,7 @@ impl Kernel {
             Kernel::Bool(_) | Kernel::Labeled(_) => {}
             Kernel::Cmp { key, lit, .. } => out.push((key, lit.kind())),
             Kernel::Not(k) => k.reads(out),
-            Kernel::And(l, r) | Kernel::Or(l, r) => {
-                l.reads(out);
-                r.reads(out);
-            }
+            Kernel::And(all) | Kernel::Or(all) => all.iter().for_each(|k| k.reads(out)),
         }
     }
 }
@@ -170,13 +169,13 @@ pub enum Proven {
     },
     Labeled(LabelFilter<SimpleGraphTypes>),
     Not(Box<Proven>),
-    And(Box<Proven>, Box<Proven>),
-    Or(Box<Proven>, Box<Proven>),
+    And(Vec<Proven>),
+    Or(Vec<Proven>),
 }
 
 impl Proven {
     pub fn new<G: NodePayloads + ?Sized>(kernel: &Kernel, graph: &G) -> Option<Proven> {
-        let new = |k: &Kernel| Proven::new(k, graph).map(Box::new);
+        let new = |k: &Kernel| Proven::new(k, graph);
         Some(match kernel {
             Kernel::Bool(b) => Proven::Bool(*b),
             Kernel::Cmp { key, op, lit } => Proven::Cmp {
@@ -185,9 +184,9 @@ impl Proven {
                 lit: lit.clone(),
             },
             Kernel::Labeled(label) => Proven::Labeled(resolve(label, graph)?),
-            Kernel::Not(k) => Proven::Not(new(k)?),
-            Kernel::And(l, r) => Proven::And(new(l)?, new(r)?),
-            Kernel::Or(l, r) => Proven::Or(new(l)?, new(r)?),
+            Kernel::Not(k) => Proven::Not(Box::new(new(k)?)),
+            Kernel::And(all) => Proven::And(all.iter().map(new).collect::<Option<_>>()?),
+            Kernel::Or(all) => Proven::Or(all.iter().map(new).collect::<Option<_>>()?),
         })
     }
 
@@ -210,8 +209,22 @@ impl Proven {
             }
             Proven::Labeled(label) => node_has(label, graph, node),
             Proven::Not(k) => !k.test(graph, node)?,
-            Proven::And(l, r) => l.test(graph, node)? && r.test(graph, node)?,
-            Proven::Or(l, r) => l.test(graph, node)? || r.test(graph, node)?,
+            Proven::And(all) => {
+                for k in all {
+                    if !k.test(graph, node)? {
+                        return Some(false);
+                    }
+                }
+                true
+            }
+            Proven::Or(all) => {
+                for k in all {
+                    if k.test(graph, node)? {
+                        return Some(true);
+                    }
+                }
+                false
+            }
         })
     }
 }
@@ -772,10 +785,10 @@ mod tests {
         );
         // A property read as an integer in one place and a string in another is never proven
         // over a graph with an admitted node.
-        let mixed = Kernel::Or(
-            Box::new(cmp("w", CmpOp::Eq, Scalar::Int(7))),
-            Box::new(cmp("w", CmpOp::Eq, Scalar::Str("x".into()))),
-        );
+        let mixed = Kernel::Or(vec![
+            cmp("w", CmpOp::Eq, Scalar::Int(7)),
+            cmp("w", CmpOp::Eq, Scalar::Str("x".into())),
+        ]);
         assert_eq!(proven(&g, hint(mixed, "A")), None);
         // A NULL is not an integer.
         let g = graph(vec![
@@ -801,14 +814,14 @@ mod tests {
     fn the_combinators_give_boolean_logic() {
         let g = graph(vec![Some(Value::from(tuple![("w", 5), ("s", "m")]))]);
         let node = GNodeId::new(0);
-        let t = || Box::new(cmp("w", CmpOp::Eq, Scalar::Int(5)));
-        let f = || Box::new(cmp("s", CmpOp::Lt, Scalar::Str("a".into())));
+        let t = || cmp("w", CmpOp::Eq, Scalar::Int(5));
+        let f = || cmp("s", CmpOp::Lt, Scalar::Str("a".into()));
         for (kernel, expected) in [
-            (Kernel::Not(t()), false),
-            (Kernel::And(t(), f()), false),
-            (Kernel::And(t(), t()), true),
-            (Kernel::Or(f(), t()), true),
-            (Kernel::Or(f(), f()), false),
+            (Kernel::Not(Box::new(t())), false),
+            (Kernel::And(vec![t(), f()]), false),
+            (Kernel::And(vec![t(), t()]), true),
+            (Kernel::Or(vec![f(), t()]), true),
+            (Kernel::Or(vec![f(), f()]), false),
             (Kernel::Bool(true), true),
             (Kernel::Labeled(LabelFilter::Named("A".into())), true),
             (Kernel::Labeled(LabelFilter::Named("B".into())), false),
@@ -818,8 +831,8 @@ mod tests {
             assert_eq!(p.test(&*g, node), Some(expected), "{kernel:?}");
         }
         // A leaf the node breaks gives `None`, and so does an `AND` that reads it.
-        let missing = Box::new(cmp("nope", CmpOp::Eq, Scalar::Int(1)));
-        let p = Proven::new(&Kernel::And(t(), missing), &*g).expect("resolves");
+        let missing = cmp("nope", CmpOp::Eq, Scalar::Int(1));
+        let p = Proven::new(&Kernel::And(vec![t(), missing]), &*g).expect("resolves");
         assert_eq!(p.test(&*g, node), None);
     }
 

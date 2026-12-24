@@ -1,5 +1,6 @@
 use crate::error::LexError;
 use crate::lexer::{PartiqlLexer, Spanned, Token};
+use crate::nesting::Nesting;
 use partiql_common::syntax::location::ByteOffset;
 use std::collections::VecDeque;
 
@@ -11,6 +12,8 @@ pub(crate) struct TokenParser<'input, 'tracker> {
     lexer: PartiqlLexer<'input, 'tracker>,
     buffered: VecDeque<BufferedToken<'input>>,
     consumed_c: usize,
+    /// Checked for each token as it is lexed, so before the preprocessor and the parser recurse.
+    nesting: Nesting,
     /// A lexing error met while peeking ahead, kept until a [`consume`](Self::consume) reaches
     /// it, so that a look-ahead cannot drop it.
     error: Option<Spanned<LexError<'input>, ByteOffset>>,
@@ -24,6 +27,7 @@ impl<'input, 'tracker> TokenParser<'input, 'tracker> {
             lexer,
             buffered: VecDeque::with_capacity(TOKEN_BUFFER_INIT_CAPACITY),
             consumed_c: 0,
+            nesting: Nesting::default(),
             error: None,
         }
     }
@@ -143,7 +147,14 @@ impl<'input, 'tracker> TokenParser<'input, 'tracker> {
                     self.error.clone().map(Err)
                 };
             }
-            match self.lexer.next_internal()? {
+            let next = match self.lexer.next_internal()? {
+                Ok((start, tok, end)) => match self.nesting.observe(&tok) {
+                    Ok(()) => Ok((start, tok, end)),
+                    Err(e) => Err((start, e, end)),
+                },
+                Err(e) => Err(e),
+            };
+            match next {
                 Ok(tok) => self.buffered.push_back((tok, self.lexer.slice())),
                 Err(e) => {
                     if !take_error {
