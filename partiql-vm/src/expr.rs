@@ -487,10 +487,6 @@ pub enum Inst {
         index: u16,
         strict: bool,
     },
-    StoreSlot {
-        slot: SlotId,
-        src: u16,
-    },
     CallUdf {
         dst: u16,
         func_idx: u16,
@@ -1941,9 +1937,6 @@ impl Program {
                     }
                 };
             }
-            Inst::StoreSlot { slot, src } => {
-                regs[*slot as usize] = regs[*src as usize];
-            }
             Inst::CallUdf {
                 dst,
                 func_idx,
@@ -2804,13 +2797,13 @@ impl ExprCompiler<'_> {
                         .insts
                         .push(Inst::SkipIfNotTrue { src, skip: 0 });
                     let src = self.compile_expr(then)?;
-                    self.builder.insts.push(Inst::StoreSlot { slot: dst, src });
+                    self.builder.insts.push(Inst::Copy { dst, src });
                     ends.push(self.builder.insts.len());
                     self.builder.insts.push(Inst::Skip { skip: 0 });
                     self.builder.skip_to_here(test)?;
                 }
                 let src = self.compile_expr(default)?;
-                self.builder.insts.push(Inst::StoreSlot { slot: dst, src });
+                self.builder.insts.push(Inst::Copy { dst, src });
                 for end in ends {
                     self.builder.skip_to_here(end)?;
                 }
@@ -2890,7 +2883,10 @@ impl ExprCompiler<'_> {
 
     fn compile_to_slot(&mut self, expr: &Expr, slot: SlotId) -> Result<()> {
         let reg = self.compile_expr(expr)?;
-        self.builder.insts.push(Inst::StoreSlot { slot, src: reg });
+        self.builder.insts.push(Inst::Copy {
+            dst: slot,
+            src: reg,
+        });
         Ok(())
     }
 }
