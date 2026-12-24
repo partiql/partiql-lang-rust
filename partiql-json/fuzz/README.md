@@ -46,6 +46,9 @@ cargo install cargo-fuzz
 - `fuzz_cast`: the input bytes as a string, as datetimes and as JSON text, cast to every `RETURNING` type. No cast may panic,
   and a result must fit its type: a CHAR(n) has `n` code points, an integer is in range, and a DECIMAL has at most
   `p` digits at scale `s`.
+- `fuzz_member_read`: a path and a JSON text, split at the first NUL byte, through `JSON_VALUE`, `JSON_QUERY` and
+  `JSON_EXISTS`. A path of member steps is read from the text in one pass, and must give the same results and errors
+  as the parser and the evaluator. It shares its seed corpus with `fuzz_path_eval`.
 
 `fuzz/json.dict` is a dictionary for the JSON text targets.
 

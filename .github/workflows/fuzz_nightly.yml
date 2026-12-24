@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [ fuzz_json_text, fuzz_json_text_oracle, fuzz_json_write, fuzz_path_compile, fuzz_num_ops, fuzz_path_eval, fuzz_cast, fuzz_ops ]
+        target: [ fuzz_json_text, fuzz_json_text_oracle, fuzz_json_write, fuzz_path_compile, fuzz_num_ops, fuzz_path_eval, fuzz_cast, fuzz_ops, fuzz_member_read ]
         dir: [ partiql-json ]
         include:
           - { dir: partiql-json-item, target: fuzz_build }
@@ -56,7 +56,7 @@ jobs:
           case "$TARGET" in
             fuzz_json_text|fuzz_json_text_oracle) python3 fuzz/seed_corpus.py "fuzz/corpus/$TARGET" ;;
             fuzz_path_compile) cp fuzz/inputs/seed/* "fuzz/corpus/$TARGET/" ;;
-            fuzz_path_eval|fuzz_ops) cp fuzz/inputs/eval_seed/* "fuzz/corpus/$TARGET/" ;;
+            fuzz_path_eval|fuzz_ops|fuzz_member_read) cp fuzz/inputs/eval_seed/* "fuzz/corpus/$TARGET/" ;;
             fuzz_ion_json|fuzz_validate) cp fuzz/inputs/seed/* "fuzz/corpus/$TARGET/" ;;
           esac
       - name: Fuzz for 5 minutes
