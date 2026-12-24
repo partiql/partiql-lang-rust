@@ -705,7 +705,7 @@ impl<'c> EvaluatorPlanner<'c> {
     fn plan_binary<const STRICT: bool>(&mut self, expr: &ValueExpr) -> Box<dyn EvalExpr> {
         let (first, chain) = expr.operator_chain();
         let mut lhs = self.plan_value::<{ STRICT }>(first);
-        let mut links = Vec::with_capacity(chain.len() - 1);
+        let mut links = Vec::with_capacity(chain.len());
         for (op, rhs) in chain.into_iter().rev() {
             let args = vec![lhs, self.plan_value::<{ STRICT }>(rhs)];
             let bind = EvalOpBinary::try_new(op, rhs).and_then(|op| op.bind::<{ STRICT }>(args));

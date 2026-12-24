@@ -351,8 +351,8 @@ where
             (_, tok, _) => tok.is_fn_non_reserved().then_some(tok_txt),
         };
 
-        // A query that parses never nests more. One with brackets that don't match may, and its
-        // tokens then stay as written, for the parser to report
+        // The nesting check stops a query whose brackets match before it gets this deep. One whose
+        // brackets don't match can get here. Its tokens stay as written, and the parser reports it.
         if let Some(id) = fn_candidate.filter(|_| self.depth < MAX_NESTING) {
             if let Some(((_, Token::OpenParen, _), _)) = self.parser.peek_n(next_idx) {
                 if let Some(fn_expr) = self.fn_exprs.find(id) {
