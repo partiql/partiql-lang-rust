@@ -540,6 +540,53 @@ fn assert_too_large(query: String, expected: &'static [LexicalError<'static>]) {
     });
 }
 
+/// A `;` in brackets starts no new count, and brackets that don't match are a parse error at any
+/// length.
+#[test]
+fn malformed_brackets_are_a_parse_error() {
+    for name in ["SUBSTRING", "TRIM", "CAST", "POSITION", "COUNT", "EXTRACT"] {
+        let query = format!("{name}(;").repeat(MAX_NESTING + 1);
+        on_small_stack(move || {
+            let parser = Parser::default();
+            for errors in [
+                parser.parse(&query).expect_err(&query).errors,
+                parser.parse_statements(&query).expect_err(&query).errors,
+            ] {
+                // The parser reports each `;` too
+                let too_deep = errors.iter().any(|error| {
+                    matches!(error, ParseError::LexicalError(e) if e.inner == LexicalError::NestingTooDeep)
+                });
+                assert!(too_deep, "{query}");
+            }
+        });
+    }
+    for middle in [
+        "]", "}", ">>", "END", "CASE)", "SELECT)", "MAP<)", "MAP<];", "MAP<>>",
+    ] {
+        let query = format!("SUBSTRING({middle}").repeat(10 * MAX_NESTING);
+        on_small_stack(move || {
+            let parser = Parser::default();
+            assert!(parser.parse(&query).is_err());
+            assert!(parser.parse_statements(&query).is_err());
+        });
+    }
+}
+
+/// Each statement has its own count.
+#[test]
+fn statements_are_counted_alone() {
+    let nested = format!(
+        "{}1{}",
+        "[".repeat(MAX_NESTING - 1),
+        "]".repeat(MAX_NESTING - 1)
+    );
+    let chain = format!("1{}", " + 1".repeat(MAX_CHAIN));
+    let query = format!("SELECT 1 + {nested}; {nested}; {chain}; {chain}");
+    on_small_stack(move || {
+        assert!(Parser::default().parse_statements(&query).is_ok());
+    });
+}
+
 #[test]
 fn the_error_names_the_limit_and_the_position() {
     let query = format!(

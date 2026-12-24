@@ -7,8 +7,8 @@ use crate::error::LexError;
 use crate::lexer::{ends_operand, Token};
 
 /// The most levels a query may nest. These are levels: an open bracket of any kind, an open
-/// `CASE`, a `SELECT`, `PIVOT` or `MATCH` in brackets, and an operator whose right operand is
-/// open. A deeper query is a parse error,
+/// `CASE`, an open `MAP<`, a `SELECT`, `PIVOT` or `MATCH` in brackets, and an operator, `IS`
+/// included, whose right operand is open. A deeper query is a parse error,
 /// [`LexicalError::NestingTooDeep`](crate::LexicalError::NestingTooDeep).
 ///
 /// The passes over a query recurse per level, so the limit bounds the stack they use. A chain
@@ -187,11 +187,14 @@ impl Nesting {
             | Token::BracketRightArrow
             | Token::BracketTildeRightArrow => self.close(Level::Square),
             Token::CloseCurly => self.close(Level::Curly),
-            // The end of `MAP<INT, MAP<INT, INT>>`
-            Token::CloseDblAngle if self.end_map_type() => {
-                self.end_map_type();
+            // The end of a bag, or of both types in `MAP<INT, MAP<INT, INT>>`
+            Token::CloseDblAngle => {
+                if self.end_map_type() {
+                    self.end_map_type();
+                } else {
+                    self.close(Level::Bag);
+                }
             }
-            Token::CloseDblAngle => self.close(Level::Bag),
             Token::End => self.close(Level::Case),
             Token::Select | Token::Pivot | Token::Match => {
                 self.end_part(Precedence::Join);
@@ -215,7 +218,12 @@ impl Nesting {
                     query.level = Level::Operator(Precedence::SetOp);
                 }
             }
-            Token::Semicolon => *self = Self::default(),
+            // In a bracket it is an error, and ends nothing
+            Token::Semicolon => {
+                if self.end_part(Precedence::SetOp).level == Level::Statement {
+                    *self = Self::default();
+                }
+            }
             Token::Comma => {
                 self.end_operands(|open| open <= Precedence::Or);
                 let around = self.innermost();
