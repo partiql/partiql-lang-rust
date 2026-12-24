@@ -7,7 +7,10 @@ use crate::source::{
     BufferStability, DataSource, DataSourceHandle, DataSourceMetadata, PhysicalType,
     RegisterWriter, ScanId, ScanLayout, ScanSource, ScanSourceType,
 };
-use crate::value::{FieldShape, RowShape, ValueType, ValueView};
+use crate::value::{
+    Date, FieldShape, Offset, RegisterReader, RowShape, Time, Timestamp, ValueRef, ValueType,
+    ValueView,
+};
 use crate::{
     CompilationContext, EvaluationMode, ExecutionContext, ExecutionResult, PartiQLVM, PlanCompiler,
 };
@@ -315,6 +318,37 @@ fn copied_rows_keep_their_values() {
         ]
         .map(Value::from)
     );
+}
+
+/// A row with a value that a copy cannot hold, at any depth, is an error that names it.
+#[test]
+fn a_row_that_can_not_be_copied_is_an_error() {
+    let date = Date::from_ymd(10_000, 1, 1).expect("a date");
+    let midnight = Time::from_hms_micro(0, 0, 0, 0, Offset::NONE, 0).expect("a time");
+    let timestamp = Timestamp::from_local(date, midnight, Offset::NONE, 0).expect("a timestamp");
+    let variant = [ValueRef::Variant(b"a::1", "ion")];
+    for (value, expected) in [
+        (ValueRef::Date(date), "the row has a date outside the years"),
+        (
+            ValueRef::Timestamp(timestamp),
+            "the row has a timestamp outside the years",
+        ),
+        (variant[0], "the row has an Ion value"),
+        (ValueRef::List(&variant), "the row has an Ion value"),
+        (
+            ValueRef::Json(&[0xff]),
+            "the row has a value of type JSON that cannot be copied",
+        ),
+    ] {
+        let shape = RowShape::Register(0, PhysicalType::Dynamic);
+        let err = RegisterReader::new(&[value])
+            .to_value(&shape)
+            .expect_err(expected);
+        assert!(
+            matches!(&err, crate::EngineError::TypeError(m) if m.starts_with(expected)),
+            "{err:?}"
+        );
+    }
 }
 
 #[test]

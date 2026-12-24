@@ -720,6 +720,9 @@ pub enum ExecutionResult<'vm> {
 /// }
 /// ```
 ///
+/// A row with an Ion variant in it cannot be copied this way. Read it with
+/// [`RegisterReader::get_value_view`].
+///
 /// Keeping a row past the next call does not compile:
 ///
 /// ```compile_fail,E0499
