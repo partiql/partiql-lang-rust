@@ -92,8 +92,10 @@ pub struct ShardedTestStore {
     label_lists: bool,
     /// How its lists by label break a rule.
     wrong_lists: Option<WrongList>,
-    /// Whether [`GraphStore::degree`] answers.
+    /// Whether [`GraphStore::degree`] answers, and whether the store says that it reads each edge
+    /// for it.
     degrees: bool,
+    degree_reads_edges: bool,
     /// Whether the store counts its elements by label, and whether it counts one too many.
     counts: bool,
     miscounts: Option<ElemKind>,
@@ -129,6 +131,7 @@ impl ShardedTestStore {
             label_lists: false,
             wrong_lists: None,
             degrees: false,
+            degree_reads_edges: true,
             counts: false,
             miscounts: None,
         }
@@ -158,10 +161,16 @@ impl ShardedTestStore {
         self.with_label_lists()
     }
 
-    /// The store with the number of edges of each node.
+    /// The store with the number of edges of each node, which says that it reads each edge for it.
     pub fn with_degrees(mut self) -> Self {
         self.degrees = true;
         self
+    }
+
+    /// The store with the number of edges of each node, which says that it reads no edge for it.
+    pub fn with_kept_degrees(mut self) -> Self {
+        self.degree_reads_edges = false;
+        self.with_degrees()
     }
 
     /// The store with counts of its elements by label. It gives a group per element, so the same
@@ -416,6 +425,10 @@ impl GraphStore for ShardedTestStore {
             }
         }
         Ok(())
+    }
+
+    fn degree_reads_edges(&self) -> bool {
+        self.degree_reads_edges
     }
 
     fn read(&self, elem: ElemKey, prop: u32) -> Result<PropRead<'_, NoNative>, StoreError> {

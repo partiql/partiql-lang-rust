@@ -7,18 +7,23 @@ use partiql_graph::engine::GraphExpand;
 use partiql_graph::evaluator::GraphEvaluator;
 use partiql_graph::plan::{
     BindSpec, DirectionFilter, EdgeFilter, EdgeStep, LabelFilter, NodeFilter, NodeMatch,
-    PathElement, PathGroup, PathMode, PathPatternMatch, SearchKind, SearchPrefix, ValueFilter,
+    PathElement, PathGroup, PathMode, PathPatternMatch, SearchKind, SearchPrefix, TripleFilter,
+    TripleStepFilter, TripleStepMatch, ValueFilter,
 };
 use partiql_graph::result::GraphElement;
 use partiql_graph::store_engine::StoreEngine;
 use partiql_graph::string_graph::StringGraphTypes;
 use partiql_graph::testing::{set_search_path, SearchPath};
-use partiql_graph::{FilterId, GraphHost, GraphWork};
+use partiql_graph::{FilterId, GraphError, GraphHost, GraphWork};
 use partiql_graph_store::testkit::{check_store, ShardedTestStore, TestValue};
-use partiql_graph_store::{Elem, ElemKey, GraphStore, GraphStoreHandle, ScalarRef, SeedKey};
+use partiql_graph_store::{
+    Adjacent, EdgeEnds, Elem, ElemKey, ElemKind, GraphStore, GraphStoreHandle, NoNative, PropRead,
+    ScalarRef, SeedKey, StoreError,
+};
 use partiql_value::{tuple, Bag, EdgeDirection, Graph, GraphBuilder, SimpleGraph, Tuple, Value};
 use rust_decimal::Decimal;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::ops::ControlFlow;
@@ -237,7 +242,7 @@ fn a_store_gives_what_the_same_graph_in_memory_gives() {
     // A graph in memory lists the nodes of each label, so a store that does the same work does too.
     let counting = handle(store().with_label_lists().with_label_counts());
     // Graphs in memory count the edges of a node, which changes the work of a search.
-    let store = handle(store().with_label_lists().with_degrees());
+    let store = handle(store().with_label_lists().with_kept_degrees());
     let memory = graph_value(in_memory());
     let whole = "SELECT VALUE r FROM (g MATCH (x:Person) -[e]-> (y)) AS r".to_string();
     for query in QUERIES.iter().flat_map(|q| queries(q)).chain([whole]) {
@@ -364,6 +369,9 @@ fn a_store_failure_is_an_error_at_every_call() {
         "SELECT VALUE r FROM (g MATCH (x:Person) -[e]-> (y)) AS r".to_string(),
         "SELECT i, COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (x) -[:Knows]-> (y) COLUMNS (x.name AS i)) AS r GROUP BY r.i AS i"
             .to_string(),
+        // This one counts its matches per element in strict mode too.
+        "SELECT i, COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (x) -[:Knows]-> (y) COLUMNS (ELEMENT_ID(x) AS i)) AS r GROUP BY r.i AS i"
+            .to_string(),
         "SELECT VALUE r FROM (g MATCH ANY SHORTEST (x WHERE x.name = 'Ann') -[e]->+ (y WHERE y.name = 'Cy')) AS r".to_string(),
     ];
     // A store that keeps no counts or lists by label has its nodes read instead, and one with no
@@ -409,6 +417,233 @@ fn a_store_failure_is_an_error_at_every_call() {
                 assert!(failed > 0, "{} does not fail", at(0));
             }
         }
+    }
+}
+
+/// Checks that `text` stops with the budget error at `limit`.
+#[track_caller]
+fn over_budget(store: ShardedTestStore, limit: usize, text: &str) {
+    let error = both(&handle(store), false, limit, text)
+        .0
+        .expect_err("a budget error");
+    assert!(error.contains("passed its limit"), "{text}: {error}");
+}
+
+/// A count that asks the store for degrees gives what listing the edges gives. It charges each
+/// edge that the store reads for a degree, and one unit per degree when the store reads none.
+#[test]
+fn a_degree_is_charged_for_the_edges_it_reads() {
+    /// The edges from the hub, which is one path of the first step per node that leads to it.
+    const SPOKES: usize = 30;
+    const INTO: usize = 3;
+    let hub = || {
+        let mut store = store().node("hub", &["Hub"], &[]);
+        for i in 0..SPOKES {
+            store = store.node(&format!("s{i}"), &[], &[]);
+            store = store.edge("hub", "Spoke", &format!("s{i}"));
+        }
+        for i in 0..INTO {
+            store = store.node(&format!("i{i}"), &["Source"], &[]);
+            store = store.edge(&format!("i{i}"), "Feeds", "hub");
+        }
+        store
+    };
+    for text in [
+        "SELECT COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (a:Source) -[:Feeds]-> (h) -[:Spoke]-> (s) COLUMNS (1 AS k)) AS r",
+        "SELECT i, COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (a:Source) -[:Feeds]-> (h) -[:Spoke]-> (s) COLUMNS (ELEMENT_ID(h) AS i)) AS r GROUP BY r.i AS i",
+    ] {
+        let run = |store| both(&handle(store), false, usize::MAX, text);
+        let (listed, listing) = run(hub());
+        let (kept, one_each) = run(hub().with_kept_degrees());
+        let (read, each_edge) = run(hub().with_degrees());
+        assert!(listed.is_ok(), "{text}: {listed:?}");
+        assert_eq!(kept, listed, "{text}");
+        assert_eq!(read, listed, "{text}");
+        assert_eq!(each_edge - one_each, INTO * (SPOKES - 1), "{text}");
+        // Listing also keeps each path it counts.
+        assert!(each_edge < listing, "{text}: {each_edge}, listing {listing}");
+        over_budget(hub().with_degrees(), each_edge - 1, text);
+    }
+    // A search for a path from both ends asks for the degrees of the nodes it reaches.
+    let text = "SELECT VALUE r FROM (g MATCH ANY SHORTEST (x WHERE x.name = 'Ann') -[e]->+ (y WHERE y.name = 'Cy')) AS r";
+    let run = |store| both(&handle(store), false, usize::MAX, text);
+    let (kept, one_each) = run(store().with_kept_degrees());
+    let (read, each_edge) = run(store().with_degrees());
+    assert!(kept.is_ok(), "{kept:?}");
+    assert_eq!(read, kept);
+    assert!(each_edge > one_each, "{each_edge} and {one_each}");
+    over_budget(store().with_degrees(), each_edge - 1, text);
+}
+
+/// A graph with an edge from each of `nodes` nodes to each, itself too, which computes its edges.
+struct Complete {
+    nodes: u64,
+    degree_reads_edges: bool,
+    /// The edges read, for a list or for a degree.
+    read: Cell<u64>,
+}
+
+/// PartiQL may call it from a callback, so a two-step count may ask it for degrees in a scan.
+impl GraphStore for Complete {
+    type Node = u64;
+    type Edge = u64;
+    type Label = u32;
+    type Prop = u32;
+    type Native = NoNative;
+
+    const REENTRANT: bool = true;
+
+    fn node_count(&self) -> u64 {
+        self.nodes
+    }
+
+    fn label(&self, _: &str, _: ElemKind) -> Result<Option<u32>, StoreError> {
+        Ok(None)
+    }
+
+    fn prop(&self, _: &str) -> Result<Option<u32>, StoreError> {
+        Ok(None)
+    }
+
+    fn for_each_prop_name<F>(&self, _: F) -> Result<(), StoreError>
+    where
+        F: FnMut(&str, u32) -> ControlFlow<()>,
+    {
+        Ok(())
+    }
+
+    fn has_label(&self, _: ElemKey, _: u32) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    fn has_any_label(&self, _: ElemKey) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    fn ends(&self, edge: u64) -> Result<EdgeEnds<u64>, StoreError> {
+        Ok(EdgeEnds {
+            from: edge / self.nodes,
+            to: edge % self.nodes,
+            direction: EdgeDirection::Directed,
+        })
+    }
+
+    fn for_each_node<F>(&self, f: F) -> Result<(), StoreError>
+    where
+        F: FnMut(u64) -> ControlFlow<()>,
+    {
+        let _ = (0..self.nodes).try_for_each(f);
+        Ok(())
+    }
+
+    fn for_each_neighbor<F>(
+        &self,
+        node: u64,
+        dir: Adjacent,
+        _: Option<u32>,
+        mut f: F,
+    ) -> Result<(), StoreError>
+    where
+        F: FnMut(u64, u64) -> ControlFlow<()>,
+    {
+        let _ = (0..self.nodes).try_for_each(|other| {
+            self.read.set(self.read.get() + 1);
+            match dir {
+                Adjacent::Out => f(node * self.nodes + other, other),
+                Adjacent::In => f(other * self.nodes + node, other),
+                Adjacent::Undirected => ControlFlow::Break(()),
+            }
+        });
+        Ok(())
+    }
+
+    fn degree(&self, _: u64, _: Adjacent, _: Option<u32>) -> Option<Result<u64, StoreError>> {
+        if self.degree_reads_edges {
+            self.read.set(self.read.get() + self.nodes);
+        }
+        Some(Ok(self.nodes))
+    }
+
+    fn degree_reads_edges(&self) -> bool {
+        self.degree_reads_edges
+    }
+
+    fn read(&self, _: ElemKey, _: u32) -> Result<PropRead<'_, NoNative>, StoreError> {
+        Ok(PropRead::Missing)
+    }
+
+    fn for_each_prop<F>(&self, _: ElemKey, _: F) -> Result<(), StoreError>
+    where
+        F: FnMut(&str, PropRead<'_, NoNative>) -> ControlFlow<()>,
+    {
+        Ok(())
+    }
+
+    fn element_id(&self, elem: ElemKey) -> Result<Cow<'_, str>, StoreError> {
+        Ok(Cow::Owned(format!("{elem:?}")))
+    }
+}
+
+/// `(a) -> (b) -> (c)` is counted from the degrees of each `b` when they cost no edge. That count
+/// is charged at its end, so a store that reads edges for a degree is not asked for it: it would
+/// read the whole graph whatever the budget is.
+#[test]
+fn a_two_step_count_reads_no_more_edges_than_the_budget_and_one_node_has() {
+    const NODES: u64 = 20;
+    let step = |names: [&str; 3]| {
+        let node = || NodeFilter {
+            label: LabelFilter::Always,
+            filter: ValueFilter::Always,
+        };
+        let [a, e, b] = names.map(|name| BindSpec(name.to_string()));
+        PathPatternMatch::Match(TripleStepMatch {
+            binders: (a, e, b),
+            spec: TripleStepFilter {
+                dir: DirectionFilter::R,
+                triple: TripleFilter {
+                    lhs: node(),
+                    e: EdgeFilter {
+                        label: LabelFilter::Always,
+                        filter: ValueFilter::Always,
+                    },
+                    rhs: node(),
+                },
+            },
+            filter: ValueFilter::Always,
+            path_mode: PathMode::Walk,
+        })
+    };
+    let pattern = PathPatternMatch::Concat(
+        vec![step(["a", "_e", "b"]), step(["b", "_f", "c"])],
+        ValueFilter::Always,
+        PathMode::Walk,
+    );
+    let count = |degree_reads_edges, limit| {
+        let store = Complete {
+            nodes: NODES,
+            degree_reads_edges,
+            read: Cell::new(0),
+        };
+        let host = Ends {
+            ends: [0, 0],
+            limit,
+        };
+        let evaluator = GraphEvaluator::new(StoreEngine::new(&store, &host));
+        let rows = evaluator.count_rows(&pattern);
+        let error = evaluator.engine().stop_error();
+        (rows.filter(|_| error.is_none()), error, store.read.get())
+    };
+    let paths = usize::try_from(NODES.pow(3)).ok();
+    assert_eq!(count(false, usize::MAX), (paths, None, 0));
+    let (rows, error, _) = count(true, usize::MAX);
+    assert_eq!((rows, error), (paths, None));
+    for limit in [0, 1, 10, 100] {
+        let (_, error, read) = count(true, limit);
+        assert!(
+            matches!(error, Some(GraphError::LimitExceeded { .. })),
+            "{limit}: {error:?}"
+        );
+        assert!(read <= limit as u64 + NODES, "{limit}: {read} edges");
     }
 }
 
@@ -636,7 +871,10 @@ fn a_store_is_one_value() {
 }
 
 /// A host whose WHERE `i` is true for the node `ends[i]`.
-struct Ends([u64; 2]);
+struct Ends {
+    ends: [u64; 2],
+    limit: usize,
+}
 
 impl GraphHost for Ends {
     fn declared_variables(&self) -> usize {
@@ -644,7 +882,7 @@ impl GraphHost for Ends {
     }
 
     fn max_graph_bindings(&self) -> usize {
-        usize::MAX
+        self.limit
     }
 
     fn graph_work(&self) -> Option<&GraphWork> {
@@ -657,7 +895,7 @@ impl GraphHost for Ends {
         singles: &[(&str, ElemKey)],
         _: &[(&str, &[ElemKey])],
     ) -> bool {
-        let is = |f: &FilterId| singles[0].1 == ElemKey::Node(self.0[f.0 as usize]);
+        let is = |f: &FilterId| singles[0].1 == ElemKey::Node(self.ends[f.0 as usize]);
         filters.iter().all(is)
     }
 }
@@ -709,7 +947,10 @@ fn edges_on(
     path: SearchPath,
 ) -> (Vec<Value>, usize) {
     let _guard = set_search_path(path);
-    let host = Ends(ends);
+    let host = Ends {
+        ends,
+        limit: usize::MAX,
+    };
     let evaluator = GraphEvaluator::new(StoreEngine::new(store, &host));
     let rows = evaluator.eval(pattern, |elem| match elem {
         GraphElement::Edge(edge) => Some(Cow::Owned(Value::from(edge.to_string()))),
