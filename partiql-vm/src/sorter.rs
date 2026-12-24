@@ -93,7 +93,8 @@ impl Sorter {
     }
 
     /// Add a value to the record being inserted: the `eqg` keys of its GROUP BY keys come first, then its fields.
-    /// The value must already point into this sorter's bank.
+    /// The value must already point into this sorter's bank. After an error in the middle of a record, call
+    /// [`Self::reset`] before adding another: the values already added would shift every record after them.
     pub fn push(&mut self, value: ValueRef<'static>) {
         let last = self.blocks.len() - 1;
         self.blocks[last].push(value);
@@ -121,6 +122,7 @@ impl Sorter {
 
     /// The fields of the record at `position`, in sorted order once sorted.
     fn fields(&self, position: usize) -> &[ValueRef<'static>] {
+        // `order` is empty before a sort, and after one without keys
         let record = self.order.get(position).copied().unwrap_or(position);
         &self.record(record)[self.group_key_fields()..]
     }
@@ -312,6 +314,47 @@ mod tests {
             }
             sorter.reset();
         }
+    }
+
+    /// ORDER BY one key down and one up over several blocks: ties keep their insertion order, and a JSON key in a
+    /// later block is refused.
+    #[test]
+    fn orders_records_in_many_blocks() {
+        let order = |desc| SortOrder {
+            desc,
+            nulls_first: false,
+        };
+        let mut sorter = Sorter::new(0, SortKeys::Order(vec![order(true), order(false)]));
+        let records = 2 * BLOCK as i64 + 1;
+        // Seven values of the first key and three of the second, so that many records tie on both
+        let keys = |i: i64| (i % 7, i % 3);
+        let insert = |sorter: &mut Sorter, i: i64| {
+            let (a, b) = keys(i);
+            for value in [a, b, i] {
+                sorter.push(ValueRef::I64(value));
+            }
+            sorter.end_record(3);
+        };
+        (0..records).for_each(|i| insert(&mut sorter, i));
+        assert!(sorter.sort().unwrap());
+        let mut expected: Vec<i64> = (0..records).collect();
+        expected.sort_by_key(|&i| (-keys(i).0, keys(i).1, i));
+        for (i, fields) in expected.into_iter().zip(sorter.records()) {
+            let (a, b) = keys(i);
+            assert!(
+                matches!(fields, [ValueRef::I64(x), ValueRef::I64(y), ValueRef::I64(z)]
+                    if (*x, *y, *z) == (a, b, i)),
+                "record {i}: {fields:?}"
+            );
+        }
+
+        sorter.reset();
+        (0..records).for_each(|i| insert(&mut sorter, i));
+        for value in [ValueRef::Json(&[1]), ValueRef::I64(0), ValueRef::I64(0)] {
+            sorter.push(value);
+        }
+        sorter.end_record(3);
+        assert!(sorter.sort().is_err());
     }
 
     /// A record with no fields still counts.
