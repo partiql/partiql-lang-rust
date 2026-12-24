@@ -105,22 +105,23 @@ impl TupleDatum for OneElement<'_, '_> {
 impl<'b, 'a: 'b> RefTupleView<'b, Value> for OneElement<'a, '_> {
     fn get_val(&self, k: &BindingsName<'_>) -> Option<Cow<'b, Value>> {
         if k.matcher().matches(self.name) {
-            return Some(match self.element.payload() {
-                Some(payload) => Cow::Borrowed(payload),
-                None => Cow::Owned(Value::Missing),
-            });
+            return Some(
+                self.element
+                    .payload()
+                    .map_or(Cow::Owned(Value::Missing), Cow::clone),
+            );
         }
         self.inner.get_val(k)
     }
 
     fn graph_element(&self, var: GraphVarIndex) -> Option<GElemBinding<'b>> {
         if var == self.var {
-            return Some(self.element);
+            return Some(self.element.clone());
         }
         self.inner.graph_element(var)
     }
 
-    fn graph_path(&self, var: GraphVarIndex) -> Option<GPathBinding<'b>> {
+    fn graph_path(&self, var: GraphVarIndex) -> Option<GPathBinding> {
         self.inner.graph_path(var)
     }
 
@@ -132,7 +133,7 @@ impl<'b, 'a: 'b> RefTupleView<'b, Value> for OneElement<'a, '_> {
                 .into_iter()
                 .map(|payload| RefFieldView {
                     name: Some(self.name),
-                    value: Cow::Borrowed(payload),
+                    value: payload.clone(),
                 }),
         )
     }
