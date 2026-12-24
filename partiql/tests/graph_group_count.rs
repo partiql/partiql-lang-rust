@@ -31,13 +31,10 @@ fn eval(graph: &Value, strict: bool, limit: usize, query: &str) -> Outcome {
     let lowered = lower(&catalog, &parse(query).expect("parse")).expect("lower");
     let plan = compile(mode, &catalog, lowered).expect("compile");
     let ctx = CountingContext::new(tuple![("g", graph.clone())].into(), limit);
-    let result = plan
-        .execute(&ctx)
-        .map(|r| r.result)
-        .map_err(|e| {
-            let errors: Vec<String> = e.errors.iter().map(ToString::to_string).collect();
-            errors.join("; ")
-        });
+    let result = plan.execute(&ctx).map(|r| r.result).map_err(|e| {
+        let errors: Vec<String> = e.errors.iter().map(ToString::to_string).collect();
+        errors.join("; ")
+    });
     (result, ctx.used())
 }
 
@@ -165,7 +162,10 @@ fn check(graph: &Value, strict: bool, grouped: &str, reference: &str) {
             assert!(error.contains(&expected), "{}: {error}", at(limit));
         }
     }
-    assert!(work.windows(2).all(|w| w[0] == w[1]), "strict {strict}: {grouped}");
+    assert!(
+        work.windows(2).all(|w| w[0] == w[1]),
+        "strict {strict}: {grouped}"
+    );
 }
 
 #[test]
