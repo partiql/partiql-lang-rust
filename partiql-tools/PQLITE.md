@@ -335,11 +335,11 @@ CREATE PROPERTY GRAPH social ...
 ```
 
 Building charges the statement's `--max-graph-bindings`, together with its stored graphs: two units
-per vertex and edge, one per property value, nested values included, one per started 4 KiB of each
-table read, one per row each time an element table's query reads it, one per attribute that `EXCEPT`
-leaves out, and one per full 64 bytes of an element's text. Nothing is kept between statements, so
-each statement pays for its own build. A build holds a copy of each table it reads in memory, which
-the budget barely limits. The largest row a definition's expressions could build, by a rough
+per vertex and edge, one per property value, nested values included, one per started 64 bytes of
+each table read, one per row and per 4 KiB of it each time an element table's query reads it, one
+per attribute that `EXCEPT` leaves out, and one per full 64 bytes of an element's text. Nothing is
+kept between statements, so each statement pays for its own build. A build holds a copy of each
+table it reads in memory. The largest row a definition's expressions could build, by a rough
 estimate from its text and its tables' largest row, must fit 64 bytes for each unit left. The
 estimate leaves out some functions, such as a `JSON_QUERY` whose path repeats a subscript many
 times. The budget does not bound the time or memory that property expressions and element table

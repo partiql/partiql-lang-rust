@@ -9,7 +9,7 @@ CREATE TABLE knows AS (SELECT * FROM << {'id': 10, 'src': 1, 'dst': 2, 'since': 
   sql: '''
     CREATE PROPERTY GRAPH g VERTEX TABLES (person)
   ''',
-  expect: { error: "vertex table \\\"person\\\" needs a KEY clause" }
+  expect: { error: "vertex table \"person\" needs a KEY clause" }
 }
 
 // The tables have no foreign keys, so each edge end needs KEY (...) REFERENCES.
@@ -19,7 +19,7 @@ CREATE TABLE knows AS (SELECT * FROM << {'id': 10, 'src': 1, 'dst': 2, 'since': 
       VERTEX TABLES (person KEY (id))
       EDGE TABLES (knows KEY (id) SOURCE person DESTINATION person)
   ''',
-  expect: { error: "SOURCE of edge table \\\"knows\\\" needs KEY (...) REFERENCES \\\"person\\\" (...)" }
+  expect: { error: "SOURCE of edge table \"knows\" needs KEY (...) REFERENCES \"person\" (...)" }
 }
 
 {
@@ -117,19 +117,19 @@ CREATE TABLE knows AS (SELECT * FROM << {'id': 10, 'src': 1, 'dst': 2, 'since': 
   sql: '''
     CREATE PROPERTY GRAPH bad VERTEX TABLES ((SELECT * FROM exec('echo {id:1}') AS t) AS v KEY (id))
   ''',
-  expect: { error: "cannot have a call of \\\"exec\\\"" }
+  expect: { error: "cannot have a call of \"exec\"" }
 }
 {
   sql: '''
     CREATE PROPERTY GRAPH bad VERTEX TABLES ((SELECT * FROM read('x.ion') AS t) AS v KEY (id))
   ''',
-  expect: { error: "cannot have a call of \\\"read\\\"" }
+  expect: { error: "cannot have a call of \"read\"" }
 }
 {
   sql: '''
     CREATE PROPERTY GRAPH bad VERTEX TABLES (_tables KEY (name))
   ''',
-  expect: { error: "it reads the system table _tables" }
+  expect: { error: "it reads the system table \"_tables\"" }
 }
 
 // G921
@@ -153,13 +153,13 @@ CREATE TABLE knows AS (SELECT * FROM << {'id': 10, 'src': 1, 'dst': 2, 'since': 
 }
 {
   sql: '''CREATE TABLE g''',
-  expect: { error: "property graph already exists: \"g\"" }
+  expect: { error: "property graph \"g\" already exists" }
 }
 
 // A graph is not a table, and the definitions are read-only.
 {
   sql: '''SELECT * FROM g''',
-  expect: { error: "\\\"g\\\" is a property graph: query it with GRAPH_TABLE" }
+  expect: { error: "\"g\" is a property graph: query it with GRAPH_TABLE" }
 }
 {
   sql: '''SELECT t.name, t.format, t.tables FROM _property_graphs AS t WHERE t.name = 'g' ''',
@@ -190,7 +190,7 @@ CREATE TABLE knows AS (SELECT * FROM << {'id': 10, 'src': 1, 'dst': 2, 'since': 
 
 {
   sql: '''DROP PROPERTY GRAPH g''',
-  expect: { error: "DROP PROPERTY GRAPH \\\"g\\\" needs RESTRICT" }
+  expect: { error: "DROP PROPERTY GRAPH \"g\" needs RESTRICT" }
 }
 // G980
 {

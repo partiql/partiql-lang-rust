@@ -136,7 +136,7 @@ impl<'a> Materializer<'a> {
         1 + table.key.len() + ends.map(|e| e.key.len()).sum::<usize>() + table.properties.len()
     }
 
-    /// The current table in a message, such as ``vertex table `person` ``.
+    /// The current table in a message, such as `vertex table "person"`.
     fn table_name(&self, table: &ElementTableDef) -> String {
         let kind = match table.ends {
             None => "vertex",
@@ -640,33 +640,23 @@ mod tests {
     }
 
     fn table(alias: &str, key: &[&str], properties: &[&str]) -> ElementTableDef {
-        ElementTableDef {
-            alias: alias.to_string(),
-            rows: LogicalPlan::new(),
-            key: strings(key),
-            ends: None,
-            labels: vec![alias.to_string()],
-            all_columns: vec![],
-            properties: strings(properties),
-        }
+        let mut table = ElementTableDef::new(alias.to_string(), LogicalPlan::new());
+        table.key = strings(key);
+        table.labels = vec![alias.to_string()];
+        table.properties = strings(properties);
+        table
     }
 
     /// Vertices `v` with KEY `key` and property `p`, and edges `e` with KEY `k` between them.
     /// `key_order` is that of both ends.
     fn graph_of(key: &[&str], key_order: &[usize]) -> PropertyGraphDef {
-        let end = || EdgeEndDef {
-            key: strings(&vec!["r"; key.len()]),
-            vertex_table: 0,
-            key_order: key_order.to_vec(),
-        };
+        let end = || EdgeEndDef::new(strings(&vec!["r"; key.len()]), 0, key_order.to_vec());
         let mut e = table("e", &["k"], &[]);
         e.ends = Some([end(), end()]);
-        PropertyGraphDef {
-            name: BindingsName::CaseInsensitive("g".into()),
-            vertex_tables: vec![table("v", key, &["p"])],
-            edge_tables: vec![e],
-            tables: vec![],
-        }
+        let mut def = PropertyGraphDef::new(BindingsName::CaseInsensitive("g".into()));
+        def.vertex_tables = vec![table("v", key, &["p"])];
+        def.edge_tables = vec![e];
+        def
     }
 
     fn row(columns: impl IntoIterator<Item = Value>) -> Vec<Value> {
