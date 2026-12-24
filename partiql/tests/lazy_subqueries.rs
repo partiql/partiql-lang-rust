@@ -234,6 +234,20 @@ fn a_subquery_skipped_for_a_row_keeps_no_earlier_value() {
     }
 }
 
+/// Subqueries that read others: one skips a failing one, and a catalog object is skipped where it is
+/// first read and then read in the same row.
+#[test]
+fn a_skipped_subquery_inside_another_or_read_later_is_right() {
+    for fails in FAILS {
+        let query = format!(
+            "SELECT VALUE t.b + (SELECT COUNT(*) AS n FROM g AS u WHERE u.a = 1 OR (t.a > 5 AND {fails})) FROM g AS t"
+        );
+        both(&query, true, Some(bag![11, 21, 31]));
+    }
+    let query = "SELECT VALUE COLL_COUNT(g) + t.a FROM g AS t WHERE t.a > 1 OR COLL_COUNT(g) = 4";
+    both(query, true, Some(bag![5, 6]));
+}
+
 /// A catalog object read as a value is a subquery too, shared by every place that reads it, at any
 /// depth.
 #[test]

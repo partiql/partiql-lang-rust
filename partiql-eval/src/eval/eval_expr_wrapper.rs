@@ -121,8 +121,9 @@ pub(crate) enum ArgCheckControlFlow<B, C, R = B> {
     Continue(C),
     /// Immediately short-circuit return a `B`
     ShortCircuit(B),
-    /// Immediately Error in strict mode or short-circuit return a `B` in permissive mode
-    ErrorOrShortCircuit(B),
+    /// Immediately Error in strict mode or short-circuit return a `B` in permissive mode. The name is that of
+    /// the type found, for the error.
+    ErrorOrShortCircuit(B, &'static str),
     /// Continue checking args, but propagate a `R` rather than executing the function
     Propagate(R),
     /// Immediately give MISSING, and record the error in strict mode, or in both modes when it is fatal. For an
@@ -213,9 +214,12 @@ impl<const STRICT: bool, OnMissing: ArgShortCircuit> ArgChecker
         typ: &PartiqlShape,
         arg: Cow<'a, Value>,
     ) -> ArgCheckControlFlow<Value, Cow<'a, Value>> {
-        let err = || {
+        let err = |found: &Value| {
             if OnMissing::is_strict_error() {
-                ArgCheckControlFlow::ErrorOrShortCircuit(OnMissing::propagate())
+                ArgCheckControlFlow::ErrorOrShortCircuit(
+                    OnMissing::propagate(),
+                    value_type_name(found),
+                )
             } else {
                 ArgCheckControlFlow::ShortCircuit(OnMissing::propagate())
             }
@@ -228,7 +232,7 @@ impl<const STRICT: bool, OnMissing: ArgShortCircuit> ArgChecker
                 if typ.satisfies(val) {
                     ArgCheckControlFlow::Continue(arg)
                 } else {
-                    err()
+                    err(val)
                 }
             }
         }
@@ -441,7 +445,6 @@ where
                 return ControlFlow::Break(Missing);
             }
         };
-        let found = if STRICT { value_type_name(&arg) } else { "" };
         match ArgC::arg_check(typ, arg) {
             ArgCheckControlFlow::Continue(v) => {
                 if propagate.is_none() {
@@ -467,7 +470,7 @@ where
                 }
                 return ControlFlow::Break(Missing);
             }
-            ArgCheckControlFlow::ErrorOrShortCircuit(v) => {
+            ArgCheckControlFlow::ErrorOrShortCircuit(v, found) => {
                 if STRICT {
                     let arg_end = args.len();
                     let arg_count = 0..arg_end;
@@ -1010,7 +1013,9 @@ mod tests {
         let ctx = BasicContext::new(MapBindings::default(), sys);
         let row = Tuple::new();
         and.evaluate(&DatumTupleRef::Tuple(&row), &ctx);
-        let message = ctx.errors()[0].to_string();
+        let errors = ctx.errors();
+        assert_eq!(errors.len(), 1);
+        let message = errors[0].to_string();
         assert!(message.ends_with("found `(_,STRING)`"), "{message}");
     }
 }

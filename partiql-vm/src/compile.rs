@@ -312,6 +312,7 @@ impl<'q> Emitter<'q> {
                 self.emit_subquery(&self.query.subqueries[id], sub.entry)?;
             }
         }
+        self.check_calls()?;
         self.asm.check_len()?;
         Ok(self.asm.finish())
     }
@@ -986,29 +987,41 @@ impl<'q> Emitter<'q> {
     /// Emit `expr`, evaluated into `dst`. Every expression is emitted here. A subquery runs where
     /// `expr` reads it, so one in an operand that `AND`, `OR` or `COALESCE` skips does not run.
     fn emit_expr(&mut self, expr: &'q Expr, dst: SlotId) -> Result<()> {
+        self.check_calls()?;
         self.asm.b.emit_expr(expr, dst)?;
         let mut called = FxHashSet::default();
         for call in std::mem::take(&mut self.asm.b.calls) {
-            // Running a correlated subquery again frees the value of the last run, which the
-            // expression may still read. Lowering gives each one in the query its own id
-            let once = self.query.subqueries[call.id as usize].once.is_some();
-            if !called.insert(call.id) && !once {
-                return Err(EngineError::IllegalState(format!(
-                    "an expression runs subquery {} twice",
-                    call.id
-                )));
-            }
-            self.complete_call(&call)?;
+            self.complete_call(&call, called.insert(call.id))?;
         }
         Ok(())
     }
 
-    /// Fill in the operands of `call`, in the current routine.
-    fn complete_call(&mut self, call: &SubqueryCall) -> Result<()> {
+    /// An expression that reads a subquery and was not emitted by [`Self::emit_expr`] still has a
+    /// placeholder for the call, which would jump to the start of the program.
+    fn check_calls(&self) -> Result<()> {
+        match self.asm.b.calls.as_slice() {
+            [] => Ok(()),
+            [call, ..] => Err(EngineError::IllegalState(format!(
+                "the call of subquery {} was not completed",
+                call.id
+            ))),
+        }
+    }
+
+    /// Fill in the operands of `call`, in the current routine. `first` says its expression has not
+    /// called the subquery before.
+    fn complete_call(&mut self, call: &SubqueryCall, first: bool) -> Result<()> {
         let id = call.id as usize;
-        if id >= self.emitted_from {
+        let Some(subquery) = self.query.subqueries[..self.emitted_from].get(id) else {
             return Err(EngineError::IllegalState(format!(
-                "subquery {id} is called after it was emitted"
+                "subquery {id} is called after it was emitted, or does not exist"
+            )));
+        };
+        // Running a correlated subquery again frees the value of the last run, which the
+        // expression may still read. Lowering gives each one in the query its own id
+        if !first && subquery.once.is_none() {
+            return Err(EngineError::IllegalState(format!(
+                "an expression runs subquery {id} twice"
             )));
         }
         let mut sub = match self.subqueries[id] {
@@ -1021,7 +1034,7 @@ impl<'q> Emitter<'q> {
         sub.free_reg = sub.free_reg.max(call.free_reg);
         self.subqueries[id] = Some(sub);
         self.asm.b.insts[call.at] = Inst::Gosub {
-            ret_reg: self.query.subqueries[id].ret,
+            ret_reg: subquery.ret,
             target: 0,
         };
         self.asm.fixups.push((self.asm.current, call.at, sub.entry));
@@ -1310,5 +1323,79 @@ fn cursors(op: &Op) -> Vec<u16> {
             ids.extend(cursors(&set_op.right));
             ids
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// Emit an expression that reads subqueries `ids` of a query of two: 0, run each time it is
+    /// read, and 1, run once.
+    fn emit_reads(ids: &[u32], prepare: impl FnOnce(&mut Emitter<'_>)) -> Result<()> {
+        let subquery = |once| Subquery {
+            body: SubqueryBody::Value {
+                cursor: 0,
+                sorter: 0,
+                row: 0,
+            },
+            dst: 0,
+            once,
+            ret: 0,
+        };
+        let query = Query {
+            root: Root::Expr {
+                expr: Expr::List {
+                    elements: ids
+                        .iter()
+                        .map(|&id| Expr::Subquery { id, dst: 0 })
+                        .collect(),
+                },
+                dst: 0,
+            },
+            reg_count: 1,
+            cursors: vec![],
+            shape: Default::default(),
+            scan_metadata: HashMap::new(),
+            inline_scans: HashMap::new(),
+            expr_scan_ids: vec![],
+            table_fn_scans: HashMap::new(),
+            sorters: vec![],
+            subqueries: vec![subquery(None), subquery(Some(0))],
+            hash_tables: 0,
+        };
+        let mut emitter = Emitter::new(&query, EvaluationMode::Permissive);
+        prepare(&mut emitter);
+        emitter.emit().map(|_| ())
+    }
+
+    #[track_caller]
+    fn illegal(result: Result<()>, why: &str) {
+        match result {
+            Err(EngineError::IllegalState(message)) => assert!(message.contains(why), "{message}"),
+            other => panic!("expected an illegal state, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_a_subquery_that_runs_once_is_read_twice() {
+        emit_reads(&[0, 1, 1], |_| {}).expect("subquery 1 runs once");
+        illegal(emit_reads(&[0, 1, 0], |_| {}), "runs subquery 0 twice");
+    }
+
+    #[test]
+    fn a_subquery_that_was_emitted_or_does_not_exist_is_not_called() {
+        illegal(emit_reads(&[1], |e| e.emitted_from = 1), "subquery 1");
+        illegal(emit_reads(&[2], |_| {}), "subquery 2");
+    }
+
+    #[test]
+    fn a_call_left_by_an_expression_compiled_elsewhere_is_refused() {
+        let elsewhere = |e: &mut Emitter<'_>| {
+            let read = Expr::Subquery { id: 0, dst: 0 };
+            e.asm.b.emit_expr(&read, 0).expect("the placeholder");
+        };
+        illegal(emit_reads(&[1], elsewhere), "was not completed");
     }
 }

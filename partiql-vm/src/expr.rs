@@ -2068,7 +2068,7 @@ pub(crate) struct SubqueryCall {
     pub(crate) at: usize,
     /// The first register that holds no temporary of the expression at the call. The subquery's
     /// own temporaries start here or above, because the expression still reads those below.
-    pub(crate) free_reg: u16,
+    pub(crate) free_reg: SlotId,
 }
 
 #[derive(Default)]

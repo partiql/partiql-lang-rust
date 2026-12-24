@@ -6,7 +6,7 @@ use crate::eval::eval_expr_wrapper::{
 };
 
 use crate::error::EvaluationError;
-use crate::eval::expr::{refuse_json, BindError, BindEvalExpr, EvalExpr};
+use crate::eval::expr::{refuse_json, value_type_name, BindError, BindEvalExpr, EvalExpr};
 use crate::eval::EvalContext;
 use partiql_json::feature;
 
@@ -162,7 +162,7 @@ impl<const TARGET: bool, const SKIP: bool> ArgChecker for LogicalArgChecker<TARG
         match arg.borrow() {
             Boolean(b) if SKIP && *b == TARGET => ArgCheckControlFlow::ShortCircuit(Boolean(*b)),
             Boolean(_) | Null | Missing => ArgCheckControlFlow::Continue(arg),
-            _ => ArgCheckControlFlow::ErrorOrShortCircuit(Missing),
+            value => ArgCheckControlFlow::ErrorOrShortCircuit(Missing, value_type_name(value)),
         }
     }
 }
