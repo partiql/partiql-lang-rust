@@ -12,6 +12,8 @@ pub enum SearchPath {
     /// The general search, for every selective path pattern. A path pattern read only
     /// through its endpoints then matches every path, as with no rewrite.
     General,
+    /// The search a query picks, but never from both ends: only from the sources.
+    FromSources,
 }
 
 thread_local! {

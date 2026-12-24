@@ -28,7 +28,7 @@ use crate::source::{
 };
 use crate::value::{variant, FieldName, FieldShape, PhysicalType, RowShape, Shape, ValueOwned};
 use partiql_graph::kernel::KernelHint;
-use partiql_graph::lower::{self as graph_lower, LowerError, WhereLowering, WhereSite};
+use partiql_graph::lower::{self as graph_lower, LowerError, MatchGroup, WhereLowering, WhereSite};
 use partiql_graph::plan::{FilterId, PathPatternMatch};
 use partiql_graph::reach as graph_reach;
 use partiql_graph::store_read::StoreReads;
@@ -322,6 +322,8 @@ pub(crate) struct GraphSite {
     pub(crate) columns: Option<Vec<(String, Expr, SlotId)>>,
     /// The match's value is the number of its rows, which are not built.
     pub(crate) count: bool,
+    /// Set when the match gives a row per element of one variable, not per match.
+    pub(crate) group: Option<MatchGroup>,
     pub(crate) declared: Vec<String>,
     /// One register per declared variable, and whether an expression of the match reads it.
     pub(crate) var_regs: Vec<SlotId>,
@@ -410,6 +412,7 @@ pub(crate) fn lower(
         graph_scopes: Vec::new(),
         reach_scans: vec![graph_reach::reach_scans(plan, false)],
         reach_next: false,
+        group_next: None,
     };
     let graph = PlanGraph::new(plan);
     let top = graph.single_input(graph.find_sink()?)?;
@@ -570,6 +573,9 @@ struct Lowerer<'a> {
     reach_scans: Vec<FxHashSet<OpId>>,
     /// Set while such a scan's expression is lowered; its graph match takes it.
     reach_next: bool,
+    /// Set while the scan of a graph match that [`graph_lower::grouped_graph_match`] rewrote is
+    /// lowered; its graph match takes it, and is lowered as the rewritten one.
+    group_next: Option<(GraphMatchExpr, MatchGroup)>,
 }
 
 /// A graph match whose expressions are being lowered.
@@ -755,10 +761,18 @@ impl<'a> Lowerer<'a> {
             }
         }
 
+        let grouped = self.group_graph_match(graph, id, op)?;
+        let op = grouped.as_deref().unwrap_or(op);
+
         // What the operators above read, before this operator adds its own reads
         let read_above = matches!(op, BindingsOp::OrderBy(_)).then(|| ctx.clone());
         extract_fields(op, ctx);
         let input = self.lower_op(graph, graph.single_input(id)?, ctx)?;
+        if self.group_next.take().is_some() {
+            return Err(EngineError::InvalidPlan(
+                "a grouped graph match that no scan ran".to_string(),
+            ));
+        }
         self.lower_op_over(op, input, read_above)
     }
 
@@ -1276,6 +1290,8 @@ impl<'a> Lowerer<'a> {
         let patterns = graph_lower::path_patterns(&gm.pattern);
         graph_lower::check_paths(&gm.variables, &gm.paths, patterns).map_err(lower_error)?;
         let reach = std::mem::take(&mut self.reach_next);
+        let (table, group) = self.group_next.take().unzip();
+        let gm = table.as_ref().unwrap_or(gm);
         if self.scopes.len() >= MAX_SUBQUERY_DEPTH {
             return Err(EngineError::TooLarge("subquery nesting"));
         }
@@ -1336,7 +1352,11 @@ impl<'a> Lowerer<'a> {
             var_regs,
             read,
             paths: gm.paths.iter().map(|p| (p.variable, p.pattern)).collect(),
-            reads: StoreReads::of(gm),
+            reads: match &group {
+                Some(group) => group.reads.clone(),
+                None => StoreReads::of(gm),
+            },
+            group,
             depth: self.graph_scopes.len() as u16,
         };
         self.push_graph_subquery(SubqueryBody::Graph(Box::new(site)))
@@ -1373,6 +1393,35 @@ impl<'a> Lowerer<'a> {
             }
         };
         Ok((filters, columns))
+    }
+
+    /// The operator to lower instead of `op`, operator `id`, when it is a `GROUP BY` that
+    /// counts the rows of a graph match by one element of each, as in `partiql-eval`
+    /// ([`graph_lower::grouped_graph_match`]). The graph match below it is then lowered next, as
+    /// one that gives a row per element.
+    fn group_graph_match(
+        &mut self,
+        graph: &PlanGraph<'_>,
+        id: OpId,
+        op: &BindingsOp,
+    ) -> Result<Option<Box<BindingsOp>>> {
+        if !matches!(op, BindingsOp::GroupBy(_)) {
+            return Ok(None);
+        }
+        let scan = graph.operator(graph.single_input(id)?)?;
+        let strict = self.mode == EvaluationMode::Strict;
+        let Some(grouped) = graph_lower::grouped_graph_match(scan, op, strict) else {
+            return Ok(None);
+        };
+        let BindingsOp::Scan(partiql_logical::Scan {
+            expr: ValueExpr::GraphMatch(table),
+            ..
+        }) = &grouped.scan
+        else {
+            return Ok(None);
+        };
+        self.group_next = Some((table.as_ref().clone(), grouped.match_group));
+        Ok(Some(Box::new(grouped.group)))
     }
 
     /// GROUP BY `group` (operator `id`) over a scan of a `GRAPH_TABLE` whose rows it only

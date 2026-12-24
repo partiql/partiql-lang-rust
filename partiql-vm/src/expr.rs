@@ -29,9 +29,6 @@ pub enum Expr {
     Div(Box<Expr>, Box<Expr>),
     Mod(Box<Expr>, Box<Expr>),
     Exp(Box<Expr>, Box<Expr>),
-    Eq(Box<Expr>, Box<Expr>),
-    /// `<>`: the negation of `=`, NULL and MISSING passed on.
-    Neq(Box<Expr>, Box<Expr>),
     Compare(Comparison, Box<Expr>, Box<Expr>),
     /// `left AND right` (`dominant` false) or `left OR right` (`dominant` true). If `skip`, `right`
     /// is not evaluated when `left` is `dominant` (see `ValueExpr::is_boolean_or_unknown`).
@@ -223,13 +220,6 @@ pub enum Inst {
         b: u16,
         b_cast: u16,
     },
-    /// PartiQL's `=` of any two values (`compare::eq`), or `<>` when `negate`.
-    EqDynamic {
-        dst: u16,
-        a: u16,
-        b: u16,
-        negate: bool,
-    },
     // --- Mul ---
     MulI64 {
         dst: u16,
@@ -289,9 +279,10 @@ pub enum Inst {
         b: u16,
         b_cast: u16,
     },
-    // --- Gt ---
-    /// `a < b`, `a <= b`, `a > b` or `a >= b` of any two values (`compare::order`). Values of
-    /// types that don't compare give MISSING, or in `strict` mode an error.
+    // --- Comparison ---
+    /// `a = b` or `a <> b` (`compare::eq`), or `a < b`, `a <= b`, `a > b` or `a >= b`
+    /// (`compare::order`), of any two values. For the last four, values of types that don't
+    /// compare give MISSING, or in `strict` mode an error.
     CompareDynamic {
         dst: u16,
         a: u16,
@@ -476,7 +467,7 @@ pub enum Inst {
         cursor_id: u16,
     },
     /// Fail if the field of a scan's row in `slot` is absent: MISSING while `row_present` is true. Handled in the
-    /// VM loop, and by `NextRow` and `JumpIfNotTrue` for the checks right after them.
+    /// VM loop, and by `NextRow`, `JumpIfNotTrue` and `FilterCompare` for the checks right after them.
     RowField {
         slot: SlotId,
         row_present: SlotId,
@@ -591,6 +582,21 @@ pub enum Inst {
     /// Used for WHERE clause filtering.
     JumpIfNotTrue {
         src: u16,
+        target: u32,
+    },
+
+    /// One comparison of a filter that is an `AND` of comparisons: jump to `target` if it is false.
+    /// `all` holds whether those so far are true, or unknown: the first (`first`) sets it, and the
+    /// last (`last`) jumps unless it is true. An unknown one doesn't jump before that, because an
+    /// error in those after it is still raised, as by `AndBool`. Handled in the VM loop.
+    FilterCompare {
+        a: u16,
+        b: u16,
+        all: u16,
+        op: Comparison,
+        strict: bool,
+        first: bool,
+        last: bool,
         target: u32,
     },
 
@@ -727,13 +733,13 @@ pub enum Inst {
     /// Update accumulator register with a new input value.
     /// For Count, `input_reg` is ignored (counts rows, not values).
     ///
-    /// With `scan_of`, the input comes straight from a scan's row, for the aggregation of that sorter: an Ion
+    /// `sorter_id` is the sorter that this aggregation passes by, when the input comes straight from a scan's row: an Ion
     /// variant is decoded first, and an error of the aggregate waits in the sorter for `AggCheck`.
     AggStep {
         func: AggFunc,
         accum_reg: u16,
         input_reg: u16,
-        scan_of: Option<u16>,
+        sorter_id: Option<u16>,
     },
 
     /// Raise the first error that `AggStep` left in the sorter, once every row has been read.
@@ -830,9 +836,12 @@ impl TestedType {
     }
 }
 
-/// An ordering comparison.
+/// A comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Comparison {
+    Eq,
+    /// The negation of `=`, NULL and MISSING passed on.
+    NotEq,
     Lt,
     LtEq,
     Gt,
@@ -840,9 +849,58 @@ pub enum Comparison {
 }
 
 impl Comparison {
+    /// The comparison of two values: a boolean, NULL or MISSING.
+    #[inline]
+    pub(crate) fn of<'a>(
+        self,
+        a: ValueRef<'a>,
+        b: ValueRef<'a>,
+        strict: bool,
+        arena: &'a Arena,
+    ) -> Result<ValueRef<'a>> {
+        match (a, b) {
+            (ValueRef::I64(a), ValueRef::I64(b)) => Ok(ValueRef::Bool(self.holds(a.cmp(&b)))),
+            (a, b) => self.of_any(a, b, strict, arena),
+        }
+    }
+
+    #[inline(never)]
+    fn of_any<'a>(
+        self,
+        a: ValueRef<'a>,
+        b: ValueRef<'a>,
+        strict: bool,
+        arena: &'a Arena,
+    ) -> Result<ValueRef<'a>> {
+        if let Comparison::Eq | Comparison::NotEq = self {
+            return Ok(match compare::eq(a, b, arena)? {
+                ValueRef::Bool(eq) => ValueRef::Bool(eq == (self == Comparison::Eq)),
+                absent => absent,
+            });
+        }
+        Ok(match compare::order(a, b, arena)? {
+            compare::Order::Missing => ValueRef::Missing,
+            compare::Order::Null => ValueRef::Null,
+            compare::Order::Ordered(order) => ValueRef::Bool(self.holds(order)),
+            compare::Order::Unordered => ValueRef::Bool(false),
+            compare::Order::Incomparable if strict => {
+                // The error names the types of the values that Ion variants hold
+                let (a, b) = (variant::lower(a, arena)?, variant::lower(b, arena)?);
+                return Err(EngineError::TypeError(format!(
+                    "{self:?} of values that don't compare: {} and {}",
+                    compare::type_name(&a),
+                    compare::type_name(&b)
+                )));
+            }
+            compare::Order::Incomparable => ValueRef::Missing,
+        })
+    }
+
     /// Whether the comparison holds of two values in `order`.
     fn holds(self, order: Ordering) -> bool {
         match self {
+            Comparison::Eq => order.is_eq(),
+            Comparison::NotEq => order.is_ne(),
             Comparison::Lt => order.is_lt(),
             Comparison::LtEq => order.is_le(),
             Comparison::Gt => order.is_gt(),
@@ -1433,13 +1491,6 @@ impl Program {
                     udf,
                 )?;
             }
-            Inst::EqDynamic { dst, a, b, negate } => {
-                regs[*dst as usize] =
-                    match compare::eq(regs[*a as usize], regs[*b as usize], arena)? {
-                        ValueRef::Bool(eq) => ValueRef::Bool(eq != *negate),
-                        absent => absent,
-                    };
-            }
             // --- Mul ---
             Inst::MulI64 { dst, a, b } => {
                 let av = regs[*a as usize].as_i64()?;
@@ -1528,30 +1579,6 @@ impl Program {
                 b_cast,
             } => {
                 self.eval_exp_dynamic(*dst, *a, *b, *a_cast, *b_cast, arena, regs, udf)?;
-            }
-            // --- Gt ---
-            Inst::CompareDynamic {
-                dst,
-                a,
-                b,
-                op,
-                strict,
-            } => {
-                regs[*dst as usize] =
-                    match compare::order(regs[*a as usize], regs[*b as usize], arena)? {
-                        compare::Order::Missing => ValueRef::Missing,
-                        compare::Order::Null => ValueRef::Null,
-                        compare::Order::Ordered(order) => ValueRef::Bool(op.holds(order)),
-                        compare::Order::Unordered => ValueRef::Bool(false),
-                        compare::Order::Incomparable if *strict => {
-                            return Err(EngineError::TypeError(format!(
-                                "{op:?} of values that don't compare: {} and {}",
-                                compare::type_name(&regs[*a as usize]),
-                                compare::type_name(&regs[*b as usize])
-                            )))
-                        }
-                        compare::Order::Incomparable => ValueRef::Missing,
-                    };
             }
             // --- Concat ---
             Inst::ConcatStr { dst, a, b } => {
@@ -2101,6 +2128,7 @@ impl Program {
             | Inst::CloseCursor { .. }
             | Inst::Jump { .. }
             | Inst::JumpIfNotTrue { .. }
+            | Inst::FilterCompare { .. }
             | Inst::EmitRow
             | Inst::Halt
             | Inst::DecrOrJump { .. }
@@ -2132,6 +2160,7 @@ impl Program {
             | Inst::Gosub { .. }
             | Inst::Return { .. }
             | Inst::Copy { .. }
+            | Inst::CompareDynamic { .. }
             | Inst::LoadConst { .. }
             | Inst::Json { .. }
             | Inst::SorterNewGroup { .. }
@@ -2235,6 +2264,37 @@ impl ProgramBuilder {
         self.reg_count = self.reg_count.max(self.next_reg);
         self.next_reg = scratch;
         Ok(())
+    }
+
+    /// Emit a filter that is an `AND` of comparisons, if `expr` is one, as one [`Inst::FilterCompare`]
+    /// each, with `all` in register `all`. Returns their positions, to fill in the target.
+    pub(crate) fn emit_filter(&mut self, expr: &Expr, all: SlotId) -> Result<Vec<usize>> {
+        let Some(comparisons) = conjuncts(expr) else {
+            return Ok(vec![]);
+        };
+        let scratch = self.next_reg;
+        let strict = self.strict;
+        let count = comparisons.len();
+        let mut at = Vec::with_capacity(count);
+        for (i, (op, left, right)) in comparisons.into_iter().enumerate() {
+            let mut compiler = ExprCompiler { builder: self };
+            let a = compiler.compile_expr(left)?;
+            let b = compiler.compile_expr(right)?;
+            at.push(self.insts.len());
+            self.insts.push(Inst::FilterCompare {
+                a,
+                b,
+                all,
+                op,
+                strict,
+                first: i == 0,
+                last: i + 1 == count,
+                target: 0,
+            });
+            self.reg_count = self.reg_count.max(self.next_reg);
+            self.next_reg = scratch;
+        }
+        Ok(at)
     }
 
     /// Push a constant and return its index (public for compiler use).
@@ -2363,8 +2423,6 @@ impl ExprCompiler<'_> {
             | Expr::Div(..)
             | Expr::Mod(..)
             | Expr::Exp(..)
-            | Expr::Eq(..)
-            | Expr::Neq(..)
             | Expr::Logical { .. }
             | Expr::BitwiseAnd(..)
             | Expr::Concat(..)
@@ -2558,18 +2616,6 @@ impl ExprCompiler<'_> {
                 a_cast,
                 b_cast,
             }),
-            Expr::Eq(..) => self.emit(|dst| Inst::EqDynamic {
-                dst,
-                a,
-                b,
-                negate: false,
-            }),
-            Expr::Neq(..) => self.emit(|dst| Inst::EqDynamic {
-                dst,
-                a,
-                b,
-                negate: true,
-            }),
             Expr::Compare(op, ..) => self.emit(|dst| Inst::CompareDynamic {
                 dst,
                 a,
@@ -2628,11 +2674,13 @@ impl ExprCompiler<'_> {
 
     fn compile_null_if(&mut self, a: &Expr, b: &Expr) -> Result<u16> {
         let (value, other) = self.compile_pair(a, b)?;
-        let eq = self.emit(|dst| Inst::EqDynamic {
+        let strict = self.builder.strict;
+        let eq = self.emit(|dst| Inst::CompareDynamic {
             dst,
             a: value,
             b: other,
-            negate: false,
+            op: Comparison::Eq,
+            strict,
         })?;
         self.emit(|dst| Inst::NullIf { dst, value, eq })
     }
@@ -2799,7 +2847,8 @@ impl ExprCompiler<'_> {
         for (when, then) in pairs {
             let when = self.compile_expr(when)?;
             let src = match operand {
-                Some(operand) => self.compile_expr(&Expr::Eq(
+                Some(operand) => self.compile_expr(&Expr::Compare(
+                    Comparison::Eq,
                     Expr::SlotRef(operand).into(),
                     Expr::SlotRef(when).into(),
                 ))?,
@@ -2874,6 +2923,25 @@ impl ExprCompiler<'_> {
         });
         Ok(())
     }
+}
+
+/// The comparisons of `expr`, in order, if it is one or an `AND` of them. A long chain of `AND` takes no more stack
+/// than a short one, as in [`ExprCompiler::compile_binary`].
+fn conjuncts(expr: &Expr) -> Option<Vec<(Comparison, &Expr, &Expr)>> {
+    let (mut comparisons, mut rest) = (vec![], vec![expr]);
+    while let Some(expr) = rest.pop() {
+        match expr {
+            Expr::Compare(op, a, b) => comparisons.push((*op, &**a, &**b)),
+            Expr::Logical {
+                dominant: false,
+                left,
+                right,
+                skip: true,
+            } => rest.extend([&**right, &**left]),
+            _ => return None,
+        }
+    }
+    Some(comparisons)
 }
 
 /// Subqueries already lowered, by the address of their node in the expression being lowered.
@@ -3380,8 +3448,6 @@ fn operands(expr: &Expr) -> Option<(&Expr, &Expr)> {
         | Expr::Div(left, right)
         | Expr::Mod(left, right)
         | Expr::Exp(left, right)
-        | Expr::Eq(left, right)
-        | Expr::Neq(left, right)
         | Expr::Logical { left, right, .. }
         | Expr::BitwiseAnd(left, right)
         | Expr::Concat(left, right)
@@ -3401,8 +3467,6 @@ fn left_operand(expr: &mut Expr) -> Option<&mut Expr> {
         | Expr::Div(left, _)
         | Expr::Mod(left, _)
         | Expr::Exp(left, _)
-        | Expr::Eq(left, _)
-        | Expr::Neq(left, _)
         | Expr::Logical { left, .. }
         | Expr::BitwiseAnd(left, _)
         | Expr::Concat(left, _)
@@ -3439,8 +3503,8 @@ fn binary_expr(op: &BinaryOp, left: Expr, right: Expr, skip: bool) -> Result<Exp
         BinaryOp::Add => Ok(Expr::Add(left.into(), right.into())),
         BinaryOp::Sub => Ok(Expr::Sub(left.into(), right.into())),
         BinaryOp::Mod => Ok(Expr::Mod(left.into(), right.into())),
-        BinaryOp::Neq => Ok(Expr::Neq(left.into(), right.into())),
-        BinaryOp::Eq => Ok(Expr::Eq(left.into(), right.into())),
+        BinaryOp::Neq => Ok(compare(Comparison::NotEq, left, right)),
+        BinaryOp::Eq => Ok(compare(Comparison::Eq, left, right)),
         BinaryOp::And | BinaryOp::Or => Ok(Expr::Logical {
             dominant: *op == BinaryOp::Or,
             left: left.into(),
@@ -3795,8 +3859,6 @@ impl ValueOperands {
             | Inst::MulDynamic { dst, a, b, .. }
             | Inst::DivDynamic { dst, a, b, .. }
             | Inst::ExpDynamic { dst, a, b, .. }
-            | Inst::EqDynamic { dst, a, b, .. }
-            | Inst::CompareDynamic { dst, a, b, .. }
             | Inst::ConcatDynamic { dst, a, b, .. }
             | Inst::BitwiseAnd { dst, a, b, .. }
             | Inst::AndBool { dst, a, b, .. }
@@ -3935,6 +3997,6 @@ mod tests {
             })
         };
         // Takes far more than a test thread's stack if each link takes a frame
-        drop(Expr::Eq(chain().into(), chain().into()));
+        drop(super::compare(Comparison::Eq, chain(), chain()));
     }
 }

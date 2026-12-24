@@ -34,6 +34,19 @@ mod msbfs;
 fn fast_path_allowed() -> bool {
     #[cfg(feature = "test-support")]
     {
+        crate::testing::search_path() != crate::testing::SearchPath::General
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        true
+    }
+}
+
+/// Whether the multi-source search may start from the target too: always, unless a test has
+/// set the switch of [`crate::testing`].
+fn both_ends_allowed() -> bool {
+    #[cfg(feature = "test-support")]
+    {
         crate::testing::search_path() == crate::testing::SearchPath::Auto
     }
     #[cfg(not(feature = "test-support"))]

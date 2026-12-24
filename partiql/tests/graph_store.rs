@@ -3,10 +3,25 @@
 
 use partiql_catalog::catalog::PartiqlCatalog;
 use partiql_eval::plan::EvaluationMode;
+use partiql_graph::engine::GraphExpand;
+use partiql_graph::evaluator::GraphEvaluator;
+use partiql_graph::plan::{
+    BindSpec, DirectionFilter, EdgeFilter, EdgeStep, LabelFilter, NodeFilter, NodeMatch,
+    PathElement, PathGroup, PathMode, PathPatternMatch, SearchKind, SearchPrefix, ValueFilter,
+};
+use partiql_graph::result::GraphElement;
+use partiql_graph::store_engine::StoreEngine;
+use partiql_graph::string_graph::StringGraphTypes;
+use partiql_graph::testing::{set_search_path, SearchPath};
+use partiql_graph::{FilterId, GraphHost, GraphWork};
 use partiql_graph_store::testkit::{check_store, ShardedTestStore, TestValue};
-use partiql_graph_store::{GraphStoreHandle, ScalarRef, SeedKey};
+use partiql_graph_store::{Elem, ElemKey, GraphStore, GraphStoreHandle, ScalarRef, SeedKey};
 use partiql_value::{tuple, Bag, EdgeDirection, Graph, GraphBuilder, SimpleGraph, Tuple, Value};
 use rust_decimal::Decimal;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::num::NonZeroU32;
+use std::ops::ControlFlow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use crate::common::{compile, lower, parse, CountingContext};
@@ -221,7 +236,8 @@ fn queries(query: &str) -> [String; 2] {
 fn a_store_gives_what_the_same_graph_in_memory_gives() {
     // A graph in memory lists the nodes of each label, so a store that does the same work does too.
     let counting = handle(store().with_label_lists().with_label_counts());
-    let store = handle(store().with_label_lists());
+    // Graphs in memory count the edges of a node, which changes the work of a search.
+    let store = handle(store().with_label_lists().with_degrees());
     let memory = graph_value(in_memory());
     let whole = "SELECT VALUE r FROM (g MATCH (x:Person) -[e]-> (y)) AS r".to_string();
     for query in QUERIES.iter().flat_map(|q| queries(q)).chain([whole]) {
@@ -272,6 +288,7 @@ fn every_kind_of_graph_keeps_the_rules_of_a_store() {
     check_store(&store().with_label_lists(), &labels, &keys).expect("the store with label lists");
     check_store(&store().with_seeds(), &labels, &keys).expect("the store with an index");
     check_store(&store().with_label_counts(), &labels, &keys).expect("the store with counts");
+    check_store(&store().with_degrees(), &labels, &keys).expect("the store with degrees");
     check_store(&GraphStoreHandle::new(store().with_seeds()), &labels, &keys).expect("a handle");
     let broken = check_store(&backward_store(), &labels, &keys);
     assert!(broken.is_err(), "an index in the wrong order");
@@ -345,14 +362,31 @@ fn a_store_failure_is_an_error_at_every_call() {
         "SELECT COUNT(*) AS n FROM (g MATCH (x:Person)) AS r".to_string(),
         "SELECT COUNT(*) AS n FROM (g MATCH (x) -[:Knows]-> (y)) AS r".to_string(),
         "SELECT VALUE r FROM (g MATCH (x:Person) -[e]-> (y)) AS r".to_string(),
+        "SELECT i, COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (x) -[:Knows]-> (y) COLUMNS (x.name AS i)) AS r GROUP BY r.i AS i"
+            .to_string(),
+        "SELECT VALUE r FROM (g MATCH ANY SHORTEST (x WHERE x.name = 'Ann') -[e]->+ (y WHERE y.name = 'Cy')) AS r".to_string(),
     ];
-    let store = || store().with_seeds().with_label_lists().with_label_counts();
-    for text in &texts {
+    // A store that keeps no counts or lists by label has its nodes read instead, and one with no
+    // degrees has its edges listed.
+    let stores = [
+        || store().with_seeds(),
+        || {
+            store()
+                .with_seeds()
+                .with_label_lists()
+                .with_label_counts()
+                .with_degrees()
+        },
+    ];
+    for (text, stored) in texts
+        .iter()
+        .flat_map(|t| stores.iter().map(move |s| (t, s)))
+    {
         for strict in [false, true] {
-            let expected = both(&handle(store()), strict, usize::MAX, text).0;
+            let expected = both(&handle(stored()), strict, usize::MAX, text).0;
             for vm in [false, true] {
                 let run = |calls| {
-                    let graph = handle(store().failing_after(calls));
+                    let graph = handle(stored().failing_after(calls));
                     match vm {
                         false => eval(&graph, strict, usize::MAX, text).0,
                         true => vm_runner::run_vm(&graph, strict, usize::MAX, text).result,
@@ -376,6 +410,27 @@ fn a_store_failure_is_an_error_at_every_call() {
             }
         }
     }
+}
+
+/// A count of the rows of `(g MATCH ...)` reads no payload, so it does not fail on one that the
+/// store cannot read.
+#[test]
+fn a_count_reads_no_payload() {
+    let run = |select: &str, calls| {
+        let graph = handle(store().with_label_counts().failing_after(calls));
+        let text = format!("SELECT {select} FROM (g MATCH (x:Person)) AS r");
+        let eval = eval(&graph, false, usize::MAX, &text).0;
+        [
+            eval,
+            vm_runner::run_vm(&graph, false, usize::MAX, &text).result,
+        ]
+    };
+    // The calls that a count makes, and no more.
+    let calls = (0..100)
+        .find(|calls| run("COUNT(*) AS n", *calls).iter().all(Result::is_ok))
+        .expect("a count");
+    assert!(run("VALUE r", calls).iter().all(Result::is_err));
+    assert_eq!(run("COUNT(*) AS n", calls), run("COUNT(*) AS n", u64::MAX));
 }
 
 /// An index of the store gives the rows of a scan, for less work, and its budget errors are the
@@ -578,4 +633,151 @@ fn a_store_is_one_value() {
         count,
         Ok(Value::from(Bag::from(vec![Value::from(tuple![("n", 2)])])))
     );
+}
+
+/// A host whose WHERE `i` is true for the node `ends[i]`.
+struct Ends([u64; 2]);
+
+impl GraphHost for Ends {
+    fn declared_variables(&self) -> usize {
+        3
+    }
+
+    fn max_graph_bindings(&self) -> usize {
+        usize::MAX
+    }
+
+    fn graph_work(&self) -> Option<&GraphWork> {
+        None
+    }
+
+    fn filter(
+        &self,
+        filters: &[FilterId],
+        singles: &[(&str, ElemKey)],
+        _: &[(&str, &[ElemKey])],
+    ) -> bool {
+        let is = |f: &FilterId| singles[0].1 == ElemKey::Node(self.0[f.0 as usize]);
+        filters.iter().all(is)
+    }
+}
+
+/// `(a WHERE <0>) (() -[e]-> ())+ (b WHERE <1>)`, or with the edge the other way.
+fn pair(dir: DirectionFilter, kind: SearchKind) -> PathPatternMatch<StringGraphTypes> {
+    let node = |name: &str, filter| {
+        PathElement::Node(NodeMatch {
+            binder: BindSpec(name.to_string()),
+            spec: NodeFilter {
+                label: LabelFilter::Always,
+                filter,
+            },
+        })
+    };
+    let is = |i| ValueFilter::Filter(Box::new([FilterId(i)]));
+    let edge = PathElement::Edge(EdgeStep {
+        binder: BindSpec("e".to_string()),
+        dir,
+        edge: EdgeFilter {
+            label: LabelFilter::Always,
+            filter: ValueFilter::Always,
+        },
+    });
+    let group = |elements, quantifier| PathGroup {
+        elements,
+        mode: PathMode::Walk,
+        filter: ValueFilter::Always,
+        quantifier,
+    };
+    let any = || ValueFilter::Always;
+    let body = group(
+        vec![node("_x", any()), edge, node("_y", any())],
+        Some((1, None)),
+    );
+    let whole = vec![
+        node("a", is(0)),
+        PathElement::Group(Box::new(body)),
+        node("b", is(1)),
+    ];
+    PathPatternMatch::Selective(SearchPrefix::new(kind, NonZeroU32::MIN), group(whole, None))
+}
+
+/// The keys of the edges of each path from `ends[0]` to `ends[1]`, in order, and the work.
+fn edges_on(
+    store: &ShardedTestStore,
+    ends: [u64; 2],
+    pattern: &PathPatternMatch<StringGraphTypes>,
+    path: SearchPath,
+) -> (Vec<Value>, usize) {
+    let _guard = set_search_path(path);
+    let host = Ends(ends);
+    let evaluator = GraphEvaluator::new(StoreEngine::new(store, &host));
+    let rows = evaluator.eval(pattern, |elem| match elem {
+        GraphElement::Edge(edge) => Some(Cow::Owned(Value::from(edge.to_string()))),
+        _ => None,
+    });
+    assert!(evaluator.engine().stop_error().is_none());
+    let Value::Bag(rows) = rows else {
+        panic!("a bag, not {rows:?}")
+    };
+    (rows.into_iter().collect(), evaluator.engine().work_done())
+}
+
+#[test]
+fn a_search_from_both_ends_returns_the_path_of_one_from_the_source() {
+    // 4 layers of 3 nodes, with 3 parallel edges from each node to each node of the next
+    // layer. The store gives the edges that end at a node in another order than those that
+    // start there, so among parallel edges the path must take the one the source gives first.
+    let tied = || {
+        let name = |layer: usize, at: usize| format!("n{layer}{at}");
+        let mut store = ShardedTestStore::new(3);
+        for (layer, at) in (0..4).flat_map(|l| (0..3).map(move |a| (l, a))) {
+            store = store.node(&name(layer, at), &[], &[]);
+        }
+        for (layer, from) in (0..3).flat_map(|l| (0..3).map(move |a| (l, a))) {
+            for to in [0, 1, 2, 2, 0, 1, 1, 2, 0] {
+                store = store.edge(&name(layer, from), "To", &name(layer + 1, to));
+            }
+        }
+        store
+    };
+    let (store, uncounted) = (tied().with_degrees(), tied());
+    let mut ids = HashMap::new();
+    let mut nodes = vec![];
+    let read = store.for_each_node(|node| {
+        nodes.push(node);
+        ControlFlow::Continue(())
+    });
+    read.expect("nodes");
+    for node in nodes {
+        ids.insert(store.element_id(Elem::Node(node)).expect("an id"), node);
+    }
+    let (any, all) = (SearchKind::ShortestPaths, SearchKind::ShortestGroups);
+    for (kind, to, paths) in [
+        (any, "n10", 1),
+        (any, "n21", 1),
+        (any, "n32", 1),
+        (any, "n01", 0),
+        (all, "n10", 3),
+        (all, "n21", 27),
+        (all, "n32", 243),
+    ] {
+        let (from, to) = (ids["n00"], ids[to]);
+        for (ends, dir) in [
+            ([from, to], DirectionFilter::R),
+            ([to, from], DirectionFilter::L),
+        ] {
+            let pattern = pair(dir, kind);
+            let on = |store, path| edges_on(store, ends, &pattern, path);
+            let expected = on(&store, SearchPath::FromSources);
+            assert_eq!(expected.0.len(), paths);
+            let both = on(&store, SearchPath::Auto);
+            assert_eq!(both.0, expected.0);
+            // It did search from both ends, which reads less when the path is long enough.
+            if ends.contains(&ids["n32"]) {
+                assert!(both.1 < expected.1, "{} and {}", both.1, expected.1);
+            }
+            // A store that cannot count a node's edges gets the search from the source.
+            assert_eq!(on(&uncounted, SearchPath::Auto), expected);
+        }
+    }
 }

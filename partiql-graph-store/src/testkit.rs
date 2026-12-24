@@ -92,6 +92,8 @@ pub struct ShardedTestStore {
     label_lists: bool,
     /// How its lists by label break a rule.
     wrong_lists: Option<WrongList>,
+    /// Whether [`GraphStore::degree`] answers.
+    degrees: bool,
     /// Whether the store counts its elements by label, and whether it counts one too many.
     counts: bool,
     miscounts: Option<ElemKind>,
@@ -126,6 +128,7 @@ impl ShardedTestStore {
             seeds_backwards: false,
             label_lists: false,
             wrong_lists: None,
+            degrees: false,
             counts: false,
             miscounts: None,
         }
@@ -153,6 +156,12 @@ impl ShardedTestStore {
     pub fn with_wrong_label_lists(mut self, wrong: WrongList) -> Self {
         self.wrong_lists = Some(wrong);
         self.with_label_lists()
+    }
+
+    /// The store with the number of edges of each node.
+    pub fn with_degrees(mut self) -> Self {
+        self.degrees = true;
+        self
     }
 
     /// The store with counts of its elements by label. It gives a group per element, so the same
@@ -397,8 +406,12 @@ impl GraphStore for ShardedTestStore {
             Adjacent::In => &shard.nodes[at].into,
             Adjacent::Undirected => return Ok(()),
         };
-        for (edge, has, other) in steps {
-            if label.is_none_or(|label| label == *has) && f(*edge, *other).is_break() {
+        // The edges that end at a node come in another order than those that start there.
+        let last = steps.len().saturating_sub(1);
+        for at in 0..steps.len() {
+            let at = if dir == Adjacent::In { last - at } else { at };
+            let (edge, has, other) = steps[at];
+            if label.is_none_or(|label| label == has) && f(edge, other).is_break() {
                 break;
             }
         }
@@ -431,6 +444,22 @@ impl GraphStore for ShardedTestStore {
             }
         }
         Ok(())
+    }
+
+    fn degree(
+        &self,
+        node: u64,
+        dir: Adjacent,
+        label: Option<u32>,
+    ) -> Option<Result<u64, StoreError>> {
+        self.degrees.then(|| {
+            let mut steps = 0;
+            self.for_each_neighbor(node, dir, label, |_, _| {
+                steps += 1;
+                ControlFlow::Continue(())
+            })?;
+            Ok(steps)
+        })
     }
 
     fn element_id(&self, elem: ElemKey) -> Result<Cow<'_, str>, StoreError> {
