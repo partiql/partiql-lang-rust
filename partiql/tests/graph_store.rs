@@ -323,10 +323,11 @@ fn a_store_failure_is_an_error_at_every_call() {
         "SELECT i, COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (x) -[:Knows]-> (y) COLUMNS (x.name AS i)) AS r GROUP BY r.i AS i"
             .to_string(),
     ];
-    // A store that keeps no counts by label has its nodes read instead.
+    // A store that keeps no counts by label has its nodes read instead, and one with no degrees
+    // has its edges listed.
     let stores = [
         || store().with_seeds(),
-        || store().with_seeds().with_label_counts(),
+        || store().with_seeds().with_label_counts().with_degrees(true),
     ];
     for (text, stored) in texts
         .iter()
@@ -359,6 +360,44 @@ fn a_store_failure_is_an_error_at_every_call() {
                 assert!(failed > 0, "{} does not fail", at(0));
             }
         }
+    }
+}
+
+/// A count that asks the store for degrees gives what listing the edges gives. It charges each
+/// edge that the store reads for a degree, and one unit per degree when the store reads none.
+#[test]
+fn a_degree_is_charged_for_the_edges_it_reads() {
+    /// The edges from the hub, which is one path of the first step per node that leads to it.
+    const SPOKES: usize = 30;
+    const INTO: usize = 3;
+    let hub = || {
+        let mut store = store().node("hub", &["Hub"], &[]);
+        for i in 0..SPOKES {
+            store = store.node(&format!("s{i}"), &[], &[]);
+            store = store.edge("hub", "Spoke", &format!("s{i}"));
+        }
+        for i in 0..INTO {
+            store = store.node(&format!("i{i}"), &["Source"], &[]);
+            store = store.edge(&format!("i{i}"), "Feeds", "hub");
+        }
+        store
+    };
+    for text in [
+        "SELECT COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (a:Source) -[:Feeds]-> (h) -[:Spoke]-> (s) COLUMNS (1 AS k)) AS r",
+        "SELECT i, COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (a:Source) -[:Feeds]-> (h) -[:Spoke]-> (s) COLUMNS (ELEMENT_ID(h) AS i)) AS r GROUP BY r.i AS i",
+    ] {
+        let run = |store| both(&handle(store), false, usize::MAX, text);
+        let (listed, listing) = run(hub());
+        let (kept, one_each) = run(hub().with_degrees(false));
+        let (read, each_edge) = run(hub().with_degrees(true));
+        assert!(listed.is_ok(), "{text}: {listed:?}");
+        assert_eq!(kept, listed, "{text}");
+        assert_eq!(read, listed, "{text}");
+        assert_eq!(each_edge - one_each, INTO * (SPOKES - 1), "{text}");
+        // Listing also keeps each path it counts.
+        assert!(each_edge < listing, "{text}: {each_edge}, listing {listing}");
+        let over = both(&handle(hub().with_degrees(true)), false, each_edge - 1, text).0;
+        assert!(over.is_err(), "{text}: {over:?}");
     }
 }
 

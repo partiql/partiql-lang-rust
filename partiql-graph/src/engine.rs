@@ -26,7 +26,8 @@ pub type Steps<GT> = Vec<(<GT as GraphTypes>::EdgeId, <GT as GraphTypes>::NodeId
 pub(crate) const STEP_READ_COST: usize = 1;
 
 /// The work of reading how many steps a node has in one slot of the index, which
-/// [`GraphExpand::count_steps`] charges once per call.
+/// [`GraphExpand::count_steps`] charges once per call, unless the store reads each step to count
+/// them ([`GraphStore::degree_reads_steps`](partiql_graph_store::GraphStore::degree_reads_steps)).
 pub(crate) const STEP_COUNT_COST: usize = 1;
 
 /// The work per node of [`GraphExpand::count_two_steps`]: one unit for the node, and one for

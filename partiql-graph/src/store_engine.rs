@@ -480,7 +480,7 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
         from: &S::Node,
         step: &TripleStepMatch<StoreTypes<S>>,
     ) -> Option<Result<usize, Stop>> {
-        // With no edge to take off, the count reads one slot and charges `STEP_COUNT_COST`.
+        // With no edge to take off, the count charges what reading one degree costs.
         self.count_steps_except(from, step, &[])
     }
 
@@ -503,8 +503,9 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
             return None;
         }
         // The count reads the store at each node of a scan, and a scan that collects its nodes
-        // first would hold them all before anything is charged.
-        if !S::REENTRANT {
+        // first would hold them all before anything is charged. It charges at the end, so it
+        // would also read every edge first where a degree does.
+        if !S::REENTRANT || self.store.degree_reads_steps() {
             return None;
         }
         // One direction each, so no directed self-loop is skipped. The paths that reach a
@@ -630,10 +631,18 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
             _ => return None,
         };
         let steps = self.store.degree(*from, adjacent, label)?;
+        // Where the store reads each edge to count it, the work is that of listing them. It is
+        // charged after the read, so a match reads at most one node's edges past its budget.
+        let read = match &steps {
+            Ok(steps) if self.store.degree_reads_steps() => usize::try_from(*steps)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(STEP_READ_COST),
+            _ => 0,
+        };
         let units = except
             .len()
             .saturating_mul(EDGE_LOOKUP_COST)
-            .saturating_add(STEP_COUNT_COST);
+            .saturating_add(read.max(STEP_COUNT_COST));
         if let Err(stop) = self.charge(units) {
             return Some(Err(stop));
         }

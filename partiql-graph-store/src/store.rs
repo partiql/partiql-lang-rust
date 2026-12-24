@@ -296,7 +296,7 @@ pub trait GraphStore: 'static {
     /// The number of edges [`Self::for_each_neighbor`] gives, when the store can tell for less
     /// than it costs to list them, for example by reading only that node's records. A count of
     /// matches then reads no edge of its last step, or none at all. The query's budget is charged
-    /// one unit for each answer, whatever the store reads for it.
+    /// as [`Self::degree_reads_steps`] says.
     ///
     /// A store gives `None` for every call or for none. The default is `None`.
     fn degree(
@@ -307,6 +307,15 @@ pub trait GraphStore: 'static {
     ) -> Option<Result<u64, StoreError>> {
         let _ = (node, dir, label);
         None
+    }
+
+    /// Whether [`Self::degree`] reads a record for each edge it counts. The query's budget is then
+    /// charged one unit for each edge, as when the edges are listed. A store that keeps the
+    /// number, or finds it without reading the edges, gives `false`, and each answer is one unit.
+    /// The default is `true`, so that a budget bounds what a store reads unless the store says
+    /// otherwise.
+    fn degree_reads_steps(&self) -> bool {
+        true
     }
 
     /// The value of `prop` at `elem`.

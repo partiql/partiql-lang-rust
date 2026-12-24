@@ -91,6 +91,9 @@ pub struct ShardedTestStore {
     /// Whether the store counts its elements by label, and whether it counts one too many.
     counts: bool,
     miscounts: Option<ElemKind>,
+    /// Whether the store answers [`GraphStore::degree`], and then whether it says that it reads
+    /// each edge for it.
+    degrees: Option<bool>,
 }
 
 impl ShardedTestStore {
@@ -108,6 +111,7 @@ impl ShardedTestStore {
             seeds_backwards: false,
             counts: false,
             miscounts: None,
+            degrees: None,
         }
     }
 
@@ -135,6 +139,13 @@ impl ShardedTestStore {
     pub fn with_wrong_label_counts(mut self, kind: ElemKind) -> Self {
         self.miscounts = Some(kind);
         self.with_label_counts()
+    }
+
+    /// The store with an answer to [`GraphStore::degree`]. `reads_steps` is what it says of
+    /// [`GraphStore::degree_reads_steps`].
+    pub fn with_degrees(mut self, reads_steps: bool) -> Self {
+        self.degrees = Some(reads_steps);
+        self
     }
 
     /// The store, failing every call after the first `calls`.
@@ -340,6 +351,25 @@ impl GraphStore for ShardedTestStore {
             }
         }
         Ok(())
+    }
+
+    fn degree(
+        &self,
+        node: u64,
+        dir: Adjacent,
+        label: Option<u32>,
+    ) -> Option<Result<u64, StoreError>> {
+        self.degrees?;
+        let mut steps = 0;
+        let read = self.for_each_neighbor(node, dir, label, |_, _| {
+            steps += 1;
+            ControlFlow::Continue(())
+        });
+        Some(read.map(|()| steps))
+    }
+
+    fn degree_reads_steps(&self) -> bool {
+        self.degrees.unwrap_or(true)
     }
 
     fn read(&self, elem: ElemKey, prop: u32) -> Result<PropRead<'_, NoNative>, StoreError> {
