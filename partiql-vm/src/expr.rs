@@ -714,10 +714,19 @@ pub enum Inst {
     // === Aggregation Instructions ===
     /// Update accumulator register with a new input value.
     /// For Count, `input_reg` is ignored (counts rows, not values).
+    ///
+    /// With `scan_of`, the input comes straight from a scan's row, for the aggregation of that sorter: an Ion
+    /// variant is decoded first, and an error of the aggregate waits in the sorter for `AggCheck`.
     AggStep {
         func: AggFunc,
         accum_reg: u16,
         input_reg: u16,
+        scan_of: Option<u16>,
+    },
+
+    /// Raise the first error that `AggStep` left in the sorter, once every row has been read.
+    AggCheck {
+        sorter_id: u16,
     },
 
     /// Finalize the accumulator and write the result to `dst_reg`.
@@ -2068,8 +2077,7 @@ impl Program {
                 regs[*dst as usize] = ValueRef::Tuple(arena.alloc_tuple(fields));
             }
 
-            // Relational instructions are handled by the VM dispatch loop,
-            // not by eval_inst. If we reach them here, it's a bug.
+            // The interpreter loop runs these itself, so reaching one here is a bug
             Inst::OpenCursor { .. }
             | Inst::NextRow { .. }
             | Inst::Position { .. }
@@ -2102,6 +2110,7 @@ impl Program {
             | Inst::ScratchEnter
             | Inst::ScratchLeave
             | Inst::AggStep { .. }
+            | Inst::AggCheck { .. }
             | Inst::AggFinal { .. }
             | Inst::AggReset { .. }
             | Inst::Gosub { .. }
@@ -2116,34 +2125,11 @@ impl Program {
             | Inst::GraphCall { .. }
             | Inst::GraphYield => {
                 return Err(EngineError::IllegalState(
-                    "relational instruction encountered in scalar eval_inst".to_string(),
+                    "an instruction of the interpreter loop reached eval_inst".to_string(),
                 ));
             }
         }
 
-        Ok(())
-    }
-
-    /// Evaluate the program using borrowed registers from the VM
-    ///
-    /// # Arguments
-    /// * `frame` - Row frame with arena for value storage
-    /// * `regs` - Pre-allocated register array from VM (first N are slots, rest are temporaries)
-    /// * `udf` - Optional UDF registry for function calls
-    ///
-    /// The register array is borrowed from PartiQLVM and reused across all rows,
-    /// eliminating heap allocations during expression evaluation.
-    /// The first `slot_count` registers are reserved for slot data.
-    #[allow(dead_code)]
-    pub(crate) fn eval<'a>(
-        &self,
-        arena: &'a Arena,
-        regs: &mut [ValueRef<'a>],
-        udf: Option<&dyn UdfRegistry>,
-    ) -> Result<()> {
-        for inst in &self.insts {
-            self.eval_inst(inst, arena, regs, udf)?
-        }
         Ok(())
     }
 }
