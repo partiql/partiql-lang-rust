@@ -4,15 +4,18 @@ use crate::plan::{SortKeys, SortOrder};
 use crate::value::ValueRef;
 use std::cmp::Ordering;
 
+/// How many records a sorter keeps in one allocation.
+const BLOCK: usize = 1024;
+
 /// Sort-based grouping and ordering structure. Accumulates records during the insert
 /// phase, sorts them by their key fields, then iterates in sorted order.
 pub(crate) struct Sorter {
     /// Which bank in the VM this sorter's data lives in.
     pub bank_id: usize,
-    /// The values of every record, one record after another, so that a record needs no allocation of its own.
-    /// A record is its GROUP BY keys' `eqg` keys, which the records are sorted and grouped by, and then its
+    /// The values of every record, one record after another in blocks of [`BLOCK`] records, so that a record needs
+    /// no allocation of its own and adding one copies no earlier block. A record is its GROUP BY keys' `eqg` keys, which the records are sorted and grouped by, and then its
     /// fields, which keep the values as written. They point into the sorter's bank.
-    values: Vec<ValueRef<'static>>,
+    blocks: Vec<Vec<ValueRef<'static>>>,
     /// How many values a record has.
     width: usize,
     /// How many records there are; a record may have no values.
@@ -36,7 +39,7 @@ impl Sorter {
     pub fn new(bank_id: usize, keys: SortKeys) -> Self {
         Sorter {
             bank_id,
-            values: Vec::new(),
+            blocks: vec![Vec::new()],
             width: 0,
             len: 0,
             order: Vec::new(),
@@ -51,7 +54,8 @@ impl Sorter {
     /// Drop the records of a previous run, so that an operator can run again. The caller
     /// resets the sorter's bank with it.
     pub fn reset(&mut self) {
-        self.values.clear();
+        self.blocks.truncate(1);
+        self.blocks[0].clear();
         self.len = 0;
         self.order.clear();
         self.position = 0;
@@ -90,18 +94,27 @@ impl Sorter {
     /// Add a value to the record being inserted: the `eqg` keys of its GROUP BY keys come first, then its fields.
     /// The value must already point into this sorter's bank.
     pub fn push(&mut self, value: ValueRef<'static>) {
-        self.values.push(value);
+        let last = self.blocks.len() - 1;
+        self.blocks[last].push(value);
     }
 
     /// End the record whose keys and `fields` fields were added. Every record has the same number of fields.
     pub fn end_record(&mut self, fields: usize) {
         self.width = self.group_key_fields() + fields;
-        self.len += 1;
-        debug_assert_eq!(self.values.len(), self.len * self.width);
         if let SortKeys::Order(orders) = &self.keys {
             // One tag check per scalar key, while the record is still in cache
-            let record = &self.values[self.values.len() - fields..];
-            self.json_keys = self.json_keys || record[..orders.len()].iter().any(contains_json);
+            self.json_keys = self.json_keys
+                || self.record(self.len)[..orders.len()]
+                    .iter()
+                    .any(contains_json);
+        }
+        self.len += 1;
+        debug_assert_eq!(
+            self.blocks[self.blocks.len() - 1].len(),
+            ((self.len - 1) % BLOCK + 1) * self.width
+        );
+        if self.len.is_multiple_of(BLOCK) {
+            self.blocks.push(Vec::with_capacity(BLOCK * self.width));
         }
     }
 
@@ -113,7 +126,7 @@ impl Sorter {
 
     /// The values of the record inserted at `index`: its `eqg` keys, then its fields.
     fn record(&self, index: usize) -> &[ValueRef<'static>] {
-        &self.values[index * self.width..][..self.width]
+        &self.blocks[index / BLOCK][index % BLOCK * self.width..][..self.width]
     }
 
     /// Sort all records by their key fields. The sort is stable: records with equal keys
@@ -271,6 +284,31 @@ mod tests {
                 "run {run}"
             );
             assert!(sorter.current().is_none());
+            sorter.reset();
+        }
+    }
+
+    /// Records on both sides of a block's end keep their values, and a second run starts at the first block.
+    #[test]
+    fn records_in_many_blocks() {
+        let mut sorter = Sorter::new(0, SortKeys::Group(1));
+        let records = 2 * BLOCK as i64 + 1;
+        for run in 0..2 {
+            for i in 0..records {
+                for value in [-i, i, i + 1] {
+                    sorter.push(ValueRef::I64(value));
+                }
+                sorter.end_record(2);
+            }
+            assert!(sorter.sort().unwrap(), "run {run}");
+            for i in (0..records).rev() {
+                let fields = sorter.current().unwrap();
+                assert!(
+                    matches!(fields, [ValueRef::I64(a), ValueRef::I64(b)] if *a == i && *b == i + 1),
+                    "run {run}, record {i}: {fields:?}"
+                );
+                assert_eq!(sorter.advance(), i > 0);
+            }
             sorter.reset();
         }
     }
