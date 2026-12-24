@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-eval, partiql-vm (EXPERIMENTAL): a path that starts with a label and an equality, such as `(a:Person WHERE a.id = 4)`, finds its start in the index too.
 - partiql-eval, partiql-vm (EXPERIMENTAL): a node pattern with one label, such as `(t:Table)`, starts from the graph's list of that label's nodes. Nodes without the label are no longer charged, so `used()` drops.
 - *BREAKING* partiql-graph (EXPERIMENTAL): `kernel::NodePayloads` gives a property by its position, and `kernel::property_facts` tells its kind and position over every node of a label.
 - *BREAKING* partiql-logical-planner: a bare variable in brackets, as in `t[v]`, is a list index, where it read the field named `v`. To read a field, write `t.v`, `t['v']` or `t[CAST(v AS STRING)]` ([#975](https://github.com/partiql/partiql-lang-rust/pull/975)).

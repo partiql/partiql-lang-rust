@@ -552,7 +552,7 @@ FROM << {'who': 'Alice'}, {'who': 'Bob'} >> AS t,
 
 ### Finding the start of a path
 
-A path whose first node has no label and one `WHERE` of the form `a.key = literal` or
+A path whose first node has one `WHERE` of the form `a.key = literal` or
 `ELEMENT_ID(a) = literal`, with an integer or string literal, can find its start in an index
 instead of testing every node. The equality can also be one conjunct of an `AND`, when every
 other conjunct is a test that cannot raise an error: a boolean, `NULL` or `MISSING` literal, `a IS LABELED L`,
@@ -563,8 +563,10 @@ such as `a.w > 3`, keeps the scan. So does a `WHERE` that compares with a column
 built the second time any plan starts such a path over the same graph value, and the graph value
 keeps it, so a query that runs more than once, a new plan of it, or a query that runs once per row
 of an earlier `FROM` item gains from it. The results, the errors and the work budget are the same
-either way. A graph value keeps the indexes of at most 16 reads per mode, and frees them when the
-value is dropped. A read past that, or of a property name longer than 1,024 bytes, scans.
+either way. The first node may have a label expression, as in `(a:Person WHERE a.id = 4)`: the path
+tests it on the nodes the index gives. A graph value keeps the indexes of at most 16 reads per
+mode, and frees them when the value is dropped. A read past that, or of a property name longer than
+1,024 bytes, scans.
 
 Here the `GRAPH_TABLE` runs once per row of `t`, and from the second row on, its start comes from
 the index of `name`:
@@ -579,9 +581,9 @@ FROM << {'n': 1}, {'n': 2} >> AS t,
 << { 'n': 1, 'knows': 'Bob' }, { 'n': 2, 'knows': 'Bob' } >>
 ```
 
-The index is used only if every node gives the same kind of value as the literal, or `NULL`, or
-no value at all. In `Strict` mode every node must have the property. Otherwise the path tests
-every node, as before.
+The index is used only if every node of the graph, whatever its label, gives the same kind of value
+as the literal, or `NULL`, or no value at all. In `Strict` mode every node must have the property.
+Otherwise the path tests every node, or every node of its label.
 
 ## Element functions and predicates
 

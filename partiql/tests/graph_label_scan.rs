@@ -183,3 +183,52 @@ fn a_label_union_gives_each_node_once_in_order() {
     ids("A&!B", &|l| l == ["A"]);
     ids("%", &|l| !l.is_empty());
 }
+
+/// A start node with a label and an equality finds its nodes in an index, and its label is tested
+/// on those: rows, order, first error and work of the scan, at every limit.
+#[test]
+fn an_index_and_a_label_give_what_the_scan_gives() {
+    let nodes = [
+        "A", "C", "E", "None", "A|B", "A&B", "!A", "A&!B", "%", "!%", "!(A|C)",
+    ];
+    let wheres = [
+        "t.w = 37",
+        "t.s = 'x'",
+        "t.w = 'x'",
+        "t.s = 'x' AND NOT (t IS LABELED B)",
+        "ELEMENT_ID(t) = 'n8'",
+    ];
+    for kind in 0..6 {
+        let graph = graph(kind);
+        for label in nodes {
+            for condition in wheres {
+                let query = |condition: &str| {
+                    format!(
+                        "SELECT VALUE r FROM GRAPH_TABLE (g MATCH (t:{label} WHERE {condition}) -[e:E]-> (u) COLUMNS (ELEMENT_ID(t) AS i, ELEMENT_ID(u) AS j)) AS r"
+                    )
+                };
+                // `(...) = TRUE` keeps the WHERE from an index.
+                let (seeded, scanned) = (query(condition), query(&format!("({condition}) = TRUE")));
+                for strict in [false, true] {
+                    for run in [eval, vm] {
+                        let what = format!("{seeded} (kind {kind}, strict: {strict})");
+                        let (expected, scan) = run(&graph, strict, usize::MAX, &scanned);
+                        // The first run asks for the index, and the second builds it.
+                        for _ in 0..2 {
+                            assert_eq!(run(&graph, strict, usize::MAX, &seeded).0, expected);
+                        }
+                        let (rows, used) = run(&graph, strict, usize::MAX, &seeded);
+                        assert_eq!((&rows, used), (&expected, scan), "{what}");
+                        for limit in [0, 1, scan / 2, scan.saturating_sub(1), scan] {
+                            assert_eq!(
+                                run(&graph, strict, limit, &seeded),
+                                run(&graph, strict, limit, &scanned),
+                                "{what} at {limit}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
