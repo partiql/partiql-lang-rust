@@ -132,6 +132,11 @@ impl GraphStore for GraphTopology {
         Some(Ok(steps(self, node, dir, label).len() as u64))
     }
 
+    #[inline]
+    fn degree_reads_edges(&self) -> bool {
+        false
+    }
+
     fn read(&self, _: GElemRef, _: u32) -> Result<PropRead<'_, NoNative>, StoreError> {
         Ok(PropRead::Missing)
     }
@@ -275,6 +280,10 @@ impl GraphStore for SimpleGraph {
         label: Option<GLabelId>,
     ) -> Option<Result<u64, StoreError>> {
         GraphStore::degree(&**self.topology(), node, dir, label)
+    }
+
+    fn degree_reads_edges(&self) -> bool {
+        GraphStore::degree_reads_edges(&**self.topology())
     }
 
     fn read(&self, elem: GElemRef, prop: u32) -> Result<PropRead<'_, Value>, StoreError> {

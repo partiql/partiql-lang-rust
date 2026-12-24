@@ -26,7 +26,8 @@ use std::collections::hash_map::Entry;
 /// How many edges of the side from the source one edge of the other side counts as, when the two
 /// are weighed. The search from the source pays 2 units for an edge that a label rejects, and
 /// this one up to 6 for an edge it keeps, or 8 when it asks for three degrees per vertex. With
-/// a weight of 4, the worst charge is about twice that of the search from the source.
+/// a weight of 4, the worst charge is about twice that of the search from the source. A store that
+/// reads each edge to count them adds one unit per edge on both sides.
 const BACKWARD_WEIGHT: usize = 4;
 
 /// The edge of a program that the search from both ends runs.
