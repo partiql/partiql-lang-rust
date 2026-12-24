@@ -241,7 +241,7 @@ mod tests {
             RunOutcome::Query(handle) => {
                 handle
                     .drain(|rows, _shape| {
-                        for row in rows {
+                        while let Some(row) = rows.next() {
                             row.map_err(|e| format!("{e:?}"))?;
                         }
                         Ok(())

@@ -699,7 +699,7 @@ pub(crate) fn eval_via_vm<'a>(
         .map_err(|e| TestError::Eval(engine_error_to_eval_err(e)))?;
     let shape = vm.shape().clone();
 
-    let iter = match vm
+    let mut iter = match vm
         .execute()
         .map_err(|e| TestError::Eval(engine_error_to_eval_err(e)))?
     {
@@ -707,7 +707,7 @@ pub(crate) fn eval_via_vm<'a>(
     };
 
     let mut results: Vec<Value> = Vec::new();
-    for row_result in iter {
+    while let Some(row_result) = iter.next() {
         let row = row_result.map_err(|e| TestError::Eval(engine_error_to_eval_err(e)))?;
         results.push(row_to_value(&row, &shape));
     }

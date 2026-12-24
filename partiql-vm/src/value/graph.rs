@@ -418,7 +418,7 @@ fn datetime_from_value(value: &partiql_value::DateTime) -> std::result::Result<V
 }
 
 /// A VM value as a `partiql_value` value, or why `partiql_value` cannot hold it.
-fn to_value(value: &ValueOwned) -> std::result::Result<Value, String> {
+pub(super) fn to_value(value: &ValueOwned) -> std::result::Result<Value, String> {
     Ok(match value {
         ValueOwned::Json(node) => {
             Value::from(crate::json::item_of(node).map_err(|e| e.to_string())?)
