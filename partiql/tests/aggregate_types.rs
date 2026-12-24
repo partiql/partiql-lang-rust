@@ -154,7 +154,7 @@ fn an_error_in_a_row_comes_before_an_error_of_an_aggregate() {
         (format!("SUM({bad_row}) AS s FROM [1, 2] AS v"), not_a_number),
         (format!("ANY({bad_row}) AS s FROM [1, 2] AS v"), not_a_number),
         (
-            format!("SUM(CASE WHEN v = 1 THEN CAST('x' AS INT) ELSE v END) AS s FROM [{DECIMAL_MAX}, 2, 1] AS v"),
+            "SUM(CASE WHEN v = 2 THEN CAST('x' AS INT) ELSE v END) AS s FROM [1.0, `nan`, 2] AS v".to_string(),
             not_a_number,
         ),
         // Then the first row's error, and in one row the first aggregate's

@@ -593,7 +593,10 @@ pub trait AggregateFunction: Debug {
 ///
 /// While the total doesn't fit, the state is a list of the two halves of an `i128`, so it doesn't depend on the order
 /// of the inputs. A decimal total out of range leaves an empty list, and [`finish_total`] makes that an error in both
-/// modes, so an input of the wrong type decides first wherever it is. No input can be taken for these lists: [`Takes::refusal`] stops every input that isn't a number before it gets here.
+/// modes, so an input of the wrong type decides first wherever it is.
+///
+/// Only numbers reach this function, since [`Takes::refusal`] stops every other input first. So a list here is always
+/// one of these two states, and never an input.
 pub(crate) fn add_to_total(total: &mut Value, input: &Value) {
     // In place while it fits
     match (&mut *total, input) {
