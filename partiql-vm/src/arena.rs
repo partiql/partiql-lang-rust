@@ -178,9 +178,13 @@ impl Arena {
         ArenaMark {
             chunk: self.current.get(),
             offset: self.offset.get(),
-            // SAFETY: a length read; no reference into the list escapes
-            graphs: unsafe { (*self.graphs.get()).len() },
+            graphs: self.graph_count(),
         }
+    }
+
+    fn graph_count(&self) -> usize {
+        // SAFETY: a length read; no reference into the list escapes
+        unsafe { (*self.graphs.get()).len() }
     }
 
     /// Free what was allocated since `mark` was taken; what was allocated before stays
@@ -189,8 +193,7 @@ impl Arena {
     pub(crate) fn rewind(&self, mark: ArenaMark) {
         self.current.set(mark.chunk);
         self.offset.set(mark.offset);
-        // SAFETY: a length read; no reference into the list escapes
-        if mark.graphs < unsafe { (*self.graphs.get()).len() } {
+        if mark.graphs < self.graph_count() {
             self.free_graphs(mark.graphs);
         }
     }
