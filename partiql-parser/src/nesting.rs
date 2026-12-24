@@ -226,6 +226,8 @@ impl Nesting {
             Token::Equal | Token::EqualEqual | Token::BangEqual | Token::LessGreater => {
                 self.chain(Precedence::Equality, 1);
             }
+            // The `> >` that ends a type such as `MAP<INT, MAP<INT, INT> >`
+            Token::GreaterThan if !after_operand => {}
             Token::LessThan | Token::LessEqual | Token::GreaterThan | Token::GreaterEqual => {
                 self.chain(Precedence::Order, 1);
             }
@@ -442,6 +444,7 @@ mod tests {
             ("a + (b + c)", 1 + 2 * NESTED),
             ("[a + b, c][1] + d", 1 + NESTED + 1),
             ("CASE WHEN a THEN b ELSE c + d END", 1 + NESTED),
+            ("CAST(a AS MAP<INT, MAP<INT, MAP<INT, INT> > >)", 1 + NESTED),
             // Joins
             ("SELECT * FROM a, b, c", 2 * HEAVY),
             (
