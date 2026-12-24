@@ -2,8 +2,8 @@
 //! [`ShardedTestStore`], a small store that is as unlike a graph in memory as the rules allow.
 
 use crate::{
-    Adjacent, EdgeDirection, EdgeEnds, Elem, ElemKey, ElemKind, GraphStore, NoNative, PropRead,
-    ScalarRef, SeedKey, StoreElem, StoreError, StoreKey,
+    Adjacent, EdgeDirection, EdgeEnds, EdgeShape, Elem, ElemKey, ElemKind, GraphStore, NoNative,
+    PropRead, ScalarRef, SeedKey, StoreElem, StoreError, StoreKey,
 };
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
@@ -88,6 +88,9 @@ pub struct ShardedTestStore {
     /// Whether [`GraphStore::seed`] answers, and whether it breaks its order.
     seeds: bool,
     seeds_backwards: bool,
+    /// Whether the store counts its elements by label, and whether it counts one too many.
+    counts: bool,
+    miscounts: Option<ElemKind>,
 }
 
 impl ShardedTestStore {
@@ -103,6 +106,8 @@ impl ShardedTestStore {
             all_labeled: false,
             seeds: false,
             seeds_backwards: false,
+            counts: false,
+            miscounts: None,
         }
     }
 
@@ -116,6 +121,20 @@ impl ShardedTestStore {
     pub fn with_backward_seeds(mut self) -> Self {
         self.seeds_backwards = true;
         self.with_seeds()
+    }
+
+    /// The store with counts of its elements by label. It gives a group per element, so the same
+    /// labels come many times. A real store that could do no better would keep no counts.
+    pub fn with_label_counts(mut self) -> Self {
+        self.counts = true;
+        self
+    }
+
+    /// The store with counts by label that are wrong for `kind`, which breaks a rule: it counts
+    /// each node twice, or takes each self-loop for another edge and the reverse.
+    pub fn with_wrong_label_counts(mut self, kind: ElemKind) -> Self {
+        self.miscounts = Some(kind);
+        self.with_label_counts()
     }
 
     /// The store, failing every call after the first `calls`.
@@ -392,6 +411,52 @@ impl GraphStore for ShardedTestStore {
         }
         Some(Ok(()))
     }
+
+    fn count_nodes_by_labels<F>(&self, mut f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(&[u32], u64) -> ControlFlow<()>,
+    {
+        if !self.counts {
+            return None;
+        }
+        if let Err(e) = self.call() {
+            return Some(Err(e));
+        }
+        let each = 1 + u64::from(self.miscounts == Some(ElemKind::Node));
+        for shard in 0..self.shards.len() {
+            for node in &self.shard(shard).nodes {
+                if f(&node.labels, each).is_break() {
+                    return Some(Ok(()));
+                }
+            }
+        }
+        Some(Ok(()))
+    }
+
+    fn count_edges_by_labels<F>(&self, mut f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(&[u32], EdgeShape, u64) -> ControlFlow<()>,
+    {
+        if !self.counts {
+            return None;
+        }
+        if let Err(e) = self.call() {
+            return Some(Err(e));
+        }
+        let wrong = self.miscounts == Some(ElemKind::Edge);
+        for shard in 0..self.shards.len() {
+            for (from, label, to) in &self.shard(shard).edges {
+                let shape = EdgeShape {
+                    direction: EdgeDirection::Directed,
+                    self_loop: (from == to) != wrong,
+                };
+                if f(&[*label], shape, 1).is_break() {
+                    return Some(Ok(()));
+                }
+            }
+        }
+        Some(Ok(()))
+    }
 }
 
 /// Whether a query's `value = key` is true.
@@ -472,6 +537,7 @@ pub fn check_store<S: GraphStore>(
         );
     }
     check_labels(store, &elems, labels)?;
+    check_counts(store, &elems, labels)?;
     check_props(store, &elems, &nodes, values)
 }
 
@@ -498,6 +564,67 @@ fn check_labels<S: GraphStore>(
             !labeled,
             if labeled { "one" } else { "none" }
         );
+    }
+    Ok(())
+}
+
+/// How many elements have each list of labels and, for edges, each shape.
+type LabelCounts = BTreeMap<(Vec<u64>, Option<EdgeShape>), u64>;
+
+/// Checks the counts of elements by label, where the store keeps them, against its elements.
+fn check_counts<S: GraphStore>(
+    store: &S,
+    elems: &[StoreElem<S>],
+    labels: &[&str],
+) -> Result<(), String> {
+    let mut expected: [LabelCounts; 2] = Default::default();
+    for elem in elems {
+        let (at, kind, shape) = match elem {
+            Elem::Node(_) => (0, ElemKind::Node, None),
+            Elem::Edge(edge) => {
+                let ends = ok(store.ends(*edge))?;
+                let shape = EdgeShape {
+                    direction: ends.direction,
+                    self_loop: ends.from == ends.to,
+                };
+                (1, ElemKind::Edge, Some(shape))
+            }
+        };
+        let mut has = BTreeSet::new();
+        for name in labels {
+            if let Some(label) = ok(store.label(name, kind))? {
+                if ok(store.has_label(*elem, label))? {
+                    has.insert(label.to_u64());
+                }
+            }
+        }
+        let group = (has.into_iter().collect(), shape);
+        *expected[at].entry(group).or_default() += 1;
+    }
+    let mut found: [LabelCounts; 2] = Default::default();
+    let [nodes, edges] = &mut found;
+    let add = |to: &mut LabelCounts, labels: &[S::Label], shape, count| {
+        if count > 0 {
+            let mut labels: Vec<u64> = labels.iter().map(|l| l.to_u64()).collect();
+            labels.sort_unstable();
+            *to.entry((labels, shape)).or_default() += count;
+        }
+        ControlFlow::Continue(())
+    };
+    let of_nodes = store.count_nodes_by_labels(|labels, count| add(nodes, labels, None, count));
+    let of_edges =
+        store.count_edges_by_labels(|labels, shape, count| add(edges, labels, Some(shape), count));
+    for (answer, found, expected, what) in [
+        (of_nodes, &found[0], &expected[0], "nodes"),
+        (of_edges, &found[1], &expected[1], "edges"),
+    ] {
+        if let Some(answer) = answer {
+            ok(answer)?;
+            ensure!(
+                found == expected,
+                "the counts of {what} by label are {found:?}, not {expected:?}"
+            );
+        }
     }
     Ok(())
 }
@@ -745,7 +872,7 @@ mod tests {
     fn the_sharded_store_keeps_the_rules() {
         assert_eq!(check_store(&store(), LABELS, VALUES), Ok(()));
         // And so does a handle to it.
-        let handle = GraphStoreHandle::new(store());
+        let handle = GraphStoreHandle::new(store().with_label_counts());
         assert_eq!(check_store(&handle, LABELS, VALUES), Ok(()));
         let keys = nodes_of(&handle).expect("nodes");
         assert!(keys.iter().all(|k| *k > u64::from(u32::MAX)));
@@ -756,6 +883,14 @@ mod tests {
         let backwards = store().with_backward_seeds();
         let error = check_store(&backwards, LABELS, VALUES).expect_err("a broken rule");
         assert!(error.contains("the seed of k = Int(1)"), "{error}");
+        for (kind, what) in [(ElemKind::Node, "nodes"), (ElemKind::Edge, "edges")] {
+            let miscounts = store().with_wrong_label_counts(kind);
+            let error = check_store(&miscounts, LABELS, VALUES).expect_err("a broken rule");
+            assert!(
+                error.contains(&format!("the counts of {what} by label")),
+                "{error}"
+            );
+        }
         let error = check_store(&store().failing_after(40), LABELS, VALUES);
         assert_eq!(error, Err("the graph store failed".to_string()));
         let mut labeled = store();

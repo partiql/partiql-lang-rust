@@ -43,6 +43,10 @@ pub(crate) fn kept_path_cost(edges: usize) -> usize {
 /// [`GraphExpand::count_steps_except`] charges for each edge it takes off.
 pub(crate) const EDGE_LOOKUP_COST: usize = 1;
 
+/// The work per group of elements that [`GraphExpand::count_nodes`] and
+/// [`GraphExpand::count_edges`] read.
+pub(crate) const GROUP_COUNT_COST: usize = 1;
+
 /// A trait to find path heads and to extend paths one step at a time.
 ///
 /// # Work
@@ -56,6 +60,7 @@ pub(crate) const EDGE_LOOKUP_COST: usize = 1;
 /// - one unit per adjacency entry read: each step [`Self::expand`] reads, each step count
 ///   [`Self::count_steps`], [`Self::count_steps_except`] and [`Self::count_two_steps`] read
 ///   from the index, and each edge [`Self::count_steps_except`] looks up;
+/// - one unit per group of elements [`Self::count_nodes`] and [`Self::count_edges`] read;
 /// - the units of each WHERE it evaluates.
 ///
 /// The caller charges, through [`Self::charge`], each path a later step keeps and each join row
@@ -116,6 +121,32 @@ pub trait GraphExpand<GT: GraphTypes> {
 
     /// Counts a joined row probed against a join's hash table.
     fn count_join_row_probed(&self);
+
+    /// The number of nodes that match `spec`, read from the counts the graph keeps of its nodes
+    /// by label, when `spec` has no WHERE. It charges one unit per group of nodes it reads, and
+    /// visits no node.
+    ///
+    /// `None`, with nothing charged, when `spec` has a WHERE or the graph keeps no such counts.
+    /// The caller then counts [`Self::heads`].
+    fn count_nodes(&self, _spec: &NodeMatch<GT>) -> Option<Result<usize, Stop>> {
+        None
+    }
+
+    /// The number of paths of `step` from every node, read from the counts the graph keeps of
+    /// its edges by label, when only the label and the direction of the edge are tested: `head`
+    /// and the right-hand node have no label, and nothing has a WHERE. It is the number of
+    /// steps [`Self::expand`] returns over all nodes, so it follows the same one-step-per-edge
+    /// rule. It charges one unit per group of edges it reads.
+    ///
+    /// `None`, with nothing charged, when something else is tested or the graph keeps no such
+    /// counts.
+    fn count_edges(
+        &self,
+        _head: &NodeMatch<GT>,
+        _step: &TripleStepMatch<GT>,
+    ) -> Option<Result<usize, Stop>> {
+        None
+    }
 
     /// The number of steps from `from` that match `step`, when `step` has no test to run: no
     /// WHERE on its edge, its right-hand node or the triple, no right-hand node label, one
