@@ -4,21 +4,21 @@ use crate::plan::{SortKeys, SortOrder};
 use crate::value::ValueRef;
 use std::cmp::Ordering;
 
-/// A record stored in the sorter. Fields are ValueRefs pointing into the sorter's bank.
-pub(crate) struct SorterRecord {
-    pub fields: Vec<ValueRef<'static>>,
-    /// GROUP BY: the `eqg` keys of the leading `Group(n)` fields, which the records are sorted
-    /// and grouped by, while the fields keep the values as written. Empty for ORDER BY.
-    pub group_keys: Vec<ValueRef<'static>>,
-}
-
 /// Sort-based grouping and ordering structure. Accumulates records during the insert
 /// phase, sorts them by their key fields, then iterates in sorted order.
 pub(crate) struct Sorter {
     /// Which bank in the VM this sorter's data lives in.
     pub bank_id: usize,
-    /// All inserted records (unsorted until `sort()` is called).
-    records: Vec<SorterRecord>,
+    /// The values of every record, one record after another, so that a record needs no allocation of its own.
+    /// A record is its GROUP BY keys' `eqg` keys, which the records are sorted and grouped by, and then its
+    /// fields, which keep the values as written. They point into the sorter's bank.
+    values: Vec<ValueRef<'static>>,
+    /// How many values a record has.
+    width: usize,
+    /// How many records there are; a record may have no values.
+    len: usize,
+    /// Which record is at each position, once sorted. Empty while the records are in insertion order.
+    order: Vec<usize>,
     /// How the leading fields order the records.
     keys: SortKeys,
     /// Current position during iteration (after sort).
@@ -36,7 +36,10 @@ impl Sorter {
     pub fn new(bank_id: usize, keys: SortKeys) -> Self {
         Sorter {
             bank_id,
-            records: Vec::new(),
+            values: Vec::new(),
+            width: 0,
+            len: 0,
+            order: Vec::new(),
             keys,
             position: 0,
             group_starts: Vec::new(),
@@ -48,7 +51,9 @@ impl Sorter {
     /// Drop the records of a previous run, so that an operator can run again. The caller
     /// resets the sorter's bank with it.
     pub fn reset(&mut self) {
-        self.records.clear();
+        self.values.clear();
+        self.len = 0;
+        self.order.clear();
         self.position = 0;
         self.group_starts.clear();
         self.json_keys = false;
@@ -82,14 +87,33 @@ impl Sorter {
         }
     }
 
-    /// Insert a record. The fields must already point into this sorter's bank.
-    pub fn insert(&mut self, record: SorterRecord) {
+    /// Add a value to the record being inserted: the `eqg` keys of its GROUP BY keys come first, then its fields.
+    /// The value must already point into this sorter's bank.
+    pub fn push(&mut self, value: ValueRef<'static>) {
+        self.values.push(value);
+    }
+
+    /// End the record whose keys and `fields` fields were added. Every record has the same number of fields.
+    pub fn end_record(&mut self, fields: usize) {
+        self.width = self.group_key_fields() + fields;
+        self.len += 1;
+        debug_assert_eq!(self.values.len(), self.len * self.width);
         if let SortKeys::Order(orders) = &self.keys {
             // One tag check per scalar key, while the record is still in cache
-            self.json_keys =
-                self.json_keys || record.fields[..orders.len()].iter().any(contains_json);
+            let record = &self.values[self.values.len() - fields..];
+            self.json_keys = self.json_keys || record[..orders.len()].iter().any(contains_json);
         }
-        self.records.push(record);
+    }
+
+    /// The fields of the record at `position`, in sorted order once sorted.
+    fn fields(&self, position: usize) -> &[ValueRef<'static>] {
+        let record = self.order.get(position).copied().unwrap_or(position);
+        &self.record(record)[self.group_key_fields()..]
+    }
+
+    /// The values of the record inserted at `index`: its `eqg` keys, then its fields.
+    fn record(&self, index: usize) -> &[ValueRef<'static>] {
+        &self.values[index * self.width..][..self.width]
     }
 
     /// Sort all records by their key fields. The sort is stable: records with equal keys
@@ -102,60 +126,62 @@ impl Sorter {
     /// adjacent with NULL and MISSING at an end, and any comparison sort compares each pair that ends up adjacent.
     /// GROUP BY's keys are `eqg` keys, which already refuse JSON.
     pub fn sort(&mut self) -> Result<bool> {
-        if self.records.is_empty() {
+        if self.len == 0 {
             return Ok(false);
         }
+        let mut order: Vec<usize> = match &self.keys {
+            SortKeys::Group(0) => Vec::new(),
+            _ => (0..self.len).collect(),
+        };
         match &self.keys {
-            SortKeys::Group(_) => {
-                self.records.sort_by(|a, b| {
-                    a.group_keys
+            // One group, in insertion order
+            SortKeys::Group(0) => self.group_starts = vec![0],
+            SortKeys::Group(keys) => {
+                let key = |record: usize| &self.record(record)[..*keys];
+                order.sort_by(|&a, &b| {
+                    key(a)
                         .iter()
-                        .zip(&b.group_keys)
+                        .zip(key(b))
                         .map(|(x, y)| eqg_cmp(x, y))
                         .find(|cmp| cmp.is_ne())
                         .unwrap_or(Ordering::Equal)
                 });
                 // Equal keys are now adjacent: a group starts wherever they change
-                self.group_starts = (0..self.records.len())
-                    .filter(|&i| {
-                        i == 0
-                            || !eqg_rows(
-                                &self.records[i - 1].group_keys,
-                                &self.records[i].group_keys,
-                            )
-                    })
+                self.group_starts = (0..order.len())
+                    .filter(|&i| i == 0 || !eqg_rows(key(order[i - 1]), key(order[i])))
                     .collect();
             }
             SortKeys::Order(orders) => {
-                self.records.sort_by(|a, b| {
+                order.sort_by(|&a, &b| {
                     orders
                         .iter()
-                        .enumerate()
-                        .map(|(i, order)| order.compare(&a.fields[i], &b.fields[i]))
+                        .zip(self.record(a).iter().zip(self.record(b)))
+                        .map(|(order, (x, y))| order.compare(x, y))
                         .find(|cmp| cmp.is_ne())
                         .unwrap_or(Ordering::Equal)
                 });
-                if self.json_keys && self.records.windows(2).any(|w| compares_json(orders, w)) {
+                if self.json_keys
+                    && order
+                        .windows(2)
+                        .any(|w| compares_json(orders, self.record(w[0]), self.record(w[1])))
+                {
                     return Err(comparison_refused());
                 }
             }
         }
+        self.order = order;
         self.position = 0;
         Ok(true)
     }
 
     /// Every record's fields, in insertion order unless sorted since.
     pub fn records(&self) -> impl Iterator<Item = &[ValueRef<'static>]> {
-        self.records.iter().map(|r| r.fields.as_slice())
+        (0..self.len).map(|position| self.fields(position))
     }
 
     /// Get the current record's fields. Returns None if positioned past end.
     pub fn current(&self) -> Option<&[ValueRef<'static>]> {
-        if self.position < self.records.len() {
-            Some(&self.records[self.position].fields)
-        } else {
-            None
-        }
+        (self.position < self.len).then(|| self.fields(self.position))
     }
 
     /// Whether the current record starts a group: it is the first, or its GROUP BY keys are
@@ -167,30 +193,27 @@ impl Sorter {
     /// Field `field` of each record of the group that just ended, in input order: the group
     /// that ends before the current record (or at the end, once the sorter is exhausted).
     pub fn group_field(&self, field: usize) -> Vec<ValueRef<'static>> {
-        let end = self.position.min(self.records.len());
+        let end = self.position.min(self.len);
         // The last group to start before `end`
         let start = match self.group_starts.partition_point(|&start| start < end) {
             0 => return vec![],
             n => self.group_starts[n - 1],
         };
-        self.records[start..end]
-            .iter()
-            .map(|record| record.fields[field])
+        (start..end)
+            .map(|position| self.fields(position)[field])
             .collect()
     }
 
     /// Advance to the next record. Returns true if there is a next record.
     pub fn advance(&mut self) -> bool {
         self.position += 1;
-        self.position < self.records.len()
+        self.position < self.len
     }
 }
 
 /// Whether ordering a pair of adjacent records compares two keys that are not NULL or MISSING, one holding JSON.
-fn compares_json(orders: &[SortOrder], pair: &[SorterRecord]) -> bool {
-    let (a, b) = (&pair[0], &pair[1]);
-    for (i, order) in orders.iter().enumerate() {
-        let (x, y) = (&a.fields[i], &b.fields[i]);
+fn compares_json(orders: &[SortOrder], a: &[ValueRef<'_>], b: &[ValueRef<'_>]) -> bool {
+    for (order, (x, y)) in orders.iter().zip(a.iter().zip(b)) {
         if present(x) && present(y) && (contains_json(x) || contains_json(y)) {
             return true;
         }
