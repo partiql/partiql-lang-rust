@@ -76,6 +76,9 @@ impl Debug for GraphStoreHandle {
     }
 }
 
+/// The callback of [`GraphStore::count_edges_by_labels`].
+type OnEdgeGroup<'f> = dyn FnMut(&[u64], EdgeShape, u64) -> ControlFlow<()> + 'f;
+
 /// [`GraphStore`] with 64-bit keys and no generic methods, which every store gives.
 trait DynStore: Send + Sync {
     fn node_count(&self) -> u64;
@@ -119,10 +122,7 @@ trait DynStore: Send + Sync {
         &self,
         f: &mut dyn FnMut(&[u64], u64) -> ControlFlow<()>,
     ) -> Option<Result<(), StoreError>>;
-    fn count_edges_by_labels(
-        &self,
-        f: &mut dyn FnMut(&[u64], EdgeShape, u64) -> ControlFlow<()>,
-    ) -> Option<Result<(), StoreError>>;
+    fn count_edges_by_labels(&self, f: &mut OnEdgeGroup<'_>) -> Option<Result<(), StoreError>>;
 }
 
 /// The key of a number the store gave before.
@@ -244,10 +244,7 @@ impl<S: GraphStore<Native = NoNative> + Send + Sync> DynStore for S {
         GraphStore::count_nodes_by_labels(self, |labels, n| f(raw_labels(labels, &mut keys), n))
     }
 
-    fn count_edges_by_labels(
-        &self,
-        f: &mut dyn FnMut(&[u64], EdgeShape, u64) -> ControlFlow<()>,
-    ) -> Option<Result<(), StoreError>> {
+    fn count_edges_by_labels(&self, f: &mut OnEdgeGroup<'_>) -> Option<Result<(), StoreError>> {
         let mut keys = vec![];
         GraphStore::count_edges_by_labels(self, |labels, shape, n| {
             f(raw_labels(labels, &mut keys), shape, n)
