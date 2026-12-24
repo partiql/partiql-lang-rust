@@ -28,6 +28,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Every conformance run of this workflow uses these features. A run with fewer has fewer tests, and a base report
+  # without them hides a regression in the tests it lacks.
+  CONFORMANCE_FEATURES: conformance_test,experimental
   CARGO_TEST_RESULT_NAME: cargo_test_results.json
   CONFORMANCE_REPORT_NAME: cts_report.json
   COMPARISON_REPORT_NAME: cts-comparison-report.md
@@ -291,7 +294,7 @@ jobs:
       # (https://crates.io/crates/cargo_metadata) to format and use the output.
       - name: Cargo Test of the conformance tests (can fail) and save to json file
         continue-on-error: true
-        run: cargo test --verbose --package partiql-conformance-tests --test mod --features "conformance_test, experimental" --release -- -Z unstable-options --format json > ${{ env.CARGO_TEST_RESULT_NAME }}
+        run: cargo test --verbose --package partiql-conformance-tests --test mod --features "$CONFORMANCE_FEATURES" --release -- -Z unstable-options --format json > ${{ env.CARGO_TEST_RESULT_NAME }}
       # Create a conformance report from the `cargo test` json file
       - run: cargo run --features report_tool --bin generate_cts_report ${{ env.CARGO_TEST_RESULT_NAME }} ${GITHUB_SHA} ${{ env.CONFORMANCE_REPORT_NAME }}
       # Upload conformance report for comparison with future runs
@@ -306,7 +309,7 @@ jobs:
       - name: (Informational) Cargo Test of the conformance tests against partiql-vm and save to json file
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         continue-on-error: true
-        run: cargo test --verbose --package partiql-conformance-tests --test mod --features "conformance_test, eval_vm, experimental" --release -- -Z unstable-options --format json > ${{ env.VM_CARGO_TEST_RESULT_NAME }}
+        run: cargo test --verbose --package partiql-conformance-tests --test mod --features "$CONFORMANCE_FEATURES,eval_vm" --release -- -Z unstable-options --format json > ${{ env.VM_CARGO_TEST_RESULT_NAME }}
       - name: (Informational) Create partiql-vm conformance report
         if: github.event_name == 'pull_request'
         continue-on-error: true
@@ -360,7 +363,7 @@ jobs:
         continue-on-error: true
         run: |
           cd ${{ github.event.pull_request.base.sha }}
-          cargo test --verbose --package partiql-conformance-tests --test mod --features "conformance_test" --release -- -Z unstable-options --format json > ${{ env.CARGO_TEST_RESULT_NAME }}
+          cargo test --verbose --package partiql-conformance-tests --test mod --features "$CONFORMANCE_FEATURES" --release -- -Z unstable-options --format json > ${{ env.CARGO_TEST_RESULT_NAME }}
       - name: (If download of target branch conformance report fails) Generate conformance test report for target branch
         if: github.event_name == 'pull_request' && steps.download-report.outcome == 'failure'
         continue-on-error: true

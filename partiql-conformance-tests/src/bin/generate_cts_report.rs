@@ -8,6 +8,10 @@ use std::process::exit;
 /// Generates a conformance report detailing the passing and failing tests due to a conformance test
 /// run.
 ///
+/// If the run did not complete (no test suite ran, or a suite started but never finished, e.g. a compile failure or an
+/// abort), it writes nothing and exits non-zero. A report of a partial run lacks tests, and a comparison with it can
+/// miss a regression.
+///
 /// Requires passing in the following arguments:
 /// 1. Path to source cargo test run as json
 /// 2. Commit hash for the test run (will be included in the generated conformance report)
@@ -31,6 +35,7 @@ fn main() {
     let mut all_passing_test_names: Vec<Value> = Vec::new();
     let mut all_failing_test_names: Vec<Value> = Vec::new();
     let mut all_ignored_test_names: Vec<Value> = Vec::new();
+    let (mut suites_started, mut suites_finished) = (0usize, 0usize);
 
     for line in reader.lines() {
         match line {
@@ -45,10 +50,21 @@ fn main() {
                     } else if event == "ignored" {
                         all_ignored_test_names.push(v["name"].to_owned());
                     }
+                } else if v["type"] == "suite" {
+                    match v["event"].as_str() {
+                        Some("started") => suites_started += 1,
+                        Some("ok" | "failed") => suites_finished += 1,
+                        _ => {}
+                    }
                 }
             }
             Err(e) => panic!("Error reading line: {e}"),
         }
+    }
+
+    if suites_started == 0 || suites_finished != suites_started {
+        eprintln!("Not generating a report for `{cargo_test_source_file}`: {suites_started} test suite(s) started and {suites_finished} finished");
+        exit(1);
     }
 
     let report_as_json = json!({

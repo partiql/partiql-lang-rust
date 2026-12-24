@@ -37,6 +37,9 @@ struct CTSReport {
 /// - number of tests that are new in the second report (in none of the first report's sets) and
 ///   fail there
 ///   - also lists out up to [`MAX_LISTED`] of these tests
+/// - number of tests that are new in the second report and do not fail there. When the second commit adds no tests,
+///   the first report is incomplete, and the numbers above say nothing about these tests
+///   - also lists out up to [`MAX_LISTED`] of these tests and gives a warning
 ///
 /// Every list is sorted and shows at most [`MAX_LISTED`] names, then a count of the rest.
 ///
@@ -83,6 +86,11 @@ fn main() {
         missing_tests(&orig_ignored, &new_passing, &new_failing, &new_ignored);
     let new_and_failing =
         new_failing_tests(&orig_passing, &orig_failing, &orig_ignored, &new_failing);
+    let new_not_failing: HashSet<String> = new_passing.union(&new_ignored).cloned().collect();
+    let new_and_not_failing = absent_from(
+        &new_not_failing,
+        [&orig_passing, &orig_failing, &orig_ignored],
+    );
 
     let mut comparison_report_file =
         File::create(output_comparison_report_path).expect("File create");
@@ -145,7 +153,8 @@ Number failing in Base ({}) but now pass: {}\n
 Number passing in Base ({}) but now missing: {}\n
 Number failing in Base ({}) but now missing: {}\n
 Number ignored in Base ({}) but now missing: {}\n
-Number new in {} and failing: {}
+Number new in {} and failing: {}\n
+Number new in {} and not failing: {}
 ",
                 passing_in_both.count(),
                 failing_in_both.count(),
@@ -160,7 +169,9 @@ Number new in {} and failing: {}
                 orig_report.commit_hash,
                 ignored_orig_missing_new.len(),
                 new_report.commit_hash,
-                new_and_failing.len()
+                new_and_failing.len(),
+                new_report.commit_hash,
+                new_and_not_failing.len()
             )
             .as_bytes(),
         )
@@ -195,6 +206,13 @@ Number new in {} and failing: {}
                 missing,
             ));
         }
+    }
+    if !new_and_not_failing.is_empty() {
+        sections.push(unknown_in_base_section(
+            &orig_report.commit_hash,
+            &new_report.commit_hash,
+            &new_and_not_failing,
+        ));
     }
     for section in &sections {
         comparison_report_file
@@ -273,6 +291,16 @@ fn missing_section(
     listed_section(
         &format!(":warning: The following test(s) {outcome} in Base ({orig_commit}) but are missing from {new_commit} (removed, renamed, not generated, or not run). Before merging, confirm they are meant to be gone:"),
         missing,
+    )
+}
+
+/// The report section listing tests of `new_commit` that the base report does not have and that do not fail, at most
+/// [`MAX_LISTED`] of them by name. The partiql-vm step of `.github/workflows/ci_build_test.yml` cuts this section out
+/// of the PR comment by matching "but are missing from"; keep the two in step.
+fn unknown_in_base_section(orig_commit: &str, new_commit: &str, new: &[&String]) -> String {
+    listed_section(
+        &format!(":warning: The following test(s) are in {new_commit} but are missing from Base ({orig_commit}). If this change does not add them, the Base report is incomplete and a regression in them does not show here:"),
+        new,
     )
 }
 
@@ -389,6 +417,16 @@ mod tests {
         assert!(section.starts_with("\nThe following test(s) are new in head and fail."));
         assert_eq!(section.matches("\n- t").count(), MAX_LISTED);
         assert!(section.contains("\n- and 2 more (every name is in"));
+    }
+
+    #[test]
+    fn unknown_in_base_section_warns() {
+        let names = [String::from("a::graph")];
+        let section = unknown_in_base_section("base", "head", &names.iter().collect::<Vec<_>>());
+        assert!(section.starts_with(
+            "\n:warning: The following test(s) are in head but are missing from Base (base)."
+        ));
+        assert!(section.contains("\n- a::graph\n"));
     }
 
     #[test]
