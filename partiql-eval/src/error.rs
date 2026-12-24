@@ -84,6 +84,10 @@ pub enum EvaluationError {
     /// text parser and a feature it doesn't support stop a PERMISSIVE query too.
     #[error("{0}")]
     Json(partiql_json::JsonError),
+
+    /// An arithmetic result out of the range of its type, or a zero divisor. It stops a PERMISSIVE query too.
+    #[error("arithmetic error: {0}")]
+    Arithmetic(String),
 }
 
 impl From<GraphError> for EvaluationError {
@@ -121,7 +125,8 @@ impl EvaluationError {
         match self {
             EvaluationError::GraphBindingLimitExceeded { .. }
             | EvaluationError::GraphAggregateLimitExceeded { .. }
-            | EvaluationError::GraphTooLarge { .. } => true,
+            | EvaluationError::GraphTooLarge { .. }
+            | EvaluationError::Arithmetic(_) => true,
             EvaluationError::Graph(error) => error.is_fatal(),
             EvaluationError::Json(error) => error.is_fatal(),
             _ => false,

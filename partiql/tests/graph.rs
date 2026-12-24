@@ -592,6 +592,26 @@ fn graph_table_errors() {
     }
 }
 
+/// Arithmetic on element properties has the same errors as elsewhere, in both modes.
+#[test]
+fn arithmetic_errors_in_a_graph_match() {
+    for query in [
+        "SELECT * FROM GRAPH_TABLE (g MATCH (x:Account) COLUMNS (1 / 0 AS v)) AS r",
+        "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[e:Transfer]-> (y) COLUMNS (e.amount % 0 AS v)) AS r",
+        "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[e:Transfer WHERE e.amount / 0 > 1]-> (y) COLUMNS (y.owner AS v)) AS r",
+        "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[e:Transfer]-> (y) WHERE e.amount + 79228162514264337593543950335. > 1 COLUMNS (y.owner AS v)) AS r",
+    ] {
+        for strict in [false, true] {
+            graph_error(
+                GPML,
+                mode(strict),
+                query,
+                "arithmetic error: overflow or division by zero",
+            );
+        }
+    }
+}
+
 const GPML: &str = include_str!("resources/gpml-paper-example.ion");
 
 /// Asserts that `actual` prints as the PartiQL literal `expected`, as bags: the order of a

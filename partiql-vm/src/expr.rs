@@ -1376,7 +1376,7 @@ impl Program {
             Inst::ModI64 { dst, a, b } => {
                 let av = regs[*a as usize].as_i64()?;
                 let bv = regs[*b as usize].as_i64()?;
-                regs[*dst as usize] = ValueRef::I64(arithmetic(av.checked_rem(bv))?);
+                regs[*dst as usize] = ValueRef::I64(arithmetic(remainder(av, bv))?);
             }
             Inst::ModF64 { dst, a, b } => {
                 let av = regs[*a as usize].as_f64()?;
@@ -3241,6 +3241,17 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                 [arg] => Ok(Expr::CollToScalar(self.lower_expr(arg)?.into())),
                 _ => Err(EngineError::UnsupportedExpr(format!("{:?}", *expr))),
             },
+            // `MOD(a, b)` is `a % b`
+            ValueExpr::Call(CallExpr {
+                name: CallName::Mod,
+                arguments,
+            }) => match arguments.as_slice() {
+                [a, b] => Ok(Expr::Mod(
+                    self.lower_expr(a)?.into(),
+                    self.lower_expr(b)?.into(),
+                )),
+                _ => Err(EngineError::UnsupportedExpr(format!("{:?}", *expr))),
+            },
             ValueExpr::Call(call) => Ok(Expr::UdfCall {
                 name: call_name(call),
                 args: call
@@ -3594,10 +3605,24 @@ fn call_name(call: &CallExpr) -> String {
     }
 }
 
-/// The result of checked integer or decimal arithmetic: an error on overflow or division by
-/// zero, where unchecked arithmetic would panic.
+/// The result of checked integer or decimal arithmetic, or an error on overflow or division by zero.
+///
+/// SQL:2023 makes a result out of range (22003) and a zero divisor (22012) an error. PartiQL's permissive mode
+/// covers only a wrong type, so it is an error in both modes, as in partiql-eval. Kotlin 1.9.0 gives MISSING for a
+/// result out of range in permissive mode.
 fn arithmetic<T>(result: Option<T>) -> Result<T> {
-    result.ok_or_else(|| EngineError::Arithmetic("overflow or division by zero".to_string()))
+    result.ok_or_else(no_result)
+}
+
+#[cold]
+#[inline(never)]
+fn no_result() -> EngineError {
+    EngineError::Arithmetic("overflow or division by zero".to_string())
+}
+
+/// `a % b`. The least integer has a remainder of 0 by -1, which `i64::checked_rem` counts as out of range.
+fn remainder(a: i64, b: i64) -> Option<i64> {
+    (b != 0).then(|| a.wrapping_rem(b))
 }
 
 /// The result of arithmetic on `operands`, one of which is not a number: MISSING, or an error in
