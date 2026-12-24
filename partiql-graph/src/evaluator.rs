@@ -991,13 +991,15 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
 #[cfg(test)]
 pub(crate) mod count_tests {
     use super::*;
-    use crate::engine::{STEP_COUNT_COST, TWO_STEP_COUNT_COST};
+    use crate::engine::{GROUP_COUNT_COST, TWO_STEP_COUNT_COST};
     use crate::plan::{
         DirectionFilter, EdgeFilter, LabelFilter, NodeFilter, TripleFilter, TripleStepFilter,
     };
     use crate::simple_graph::engine::SimpleGraphEngine;
     use crate::test_host::TestHost;
+    use partiql_graph_store::GraphStore;
     use partiql_value::{EdgeDirection, GraphBuilder, SimpleGraph};
+    use std::ops::ControlFlow;
     use std::rc::Rc;
 
     pub(crate) fn node(label: Option<&str>) -> NodeFilter<StringGraphTypes> {
@@ -1335,10 +1337,11 @@ pub(crate) mod count_tests {
                 back.binders.2 = BindSpec("a".to_string());
                 let mut onward = step(("b", "f", "c"), None, label);
                 onward.spec.dir = dir;
-                // In one direction, one step is counted per head and a two-step series per
-                // middle node. Each charges the work it does, not matching's.
+                // One step is counted from the counts of edges by label, and in one direction a
+                // two-step series is counted per middle node. Each charges the work it does, not
+                // matching's.
                 let factored = matches!(dir, R | L | U);
-                cases.push((PathPatternMatch::Match(one.clone()), factored));
+                cases.push((PathPatternMatch::Match(one.clone()), true));
                 cases.push((PathPatternMatch::Match(back), false));
                 cases.push((
                     PathPatternMatch::Concat(
@@ -1353,6 +1356,12 @@ pub(crate) mod count_tests {
                 ));
             }
         }
+        let mut groups = 0;
+        let counts = mixed().count_edges_by_labels(|_, _, _| {
+            groups += 1;
+            ControlFlow::Continue(())
+        });
+        assert_eq!(counts, Some(Ok(())));
         for (matcher, factored) in &cases {
             let (rows, stats, error) = run_with_limit(mixed(), matcher.clone(), usize::MAX);
             assert_eq!(error, None, "{matcher:?}");
@@ -1360,10 +1369,10 @@ pub(crate) mod count_tests {
                 count_with_limit(mixed(), matcher, usize::MAX);
             assert_eq!((counted, counted_error), (rows, None), "{matcher:?}");
             if *factored {
-                // One step: per head, one unit for the test, one for keeping it and one for
-                // the step count. Two steps: three units per node of the graph.
+                // One step: one unit per group of edges. Two steps: three units per node of the
+                // graph.
                 let work = match matcher {
-                    PathPatternMatch::Match(_) => MIXED_NODES * (2 + STEP_COUNT_COST),
+                    PathPatternMatch::Match(_) => groups * GROUP_COUNT_COST,
                     _ => MIXED_NODES * TWO_STEP_COUNT_COST,
                 };
                 assert_eq!(counted_stats.work.get(), work, "{matcher:?}");
