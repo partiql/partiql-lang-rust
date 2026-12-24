@@ -25,9 +25,9 @@ use partiql_catalog::catalog::{FunctionEntryFunction, SharedCatalog};
 use partiql_extension_ion::boxed_ion::BoxedIonType;
 use partiql_graph::element::ElementFn;
 use partiql_graph::lower::{
-    check_element_args, check_paths, counted_graph_match, label_filter, lower_pattern,
-    node_only_reads, path_patterns, plan_kernel, seed_conjunct, LowerError, WhereLowering,
-    WhereSite,
+    check_element_args, check_paths, counted_graph_match, grouped_graph_match, label_filter,
+    lower_pattern, node_only_reads, path_patterns, plan_kernel, seed_conjunct, LowerError,
+    MatchGroup, WhereLowering, WhereSite,
 };
 use partiql_graph::store_read::StoreReads;
 use partiql_logical as logical;
@@ -95,6 +95,8 @@ pub struct EvaluatorPlanner<'c> {
     /// Set while a scan that [`partiql_graph::reach::reach_scans`] chose is planned; its graph match takes
     /// it, and runs its path pattern as [`physical::PathPatternMatch::Reach`].
     reach_next: bool,
+    /// Set while a scan that [`grouped_graph_match`] rewrote is planned; its graph match takes it.
+    group_next: Option<MatchGroup>,
 }
 
 impl From<(&str, BindError)> for PlanningError {
@@ -180,6 +182,7 @@ impl<'c> EvaluatorPlanner<'c> {
             graph_kernels: vec![],
             exists_subquery: false,
             reach_next: false,
+            group_next: None,
         }
     }
 
@@ -211,6 +214,10 @@ impl<'c> EvaluatorPlanner<'c> {
         // A scan of a graph match whose only reader is a `COUNT(*)` with no keys runs as one
         // operator, which counts the matches instead of building a row for each.
         let mut fused = FxHashMap::default();
+        // A scan of a graph match and a `GROUP BY` that counts its rows by one element of each
+        // run as this instead: a match that gives a row per element, and a `GROUP BY` of those.
+        let mut grouped = FxHashMap::default();
+        let mut rewritten = FxHashMap::default();
         for (s, d, branch_num) in flows {
             if *branch_num != 0 || seen.contains_key(s) || seen.contains_key(d) {
                 continue;
@@ -228,6 +235,10 @@ impl<'c> EvaluatorPlanner<'c> {
                 seen.insert(*s, node);
                 seen.insert(*d, node);
                 fused.insert(*s, *d);
+            } else if let Some(group) = grouped_graph_match(scan, group, STRICT) {
+                grouped.insert(*s, group.match_group);
+                rewritten.insert(*s, group.scan);
+                rewritten.insert(*d, group.group);
             }
         }
 
@@ -236,11 +247,15 @@ impl<'c> EvaluatorPlanner<'c> {
                 continue;
             }
             let mut add_node = |op_id: &OpId| {
-                let logical_op = lg.operator(*op_id).unwrap();
+                let logical_op = rewritten
+                    .get(op_id)
+                    .unwrap_or_else(|| lg.operator(*op_id).unwrap());
                 *seen.entry(*op_id).or_insert_with(|| {
                     self.reach_next = reach.contains(op_id);
+                    self.group_next = grouped.remove(op_id);
                     let node = self.get_eval_node::<{ STRICT }>(logical_op);
                     self.reach_next = false;
+                    self.group_next = None;
                     plan_graph.add_node(node)
                 })
             };
@@ -523,6 +538,7 @@ impl<'c> EvaluatorPlanner<'c> {
         graph_match: &GraphMatchExpr,
     ) -> Result<(EvalGraphMatch, Vec<Box<dyn EvalExpr>>), Box<dyn EvalExpr>> {
         let reach = std::mem::take(&mut self.reach_next);
+        let group = self.group_next.take();
         let GraphMatchExpr {
             value,
             pattern,
@@ -587,8 +603,13 @@ impl<'c> EvaluatorPlanner<'c> {
         };
         self.graph_scopes.pop();
         planned.map(|m| {
+            let reads = match &group {
+                Some(group) => group.reads.clone(),
+                None => StoreReads::of(graph_match),
+            };
             (
-                m.with_reads(StoreReads::of(graph_match))
+                m.with_group(group)
+                    .with_reads(reads)
                     .with_seeds(seeds)
                     .with_node_wheres(node_wheres)
                     .with_kernels(kernels),

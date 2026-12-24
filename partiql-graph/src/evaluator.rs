@@ -10,7 +10,7 @@ use crate::search::{PathProgram, Search};
 use crate::string_graph::StringGraphTypes;
 use crate::types::GraphTypes;
 use crate::unroll::Unrolled;
-use indexmap::IndexSet;
+use indexmap::{IndexMap, IndexSet};
 use partiql_value::{Bag, List, Tuple, Value};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smallvec::{smallvec, SmallVec};
@@ -18,6 +18,10 @@ use std::borrow::Cow;
 use std::marker::PhantomData;
 
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
+type FxIndexMap<K, V> = IndexMap<K, V, FxBuildHasher>;
+
+/// The plan groups the matches by a variable that its pattern does not bind.
+const UNKNOWN_GROUP: &str = "an unknown group";
 
 /// An evaluator for [`PathPatternMatch`]s over a graph.
 pub struct GraphEvaluator<GT: GraphTypes, G: GraphEngine<GT>> {
@@ -159,18 +163,92 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             return Some(matches.rows.len());
         }
         self.graph.set_pattern(0, 1);
-        let mut rows = 0usize;
-        // `add_count` stops as too large past `MAX_COUNTED_ROWS`, so the count never wraps or
-        // saturates, even where `usize` has 32 bits.
-        self.eval_path_pattern(matcher, false, Some(&mut rows))
+        let mut count = Count::default();
+        self.eval_path_pattern(matcher, false, Some(&mut count))
             .ok()?;
-        Some(rows)
+        Some(count.rows)
     }
 
-    /// Adds `found` paths to `count`, or stops as too large when the sum passes the rows a
-    /// join can index, [`MAX_COUNTED_ROWS`], or a `usize`, as matching the paths would.
-    fn add_count(&self, count: &mut usize, found: usize) -> Result<(), Stop> {
-        *count = add_counted_rows(&self.graph, *count, found)?;
+    /// Matches `matcher` and calls `group` once per element that `variable`, a named variable of
+    /// it that is not a group variable, binds, with the number of matches where it does. The
+    /// elements come in the order of their first matches, and the numbers add up to
+    /// [`Self::count_rows`]. `false` when matching stopped; the engine has recorded why.
+    ///
+    /// A series of steps with no filter on the whole path does not keep its last level, and
+    /// counts it with [`count_steps`](crate::engine::GraphExpand::count_steps) where it can, as
+    /// [`Self::count_rows`] does, for the same charges. Other patterns match as for
+    /// [`Self::eval_rows`].
+    pub fn visit_groups<F>(
+        &self,
+        matcher: &PathPatternMatch<StringGraphTypes>,
+        variable: &str,
+        mut group: F,
+    ) -> bool
+    where
+        F: FnMut(GraphElement<'_, GT>, i64),
+    {
+        let matcher = self.graph.convert_pathpattern_match(matcher);
+        let mut count = Count {
+            rows: 0,
+            groups: Some(Groups {
+                variable,
+                matches: FxIndexMap::default(),
+            }),
+        };
+        let done = if counts_last_level(&matcher) {
+            self.graph.set_pattern(0, 1);
+            self.eval_path_pattern(matcher, false, Some(&mut count))
+                .map(drop)
+        } else {
+            let mut unbound = false;
+            self.eval_matches(matcher)
+                .and_then(|matches| {
+                    self.emit_rows(&matches, true, |named, _, _| {
+                        let bound = named.iter().find(|(name, _)| *name == variable);
+                        match (bound, &mut count.groups) {
+                            (Some((_, element)), Some(groups)) => groups.add(element, 1),
+                            _ => unbound = true,
+                        }
+                    })
+                })
+                .and_then(|()| match unbound {
+                    true => Err(self.graph.invalid_plan(UNKNOWN_GROUP)),
+                    false => Ok(()),
+                })
+        };
+        if done.is_err() {
+            return false;
+        }
+        for (element, matches) in count.groups.into_iter().flat_map(|g| g.matches) {
+            // At most `MAX_COUNTED_ROWS` in all, so it always fits.
+            let Ok(matches) = i64::try_from(matches) else {
+                self.graph.too_large();
+                return false;
+            };
+            match &element {
+                GroupElement::Node(n) => group(GraphElement::Node(n), matches),
+                GroupElement::Edge(e) => group(GraphElement::Edge(e), matches),
+            }
+        }
+        true
+    }
+
+    /// Adds `found` paths, where the variable of the groups binds `element`, to `count`. Stops
+    /// as too large when the sum passes the rows a join can index, [`MAX_COUNTED_ROWS`], or a
+    /// `usize`, as matching the paths would, so the count never wraps or saturates. With groups
+    /// and no `element`, the plan is not valid: the groups would add up to fewer than the paths.
+    fn add_count(
+        &self,
+        count: &mut Count<'_, GT>,
+        element: Option<GraphElement<'_, GT>>,
+        found: usize,
+    ) -> Result<(), Stop> {
+        count.rows = add_counted_rows(&self.graph, count.rows, found)?;
+        match (&mut count.groups, element) {
+            (Some(groups), Some(element)) if found > 0 => groups.add(&element, found),
+            (Some(_), None) => return Err(self.graph.invalid_plan(UNKNOWN_GROUP)),
+            _ => {}
+        }
         Ok(())
     }
 
@@ -515,7 +593,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         &self,
         matcher: PathPatternMatch<GT>,
         different_edges: bool,
-        count: Option<&mut usize>,
+        count: Option<&mut Count<'_, GT>>,
     ) -> Result<PathPatternBinding<GT>, Stop> {
         match matcher {
             PathPatternMatch::Group(_)
@@ -640,7 +718,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         steps: Vec<TripleStepMatch<GT>>,
         filters: Vec<ValueFilter>,
         path_mode: PathMode,
-        mut count: Option<&mut usize>,
+        mut count: Option<&mut Count<'_, GT>>,
     ) -> Result<PathPatternBinding<GT>, Stop> {
         let Some(first) = steps.first() else {
             return Ok(PathPatternBinding {
@@ -669,19 +747,32 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             })
             .collect();
 
+        // The position of the variable whose elements the count is grouped by, if any.
+        let grouped = match count.as_ref().and_then(|c| c.groups.as_ref()) {
+            Some(groups) => {
+                let named = |b: &BindSpec<GT>| self.graph.binder_name(b) == groups.variable;
+                let position = binders.iter().position(named);
+                Some(position.ok_or_else(|| self.graph.invalid_plan(UNKNOWN_GROUP))?)
+            }
+            None => None,
+        };
+
         // A counted series of one or two steps from every node, with no variable repeated and
         // no path mode to check, is counted from the graph's counts of its edges, or per middle
         // node, when the engine can, with no head scanned and no path kept. It charges the work
         // it does, not the work of matching.
         if let Some(count) = count.as_deref_mut() {
-            if path_mode == PathMode::Walk && earlier.iter().all(Option::is_none) {
+            if grouped.is_none()
+                && path_mode == PathMode::Walk
+                && earlier.iter().all(Option::is_none)
+            {
                 let found = match steps.as_slice() {
                     [only] => self.graph.count_edges(&head, only),
                     [first, second] => self.graph.count_two_steps(&head, first, second),
                     _ => None,
                 };
                 if let Some(found) = found {
-                    self.add_count(count, found?)?;
+                    self.add_count(count, None, found?)?;
                     return Ok(PathPatternBinding {
                         binders,
                         bindings: Default::default(),
@@ -713,13 +804,16 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 && count.is_some()
                 && path_mode == PathMode::Walk
                 && earlier[edge_pos].is_none()
-                && earlier[node_pos].is_none();
+                && earlier[node_pos].is_none()
+                // The last step binds no element that the count is grouped by.
+                && grouped.is_none_or(|p| p < edge_pos);
             for path in &paths {
                 let from = path.tail.last().map(|(_, n)| n).unwrap_or(&path.head);
                 if factored {
                     if let Some(found) = self.graph.count_steps(from, step) {
                         if let Some(count) = count.as_deref_mut() {
-                            self.add_count(count, found?)?;
+                            let element = grouped.and_then(|p| path.element(p));
+                            self.add_count(count, element, found?)?;
                         }
                         continue;
                     }
@@ -756,7 +850,12 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     self.graph.charge(kept_path_cost(path.tail.len()))?;
                     if k == last_step {
                         if let Some(count) = count.as_deref_mut() {
-                            self.add_count(count, 1)?;
+                            let element = grouped.and_then(|p| match p {
+                                p if p == edge_pos => Some(GraphElement::Edge(&e)),
+                                p if p == node_pos => Some(GraphElement::Node(&n)),
+                                p => path.element(p),
+                            });
+                            self.add_count(count, element, 1)?;
                             continue;
                         }
                     }
@@ -803,6 +902,46 @@ pub(crate) fn add_counted_rows<GT: GraphTypes, G: GraphEngine<GT>>(
         Some(sum) if (sum as u64) <= MAX_COUNTED_ROWS => Ok(sum),
         _ => Err(graph.too_large()),
     }
+}
+
+/// The number of matches found so far, for a caller that reads no match, or only one variable of
+/// each.
+struct Count<'v, GT: GraphTypes> {
+    rows: usize,
+    groups: Option<Groups<'v, GT>>,
+}
+
+impl<GT: GraphTypes> Default for Count<'_, GT> {
+    fn default() -> Self {
+        Count {
+            rows: 0,
+            groups: None,
+        }
+    }
+}
+
+/// The number of matches for each element that `variable` binds, in the order they are found.
+struct Groups<'v, GT: GraphTypes> {
+    variable: &'v str,
+    matches: FxIndexMap<GroupElement<GT>, usize>,
+}
+
+impl<GT: GraphTypes> Groups<'_, GT> {
+    /// Adds `found` matches of `element`. The caller has checked that their sum fits.
+    fn add(&mut self, element: &GraphElement<'_, GT>, found: usize) {
+        let element = match *element {
+            GraphElement::Node(n) => GroupElement::Node(n.clone()),
+            GraphElement::Edge(e) => GroupElement::Edge(e.clone()),
+        };
+        *self.matches.entry(element).or_default() += found;
+    }
+}
+
+/// A [`GraphElement`] that a group keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum GroupElement<GT: GraphTypes> {
+    Node(GT::NodeId),
+    Edge(GT::EdgeId),
 }
 
 /// The paths of each path pattern of a graph pattern, and its matches as rows of path indexes.

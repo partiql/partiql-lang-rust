@@ -7,7 +7,7 @@ use crate::arena::{Arena, ArenaMark};
 use crate::builtins::BuiltinFunctions;
 use crate::catalog::ExecutionContext;
 use crate::error::{EngineError, Result};
-use crate::expr::{AggFunc, Coercion, Inst, Program};
+use crate::expr::{Coercion, Inst, Program};
 use crate::hash_table::HashTable;
 use crate::json::SiteScratch;
 use crate::source::RegisterWriter;
@@ -720,6 +720,9 @@ pub enum ExecutionResult<'vm> {
 /// }
 /// ```
 ///
+/// A row with an Ion variant in it cannot be copied this way. Read it with
+/// [`RegisterReader::get_value_view`].
+///
 /// Keeping a row past the next call does not compile:
 ///
 /// ```compile_fail,E0499
@@ -1419,7 +1422,6 @@ impl<'vm> QueryIterator<'vm> {
                     input_reg,
                     scan_of,
                 } => {
-                    let accum = regs[*accum_reg as usize];
                     let mut input = regs[*input_reg as usize];
                     if scan_of.is_some() {
                         input = match variant::lower(input, &banks[1]) {
@@ -1430,8 +1432,9 @@ impl<'vm> QueryIterator<'vm> {
                         regs[*input_reg as usize] = input;
                     }
                     let strict = self.vm.compiled.mode == EvaluationMode::Strict;
+                    let accum = &mut regs[*accum_reg as usize..];
                     match (aggregate::step(*func, accum, input, strict), scan_of) {
-                        (Ok(value), _) => regs[*accum_reg as usize] = value,
+                        (Ok(()), _) => {}
                         (Err(e), None) => return Some(Err(e)),
                         (Err(e), Some(sorter_id)) => {
                             match self.vm.sorters.get_mut(*sorter_id as usize) {
@@ -1461,13 +1464,8 @@ impl<'vm> QueryIterator<'vm> {
                     accum_reg,
                     dst_reg,
                 } => {
-                    // AVG keeps its count in the register after its sum
-                    let accum = regs[*accum_reg as usize];
-                    let count = match func {
-                        AggFunc::Avg => regs[*accum_reg as usize + 1],
-                        _ => ValueRef::Missing,
-                    };
-                    regs[*dst_reg as usize] = match aggregate::finish(*func, accum, count) {
+                    let accum = &regs[*accum_reg as usize..];
+                    regs[*dst_reg as usize] = match aggregate::finish(*func, accum) {
                         Ok(value) => value,
                         Err(e) => return Some(Err(e)),
                     };
