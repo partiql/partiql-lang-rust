@@ -6,8 +6,11 @@ use crate::error::EvaluationError;
 use crate::eval::expr::EvalExpr;
 use crate::eval::EvalContext;
 use partiql_graph::element::{self, ElementError, ElementFn, ElementValue};
+use partiql_graph::GraphError;
 use partiql_value::datum::RefTupleView;
-use partiql_value::{BindingsName, GElemBinding, GElemRef, GraphPayload, GraphVarIndex, Value};
+use partiql_value::{
+    BindingsName, ElemKey, GElemBinding, GraphPayload, GraphVarIndex, MatchedGraph, Value,
+};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
@@ -68,7 +71,7 @@ impl EvalExpr for EvalGraphElementCall {
         let Some(first) = found.first() else {
             return no_binding(ctx, "argument 1");
         };
-        let elems: SmallVec<[Option<GElemRef>; INLINE_ARGS]> =
+        let elems: SmallVec<[Option<ElemKey>; INLINE_ARGS]> =
             found.iter().map(GElemBinding::elem).collect();
         // The element has the property, whatever its value (§8.8 GR 2)b)): an attribute whose
         // value is MISSING is present. A payload built by PartiQL never holds one, as tuple
@@ -78,10 +81,15 @@ impl EvalExpr for EvalGraphElementCall {
             Some(name) => first.payload().is_some_and(|p| p.has_field(name)),
             None => false,
         };
-        match element::call(&self.func, first.topology(), &elems, has_property) {
+        let result = match first.graph() {
+            MatchedGraph::Topology(graph) => element::call(&self.func, graph, &elems, has_property),
+            MatchedGraph::Store(store) => element::call(&self.func, store, &elems, has_property),
+            _ => Err(ElementError::Unbound(0)),
+        };
+        match result {
             Ok(ElementValue::Null) => Cow::Owned(Value::Null),
             Ok(ElementValue::Bool(b)) => Cow::Owned(Value::Boolean(b)),
-            Ok(ElementValue::Id(id)) => Cow::Owned(Value::from(id)),
+            Ok(ElementValue::Id(id)) => Cow::Owned(Value::from(id.into_owned())),
             Ok(other) => {
                 ctx.add_error(EvaluationError::IllegalState(format!(
                     "a graph element function gave {other:?}, which this engine does not read"
@@ -91,6 +99,10 @@ impl EvalExpr for EvalGraphElementCall {
             Err(ElementError::NoArgument(i)) => no_binding(ctx, &format!("argument {}", i + 1)),
             Err(ElementError::Unbound(i)) => {
                 no_binding(ctx, self.args.get(i).map_or("argument", |(n, _)| n))
+            }
+            Err(ElementError::Store(error)) => {
+                ctx.add_error(GraphError::StoreReadFailed(error).into());
+                Cow::Owned(Value::Missing)
             }
             Err(other) => {
                 ctx.add_error(EvaluationError::IllegalState(format!(
@@ -153,12 +165,12 @@ impl EvalExpr for EvalPathLength {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eval::graph::binding::MatchBindings;
+    use crate::eval::graph::binding::{MatchBindings, MatchGraph};
     use crate::eval::graph::plan::LabelFilter;
     use crate::eval::{BasicContext, MapBindings};
     use partiql_catalog::context::SystemContext;
     use partiql_value::datum::DatumTupleRef;
-    use partiql_value::{tuple, DateTime, EdgeDirection, GEdgeId, GNodeId, GraphBuilder, Tuple};
+    use partiql_value::{tuple, DateTime, EdgeDirection, GraphBuilder, Tuple};
 
     fn context() -> BasicContext<'static> {
         let sys = SystemContext {
@@ -213,14 +225,14 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         let outer = DatumTupleRef::Empty;
-        let mut mb = MatchBindings::new(&g, &declared, &outer);
-        mb.bind("a", GElemRef::Node(GNodeId::new(0)));
-        mb.bind("b", GElemRef::Node(GNodeId::new(1)));
-        mb.bind("c", GElemRef::Node(GNodeId::new(2)));
-        mb.bind("d", GElemRef::Node(GNodeId::new(3)));
-        mb.bind("e", GElemRef::Edge(GEdgeId::new(0)));
-        mb.bind("f", GElemRef::Edge(GEdgeId::new(1)));
-        mb.bind("g", GElemRef::Edge(GEdgeId::new(2)));
+        let mut mb = MatchBindings::new(MatchGraph::Value(&g), &declared, &outer);
+        mb.bind("a", ElemKey::Node(0));
+        mb.bind("b", ElemKey::Node(1));
+        mb.bind("c", ElemKey::Node(2));
+        mb.bind("d", ElemKey::Node(3));
+        mb.bind("e", ElemKey::Edge(0));
+        mb.bind("f", ElemKey::Edge(1));
+        mb.bind("g", ElemKey::Edge(2));
         let args = vars
             .iter()
             .map(|i| {
@@ -245,8 +257,8 @@ mod tests {
             .expect("graph");
         let declared: Vec<String> = ["x", "p", "q"].iter().map(|s| s.to_string()).collect();
         let outer = DatumTupleRef::Empty;
-        let mut mb = MatchBindings::new(&g, &declared, &outer);
-        mb.bind("x", GElemRef::Node(GNodeId::new(0)));
+        let mut mb = MatchBindings::new(MatchGraph::Value(&g), &declared, &outer);
+        mb.bind("x", ElemKey::Node(0));
         mb.bind_path(1, 2);
         let run = |var: usize| {
             let call = EvalPathLength::new(declared[var].clone(), GraphVarIndex(var));

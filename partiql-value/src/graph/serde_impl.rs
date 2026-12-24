@@ -66,7 +66,10 @@ impl Serialize for Graph {
     where
         S: Serializer,
     {
-        let Graph::Simple(g) = self;
+        let g = match self {
+            Graph::Simple(g) => g,
+            Graph::Store(_) => return Err(S::Error::custom("a graph store does not serialize")),
+        };
         let t = g.topology();
         let id = |e: GElemRef| t.id(e).unwrap_or_default();
         let nodes = t

@@ -12,12 +12,10 @@
 
 use crate::engine::{GraphEngine, Stop};
 use crate::plan::{
-    BindSpec, EdgeStep, GraphPlanConvert, LabelFilter, NodeFilter, NodeMatch, PathElement,
-    PathGroup, PathMode, SearchKind, SearchPrefix, TripleFilter, TripleStepFilter, TripleStepMatch,
-    ValueFilter,
+    BindSpec, EdgeStep, LabelFilter, NodeFilter, NodeMatch, PathElement, PathGroup, PathMode,
+    SearchKind, SearchPrefix, TripleFilter, TripleStepFilter, TripleStepMatch, ValueFilter,
 };
 use crate::result::{GraphElement, PathPatternBinding, PathPatternNodes, PathSlots};
-use crate::string_graph::StringGraphTypes;
 use crate::types::GraphTypes;
 use indexmap::IndexSet;
 use partiql_common::MAX_GRAPH_GROUP_DEPTH;
@@ -323,8 +321,8 @@ impl<GT: GraphTypes> PathProgram<GT> {
         }
         let slot = Slot::try_from(self.binders.len())
             .map_err(|_| "a path pattern with too many variables")?;
-        let name = GraphPlanConvert::<GT, StringGraphTypes>::convert_binder(graph, binder);
-        self.named.push(!name.0.is_anon());
+        let name = graph.binder_name(binder);
+        self.named.push(!name.is_anon());
         self.binders.push(binder.clone());
         self.slot_scope.push(scope);
         self.slots.insert(binder.clone(), slot);

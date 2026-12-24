@@ -20,9 +20,9 @@
 //! - Every slice is between two positions the scanner reached, so it is in bounds and on character boundaries.
 //! - Positions and counts are at most the text's length, 60,000,000 bytes, so no addition can overflow.
 //!
-//! The fast path in `fast.rs` keeps the same invariants. The golden file, JSONTestSuite and the random texts in
-//! `tests/data/plk-golden/README.md` run these paths with no panic. `unwrap`, `expect` and truncating casts stay
-//! denied here.
+//! `fast.rs`, and `member.rs`, which reads one member of a text for the query operators, keep the same invariants.
+//! The golden file, JSONTestSuite and the random texts in `tests/data/plk-golden/README.md` run these paths with no
+//! panic. `unwrap`, `expect` and truncating casts stay denied here.
 #![allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 use std::str::from_utf8;
@@ -39,6 +39,9 @@ use crate::{
 };
 
 mod fast;
+mod member;
+
+pub(crate) use member::{Member, Want};
 
 /// A text longer than this, in UTF-16 units, is read by Jackson from a `Reader`, in chunks
 /// (`JsonFactory.createParser(String)`).
