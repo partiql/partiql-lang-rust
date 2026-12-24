@@ -160,7 +160,7 @@ fn an_error_in_a_row_comes_before_an_error_of_an_aggregate() {
         // Then the first row's error, and in one row the first aggregate's
         ("SUM(v) AS s, ANY(v) AS a FROM [1, true] AS v".to_string(), any_first),
         ("SUM(v) AS s, ANY(v) AS a FROM ['a', 1] AS v".to_string(), sum),
-        (format!("SUM(v) AS s FROM [{DECIMAL_MAX}, 1, 'a'] AS v"), TOTAL_OUT_OF_RANGE),
+        (format!("SUM(v) AS s FROM [{DECIMAL_MAX}, 1, 'a'] AS v"), sum),
         // An aggregate inside a row has errors of its own
         (
             "SUM(v) AS s, COUNT((SELECT SUM(w) AS x FROM <<1>> AS w)) AS c FROM ['a', 1] AS v".to_string(),
@@ -244,6 +244,29 @@ fn a_total_out_of_range_is_an_error() {
                     let [legacy, vm] = both(&query, strict).map(|r| r.expect_err(&query));
                     assert!(legacy.contains("[TotalOutOfRange]"), "{query}: {legacy}");
                     assert_eq!(vm, TOTAL_OUT_OF_RANGE, "{query}");
+                }
+            }
+        }
+    }
+}
+
+/// The total doesn't matter then, on either side of the wrong value.
+#[test]
+fn a_value_of_the_wrong_type_decides_before_a_total_out_of_range() {
+    let want = legacy("<<{}>>", false).unwrap();
+    for name in ["SUM", "AVG"] {
+        for rows in [
+            format!("[{DECIMAL_MAX}, 1, 'a']"),
+            format!("['a', {DECIMAL_MAX}, 1]"),
+        ] {
+            for query in queries(name, &rows) {
+                let permissive = [Ok(want.clone()), Ok(want.clone())];
+                assert_eq!(both(&query, false), permissive, "{query}");
+                for error in both(&query, true).map(|r| r.expect_err(&query)) {
+                    assert!(
+                        !error.contains("out of range") && !error.contains("OutOfRange"),
+                        "{query}: {error}"
+                    );
                 }
             }
         }

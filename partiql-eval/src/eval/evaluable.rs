@@ -587,12 +587,13 @@ pub trait AggregateFunction: Debug {
 
 /// Adds `input`, a number, to `total`, the state of SUM and AVG.
 ///
-/// SQL:2023 leaves the type of SUM of integers to the implementation. Here the total is exact: an INTEGER if it fits,
-/// and a DECIMAL if not. Kotlin 1.9.0 gives the same number, but as a DECIMAL whenever an input is a BIGINT.
+/// SQL:2023 Part 2, 10.9, leaves the type of SUM of integers to the implementation. Here the total is exact: an
+/// INTEGER if it fits, and a DECIMAL if not. partiql-lang-kotlin 1.9.0 gives the same number, but as a DECIMAL whenever
+/// an input is a BIGINT.
 ///
 /// While the total doesn't fit, the state is a list of the two halves of an `i128`, so it doesn't depend on the order
-/// of the inputs. A decimal total out of range leaves an empty list, and is an error in both modes. No input can be
-/// taken for these lists: [`Takes::refusal`] stops every input that isn't a number before it gets here.
+/// of the inputs. A decimal total out of range leaves an empty list, and [`finish_total`] makes that an error in both
+/// modes, so an input of the wrong type decides first wherever it is. No input can be taken for these lists: [`Takes::refusal`] stops every input that isn't a number before it gets here.
 pub(crate) fn add_to_total(total: &mut Value, input: &Value) {
     // In place while it fits
     match (&mut *total, input) {

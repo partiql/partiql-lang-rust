@@ -22,6 +22,9 @@ use std::cmp::Ordering;
 // can't use: no input of its own is NULL, as NULL inputs are skipped.
 const EMPTY: ValueRef<'static> = ValueRef::Missing;
 const INVALID: ValueRef<'static> = ValueRef::Null;
+// A sum whose decimal total is out of range. It is an error of `finish`, so an input of the wrong type decides first
+// wherever it is.
+const OUT_OF_RANGE: ValueRef<'static> = ValueRef::List(&[]);
 
 /// The registers of SUM's accumulator: the sum so far, and its carry. A sum of integers wraps, and the carry counts
 /// the 2^64s it lost, so the total is exact and doesn't depend on the order of the inputs. The carry is written
@@ -99,15 +102,16 @@ pub(crate) fn step<'a>(
 
 /// The result of an aggregate from its accumulator. AVG keeps its count after its sum.
 ///
-/// SQL:2023 leaves the type of SUM of integers to the implementation. Here it is an INTEGER if the total fits, and a
-/// DECIMAL if not. Kotlin 1.9.0 gives a DECIMAL whenever an input is a BIGINT. A total out of the range of a DECIMAL
-/// is an error in both modes.
+/// SQL:2023 Part 2, 10.9, leaves the type of SUM of integers to the implementation. Here it is an INTEGER if the total
+/// fits, and a DECIMAL if not. partiql-lang-kotlin 1.9.0 gives a DECIMAL whenever an input is a BIGINT. A total out of
+/// the range of a DECIMAL is an error in both modes.
 pub(crate) fn finish<'a>(func: AggFunc, accum: &[ValueRef<'a>]) -> Result<ValueRef<'a>> {
     Ok(match (func, accum[0]) {
         (AggFunc::Count, ValueRef::Missing) => ValueRef::I64(0),
         (AggFunc::Count, count) => count,
         (_, ValueRef::Missing) => ValueRef::Null,
         (_, ValueRef::Null) => ValueRef::Missing,
+        (AggFunc::Sum | AggFunc::Avg, ValueRef::List(_)) => return Err(out_of_range()),
         (AggFunc::Sum, ValueRef::I64(low)) => {
             let total = integer_total(low, accum);
             match i64::try_from(total) {
@@ -200,7 +204,7 @@ fn name(func: AggFunc) -> &'static str {
 /// The sum of the accumulator `accum` and `input`, two numbers. A float with no decimal value (NaN, infinity) meeting
 /// a decimal makes the sum invalid (MISSING), or in strict mode is an error, as in the legacy evaluator.
 fn add<'a>(accum: &mut [ValueRef<'a>], input: ValueRef<'a>, strict: bool) -> Result<ValueRef<'a>> {
-    let checked = |sum: Option<Decimal>| sum.map(ValueRef::Decimal).ok_or_else(out_of_range);
+    let checked = |sum: Option<Decimal>| sum.map_or(OUT_OF_RANGE, ValueRef::Decimal);
     Ok(match (accum[0], input) {
         (ValueRef::I64(a), ValueRef::I64(b)) => {
             let (sum, wrapped) = a.overflowing_add(b);
@@ -215,19 +219,21 @@ fn add<'a>(accum: &mut [ValueRef<'a>], input: ValueRef<'a>, strict: bool) -> Res
         }
         (ValueRef::F64(f), ValueRef::I64(i)) => ValueRef::F64(f + i as f64),
         (ValueRef::I64(low), ValueRef::Decimal(d)) => {
-            checked(decimal(integer_total(low, accum))?.checked_add(d))?
+            let total = decimal(integer_total(low, accum)).ok();
+            checked(total.and_then(|total| total.checked_add(d)))
         }
-        (ValueRef::Decimal(d), ValueRef::I64(i)) => checked(d.checked_add(Decimal::from(i)))?,
-        (ValueRef::Decimal(a), ValueRef::Decimal(b)) => checked(a.checked_add(b))?,
+        (ValueRef::Decimal(d), ValueRef::I64(i)) => checked(d.checked_add(Decimal::from(i))),
+        (ValueRef::Decimal(a), ValueRef::Decimal(b)) => checked(a.checked_add(b)),
         (ValueRef::F64(f), ValueRef::Decimal(d)) | (ValueRef::Decimal(d), ValueRef::F64(f)) => {
             match Decimal::from_f64(f).filter(|_| f.is_finite()) {
-                Some(f) => checked(d.checked_add(f))?,
+                Some(f) => checked(d.checked_add(f)),
                 None if strict => {
                     return Err(EngineError::Arithmetic(format!("{f} has no decimal value")))
                 }
                 None => INVALID,
             }
         }
+        (ValueRef::List(_), _) => OUT_OF_RANGE,
         (a, b) => {
             return Err(EngineError::IllegalState(format!(
                 "adding non-numbers {a:?} and {b:?}"
