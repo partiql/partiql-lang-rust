@@ -206,8 +206,11 @@ impl EvalPathComponent {
             (EvalPathComponent::Key(k), DatumCategoryRef::Tuple(tuple)) => tuple.get_val(k),
             (EvalPathComponent::Index(idx), DatumCategoryRef::Sequence(seq)) => seq.get_val(*idx),
             (EvalPathComponent::KeyExpr(ke), DatumCategoryRef::Tuple(tuple)) => {
-                as_name(ke.evaluate(bindings, ctx).borrow())
-                    .and_then(move |key| tuple.get_val(&key))
+                match ke.evaluate(bindings, ctx).borrow() {
+                    // As in partiql-lang-kotlin's `ExprPathKeyStruct`
+                    Value::Null => Some(Cow::Owned(Value::Null)),
+                    key => as_name(key).and_then(|key| tuple.get_val(&key)),
+                }
             }
             (EvalPathComponent::IndexExpr(ie), DatumCategoryRef::Sequence(seq)) => {
                 as_int(ie.evaluate(bindings, ctx).borrow()).and_then(|i| seq.get_val(i))
@@ -233,7 +236,10 @@ impl EvalPathComponent {
                 seq.take_val(*idx)
             }
             (EvalPathComponent::KeyExpr(ke), DatumCategoryOwned::Tuple(tuple)) => {
-                as_name(ke.evaluate(bindings, ctx).borrow()).and_then(|key| tuple.take_val(&key))
+                match ke.evaluate(bindings, ctx).borrow() {
+                    Value::Null => Some(Value::Null),
+                    key => as_name(key).and_then(|key| tuple.take_val(&key)),
+                }
             }
             (EvalPathComponent::IndexExpr(ie), DatumCategoryOwned::Sequence(seq)) => {
                 as_int(ie.evaluate(bindings, ctx).borrow()).and_then(|i| seq.take_val(i))

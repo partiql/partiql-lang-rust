@@ -119,3 +119,69 @@ fn names_that_differ_only_in_case_are_read_apart() {
         true,
     );
 }
+
+/// `e` over one row with a tuple `t`, a list `l`, an untyped row `d`, and variables `v` and `i`.
+fn over_row(e: &str) -> String {
+    format!(
+        "SELECT VALUE [{e}] FROM <<{{'Id': 1, 'v': 7}}>> AS t, <<[10, 20]>> AS l, <<'Id'>> AS v, <<1>> AS i, \
+         <<{{'k': 'Id', 'i': 1}}>> AS d"
+    )
+}
+
+// partiql-lang-kotlin 1.9.0 gives each of these results. The form of the key decides, not its value: see "Tuple
+// navigation with array notation" in the specification.
+#[test]
+fn a_cast_to_string_in_brackets_names_an_attribute() {
+    for (e, want) in [
+        ("t[CAST('Id' AS STRING)]", 1.into()),
+        ("t[CAST('I' || 'd' AS STRING)]", 1.into()),
+        ("t[CAST(v AS STRING)]", 1.into()),
+        ("t[CAST(d.k AS STRING)]", 1.into()),
+        ("t[CAST(NULL AS STRING)]", Value::Null),
+        ("t[CAST('id' AS STRING)]", Value::Missing),
+        ("t[CAST(1 AS STRING)]", Value::Missing),
+        ("t[CAST(MISSING AS STRING)]", Value::Missing),
+        ("l[CAST(1 AS STRING)]", Value::Missing),
+        ("l[CAST(NULL AS STRING)]", Value::Missing),
+        // Not a literal and not a CAST to STRING, so a position
+        ("t['I' || 'd']", Value::Missing),
+        ("t[`\"Id\"`]", Value::Missing),
+        ("MISSING[CAST('Id' AS STRING)]", Value::Missing),
+        ("t[d.k]", Value::Missing),
+        ("t[CAST('Id' AS CHAR(2))]", Value::Missing),
+    ] {
+        check(&over_row(e), bag![list![want]].into());
+    }
+    // As a step on NULL is for any name
+    for e in ["NULL[CAST('Id' AS STRING)]", "NULL['Id']"] {
+        check_steps(&over_row(e), bag![list![Value::Missing]].into(), false);
+    }
+}
+
+#[test]
+fn a_variable_in_brackets_is_a_position() {
+    for (e, want) in [
+        ("l[i]", 20.into()),
+        ("l[d.i]", 20.into()),
+        ("l[v]", Value::Missing),
+        ("t[i]", Value::Missing),
+        // Not the attribute `v`
+        ("t[v]", Value::Missing),
+    ] {
+        check(&over_row(e), bag![list![want]].into());
+    }
+    check(
+        "SELECT VALUE x[i] FROM [[5, 6], [7, 8]] AS x AT i",
+        bag![5, 8].into(),
+    );
+    // The name of an attribute and of no variable
+    check(
+        "SELECT VALUE t[v] FROM <<{'v': 7}>> AS t",
+        bag![Value::Missing].into(),
+    );
+    // It names no column
+    check(
+        "SELECT l[i] FROM <<[10, 20]>> AS l, <<1>> AS i",
+        bag![tuple![("_1", 20)]].into(),
+    );
+}
