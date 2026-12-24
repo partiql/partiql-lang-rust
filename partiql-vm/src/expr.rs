@@ -3346,7 +3346,24 @@ fn undefined_on_json<'a>(operator: &'static str, strict: bool) -> Result<ValueRe
 /// Three-valued AND (`dominant` false) or OR (`dominant` true). The dominant value decides
 /// the result even next to an unknown; otherwise an unknown makes NULL. A mismatch is MISSING, or an
 /// error in `strict` mode.
+#[inline]
 fn logic<'a>(
+    a: ValueRef<'a>,
+    b: ValueRef<'a>,
+    dominant: bool,
+    strict: bool,
+) -> Result<ValueRef<'a>> {
+    match (a, b) {
+        (ValueRef::Bool(x), ValueRef::Bool(y)) => {
+            Ok(ValueRef::Bool(if dominant { x || y } else { x && y }))
+        }
+        (a, b) => logic_of_unknowns(a, b, dominant, strict),
+    }
+}
+
+/// [`logic`] when an operand is not a boolean. Kept out of the dispatch loop.
+#[inline(never)]
+fn logic_of_unknowns<'a>(
     a: ValueRef<'a>,
     b: ValueRef<'a>,
     dominant: bool,
@@ -3355,9 +3372,6 @@ fn logic<'a>(
     let logical =
         |v: &ValueRef<'_>| matches!(v, ValueRef::Null | ValueRef::Missing | ValueRef::Bool(_));
     Ok(match (a, b) {
-        (ValueRef::Bool(x), ValueRef::Bool(y)) => {
-            ValueRef::Bool(if dominant { x || y } else { x && y })
-        }
         (ValueRef::Bool(x), other) | (other, ValueRef::Bool(x))
             if x == dominant && matches!(other, ValueRef::Null | ValueRef::Missing) =>
         {
