@@ -27,6 +27,7 @@ use std::io::{BufReader, Cursor, IsTerminal, Read};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
+use unicase::UniCase;
 
 /// The replays of a table function's sources, by argument.
 type Replays = Arc<Mutex<FxHashMap<String, Arc<Replay>>>>;
@@ -525,6 +526,9 @@ pub struct IonDataSource {
     /// The fields to load, each with its register, from the scan layout. Kept across close, as the VM
     /// may open the source again.
     fields: Vec<(BindingsName<'static>, u16)>,
+    /// The index in `fields` of each name, by its [`fold`]ed text. The VM reads the whole row when two names differ
+    /// only in case, so no two fold to the same.
+    by_name: FxHashMap<String, usize>,
     /// For each of `fields`, whether the current row has given it yet.
     found: Vec<bool>,
     whole_value_slot: Option<u16>,
@@ -543,10 +547,21 @@ impl IonDataSource {
                 _ => {}
             }
         }
+        let by_name = fields
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (name, _))| match name {
+                BindingsName::CaseSensitive(name) | BindingsName::CaseInsensitive(name) => {
+                    Some((fold(name, String::new()), i))
+                }
+                _ => None,
+            })
+            .collect();
         IonDataSource {
             opener,
             reader: None,
             found: vec![false; fields.len()],
+            by_name,
             fields,
             whole_value_slot,
             scratch: Scratch::default(),
@@ -590,6 +605,7 @@ impl DataSource for IonDataSource {
                     self.found.fill(false);
                     let row = RowTarget {
                         fields: &self.fields,
+                        by_name: &self.by_name,
                         found: &mut self.found,
                         whole_value_slot: self.whole_value_slot,
                     };
@@ -635,9 +651,21 @@ fn type_name(ion_type: IonType) -> String {
     format!("{ion_type:?}").to_lowercase()
 }
 
+/// `name` in lower case, in the memory of `reused`. For a name that is not ASCII, Unicode's case folding.
+fn fold(name: &str, mut reused: String) -> String {
+    if !name.is_ascii() {
+        return UniCase::unicode(name).to_folded_case();
+    }
+    reused.clear();
+    reused.push_str(name);
+    reused.make_ascii_lowercase();
+    reused
+}
+
 /// Where a row's fields go.
 struct RowTarget<'l> {
     fields: &'l [(BindingsName<'static>, u16)],
+    by_name: &'l FxHashMap<String, usize>,
     found: &'l mut [bool],
     whole_value_slot: Option<u16>,
 }
@@ -656,18 +684,20 @@ fn read_row(
         return vw.finish();
     }
     reader.step_in().map_err(decode_error)?;
+    let mut key = String::new();
     while let Some(ion_type) = next_value(reader)? {
         let field = reader.field_name().map_err(decode_error)?;
         // A field with no name text (an unknown symbol, in Ion binary) can't be named by a
         // query; it is skipped here and in a whole-row read alike
-        // At most one name matches: the VM reads the whole row when two differ only in case. A field
-        // that comes again is skipped, as a step on a tuple reads the first
-        let Some(i) = field
-            .text()
-            .and_then(|name| row.fields.iter().position(|(f, _)| field_matches(f, name)))
-        else {
+        // A field that comes again is skipped, as a step on a tuple reads the first
+        let Some(name) = field.text() else { continue };
+        key = fold(name, key);
+        let Some(&i) = row.by_name.get(&key) else {
             continue;
         };
+        if !field_matches(&row.fields[i].0, name) {
+            continue;
+        }
         if std::mem::replace(&mut row.found[i], true) {
             continue;
         }

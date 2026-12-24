@@ -107,8 +107,8 @@ pub enum Expr {
     Overlaps(Box<Expr>, Box<Expr>),
     /// A graph function or predicate of the current graph match.
     GraphCall(Box<GraphCallCode>),
-    /// Field `key` of a scan's row, which the scan loaded into `slot` by name. In strict mode it is an
-    /// error when the row has no such field: `slot` is MISSING while `row_present` is true.
+    /// Field `key`, as the query writes it, of a scan's row, which the scan loaded into `slot` by name. In
+    /// strict mode it is an error when the row has no such field: `slot` is MISSING while `row_present` is true.
     RowField {
         slot: SlotId,
         row_present: SlotId,
@@ -1310,10 +1310,12 @@ impl Program {
     #[cold]
     #[inline(never)]
     pub(crate) fn absent_field(&self, key_idx: u16) -> EngineError {
-        EngineError::IllegalState(match self.keys.get(key_idx as usize) {
-            Some(key) => format!("path step `.{key}` found no value in a row of its table"),
-            None => "invalid key index".to_string(),
-        })
+        match self.keys.get(key_idx as usize) {
+            Some(key) => EngineError::TypeError(format!(
+                "path step `.{key}` found no value in a row of its table"
+            )),
+            None => EngineError::IllegalState("invalid key index".to_string()),
+        }
     }
 
     #[inline]
@@ -1973,7 +1975,7 @@ impl Program {
                             true => format!(".\"{key}\""),
                             false => format!(".{key}"),
                         };
-                        return Err(EngineError::IllegalState(format!(
+                        return Err(EngineError::TypeError(format!(
                             "path step `{step}` found no value in a value of type `{}`",
                             compare::type_name(&base)
                         )));
@@ -3142,7 +3144,10 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
             Some(row_present) => Expr::RowField {
                 slot,
                 row_present,
-                key: bindings_name_to_string(name),
+                key: match name {
+                    BindingsName::CaseSensitive(name) => format!("\"{name}\""),
+                    name => bindings_name_to_string(name),
+                },
             },
             None => Expr::SlotRef(slot),
         }

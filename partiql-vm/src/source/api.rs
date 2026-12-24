@@ -45,7 +45,8 @@ pub enum PhysicalType {
 }
 
 /// Whether a query's name for a field, `name`, is the field `field` of a row. A quoted name (`t."Id"`) matches only its
-/// own case, and an unquoted one any case.
+/// own case, and an unquoted one any case, which for a name that is not ASCII is Unicode's case folding. Any other kind
+/// of name matches nothing.
 pub fn field_matches(name: &BindingsName<'_>, field: &str) -> bool {
     match name {
         BindingsName::CaseSensitive(name) => name == field,

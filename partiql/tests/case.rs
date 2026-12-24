@@ -57,7 +57,7 @@ fn searched_case() {
     // With no ELSE, NULL
     check_expr("CASE WHEN false THEN 'a' END", "NULL");
     // Only true takes a branch
-    for condition in ["NULL", "MISSING", "NULL = 1"] {
+    for condition in ["NULL", "MISSING", "NULL = 1", "1", "'x'", "JSON('true')"] {
         check_expr(
             &format!("CASE WHEN {condition} THEN 'a' ELSE 'b' END"),
             "'b'",
@@ -74,6 +74,7 @@ fn simple_case() {
     check_expr("CASE 2.0 WHEN 2 THEN 'a' ELSE 'b' END", "'a'");
     // NULL equals nothing
     check_expr("CASE NULL WHEN NULL THEN 'a' ELSE 'b' END", "'b'");
+    check_expr("CASE MISSING WHEN MISSING THEN 'a' ELSE 'b' END", "'b'");
     check_expr(
         "CASE [1, 2] WHEN [1] THEN 'a' WHEN [1, 2] THEN 'b' END",
         "'b'",
@@ -111,7 +112,8 @@ fn a_branch_that_is_not_reached_does_not_run() {
         "SELECT VALUE CASE WHEN {'a': 1}.b THEN 1 END FROM <<0>> AS z",
     ] {
         for result in [legacy(query, true), vm(query, true)] {
-            assert!(result.is_err(), "{query}: {result:?}");
+            let error = result.expect_err(query);
+            assert!(error.contains("found no value"), "{query}: {error}");
         }
     }
 }

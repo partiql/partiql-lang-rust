@@ -30,7 +30,7 @@ fn both(query: &str, strict: bool) -> [Result<Value, String>; 2] {
     [legacy(query, strict), vm(query, strict)]
 }
 
-/// The one aggregate `call` over `rows`, as `SELECT VALUE` gives it, plain and with DISTINCT.
+/// The aggregate `name` over `rows`, in SQL and `COLL_*` form, plain, with DISTINCT and with a GROUP BY.
 fn queries(name: &str, rows: &str) -> [String; 5] {
     [
         format!("SELECT {name}(v) AS r FROM {rows} AS v"),
@@ -43,6 +43,7 @@ fn queries(name: &str, rows: &str) -> [String; 5] {
 
 #[test]
 fn a_value_of_the_wrong_type_is_refused() {
+    let want = legacy("<<{}>>", false).unwrap();
     for (name, all_rows) in [
         (
             "SUM",
@@ -63,10 +64,17 @@ fn a_value_of_the_wrong_type_is_refused() {
     ] {
         for rows in all_rows {
             for query in queries(name, rows) {
-                let want = legacy("<<{}>>", false).unwrap();
-                assert_eq!(both(&query, false), [Ok(want.clone()), Ok(want)], "{query}");
+                assert_eq!(
+                    both(&query, false),
+                    [Ok(want.clone()), Ok(want.clone())],
+                    "{query}"
+                );
                 for result in both(&query, true) {
-                    assert!(result.is_err(), "{query}: {result:?}");
+                    let error = result.expect_err(&query);
+                    // `COLL_*` in partiql-eval checks the type of its argument first
+                    let names_type =
+                        error.contains("a value of type") || error.contains("expected `(");
+                    assert!(names_type, "{query}: {error}");
                 }
             }
         }
@@ -82,6 +90,15 @@ fn null_and_missing_are_skipped() {
             ("ANY", "<<false, NULL, true>>", "true"),
             ("EVERY", "<<false, NULL, true>>", "false"),
             ("SUM", "<<NULL>>", "NULL"),
+            // An Ion value is the value it holds
+            ("SUM", "<<`1`, `null.int`, 2>>", "3"),
+            ("AVG", "<<`1`, `2`>>", "1.5"),
+            ("ANY", "<<`false`, `null.bool`, `true`>>", "true"),
+            ("EVERY", "<<`true`, false>>", "false"),
+            // These take any value
+            ("COUNT", "<<'a', NULL, 1>>", "2"),
+            ("MIN", "<<'a', NULL, 1>>", "1"),
+            ("MAX", "<<'a', NULL, 1>>", "'a'"),
         ] {
             for query in queries(name, rows) {
                 let want = legacy(&format!("<<{{'r': {want}}}>>"), false).unwrap();

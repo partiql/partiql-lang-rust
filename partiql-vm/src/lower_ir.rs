@@ -44,6 +44,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use unicase::UniCase;
 
 // ---------------------------------------------------------------------------
 // The IR
@@ -2010,16 +2011,12 @@ fn pushdown(
     let requests = ctx.requests_for_alias(&scan.as_key, table_name.as_deref());
     // Two names that differ only in case, such as `t.a` and `t."A"`, may read the same field of a row,
     // which a source loads into one register
-    let clash = |i: usize, name: &BindingsName<'_>| {
-        let name = bindings_name_to_string(name);
-        let any_case = BindingsName::CaseInsensitive(name.into());
-        requests[..i]
-            .iter()
-            .any(|r| field_matches(&any_case, &bindings_name_to_string(&r.field)))
-    };
-    let whole_value = requests.is_empty()
-        || ctx.needs_whole_value(&scan.as_key, table_name.as_deref())
-        || requests.iter().enumerate().any(|(i, r)| clash(i, &r.field));
+    let mut names = FxHashSet::default();
+    let clash = !requests
+        .iter()
+        .all(|r| names.insert(UniCase::new(bindings_name_to_string(&r.field))));
+    let whole_value =
+        requests.is_empty() || ctx.needs_whole_value(&scan.as_key, table_name.as_deref()) || clash;
     let mut binding = PipelineSlotResolver {
         base_row_slot: None,
         scan_alias: scan.as_key.clone(),

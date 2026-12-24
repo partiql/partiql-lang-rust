@@ -9,8 +9,9 @@ use partiql_types::{
     type_numeric, PartiqlNoIdShapeBuilder, PartiqlShape, ShapeBuilderExtensions, Static,
 };
 use partiql_value::Value::{Missing, Null};
-use partiql_value::{BinaryAnd, BinaryOr, Value, ValueIter};
+use partiql_value::{BinaryAnd, BinaryOr, List, Value, ValueIter};
 
+use std::borrow::Cow;
 use std::fmt::Debug;
 use std::hash::Hash;
 
@@ -62,6 +63,15 @@ impl BindEvalExpr for EvalCollFn {
                         refuse_json(ctx, feature::COMPARISON);
                         return Missing;
                     }
+                    let ion = value
+                        .sequence_iter()
+                        .is_some_and(|mut items| items.any(|i| matches!(i, Value::Variant(_))));
+                    let inputs = ion.then(|| {
+                        let items = value.sequence_iter().into_iter().flatten();
+                        let items = items.map(|i| takes.input(Cow::Borrowed(i)).into_owned());
+                        Value::from(items.collect::<List>())
+                    });
+                    let value = inputs.as_ref().unwrap_or(value);
                     // The result can't depend on where in the collection the wrong value is, so look first
                     let refusal = value
                         .sequence_iter()

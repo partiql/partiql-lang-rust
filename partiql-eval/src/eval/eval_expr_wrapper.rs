@@ -53,9 +53,8 @@ impl TypeSatisfier for Static {
                             | (Static::DateTime, Value::DateTime(_))
                     )
                 }
-                DatumValueRef::Dynamic(_) => {
-                    unreachable!("Value must be 'lower'ed before trying to satisfy")
-                }
+                // An Ion value inside a collection, as the value it holds
+                DatumValueRef::Dynamic(ion) => ion.lower().is_ok_and(|v| self.satisfies(&v)),
                 _ => false,
             },
             (StaticCategory::Sequence(shape), DatumCategoryRef::Sequence(seq)) => match shape {

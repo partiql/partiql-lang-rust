@@ -484,6 +484,17 @@ pub(crate) enum Takes {
 }
 
 impl Takes {
+    /// `value` as the aggregate reads it. SUM, AVG, ANY, SOME and EVERY take an Ion value as the value it holds.
+    pub(crate) fn input(self, value: Cow<'_, Value>) -> Cow<'_, Value> {
+        match (self, value.as_ref()) {
+            (Takes::Numbers(_) | Takes::Booleans(_), Value::Variant(ion)) => match ion.lower() {
+                Ok(held) => Cow::Owned(held.into_owned()),
+                Err(_) => value,
+            },
+            _ => value,
+        }
+    }
+
     /// The error for `value`, if it is a value the aggregate doesn't take.
     pub(crate) fn refusal(self, value: &Value) -> Option<EvaluationError> {
         let (name, expected) = match self {
@@ -502,7 +513,8 @@ impl Takes {
 
 impl AggregateExpression {
     /// Whether `input`, which may be a value the aggregate doesn't take, is done with. Such a value is an error in
-    /// strict mode. In permissive mode it makes the result MISSING, which `state` holds from then on.
+    /// strict mode. In permissive mode it makes the result MISSING, which `state` holds from then on. No
+    /// aggregate keeps a MISSING state of its own, since every one skips a MISSING input.
     fn refuses(&self, input: &Value, state: &mut Option<Value>, ctx: &dyn EvalContext) -> bool {
         if matches!(state, Some(Missing)) {
             return true;
@@ -850,7 +862,9 @@ impl Evaluable for EvalGroupBy {
 
                     // Compute next aggregation result for each of the aggregation expressions
                     for (agg_expr, state) in self.aggs.iter().zip(state.iter_mut()) {
-                        let evaluated = agg_expr.expr.evaluate(&v_as_tuple, ctx);
+                        let evaluated = agg_expr
+                            .takes
+                            .input(agg_expr.expr.evaluate(&v_as_tuple, ctx));
                         // MIN and MAX compare each input with the result so far
                         if matches!(agg_expr.takes, Takes::Compared)
                             && evaluated.is_present()
@@ -871,7 +885,9 @@ impl Evaluable for EvalGroupBy {
                     for (distinct_expr, (state, seen)) in
                         self.distinct_aggs.iter().zip(distinct_state.iter_mut())
                     {
-                        let evaluated = distinct_expr.expr.evaluate(&v_as_tuple, ctx);
+                        let evaluated = distinct_expr
+                            .takes
+                            .input(distinct_expr.expr.evaluate(&v_as_tuple, ctx));
                         // DISTINCT tells inputs apart by comparing them, even in a one-row input
                         if evaluated.is_present() && refuse_json_rows([evaluated.as_ref()], ctx) {
                             return Missing;

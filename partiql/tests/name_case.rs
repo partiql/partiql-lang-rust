@@ -18,18 +18,51 @@ fn rows() -> Value {
 }
 
 /// `query` over `g`, the rows above, on `partiql-eval` and on `partiql-vm`, which loads each field by its name.
-#[track_caller]
-fn check(query: &str, expected: Value) {
+fn run(query: &str, strict: bool) -> [Result<Value, String>; 2] {
+    let mode = match strict {
+        true => EvaluationMode::Strict,
+        false => EvaluationMode::Permissive,
+    };
     let catalog = PartiqlCatalog::default().to_shared_catalog();
     let parsed = common::parse(query).expect("parse");
     let logical = common::lower(&catalog, &parsed).expect("lower");
-    let plan = common::compile(EvaluationMode::Permissive, &catalog, logical).expect("compile");
+    let plan = common::compile(mode, &catalog, logical).expect("compile");
     let mut bindings = MapBindings::default();
     bindings.insert("g", rows());
-    let legacy = common::evaluate(plan, bindings).expect("evaluate").result;
-    assert_eq!(legacy, expected, "partiql-eval: {query}");
-    let vm = vm_runner::run_vm(&rows(), false, 1_000, query).result;
-    assert_eq!(vm, Ok(expected), "partiql-vm: {query}");
+    let legacy = common::evaluate(plan, bindings)
+        .map(|evaluated| evaluated.result)
+        .map_err(|e| format!("{e:?}"));
+    let vm = vm_runner::run_vm(&rows(), strict, 1_000, query).result;
+    [legacy, vm]
+}
+
+/// `query` gives `expected` on both engines. In strict mode it is an error when the result holds MISSING, which here
+/// comes only from a step that finds no value.
+#[track_caller]
+fn check(query: &str, expected: Value) {
+    let absent = format!("{expected:?}").contains("MISSING");
+    check_steps(query, expected, absent);
+}
+
+/// `query` gives `expected` on both engines, and is an error in strict mode when a step in it is `absent`, that is,
+/// finds no value.
+#[track_caller]
+fn check_steps(query: &str, expected: Value, absent: bool) {
+    for strict in [false, true] {
+        for (engine, result) in ["partiql-eval", "partiql-vm"]
+            .iter()
+            .zip(run(query, strict))
+        {
+            match strict && absent {
+                true => assert!(result.is_err(), "{engine}, strict: {query}: {result:?}"),
+                false => assert_eq!(
+                    result,
+                    Ok(expected.clone()),
+                    "{engine}, strict {strict}: {query}"
+                ),
+            }
+        }
+    }
 }
 
 #[test]
@@ -75,12 +108,14 @@ fn names_that_differ_only_in_case_are_read_apart() {
         "SELECT VALUE [t.ID, t.\"ID\", t.\"id\", t.\"Id\"] FROM g AS t WHERE t.id = 2",
         bag![list![2, 3, 2, Value::Missing]].into(),
     );
-    check(
+    check_steps(
         "SELECT t.\"ID\" AS a, t.id AS b FROM g AS t ORDER BY t.\"id\"",
         list![tuple![("a", 3), ("b", 2)], tuple![("b", 1)]].into(),
+        true,
     );
-    check(
+    check_steps(
         "SELECT VALUE x.id FROM g AS x, g AS y WHERE x.\"id\" = y.\"id\"",
         bag![2].into(),
+        true,
     );
 }
