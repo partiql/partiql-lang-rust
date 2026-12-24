@@ -138,7 +138,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
-- partiql-graph-store (EXPERIMENTAL): `GraphStore::degree_reads_steps` says whether a store reads each edge to count a node's edges. The budget then charges each edge, not one unit per count.
+- partiql-graph-store (EXPERIMENTAL): `GraphStore::degree_reads_steps` says whether a store reads each edge to count a node's edges. The budget then charges each edge, not one unit per count ([#988](https://github.com/partiql/partiql-lang-rust/pull/988)).
 - partiql-graph (EXPERIMENTAL): `lower::grouped_graph_match`, `MatchGroup`, `GroupedScan` and `GraphEvaluator::visit_groups`, so that an engine counts the matches of a `GROUP BY` per element ([#983](https://github.com/partiql/partiql-lang-rust/pull/983)).
 - partiql-vm (EXPERIMENTAL): `RegisterReader::to_value` copies a row to a `Value` that outlives it ([#976](https://github.com/partiql/partiql-lang-rust/pull/976)).
 - partiql-vm: `CASE`, searched and simple. A branch runs only when it is taken ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
