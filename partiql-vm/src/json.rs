@@ -130,21 +130,26 @@ pub(crate) fn operands(json: &JsonExpr) -> Vec<&ValueExpr> {
         .collect()
 }
 
-/// `json` as a call, its operands lowered with `lower`. The node is checked again first, as lowering checks it,
-/// since the plan may not come from `partiql-logical-planner`: a deserialized plan is untrusted.
-pub(crate) fn lower_call(
-    json: &JsonExpr,
-    lower: impl Fn(&ValueExpr) -> Result<Expr>,
-) -> Result<Expr> {
+/// Checks the node again, as lowering checks it, since the plan may not come from
+/// `partiql-logical-planner`: a deserialized plan is untrusted.
+pub(crate) fn validate(json: &JsonExpr) -> Result<()> {
     json.validate()
-        .map_err(|e| EngineError::InvalidPlan(format!("{}: {e}", e.code().name())))?;
+        .map_err(|e| EngineError::InvalidPlan(format!("{}: {e}", e.code().name())))
+}
+
+/// `json`, which [`validate`] accepts, as a call of its lowered [`operands`].
+pub(crate) fn lower_call(json: &JsonExpr, operands: Vec<Expr>) -> Result<Expr> {
+    let mut operands = operands.into_iter();
+    let Some(input) = operands.next() else {
+        return Err(EngineError::UnsupportedExpr(format!("{json:?}")));
+    };
     let api = match json {
         JsonExpr::Parse(parse) => {
             return Ok(Expr::Json(Box::new(JsonCall {
                 op: JsonOp::Parse {
                     unique_keys: parse.unique_keys,
                 },
-                input: lower(&parse.input)?,
+                input,
                 passing: vec![],
             })))
         }
@@ -190,12 +195,8 @@ pub(crate) fn lower_call(
     };
     Ok(Expr::Json(Box::new(JsonCall {
         op,
-        input: lower(&api.input)?,
-        passing: api
-            .passing
-            .iter()
-            .map(|p| lower(&p.value))
-            .collect::<Result<_>>()?,
+        input,
+        passing: operands.collect(),
     })))
 }
 

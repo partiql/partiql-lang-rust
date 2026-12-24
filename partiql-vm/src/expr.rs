@@ -3,16 +3,21 @@ use crate::cast;
 use crate::compare;
 use crate::error::{count_u16, EngineError, Result};
 use crate::graph_match::{GraphCallCode, GraphCode, GraphFunc};
+use crate::json;
 use crate::overlaps;
 use crate::source::api::matches_any_case;
 use crate::value::{variant, ValueOwned, ValueRef};
 use partiql_json::{feature, JsonError};
-use partiql_logical::{CallExpr, CallName, DBRef, Lit, PathComponent, Type, ValueExpr, VarRefType};
+use partiql_logical::{
+    BinaryOp, CallExpr, CallName, DBRef, JsonExpr, Lit, PathComponent, Type, ValueExpr, VarRefType,
+};
 use partiql_value::BindingsName;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
+use std::fmt::{self, Write};
+use std::mem::replace;
 
 #[derive(Clone, Debug)]
 pub enum Expr {
@@ -60,10 +65,8 @@ pub enum Expr {
         pattern: Box<Expr>,
         escape: Box<Expr>,
     },
-    /// `base[index]`: the element of a list at a position.
-    Index(Box<Expr>, Box<Expr>),
-    /// `base[CAST(key AS STRING)]`: the attribute of a tuple with the name a string gives.
-    ComputedKey(Box<Expr>, Box<Expr>),
+    /// A value and the steps into it, so that a long path is no deeper than a short one.
+    Path(Box<Expr>, Vec<PathStep>),
     UdfCall {
         name: String,
         args: Vec<Expr>,
@@ -112,11 +115,20 @@ pub enum Expr {
         row_present: SlotId,
         key: String,
     },
-    /// A key step of a path, as `partiql-eval` takes it: the name matches by its case rule, and in
-    /// strict mode a step that finds no value in anything but NULL is an error.
-    PropertyStep(Box<Expr>, BindingsName<'static>),
     /// `JSON(...)`, `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS` (EXPERIMENTAL; see `json`).
     Json(Box<crate::json::JsonCall>),
+}
+
+/// A step of [`Expr::Path`].
+#[derive(Debug, Clone)]
+pub enum PathStep {
+    /// `.name`, as `partiql-eval` takes it: the name matches by its case rule, and in strict mode a
+    /// step that finds no value in anything but NULL is an error.
+    Key(BindingsName<'static>),
+    /// `[index]`: the element of a list at a position.
+    Index(Expr),
+    /// `[CAST(key AS STRING)]`: the attribute of a tuple with the name a string gives.
+    ComputedKey(Expr),
 }
 
 // TODO: Implement fully
@@ -2257,10 +2269,9 @@ impl ProgramBuilder {
     /// Emit a filter that is an `AND` of comparisons, if `expr` is one, as one [`Inst::FilterCompare`]
     /// each, with `all` in register `all`. Returns their positions, to fill in the target.
     pub(crate) fn emit_filter(&mut self, expr: &Expr, all: SlotId) -> Result<Vec<usize>> {
-        let mut comparisons = vec![];
-        if !conjuncts(expr, &mut comparisons) {
+        let Some(comparisons) = conjuncts(expr) else {
             return Ok(vec![]);
-        }
+        };
         let scratch = self.next_reg;
         let strict = self.strict;
         let count = comparisons.len();
@@ -2395,17 +2406,148 @@ struct ExprCompiler<'b> {
 }
 
 impl ExprCompiler<'_> {
-    /// Compiles an [`Expr::Logical`]. A `right` that is skipped raises no error, as in partiql-eval:
-    /// `FALSE AND CAST('a' AS INT) = 1` is FALSE.
+    /// The register that holds `expr`, after appending the code that computes it.
+    ///
+    /// This recurses once per level of the query, so each arm is only a call: what an arm needs
+    /// is then on the stack only while that arm runs.
+    fn compile_expr(&mut self, expr: &Expr) -> Result<u16> {
+        let strict = self.builder.strict;
+        match expr {
+            Expr::Literal(value) => self.compile_literal(value),
+            // Slots are already in registers at indices [0..slot_count]
+            Expr::SlotRef(slot) => Ok(*slot),
+            Expr::Compare(..)
+            | Expr::Add(..)
+            | Expr::Sub(..)
+            | Expr::Mul(..)
+            | Expr::Div(..)
+            | Expr::Mod(..)
+            | Expr::Exp(..)
+            | Expr::Logical { .. }
+            | Expr::BitwiseAnd(..)
+            | Expr::Concat(..)
+            | Expr::In(..)
+            | Expr::Overlaps(..) => self.compile_binary(expr),
+            Expr::Not(expr) => {
+                self.compile_unary(expr, |dst, src| Inst::NotBool { dst, src, strict })
+            }
+            Expr::Neg(expr) => self.compile_unary(expr, |dst, src| Inst::NegNum { dst, src }),
+            Expr::Pos(expr) => self.compile_unary(expr, |dst, src| Inst::PosNum { dst, src }),
+            Expr::IsNull(expr) => self.compile_unary(expr, |dst, src| Inst::IsNull { dst, src }),
+            Expr::IsMissing(expr) => {
+                self.compile_unary(expr, |dst, src| Inst::IsMissing { dst, src })
+            }
+            Expr::IsType { expr, ty, not } => self.compile_unary(expr, |dst, src| Inst::IsType {
+                dst,
+                src,
+                ty: *ty,
+                not: *not,
+            }),
+            Expr::Cast(expr, to) => self.compile_unary(expr, |dst, src| Inst::CastValue {
+                dst,
+                src,
+                to: Box::new(to.clone()),
+                strict,
+            }),
+            Expr::CollToScalar(expr) => {
+                self.compile_unary(expr, |dst, src| Inst::CollToScalar { dst, src })
+            }
+            Expr::Like {
+                value,
+                pattern,
+                escape,
+            } => self.compile_like(value, pattern, escape),
+            Expr::LikeDynamic {
+                value,
+                pattern,
+                escape,
+            } => self.compile_like_dynamic(value, pattern, escape),
+            Expr::Path(base, steps) => self.compile_path(base, steps),
+            Expr::UdfCall { name, args } => self.compile_udf(name, args),
+            Expr::Tuple { attrs, values } => self.compile_tuple(attrs, values),
+            Expr::List { elements } => self.compile_elements(elements, |dst, element_regs| {
+                Inst::MakeList { dst, element_regs }
+            }),
+            Expr::Bag { elements } => self.compile_elements(elements, |dst, element_regs| {
+                Inst::MakeBag { dst, element_regs }
+            }),
+            Expr::Subquery { id, dst } => Ok(self.compile_subquery(*id, *dst)),
+            Expr::NullIf(a, b) => self.compile_null_if(a, b),
+            Expr::Coalesce(exprs) => self.compile_coalesce(exprs),
+            Expr::Case {
+                operand,
+                pairs,
+                default,
+            } => self.compile_case(operand.as_deref(), pairs, default),
+            Expr::RowField {
+                slot,
+                row_present,
+                key,
+            } => self.compile_row_field(*slot, *row_present, key),
+            Expr::Between(value, lo, hi) => self.compile_between(value, lo, hi),
+            Expr::Json(call) => self.compile_json(call),
+            Expr::GraphCall(code) => self.compile_graph_call(code),
+        }
+    }
+
+    fn compile_pair(&mut self, left: &Expr, right: &Expr) -> Result<(u16, u16)> {
+        Ok((self.compile_expr(left)?, self.compile_expr(right)?))
+    }
+
+    fn compile_exprs(&mut self, exprs: &[Expr]) -> Result<Vec<u16>> {
+        exprs.iter().map(|e| self.compile_expr(e)).collect()
+    }
+
+    /// Append the instruction that `inst` builds from its destination register.
+    fn emit(&mut self, inst: impl FnOnce(u16) -> Inst) -> Result<u16> {
+        let dst = self.builder.alloc_reg()?;
+        self.builder.insts.push(inst(dst));
+        Ok(dst)
+    }
+
+    fn compile_unary(
+        &mut self,
+        operand: &Expr,
+        inst: impl FnOnce(u16, u16) -> Inst,
+    ) -> Result<u16> {
+        let src = self.compile_expr(operand)?;
+        self.emit(|dst| inst(dst, src))
+    }
+
+    /// Compile an operator of two operands. A chain such as `a + b + c` nests to the left, so
+    /// its left operands are compiled in a loop: a long chain takes no more stack than a short
+    /// one.
+    fn compile_binary(&mut self, expr: &Expr) -> Result<u16> {
+        let (mut first, mut chain) = (expr, vec![]);
+        while let Some((left, right)) = operands(first) {
+            chain.push((first, right));
+            first = left;
+        }
+        let mut left = self.compile_expr(first)?;
+        while let Some((op, right)) = chain.pop() {
+            left = match op {
+                Expr::Logical { dominant, skip, .. } => {
+                    self.compile_logical(left, right, *dominant, *skip)?
+                }
+                _ => {
+                    let right = self.compile_expr(right)?;
+                    self.emit_binary(op, left, right)?
+                }
+            };
+        }
+        Ok(left)
+    }
+
+    /// Compiles an [`Expr::Logical`] whose left operand is in register `a`. A `right` that is
+    /// skipped raises no error, as in partiql-eval: `FALSE AND CAST('a' AS INT) = 1` is FALSE.
     fn compile_logical(
         &mut self,
-        left: &Expr,
+        a: u16,
         right: &Expr,
         dominant: bool,
         may_skip: bool,
     ) -> Result<u16> {
         let strict = self.builder.strict;
-        let a = self.compile_expr(left)?;
         let dst = self.builder.alloc_reg()?;
         let check = self.builder.insts.len();
         if may_skip {
@@ -2428,502 +2570,322 @@ impl ExprCompiler<'_> {
         Ok(dst)
     }
 
-    fn compile_expr(&mut self, expr: &Expr) -> Result<u16> {
-        match expr {
-            Expr::Literal(value) => {
-                let reg = self.builder.alloc_reg()?;
-                let const_idx = self.builder.push_const(value.clone())?;
-                self.builder.insts.push(Inst::LoadConst {
-                    dst: reg,
-                    const_idx,
-                });
-                Ok(reg)
-            }
-            Expr::SlotRef(slot) => {
-                // Slots are already in registers at indices [0..slot_count]
-                // No LoadSlot instruction needed!
-                Ok(*slot)
-            }
-            Expr::Add(left, right) => {
-                let l = self.compile_expr(left)?;
-                let r = self.compile_expr(right)?;
-                let dst = self.builder.alloc_reg()?;
-                let l_cast = self.builder.alloc_reg()?;
-                let r_cast = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::AddDynamic {
-                    dst,
-                    a: l,
-                    b: r,
-                    a_cast: l_cast,
-                    b_cast: r_cast,
-                });
-                Ok(dst)
-            }
-            Expr::Sub(left, right) => {
-                let l = self.compile_expr(left)?;
-                let r = self.compile_expr(right)?;
-                let dst = self.builder.alloc_reg()?;
-                let l_cast = self.builder.alloc_reg()?;
-                let r_cast = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::SubDynamic {
-                    dst,
-                    a: l,
-                    b: r,
-                    a_cast: l_cast,
-                    b_cast: r_cast,
-                });
-                Ok(dst)
-            }
-            Expr::Mod(left, right) => {
-                let l = self.compile_expr(left)?;
-                let r = self.compile_expr(right)?;
-                let dst = self.builder.alloc_reg()?;
-                let l_cast = self.builder.alloc_reg()?;
-                let r_cast = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::ModDynamic {
-                    dst,
-                    a: l,
-                    b: r,
-                    a_cast: l_cast,
-                    b_cast: r_cast,
-                });
-                Ok(dst)
-            }
-            Expr::Logical {
-                dominant,
-                left,
-                right,
-                skip,
-            } => self.compile_logical(left, right, *dominant, *skip),
-            Expr::Not(expr) => {
-                let src = self.compile_expr(expr)?;
-                let dst = self.builder.alloc_reg()?;
+    /// Append the instruction of `op`, an expression with [`operands`], which are in `a` and `b`.
+    fn emit_binary(&mut self, op: &Expr, a: u16, b: u16) -> Result<u16> {
+        let strict = self.builder.strict;
+        match op {
+            Expr::Add(..) => self.emit_math(|dst, a_cast, b_cast| Inst::AddDynamic {
+                dst,
+                a,
+                b,
+                a_cast,
+                b_cast,
+            }),
+            Expr::Sub(..) => self.emit_math(|dst, a_cast, b_cast| Inst::SubDynamic {
+                dst,
+                a,
+                b,
+                a_cast,
+                b_cast,
+            }),
+            Expr::Mul(..) => self.emit_math(|dst, a_cast, b_cast| Inst::MulDynamic {
+                dst,
+                a,
+                b,
+                a_cast,
+                b_cast,
+            }),
+            Expr::Div(..) => self.emit_math(|dst, a_cast, b_cast| Inst::DivDynamic {
+                dst,
+                a,
+                b,
+                a_cast,
+                b_cast,
+            }),
+            Expr::Mod(..) => self.emit_math(|dst, a_cast, b_cast| Inst::ModDynamic {
+                dst,
+                a,
+                b,
+                a_cast,
+                b_cast,
+            }),
+            Expr::Exp(..) => self.emit_math(|dst, a_cast, b_cast| Inst::ExpDynamic {
+                dst,
+                a,
+                b,
+                a_cast,
+                b_cast,
+            }),
+            Expr::Compare(op, ..) => self.emit(|dst| Inst::CompareDynamic {
+                dst,
+                a,
+                b,
+                op: *op,
+                strict,
+            }),
+            Expr::BitwiseAnd(..) => self.emit(|dst| Inst::BitwiseAnd { dst, a, b, strict }),
+            Expr::Concat(..) => self.emit(|dst| Inst::ConcatDynamic { dst, a, b, strict }),
+            Expr::In(..) => self.emit(|dst| Inst::InDynamic {
+                dst,
+                value: a,
+                collection: b,
+                strict,
+            }),
+            Expr::Overlaps(..) => self.emit(|dst| Inst::Overlaps {
+                dst,
+                lhs: a,
+                rhs: b,
+                strict,
+            }),
+            other => Err(EngineError::IllegalState(format!(
+                "not a binary operator: {other:?}"
+            ))),
+        }
+    }
+
+    /// As [`Self::emit`], for arithmetic: `inst` also takes a register for the cast of each
+    /// operand.
+    fn emit_math(&mut self, inst: impl FnOnce(u16, u16, u16) -> Inst) -> Result<u16> {
+        let dst = self.builder.alloc_reg()?;
+        let a_cast = self.builder.alloc_reg()?;
+        let b_cast = self.builder.alloc_reg()?;
+        self.builder.insts.push(inst(dst, a_cast, b_cast));
+        Ok(dst)
+    }
+
+    fn compile_elements(
+        &mut self,
+        elements: &[Expr],
+        inst: impl FnOnce(u16, Vec<u16>) -> Inst,
+    ) -> Result<u16> {
+        let regs = self.compile_exprs(elements)?;
+        self.emit(|dst| inst(dst, regs))
+    }
+
+    fn compile_tuple(&mut self, attrs: &[Expr], values: &[Expr]) -> Result<u16> {
+        let attr_regs = self.compile_exprs(attrs)?;
+        let value_regs = self.compile_exprs(values)?;
+        self.emit(|dst| Inst::MakeTuple {
+            dst,
+            attr_regs,
+            value_regs,
+        })
+    }
+
+    fn compile_null_if(&mut self, a: &Expr, b: &Expr) -> Result<u16> {
+        let (value, other) = self.compile_pair(a, b)?;
+        let strict = self.builder.strict;
+        let eq = self.emit(|dst| Inst::CompareDynamic {
+            dst,
+            a: value,
+            b: other,
+            op: Comparison::Eq,
+            strict,
+        })?;
+        self.emit(|dst| Inst::NullIf { dst, value, eq })
+    }
+
+    fn compile_like_dynamic(&mut self, value: &Expr, pattern: &Expr, escape: &Expr) -> Result<u16> {
+        let value = self.compile_expr(value)?;
+        let (pattern, escape) = self.compile_pair(pattern, escape)?;
+        self.emit(|dst| Inst::LikeDynamicMatch {
+            dst,
+            value,
+            pattern,
+            escape,
+        })
+    }
+
+    fn compile_literal(&mut self, value: &ValueOwned) -> Result<u16> {
+        let dst = self.builder.alloc_reg()?;
+        let const_idx = self.builder.push_const(value.clone())?;
+        self.builder.insts.push(Inst::LoadConst { dst, const_idx });
+        Ok(dst)
+    }
+
+    fn compile_like(&mut self, value: &Expr, pattern: &str, escape: &str) -> Result<u16> {
+        let value = self.compile_expr(value)?;
+        let dst = self.builder.alloc_reg()?;
+        let regex_str = like_to_re_pattern(pattern, escape);
+        let pattern_idx = self.builder.intern_key(regex_str)?;
+        self.builder.insts.push(Inst::LikeMatch {
+            dst,
+            value,
+            pattern_idx,
+        });
+        Ok(dst)
+    }
+
+    fn compile_path(&mut self, base: &Expr, steps: &[PathStep]) -> Result<u16> {
+        let base = self.compile_expr(base)?;
+        steps.iter().try_fold(base, |base, step| match step {
+            PathStep::Index(index) => {
+                let index = self.compile_expr(index)?;
                 let strict = self.builder.strict;
-                self.builder.insts.push(Inst::NotBool { dst, src, strict });
-                Ok(dst)
-            }
-            Expr::IsNull(expr) => {
-                let src = self.compile_expr(expr)?;
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::IsNull { dst, src });
-                Ok(dst)
-            }
-            Expr::IsMissing(expr) => {
-                let src = self.compile_expr(expr)?;
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::IsMissing { dst, src });
-                Ok(dst)
-            }
-            Expr::IsType { expr, ty, not } => {
-                let src = self.compile_expr(expr)?;
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::IsType {
-                    dst,
-                    src,
-                    ty: *ty,
-                    not: *not,
-                });
-                Ok(dst)
-            }
-            Expr::BitwiseAnd(left, right) => {
-                let a = self.compile_expr(left)?;
-                let b = self.compile_expr(right)?;
-                let dst = self.builder.alloc_reg()?;
-                let strict = self.builder.strict;
-                self.builder
-                    .insts
-                    .push(Inst::BitwiseAnd { dst, a, b, strict });
-                Ok(dst)
-            }
-            Expr::Cast(expr, to) => {
-                let src = self.compile_expr(expr)?;
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::CastValue {
-                    dst,
-                    src,
-                    to: Box::new(to.clone()),
-                    strict: self.builder.strict,
-                });
-                Ok(dst)
-            }
-            Expr::Neg(expr) => {
-                let src = self.compile_expr(expr)?;
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::NegNum { dst, src });
-                Ok(dst)
-            }
-            Expr::Pos(expr) => {
-                let src = self.compile_expr(expr)?;
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::PosNum { dst, src });
-                Ok(dst)
-            }
-            Expr::Like {
-                value,
-                pattern,
-                escape,
-            } => {
-                let value_reg = self.compile_expr(value)?;
-                let dst = self.builder.alloc_reg()?;
-                let regex_str = like_to_re_pattern(pattern, escape);
-                let pattern_idx = self.builder.intern_key(regex_str)?;
-                self.builder.insts.push(Inst::LikeMatch {
-                    dst,
-                    value: value_reg,
-                    pattern_idx,
-                });
-                Ok(dst)
-            }
-            Expr::LikeDynamic {
-                value,
-                pattern,
-                escape,
-            } => {
-                let value_reg = self.compile_expr(value)?;
-                let pattern_reg = self.compile_expr(pattern)?;
-                let escape_reg = self.compile_expr(escape)?;
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::LikeDynamicMatch {
-                    dst,
-                    value: value_reg,
-                    pattern: pattern_reg,
-                    escape: escape_reg,
-                });
-                Ok(dst)
-            }
-            Expr::RowField {
-                slot,
-                row_present,
-                key,
-            } => {
-                let key_idx = self.builder.intern_key(key.clone())?;
-                self.builder.insts.push(Inst::RowField {
-                    slot: *slot,
-                    row_present: *row_present,
-                    key_idx,
-                });
-                Ok(*slot)
-            }
-            Expr::PropertyStep(base, name) => {
-                let base = self.compile_expr(base)?;
-                let dst = self.builder.alloc_reg()?;
-                let (key, exact) = match name {
-                    BindingsName::CaseSensitive(s) => (s.to_string(), true),
-                    other => (bindings_name_to_string(other), false),
-                };
-                let key_idx = self.builder.intern_key(key)?;
-                let strict = self.builder.strict;
-                self.builder.insts.push(Inst::PropertyStep {
-                    dst,
-                    base,
-                    key_idx,
-                    exact,
-                    strict,
-                });
-                Ok(dst)
-            }
-            Expr::Index(base, index) => {
-                let (base, index) = (self.compile_expr(base)?, self.compile_expr(index)?);
-                let dst = self.builder.alloc_reg()?;
-                let strict = self.builder.strict;
-                self.builder.insts.push(Inst::GetIndex {
+                self.emit(|dst| Inst::GetIndex {
                     dst,
                     base,
                     index,
                     strict,
-                });
-                Ok(dst)
+                })
             }
-            Expr::ComputedKey(base, key) => {
-                let (base, key) = (self.compile_expr(base)?, self.compile_expr(key)?);
-                let dst = self.builder.alloc_reg()?;
+            PathStep::ComputedKey(key) => {
+                let key = self.compile_expr(key)?;
                 let strict = self.builder.strict;
-                self.builder.insts.push(Inst::GetKey {
+                self.emit(|dst| Inst::GetKey {
                     dst,
                     base,
                     key,
                     strict,
-                });
-                Ok(dst)
+                })
             }
-            Expr::UdfCall { name, args } => {
-                let mut arg_regs = Vec::with_capacity(args.len());
-                for arg in args {
-                    arg_regs.push(self.compile_expr(arg)?);
-                }
-                let dst = self.builder.alloc_reg()?;
-                let func_idx = self.builder.intern_key(name.clone())?;
-                self.builder.insts.push(Inst::CallUdf {
-                    dst,
-                    func_idx,
-                    args: arg_regs,
-                });
-                Ok(dst)
-            }
-            Expr::Tuple { attrs, values } => {
-                // Compile attribute expressions
-                let mut attr_regs = Vec::with_capacity(attrs.len());
-                for attr in attrs {
-                    attr_regs.push(self.compile_expr(attr)?);
-                }
-                // Compile value expressions
-                let mut value_regs = Vec::with_capacity(values.len());
-                for value in values {
-                    value_regs.push(self.compile_expr(value)?);
-                }
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::MakeTuple {
-                    dst,
-                    attr_regs,
-                    value_regs,
-                });
-                Ok(dst)
-            }
-            Expr::List { elements } => {
-                let mut elements_regs = Vec::with_capacity(elements.len());
-                for element in elements {
-                    elements_regs.push(self.compile_expr(element)?);
-                }
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::MakeList {
-                    dst,
-                    element_regs: elements_regs,
-                });
-                Ok(dst)
-            }
-            Expr::Mul(left, right) => {
-                let l = self.compile_expr(left)?;
-                let r = self.compile_expr(right)?;
-                let dst = self.builder.alloc_reg()?;
-                let l_cast = self.builder.alloc_reg()?;
-                let r_cast = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::MulDynamic {
-                    dst,
-                    a: l,
-                    b: r,
-                    a_cast: l_cast,
-                    b_cast: r_cast,
-                });
-                Ok(dst)
-            }
-            Expr::Div(left, right) => {
-                let l = self.compile_expr(left)?;
-                let r = self.compile_expr(right)?;
-                let dst = self.builder.alloc_reg()?;
-                let l_cast = self.builder.alloc_reg()?;
-                let r_cast = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::DivDynamic {
-                    dst,
-                    a: l,
-                    b: r,
-                    a_cast: l_cast,
-                    b_cast: r_cast,
-                });
-                Ok(dst)
-            }
-            Expr::Exp(left, right) => {
-                let l = self.compile_expr(left)?;
-                let r = self.compile_expr(right)?;
-                let dst = self.builder.alloc_reg()?;
-                let l_cast = self.builder.alloc_reg()?;
-                let r_cast = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::ExpDynamic {
-                    dst,
-                    a: l,
-                    b: r,
-                    a_cast: l_cast,
-                    b_cast: r_cast,
-                });
-                Ok(dst)
-            }
-            Expr::Compare(op, left, right) => {
-                let l = self.compile_expr(left)?;
-                let r = self.compile_expr(right)?;
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::CompareDynamic {
-                    dst,
-                    a: l,
-                    b: r,
-                    op: *op,
-                    strict: self.builder.strict,
-                });
-                Ok(dst)
-            }
-            Expr::Concat(left, right) => {
-                let l = self.compile_expr(left)?;
-                let r = self.compile_expr(right)?;
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::ConcatDynamic {
-                    dst,
-                    a: l,
-                    b: r,
-                    strict: self.builder.strict,
-                });
-                Ok(dst)
-            }
-            Expr::In(left, right) => {
-                let value = self.compile_expr(left)?;
-                let collection = self.compile_expr(right)?;
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::InDynamic {
-                    dst,
-                    value,
-                    collection,
-                    strict: self.builder.strict,
-                });
-                Ok(dst)
-            }
-            Expr::Bag { elements } => {
-                let mut elements_regs = Vec::with_capacity(elements.len());
-                for element in elements {
-                    elements_regs.push(self.compile_expr(element)?);
-                }
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::MakeBag {
-                    dst,
-                    element_regs: elements_regs,
-                });
-                Ok(dst)
-            }
-            Expr::Subquery { id, dst } => {
-                // The emitter completes the call
-                self.builder.calls.push(SubqueryCall {
-                    id: *id,
-                    at: self.builder.insts.len(),
-                    free_reg: self.builder.next_reg,
-                });
-                self.builder.insts.push(Inst::Gosub {
-                    ret_reg: 0,
-                    target: 0,
-                });
-                Ok(*dst)
-            }
-            Expr::NullIf(a, b) => {
-                let value = self.compile_expr(a)?;
-                let other = self.compile_expr(b)?;
-                let eq = self.compile_expr(&Expr::Compare(
-                    Comparison::Eq,
-                    Expr::SlotRef(value).into(),
-                    Expr::SlotRef(other).into(),
-                ))?;
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::NullIf { dst, value, eq });
-                Ok(dst)
-            }
-            // ```text
-            //         dst = NULL
-            //         <a1>; if a1 is present: dst = a1, skip to end
-            //         <a2>; if a2 is present: dst = a2, skip to end
-            //   end:
-            // ```
-            // An argument's code runs only if those before it are absent. The skips are
-            // relative, so they hold wherever the expression's code is laid out.
-            Expr::Coalesce(exprs) => {
-                let dst = self.builder.alloc_reg()?;
-                let const_idx = self.builder.push_const(ValueOwned::Null)?;
-                self.builder.insts.push(Inst::LoadConst { dst, const_idx });
-                let mut checks = Vec::with_capacity(exprs.len());
-                for expr in exprs {
-                    let src = self.compile_expr(expr)?;
-                    checks.push(self.builder.insts.len());
-                    self.builder
-                        .insts
-                        .push(Inst::Coalesce { dst, src, skip: 0 });
-                }
-                for at in checks {
-                    self.builder.skip_to_here(at)?;
-                }
-                Ok(dst)
-            }
-            // ```text
-            //         <operand>
-            //         <w1>; unless w1 is true (or equals the operand): skip to 2
-            //         <t1>; dst = t1; skip to end
-            //    2:   ..
-            //         <default>; dst = default
-            //   end:
-            // ```
-            Expr::Case {
-                operand,
-                pairs,
-                default,
-            } => {
-                let dst = self.builder.alloc_reg()?;
-                let operand = match operand {
-                    Some(operand) => Some(self.compile_expr(operand)?),
-                    None => None,
-                };
-                let mut ends = Vec::with_capacity(pairs.len());
-                for (when, then) in pairs {
-                    let when = self.compile_expr(when)?;
-                    let src = match operand {
-                        Some(operand) => self.compile_expr(&Expr::Compare(
-                            Comparison::Eq,
-                            Expr::SlotRef(operand).into(),
-                            Expr::SlotRef(when).into(),
-                        ))?,
-                        None => when,
-                    };
-                    let test = self.builder.insts.len();
-                    self.builder
-                        .insts
-                        .push(Inst::SkipIfNotTrue { src, skip: 0 });
-                    let src = self.compile_expr(then)?;
-                    self.builder.insts.push(Inst::Copy { dst, src });
-                    ends.push(self.builder.insts.len());
-                    self.builder.insts.push(Inst::Skip { skip: 0 });
-                    self.builder.skip_to_here(test)?;
-                }
-                let src = self.compile_expr(default)?;
-                self.builder.insts.push(Inst::Copy { dst, src });
-                for end in ends {
-                    self.builder.skip_to_here(end)?;
-                }
-                Ok(dst)
-            }
-            Expr::Between(value, lo, hi) => {
-                let (value, lo, hi) = (
-                    self.compile_expr(value)?,
-                    self.compile_expr(lo)?,
-                    self.compile_expr(hi)?,
-                );
-                let reg = |r| Box::new(Expr::SlotRef(r));
-                // Both comparisons run, whatever the first gives: in strict mode a bound of
-                // another type is an error
-                let a = self.compile_expr(&Expr::Compare(Comparison::GtEq, reg(value), reg(lo)))?;
-                let b = self.compile_expr(&Expr::Compare(Comparison::LtEq, reg(value), reg(hi)))?;
-                let dst = self.builder.alloc_reg()?;
-                let strict = self.builder.strict;
-                self.builder.insts.push(Inst::AndBool { dst, a, b, strict });
-                Ok(dst)
-            }
-            Expr::CollToScalar(expr) => {
-                let src = self.compile_expr(expr)?;
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::CollToScalar { dst, src });
-                Ok(dst)
-            }
-            Expr::Json(call) => self.compile_json(call),
-            Expr::Overlaps(lhs, rhs) => {
-                let lhs = self.compile_expr(lhs)?;
-                let rhs = self.compile_expr(rhs)?;
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::Overlaps {
-                    dst,
-                    lhs,
-                    rhs,
-                    strict: self.builder.strict,
-                });
-                Ok(dst)
-            }
-            Expr::GraphCall(code) => {
-                let call = count_u16(self.builder.graph.calls.len(), "graph functions")?;
-                self.builder.graph.calls.push((**code).clone());
-                let dst = self.builder.alloc_reg()?;
-                self.builder.insts.push(Inst::GraphCall { call, dst });
-                Ok(dst)
-            }
+            PathStep::Key(name) => self.compile_key_step(base, name),
+        })
+    }
+
+    /// Append a call of subquery `id`, which the emitter completes.
+    fn compile_subquery(&mut self, id: u32, dst: SlotId) -> u16 {
+        self.builder.calls.push(SubqueryCall {
+            id,
+            at: self.builder.insts.len(),
+            free_reg: self.builder.next_reg,
+        });
+        self.builder.insts.push(Inst::Gosub {
+            ret_reg: 0,
+            target: 0,
+        });
+        dst
+    }
+
+    fn compile_key_step(&mut self, base: u16, name: &BindingsName<'_>) -> Result<u16> {
+        let (key, exact) = match name {
+            BindingsName::CaseSensitive(s) => (s.to_string(), true),
+            other => (bindings_name_to_string(other), false),
+        };
+        let key_idx = self.builder.intern_key(key)?;
+        let strict = self.builder.strict;
+        self.emit(|dst| Inst::PropertyStep {
+            dst,
+            base,
+            key_idx,
+            exact,
+            strict,
+        })
+    }
+
+    fn compile_udf(&mut self, name: &str, args: &[Expr]) -> Result<u16> {
+        let args = self.compile_exprs(args)?;
+        let dst = self.builder.alloc_reg()?;
+        let func_idx = self.builder.intern_key(name.to_string())?;
+        self.builder.insts.push(Inst::CallUdf {
+            dst,
+            func_idx,
+            args,
+        });
+        Ok(dst)
+    }
+
+    /// `value >= lo AND value <= hi`, with `value` computed once
+    fn compile_between(&mut self, value: &Expr, lo: &Expr, hi: &Expr) -> Result<u16> {
+        let value = self.compile_expr(value)?;
+        let (lo, hi) = self.compile_pair(lo, hi)?;
+        let reg = |r| Box::new(Expr::SlotRef(r));
+        // Both comparisons run, whatever the first gives: in strict mode a bound of another type
+        // is an error
+        let a = self.compile_expr(&Expr::Compare(Comparison::GtEq, reg(value), reg(lo)))?;
+        let b = self.compile_expr(&Expr::Compare(Comparison::LtEq, reg(value), reg(hi)))?;
+        let strict = self.builder.strict;
+        self.emit(|dst| Inst::AndBool { dst, a, b, strict })
+    }
+
+    /// ```text
+    ///         dst = NULL
+    ///         <a1>; if a1 is present: dst = a1, skip to end
+    ///         <a2>; if a2 is present: dst = a2, skip to end
+    ///   end:
+    /// ```
+    /// An argument's code runs only if those before it are absent. The skips are
+    /// relative, so they hold wherever the expression's code is laid out.
+    fn compile_coalesce(&mut self, exprs: &[Expr]) -> Result<u16> {
+        let dst = self.builder.alloc_reg()?;
+        let const_idx = self.builder.push_const(ValueOwned::Null)?;
+        self.builder.insts.push(Inst::LoadConst { dst, const_idx });
+        let mut checks = Vec::with_capacity(exprs.len());
+        for expr in exprs {
+            let src = self.compile_expr(expr)?;
+            checks.push(self.builder.insts.len());
+            self.builder
+                .insts
+                .push(Inst::Coalesce { dst, src, skip: 0 });
         }
+        for at in checks {
+            self.builder.skip_to_here(at)?;
+        }
+        Ok(dst)
+    }
+
+    /// ```text
+    ///         <operand>
+    ///         <w1>; unless w1 is true (or equals the operand): skip to 2
+    ///         <t1>; dst = t1; skip to end
+    ///    2:   ..
+    ///         <default>; dst = default
+    ///   end:
+    /// ```
+    fn compile_case(
+        &mut self,
+        operand: Option<&Expr>,
+        pairs: &[(Expr, Expr)],
+        default: &Expr,
+    ) -> Result<u16> {
+        let dst = self.builder.alloc_reg()?;
+        let operand = match operand {
+            Some(operand) => Some(self.compile_expr(operand)?),
+            None => None,
+        };
+        let mut ends = Vec::with_capacity(pairs.len());
+        for (when, then) in pairs {
+            let when = self.compile_expr(when)?;
+            let src = match operand {
+                Some(operand) => self.compile_expr(&Expr::Compare(
+                    Comparison::Eq,
+                    Expr::SlotRef(operand).into(),
+                    Expr::SlotRef(when).into(),
+                ))?,
+                None => when,
+            };
+            let test = self.builder.insts.len();
+            self.builder
+                .insts
+                .push(Inst::SkipIfNotTrue { src, skip: 0 });
+            let src = self.compile_expr(then)?;
+            self.builder.insts.push(Inst::Copy { dst, src });
+            ends.push(self.builder.insts.len());
+            self.builder.insts.push(Inst::Skip { skip: 0 });
+            self.builder.skip_to_here(test)?;
+        }
+        let src = self.compile_expr(default)?;
+        self.builder.insts.push(Inst::Copy { dst, src });
+        for end in ends {
+            self.builder.skip_to_here(end)?;
+        }
+        Ok(dst)
+    }
+
+    fn compile_row_field(&mut self, slot: SlotId, row_present: SlotId, key: &str) -> Result<u16> {
+        let key_idx = self.builder.intern_key(key.to_string())?;
+        self.builder.insts.push(Inst::RowField {
+            slot,
+            row_present,
+            key_idx,
+        });
+        Ok(slot)
+    }
+
+    fn compile_graph_call(&mut self, code: &GraphCallCode) -> Result<u16> {
+        let call = count_u16(self.builder.graph.calls.len(), "graph functions")?;
+        self.builder.graph.calls.push(code.clone());
+        self.emit(|dst| Inst::GraphCall { call, dst })
     }
 
     /// A JSON operator call. Its `PASSING` arguments are copied into contiguous registers.
@@ -2963,21 +2925,23 @@ impl ExprCompiler<'_> {
     }
 }
 
-/// Whether `expr` is a comparison or an `AND` of them, added to `out` in order.
-fn conjuncts<'e>(expr: &'e Expr, out: &mut Vec<(Comparison, &'e Expr, &'e Expr)>) -> bool {
-    match expr {
-        Expr::Compare(op, a, b) => {
-            out.push((*op, a, b));
-            true
+/// The comparisons of `expr`, in order, if it is one or an `AND` of them. A long chain of `AND` takes no more stack
+/// than a short one, as in [`ExprCompiler::compile_binary`].
+fn conjuncts(expr: &Expr) -> Option<Vec<(Comparison, &Expr, &Expr)>> {
+    let (mut comparisons, mut rest) = (vec![], vec![expr]);
+    while let Some(expr) = rest.pop() {
+        match expr {
+            Expr::Compare(op, a, b) => comparisons.push((*op, &**a, &**b)),
+            Expr::Logical {
+                dominant: false,
+                left,
+                right,
+                skip: true,
+            } => rest.extend([&**right, &**left]),
+            _ => return None,
         }
-        Expr::Logical {
-            dominant: false,
-            left,
-            right,
-            skip: true,
-        } => conjuncts(left, out) && conjuncts(right, out),
-        _ => false,
     }
+    Some(comparisons)
 }
 
 /// Subqueries already lowered, by the address of their node in the expression being lowered.
@@ -3128,25 +3092,25 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
     /// Apply path `components` to `base`: a key step reads an attribute, an index step an
     /// element of a list.
     fn path_tail(&self, base: Expr, components: &[PathComponent]) -> Result<Expr> {
-        components
+        let steps = components
             .iter()
-            .try_fold(base, |current, component| match component {
-                PathComponent::Key(name) => Ok(Expr::PropertyStep(current.into(), name.clone())),
-                &PathComponent::Index(i) => Ok(Expr::Index(
-                    current.into(),
-                    Expr::Literal(ValueOwned::I64(i)).into(),
-                )),
-                PathComponent::IndexExpr(index) => {
-                    Ok(Expr::Index(current.into(), self.lower_expr(index)?.into()))
-                }
-                PathComponent::KeyExpr(key) => Ok(Expr::ComputedKey(
-                    current.into(),
-                    self.lower_expr(key)?.into(),
-                )),
-                _ => Err(EngineError::UnsupportedExpr(format!(
-                    "unsupported path component: {component:?}"
-                ))),
+            .map(|component| match component {
+                PathComponent::Key(name) => Ok(PathStep::Key(name.clone())),
+                _ => self.index_step(component),
             })
+            .collect::<Result<_>>()?;
+        Ok(path(base, steps))
+    }
+
+    fn index_step(&self, component: &PathComponent) -> Result<PathStep> {
+        match component {
+            &PathComponent::Index(i) => Ok(PathStep::Index(Expr::Literal(ValueOwned::I64(i)))),
+            PathComponent::IndexExpr(index) => self.lower_expr(index).map(PathStep::Index),
+            PathComponent::KeyExpr(key) => self.lower_expr(key).map(PathStep::ComputedKey),
+            _ => Err(EngineError::UnsupportedExpr(format!(
+                "unsupported path component: {component:?}"
+            ))),
+        }
     }
 
     /// The field `name` that a scan loaded into `slot`.
@@ -3165,316 +3129,422 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
     }
 
     /// Lower `expr`, resolving its names to registers.
+    ///
+    /// This recurses once per level of the query, so each arm is only a call: what an arm needs
+    /// is then on the stack only while that arm runs.
     pub fn lower_expr(&self, expr: &ValueExpr) -> Result<Expr> {
         match expr {
-            ValueExpr::Lit(lit) => Ok(Expr::Literal(lit_to_value(lit)?)),
-            ValueExpr::VarRef(name, scope) => self
-                .resolver
-                .resolve_var(name, scope.clone())
-                .map(Expr::SlotRef)
-                // A global name no binding answers: a catalog object (as a planner without
-                // the catalog's schema writes one)
-                .or_else(|| self.global(&global_ref(expr)?))
-                .ok_or_else(|| {
-                    EngineError::UnsupportedExpr(format!(
-                        "unresolved var {name:?} with scope {scope:?}"
-                    ))
-                }),
-            ValueExpr::DBRef(db_ref) => {
-                // A catalog object: what reads it, else the first component of its path as a
-                // global variable a resolver answers
-                if let Some(global) = self.global(db_ref) {
-                    return Ok(global);
-                }
-                if let Some(name) = db_ref.path.first() {
-                    self.resolver
-                        .resolve_var(name, VarRefType::Global)
-                        .map(Expr::SlotRef)
-                        .ok_or_else(|| {
-                            EngineError::UnsupportedExpr(format!(
-                                "unresolved DB object {}.{}",
-                                db_ref.catalog,
-                                bindings_name_to_string(name)
-                            ))
-                        })
-                } else {
-                    Err(EngineError::UnsupportedExpr(
-                        "DBRef with empty path".to_string(),
-                    ))
-                }
-            }
-            ValueExpr::DynamicLookup(lookups) => {
-                for lookup in lookups.iter() {
-                    if let Ok(expr) = self.lower_expr(lookup) {
-                        return Ok(expr);
-                    }
-                }
-                Err(EngineError::UnsupportedExpr("dynamic lookup".to_string()))
-            }
-            // A property of a graph element, which no scan loads into a register
+            ValueExpr::Lit(lit) => lit_to_value(lit).map(Expr::Literal),
+            ValueExpr::VarRef(name, scope) => self.lower_var(expr, name, scope),
+            ValueExpr::DBRef(db_ref) => self.lower_db_ref(db_ref),
+            ValueExpr::DynamicLookup(lookups) => self.lower_lookup(lookups),
             ValueExpr::Path(base, components) if self.is_graph_element(base) => {
+                // No scan loads a property of a graph element into a register
                 self.path_tail(self.lower_expr(base)?, components)
             }
-            ValueExpr::Path(base, components) => {
-                // `alias.field` the scan of `alias` projected into its own slot
-                if let (ValueExpr::VarRef(alias, _), Some(PathComponent::Key(field))) =
-                    (&**base, components.first())
-                {
-                    if let Some(slot) = self.resolver.resolve_qualified(alias, field) {
-                        return self.path_tail(self.row_field(slot, field), &components[1..]);
-                    }
-                }
-
-                // First, try to resolve the first component as a pushed-down field of the
-                // base binding; any remaining components navigate within that field. Skip
-                // this when the base is some other binding: after `GROUP BY d.k AS k`, `k.k`
-                // reads field `k` of the key `k`, not the key itself.
-                // TODO(#695): field slots are keyed by field name only; key them by
-                // (binding, field) and drop this name-only lookup.
-                if let (ValueExpr::VarRef(base_name, scope), Some(PathComponent::Key(name))) =
-                    (&**base, components.first())
-                {
-                    let base_is_other_binding = !self.resolver.is_alias(base_name)
-                        && self
-                            .resolver
-                            .resolve_var(base_name, scope.clone())
-                            .is_some();
-                    if let Some(slot) = (!base_is_other_binding)
-                        .then(|| self.resolver.resolve_field(name))
-                        .flatten()
-                    {
-                        return self.path_tail(self.row_field(slot, name), &components[1..]);
-                    }
-                }
-
-                // Check if base is an alias with a resolvable slot
-                if let Some((is_alias, base_slot)) = resolve_alias_info(self.resolver, base) {
-                    if is_alias {
-                        if let Some(base_slot) = base_slot {
-                            // We have a resolved base slot - build a chain of steps
-                            return self.path_tail(Expr::SlotRef(base_slot), components);
-                        }
-                        // is_alias=true but base_slot=None means VarRef(Local) that can't be resolved yet
-                        // This can happen for table names in FROM clause - fall through to generic handling
-                    }
-                }
-
-                // Generic path handling - lower the base expression and build a chain of steps
-                self.path_tail(self.lower_expr(base)?, components)
-            }
-            ValueExpr::BinaryExpr(op, left, right) => {
-                let left = self.lower_expr(left)?;
-                let skip = right.is_boolean_or_unknown();
-                let right = self.lower_expr(right)?;
-                match op {
-                    partiql_logical::BinaryOp::Add => Ok(Expr::Add(left.into(), right.into())),
-                    partiql_logical::BinaryOp::Sub => Ok(Expr::Sub(left.into(), right.into())),
-                    partiql_logical::BinaryOp::Mod => Ok(Expr::Mod(left.into(), right.into())),
-                    partiql_logical::BinaryOp::Neq => Ok(compare(Comparison::NotEq, left, right)),
-                    partiql_logical::BinaryOp::Eq => Ok(compare(Comparison::Eq, left, right)),
-                    partiql_logical::BinaryOp::And | partiql_logical::BinaryOp::Or => {
-                        Ok(Expr::Logical {
-                            dominant: *op == partiql_logical::BinaryOp::Or,
-                            left: left.into(),
-                            right: right.into(),
-                            skip,
-                        })
-                    }
-                    partiql_logical::BinaryOp::Concat => {
-                        Ok(Expr::Concat(left.into(), right.into()))
-                    }
-                    partiql_logical::BinaryOp::Gt => Ok(compare(Comparison::Gt, left, right)),
-                    partiql_logical::BinaryOp::Gteq => Ok(compare(Comparison::GtEq, left, right)),
-                    partiql_logical::BinaryOp::Lt => Ok(compare(Comparison::Lt, left, right)),
-                    partiql_logical::BinaryOp::Lteq => Ok(compare(Comparison::LtEq, left, right)),
-                    partiql_logical::BinaryOp::Mul => Ok(Expr::Mul(left.into(), right.into())),
-                    partiql_logical::BinaryOp::Div => Ok(Expr::Div(left.into(), right.into())),
-                    partiql_logical::BinaryOp::Exp => Ok(Expr::Exp(left.into(), right.into())),
-                    partiql_logical::BinaryOp::In => Ok(Expr::In(left.into(), right.into())),
-                    partiql_logical::BinaryOp::BitwiseAnd => {
-                        Ok(Expr::BitwiseAnd(left.into(), right.into()))
-                    }
-                    other => Err(EngineError::UnsupportedExpr(format!("{other:?}"))),
-                }
-            }
-            ValueExpr::UnExpr(op, expr) => {
-                let expr = self.lower_expr(expr)?;
-                match op {
-                    partiql_logical::UnaryOp::Not => Ok(Expr::Not(expr.into())),
-                    partiql_logical::UnaryOp::Neg => Ok(Expr::Neg(expr.into())),
-                    partiql_logical::UnaryOp::Pos => Ok(Expr::Pos(expr.into())),
-                    other => Err(EngineError::UnsupportedExpr(format!("{other:?}"))),
-                }
-            }
+            ValueExpr::Path(base, components) => self.lower_path(base, components),
+            ValueExpr::BinaryExpr(..) => self.lower_binary(expr),
+            ValueExpr::UnExpr(op, operand) => self.lower_unary(op, operand),
             ValueExpr::Call(CallExpr {
                 name: CallName::CollToScalar,
                 arguments,
             }) => match arguments.as_slice() {
-                [arg] => Ok(Expr::CollToScalar(self.lower_expr(arg)?.into())),
-                _ => Err(EngineError::UnsupportedExpr(format!("{:?}", *expr))),
+                [arg] => self.lower_boxed(arg).map(Expr::CollToScalar),
+                _ => Err(unsupported(expr)),
             },
-            ValueExpr::Call(call) => Ok(Expr::UdfCall {
+            ValueExpr::Call(call) => self.lower_exprs(&call.arguments).map(|args| Expr::UdfCall {
                 name: call_name(call),
-                args: call
-                    .arguments
-                    .iter()
-                    .map(|arg| self.lower_expr(arg))
-                    .collect::<Result<Vec<_>>>()?,
+                args,
             }),
-            ValueExpr::ListExpr(list_expr) => {
-                let elements = list_expr
-                    .elements
-                    .iter()
-                    .map(|e| self.lower_expr(e))
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(Expr::List { elements })
-            }
-            ValueExpr::BagExpr(bag_expr) => {
-                let elements = bag_expr
-                    .elements
-                    .iter()
-                    .map(|e| self.lower_expr(e))
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(Expr::Bag { elements })
-            }
-            ValueExpr::TupleExpr(tuple_expr) => {
-                let attrs = tuple_expr
-                    .attrs
-                    .iter()
-                    .map(|attr| self.lower_expr(attr))
-                    .collect::<Result<Vec<_>>>()?;
-                let values = tuple_expr
-                    .values
-                    .iter()
-                    .map(|value| self.lower_expr(value))
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(Expr::Tuple { attrs, values })
-            }
-            // `v BETWEEN lo AND hi` is `v >= lo AND v <= hi`
-            ValueExpr::BetweenExpr(between) => Ok(Expr::Between(
-                self.lower_expr(&between.value)?.into(),
-                self.lower_expr(&between.from)?.into(),
-                self.lower_expr(&between.to)?.into(),
-            )),
-            ValueExpr::OverlapsExpr(o) => Ok(Expr::Overlaps(
-                self.lower_expr(&o.lhs)?.into(),
-                self.lower_expr(&o.rhs)?.into(),
-            )),
-            ValueExpr::PatternMatchExpr(pm) => {
-                let value = self.lower_expr(&pm.value)?;
-                match &pm.pattern {
-                    partiql_logical::Pattern::Like(like) => Ok(Expr::Like {
-                        value: value.into(),
-                        pattern: like.pattern.clone(),
-                        escape: like.escape.clone(),
-                    }),
-                    partiql_logical::Pattern::LikeNonStringNonLiteral(like) => {
-                        let pattern = self.lower_expr(&like.pattern)?;
-                        let escape = self.lower_expr(&like.escape)?;
-                        Ok(Expr::LikeDynamic {
-                            value: value.into(),
-                            pattern: pattern.into(),
-                            escape: escape.into(),
-                        })
-                    }
-                    other => Err(EngineError::UnsupportedExpr(format!("{other:?}"))),
-                }
-            }
+            ValueExpr::ListExpr(list) => self
+                .lower_exprs(&list.elements)
+                .map(|elements| Expr::List { elements }),
+            ValueExpr::BagExpr(bag) => self
+                .lower_exprs(&bag.elements)
+                .map(|elements| Expr::Bag { elements }),
+            ValueExpr::TupleExpr(tuple) => self.lower_tuple(tuple),
+            ValueExpr::BetweenExpr(between) => self.lower_between(between),
+            ValueExpr::OverlapsExpr(o) => self
+                .lower_pair(&o.lhs, &o.rhs)
+                .map(|(lhs, rhs)| Expr::Overlaps(lhs, rhs)),
+            ValueExpr::PatternMatchExpr(pm) => self.lower_pattern(pm),
             ValueExpr::SubQueryExpr(sub_query_expr) => self
-                .subqueries
-                .and_then(|lowered| lowered.get(&std::ptr::from_ref(sub_query_expr).cast()))
-                .cloned()
-                .ok_or_else(|| EngineError::UnsupportedExpr(format!("{:?}", *expr))),
+                .lowered(std::ptr::from_ref(sub_query_expr).cast())
+                .ok_or_else(|| unsupported(expr)),
             ValueExpr::SimpleCase(case) => {
                 self.lower_case(Some(&case.expr), &case.cases, case.default.as_deref())
             }
             ValueExpr::SearchedCase(case) => {
                 self.lower_case(None, &case.cases, case.default.as_deref())
             }
-            ValueExpr::IsTypeExpr(is_type_expr) => {
-                use partiql_logical::Type;
-                let inner = self.lower_expr(&is_type_expr.expr)?;
-                // NULL and MISSING give NULL or MISSING, not a truth value; the instruction
-                // reads `IS NOT` itself.
-                let tested = match &is_type_expr.is_type {
-                    Type::DateType => Some(TestedType::Date),
-                    Type::TimeType => Some(TestedType::Time),
-                    Type::TimestampType => Some(TestedType::Timestamp),
-                    Type::StringType => Some(TestedType::String),
-                    Type::StructType => Some(TestedType::Struct),
-                    Type::ListType => Some(TestedType::List),
-                    _ => None,
-                };
-                if let Some(ty) = tested {
-                    return Ok(Expr::IsType {
-                        expr: inner.into(),
-                        ty,
-                        not: is_type_expr.not,
-                    });
-                }
-                let check = match &is_type_expr.is_type {
-                    Type::NullType => Expr::IsNull(inner.into()),
-                    Type::MissingType => Expr::IsMissing(inner.into()),
-                    other => {
-                        return Err(EngineError::UnsupportedExpr(format!(
-                            "IS type check for {:?}",
-                            other
-                        )));
-                    }
-                };
-                if is_type_expr.not {
-                    Ok(Expr::Not(check.into()))
-                } else {
-                    Ok(check)
-                }
-            }
-            ValueExpr::CastExpr(cast) => {
-                use partiql_logical::Type;
-                match cast.as_type {
-                    Type::NullType | Type::MissingType => Err(EngineError::InvalidPlan(format!(
-                        "there is no cast to {}",
-                        if cast.as_type == Type::NullType {
-                            "NULL"
-                        } else {
-                            "MISSING"
-                        }
-                    ))),
-                    _ => Ok(Expr::Cast(
-                        self.lower_expr(&cast.expr)?.into(),
-                        cast.as_type.clone(),
-                    )),
-                }
-            }
-            ValueExpr::NullIfExpr(nullif) => Ok(Expr::NullIf(
-                self.lower_expr(&nullif.lhs)?.into(),
-                self.lower_expr(&nullif.rhs)?.into(),
-            )),
+            ValueExpr::IsTypeExpr(is_type_expr) => self.lower_is_type(is_type_expr),
+            ValueExpr::CastExpr(cast) => self.lower_cast(cast),
+            ValueExpr::NullIfExpr(nullif) => self
+                .lower_pair(&nullif.lhs, &nullif.rhs)
+                .map(|(lhs, rhs)| Expr::NullIf(lhs, rhs)),
             ValueExpr::CoalesceExpr(coalesce) if !coalesce.elements.is_empty() => {
-                let exprs = coalesce
-                    .elements
-                    .iter()
-                    .map(|e| self.lower_expr(e))
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(Expr::Coalesce(exprs))
+                self.lower_exprs(&coalesce.elements).map(Expr::Coalesce)
             }
             // Lowered before the expression, as subqueries are
             ValueExpr::GraphMatch(graph) => self
-                .subqueries
-                .and_then(|lowered| lowered.get(&std::ptr::from_ref(&**graph).cast()))
-                .cloned()
+                .lowered(std::ptr::from_ref(&**graph).cast())
                 .ok_or_else(|| EngineError::UnsupportedExpr("a graph match".to_string())),
             ValueExpr::GraphGroup(group) => self
-                .subqueries
-                .and_then(|lowered| lowered.get(&std::ptr::from_ref(&**group).cast()))
-                .cloned()
+                .lowered(std::ptr::from_ref(&**group).cast())
                 .ok_or_else(|| {
                     EngineError::UnsupportedExpr("an aggregate over a group variable".to_string())
                 }),
             ValueExpr::GraphElementCall(call) => self.lower_graph_call(call),
-            ValueExpr::Json(json) => crate::json::lower_call(json, |e| self.lower_expr(e)),
-            _ => Err(EngineError::UnsupportedExpr(format!("{:?}", *expr))),
+            ValueExpr::Json(json) => self.lower_json(json),
+            _ => Err(unsupported(expr)),
         }
     }
+
+    fn lower_exprs(&self, exprs: &[ValueExpr]) -> Result<Vec<Expr>> {
+        exprs.iter().map(|e| self.lower_expr(e)).collect()
+    }
+
+    fn lower_boxed(&self, expr: &ValueExpr) -> Result<Box<Expr>> {
+        self.lower_expr(expr).map(Box::new)
+    }
+
+    fn lower_pair(&self, lhs: &ValueExpr, rhs: &ValueExpr) -> Result<(Box<Expr>, Box<Expr>)> {
+        Ok((self.lower_boxed(lhs)?, self.lower_boxed(rhs)?))
+    }
+
+    /// The subquery, graph match or aggregate over a group variable at `node`, which the caller
+    /// lowered before the expression that holds it.
+    fn lowered(&self, node: *const ()) -> Option<Expr> {
+        self.subqueries?.get(&node).cloned()
+    }
+
+    fn lower_var(
+        &self,
+        expr: &ValueExpr,
+        name: &BindingsName<'_>,
+        scope: &VarRefType,
+    ) -> Result<Expr> {
+        self.resolver
+            .resolve_var(name, scope.clone())
+            .map(Expr::SlotRef)
+            // A global name no binding answers: a catalog object (as a planner without
+            // the catalog's schema writes one)
+            .or_else(|| self.global(&global_ref(expr)?))
+            .ok_or_else(|| {
+                EngineError::UnsupportedExpr(format!(
+                    "unresolved var {name:?} with scope {scope:?}"
+                ))
+            })
+    }
+
+    fn lower_db_ref(&self, db_ref: &DBRef) -> Result<Expr> {
+        // A catalog object: what reads it, else the first component of its path as a
+        // global variable a resolver answers
+        if let Some(global) = self.global(db_ref) {
+            return Ok(global);
+        }
+        if let Some(name) = db_ref.path.first() {
+            self.resolver
+                .resolve_var(name, VarRefType::Global)
+                .map(Expr::SlotRef)
+                .ok_or_else(|| {
+                    EngineError::UnsupportedExpr(format!(
+                        "unresolved DB object {}.{}",
+                        db_ref.catalog,
+                        bindings_name_to_string(name)
+                    ))
+                })
+        } else {
+            Err(EngineError::UnsupportedExpr(
+                "DBRef with empty path".to_string(),
+            ))
+        }
+    }
+
+    fn lower_lookup(&self, lookups: &[ValueExpr]) -> Result<Expr> {
+        for lookup in lookups.iter() {
+            if let Ok(expr) = self.lower_expr(lookup) {
+                return Ok(expr);
+            }
+        }
+        Err(EngineError::UnsupportedExpr("dynamic lookup".to_string()))
+    }
+
+    fn lower_path(&self, base: &ValueExpr, components: &[PathComponent]) -> Result<Expr> {
+        // `alias.field` the scan of `alias` projected into its own slot
+        if let (ValueExpr::VarRef(alias, _), Some(PathComponent::Key(field))) =
+            (base, components.first())
+        {
+            if let Some(slot) = self.resolver.resolve_qualified(alias, field) {
+                return self.path_tail(self.row_field(slot, field), &components[1..]);
+            }
+        }
+
+        // First, try to resolve the first component as a pushed-down field of the
+        // base binding; any remaining components navigate within that field. Skip
+        // this when the base is some other binding: after `GROUP BY d.k AS k`, `k.k`
+        // reads field `k` of the key `k`, not the key itself.
+        // TODO(#695): field slots are keyed by field name only; key them by
+        // (binding, field) and drop this name-only lookup.
+        if let (ValueExpr::VarRef(base_name, scope), Some(PathComponent::Key(name))) =
+            (base, components.first())
+        {
+            let base_is_other_binding = !self.resolver.is_alias(base_name)
+                && self
+                    .resolver
+                    .resolve_var(base_name, scope.clone())
+                    .is_some();
+            if let Some(slot) = (!base_is_other_binding)
+                .then(|| self.resolver.resolve_field(name))
+                .flatten()
+            {
+                return self.path_tail(self.row_field(slot, name), &components[1..]);
+            }
+        }
+
+        // Check if base is an alias with a resolvable slot
+        if let Some((is_alias, base_slot)) = resolve_alias_info(self.resolver, base) {
+            if is_alias {
+                if let Some(base_slot) = base_slot {
+                    // We have a resolved base slot - read the steps from it
+                    return self.path_tail(Expr::SlotRef(base_slot), components);
+                }
+                // is_alias=true but base_slot=None means VarRef(Local) that can't be resolved yet
+                // This can happen for table names in FROM clause - fall through to generic handling
+            }
+        }
+
+        // Generic path handling - lower the base expression and read the steps from it
+        self.path_tail(self.lower_expr(base)?, components)
+    }
+
+    fn lower_binary(&self, expr: &ValueExpr) -> Result<Expr> {
+        let (first, chain) = expr.operator_chain();
+        let mut left = self.lower_expr(first)?;
+        for (op, right) in chain.into_iter().rev() {
+            let skip = right.is_boolean_or_unknown();
+            left = binary_expr(op, left, self.lower_expr(right)?, skip)?;
+        }
+        Ok(left)
+    }
+
+    fn lower_json(&self, json: &JsonExpr) -> Result<Expr> {
+        json::validate(json)?;
+        let operands = json::operands(json)
+            .into_iter()
+            .map(|e| self.lower_expr(e))
+            .collect::<Result<_>>()?;
+        json::lower_call(json, operands)
+    }
+
+    fn lower_unary(&self, op: &partiql_logical::UnaryOp, operand: &ValueExpr) -> Result<Expr> {
+        let expr = self.lower_expr(operand)?;
+        match op {
+            partiql_logical::UnaryOp::Not => Ok(Expr::Not(expr.into())),
+            partiql_logical::UnaryOp::Neg => Ok(Expr::Neg(expr.into())),
+            partiql_logical::UnaryOp::Pos => Ok(Expr::Pos(expr.into())),
+            other => Err(EngineError::UnsupportedExpr(format!("{other:?}"))),
+        }
+    }
+
+    fn lower_tuple(&self, tuple: &partiql_logical::TupleExpr) -> Result<Expr> {
+        let attrs = self.lower_exprs(&tuple.attrs)?;
+        let values = self.lower_exprs(&tuple.values)?;
+        Ok(Expr::Tuple { attrs, values })
+    }
+
+    /// `v BETWEEN lo AND hi` is `v >= lo AND v <= hi`
+    fn lower_between(&self, between: &partiql_logical::BetweenExpr) -> Result<Expr> {
+        let value = self.lower_boxed(&between.value)?;
+        let (from, to) = self.lower_pair(&between.from, &between.to)?;
+        Ok(Expr::Between(value, from, to))
+    }
+
+    fn lower_pattern(&self, pm: &partiql_logical::PatternMatchExpr) -> Result<Expr> {
+        let value = self.lower_expr(&pm.value)?;
+        match &pm.pattern {
+            partiql_logical::Pattern::Like(like) => Ok(Expr::Like {
+                value: value.into(),
+                pattern: like.pattern.clone(),
+                escape: like.escape.clone(),
+            }),
+            partiql_logical::Pattern::LikeNonStringNonLiteral(like) => {
+                let pattern = self.lower_expr(&like.pattern)?;
+                let escape = self.lower_expr(&like.escape)?;
+                Ok(Expr::LikeDynamic {
+                    value: value.into(),
+                    pattern: pattern.into(),
+                    escape: escape.into(),
+                })
+            }
+            other => Err(EngineError::UnsupportedExpr(format!("{other:?}"))),
+        }
+    }
+
+    fn lower_is_type(&self, is_type_expr: &partiql_logical::IsTypeExpr) -> Result<Expr> {
+        use partiql_logical::Type;
+        let inner = self.lower_expr(&is_type_expr.expr)?;
+        // NULL and MISSING give NULL or MISSING, not a truth value; the instruction
+        // reads `IS NOT` itself.
+        let tested = match &is_type_expr.is_type {
+            Type::DateType => Some(TestedType::Date),
+            Type::TimeType => Some(TestedType::Time),
+            Type::TimestampType => Some(TestedType::Timestamp),
+            Type::StringType => Some(TestedType::String),
+            Type::StructType => Some(TestedType::Struct),
+            Type::ListType => Some(TestedType::List),
+            _ => None,
+        };
+        if let Some(ty) = tested {
+            return Ok(Expr::IsType {
+                expr: inner.into(),
+                ty,
+                not: is_type_expr.not,
+            });
+        }
+        let check = match &is_type_expr.is_type {
+            Type::NullType => Expr::IsNull(inner.into()),
+            Type::MissingType => Expr::IsMissing(inner.into()),
+            other => {
+                return Err(EngineError::UnsupportedExpr(format!(
+                    "IS type check for {:?}",
+                    other
+                )));
+            }
+        };
+        if is_type_expr.not {
+            Ok(Expr::Not(check.into()))
+        } else {
+            Ok(check)
+        }
+    }
+
+    fn lower_cast(&self, cast: &partiql_logical::CastExpr) -> Result<Expr> {
+        use partiql_logical::Type;
+        match cast.as_type {
+            Type::NullType | Type::MissingType => Err(EngineError::InvalidPlan(format!(
+                "there is no cast to {}",
+                if cast.as_type == Type::NullType {
+                    "NULL"
+                } else {
+                    "MISSING"
+                }
+            ))),
+            _ => Ok(Expr::Cast(
+                self.lower_expr(&cast.expr)?.into(),
+                cast.as_type.clone(),
+            )),
+        }
+    }
+}
+
+/// The operands of a binary operator, or `None` for any other expression.
+fn operands(expr: &Expr) -> Option<(&Expr, &Expr)> {
+    match expr {
+        Expr::Compare(_, left, right)
+        | Expr::Add(left, right)
+        | Expr::Sub(left, right)
+        | Expr::Mul(left, right)
+        | Expr::Div(left, right)
+        | Expr::Mod(left, right)
+        | Expr::Exp(left, right)
+        | Expr::Logical { left, right, .. }
+        | Expr::BitwiseAnd(left, right)
+        | Expr::Concat(left, right)
+        | Expr::In(left, right)
+        | Expr::Overlaps(left, right) => Some((left, right)),
+        _ => None,
+    }
+}
+
+/// The left operand of a binary operator, or `None` for any other expression.
+fn left_operand(expr: &mut Expr) -> Option<&mut Expr> {
+    match expr {
+        Expr::Compare(_, left, _)
+        | Expr::Add(left, _)
+        | Expr::Sub(left, _)
+        | Expr::Mul(left, _)
+        | Expr::Div(left, _)
+        | Expr::Mod(left, _)
+        | Expr::Exp(left, _)
+        | Expr::Logical { left, .. }
+        | Expr::BitwiseAnd(left, _)
+        | Expr::Concat(left, _)
+        | Expr::In(left, _)
+        | Expr::Overlaps(left, _) => Some(left),
+        _ => None,
+    }
+}
+
+/// Drops a chain of operators in a loop, as `ValueExpr` does.
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let Some(left) = left_operand(self) else {
+            return;
+        };
+        while let Some(next) = left_operand(left) {
+            // `SlotRef` owns nothing
+            let next = replace(next, Expr::SlotRef(0));
+            *left = next;
+        }
+    }
+}
+
+fn path(base: Expr, steps: Vec<PathStep>) -> Expr {
+    match steps.is_empty() {
+        true => base,
+        false => Expr::Path(base.into(), steps),
+    }
+}
+
+/// The expression of `op`. `skip` is that of an [`Expr::Logical`].
+fn binary_expr(op: &BinaryOp, left: Expr, right: Expr, skip: bool) -> Result<Expr> {
+    match op {
+        BinaryOp::Add => Ok(Expr::Add(left.into(), right.into())),
+        BinaryOp::Sub => Ok(Expr::Sub(left.into(), right.into())),
+        BinaryOp::Mod => Ok(Expr::Mod(left.into(), right.into())),
+        BinaryOp::Neq => Ok(compare(Comparison::NotEq, left, right)),
+        BinaryOp::Eq => Ok(compare(Comparison::Eq, left, right)),
+        BinaryOp::And | BinaryOp::Or => Ok(Expr::Logical {
+            dominant: *op == BinaryOp::Or,
+            left: left.into(),
+            right: right.into(),
+            skip,
+        }),
+        BinaryOp::Concat => Ok(Expr::Concat(left.into(), right.into())),
+        BinaryOp::Gt => Ok(compare(Comparison::Gt, left, right)),
+        BinaryOp::Gteq => Ok(compare(Comparison::GtEq, left, right)),
+        BinaryOp::Lt => Ok(compare(Comparison::Lt, left, right)),
+        BinaryOp::Lteq => Ok(compare(Comparison::LtEq, left, right)),
+        BinaryOp::Mul => Ok(Expr::Mul(left.into(), right.into())),
+        BinaryOp::Div => Ok(Expr::Div(left.into(), right.into())),
+        BinaryOp::Exp => Ok(Expr::Exp(left.into(), right.into())),
+        BinaryOp::In => Ok(Expr::In(left.into(), right.into())),
+        BinaryOp::BitwiseAnd => Ok(Expr::BitwiseAnd(left.into(), right.into())),
+        other => Err(EngineError::UnsupportedExpr(format!("{other:?}"))),
+    }
+}
+
+/// The error of an expression the VM does not compile. It has the start of its debug form: that
+/// recurses, so a long chain in an operand would need as much stack as it is long.
+fn unsupported(expr: &ValueExpr) -> EngineError {
+    struct Start(String);
+    impl Write for Start {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            const MAX: usize = 1_000;
+            self.0
+                .extend(text.chars().take(MAX - self.0.len().min(MAX)));
+            if self.0.len() < MAX {
+                Ok(())
+            } else {
+                self.0.push_str("...");
+                Err(fmt::Error)
+            }
+        }
+    }
+    let mut start = Start(String::new());
+    let _ = write!(start, "{expr:?}");
+    EngineError::UnsupportedExpr(start.0)
 }
 
 pub(crate) fn lit_to_value(lit: &Lit) -> Result<ValueOwned> {
@@ -3907,4 +3977,26 @@ fn resolve_alias_info<R: SlotResolver>(
 /// The comparison `op` of two lowered operands.
 fn compare(op: Comparison, left: Expr, right: Expr) -> Expr {
     Expr::Compare(op, left.into(), right.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Comparison, Expr};
+
+    #[test]
+    fn long_chains_drop() {
+        let chain = || {
+            (0..50_000).fold(Expr::SlotRef(0), |left, _| {
+                let sum = Expr::Add(left.into(), Expr::SlotRef(1).into());
+                Expr::Logical {
+                    dominant: false,
+                    left: Expr::Compare(Comparison::Lt, sum.into(), Expr::SlotRef(2).into()).into(),
+                    right: Expr::Not(Expr::SlotRef(3).into()).into(),
+                    skip: false,
+                }
+            })
+        };
+        // Takes far more than a test thread's stack if each link takes a frame
+        drop(super::compare(Comparison::Eq, chain(), chain()));
+    }
 }

@@ -28,15 +28,15 @@ use crate::source::{
 };
 use crate::value::{variant, FieldName, FieldShape, PhysicalType, RowShape, Shape, ValueOwned};
 use partiql_graph::kernel::KernelHint;
-use partiql_graph::lower::{self as graph_lower, LowerError, WhereLowering, WhereSite};
+use partiql_graph::lower::{self as graph_lower, LowerError, MatchGroup, WhereLowering, WhereSite};
 use partiql_graph::plan::{FilterId, PathPatternMatch};
 use partiql_graph::reach as graph_reach;
 use partiql_graph::store_read::StoreReads;
 use partiql_graph::string_graph::StringGraphTypes;
 use partiql_logical::{
-    BagOp, BagOperator, BindingsOp, CallName, DBRef, GroupBy, JoinKind, LogicalPlan, OpId, OrderBy,
-    PathComponent, Pattern, Project as LogicalProject, Scan, SortSpecNullOrder, SortSpecOrder,
-    SubQueryExpr, ValueExpr, VarRefType,
+    BagOp, BagOperator, BindingsOp, CallName, DBRef, ExprQuery, GroupBy, Join as LogicalJoin,
+    JoinKind, LogicalPlan, OpId, OrderBy, PathComponent, Pattern, Project as LogicalProject, Scan,
+    SetQuantifier, SortSpecNullOrder, SortSpecOrder, SubQueryExpr, ValueExpr, VarRefType,
 };
 use partiql_logical::{GraphGroupExpr, GraphMatchExpr, GraphMatchOutput};
 use partiql_value::BindingsName;
@@ -99,7 +99,7 @@ pub(crate) enum Op {
     Limit(Box<Limit>),
     /// SELECT DISTINCT: the rows of `input` not `eqg` to an earlier one.
     Distinct(Box<Distinct>),
-    /// OUTER UNION, INTERSECT or EXCEPT of two inputs' rows, each one value.
+    /// OUTER UNION, INTERSECT or EXCEPT of the inputs' rows, each one value.
     SetOperator(Box<SetOp>),
 }
 
@@ -113,24 +113,24 @@ pub(crate) struct Distinct {
     pub(crate) new: SlotId,
 }
 
-/// A bag operator (RFC-0007). Both inputs write each of their rows, one value, into `row`.
+/// A bag operator (RFC-0007). All inputs write each of their rows, one value, into `row`.
 pub(crate) struct SetOp {
     pub(crate) kind: SetOpKind,
     /// DISTINCT rather than ALL.
     pub(crate) distinct: bool,
-    pub(crate) left: Op,
-    pub(crate) right: Op,
+    /// Two, or more for a chain of the same union.
+    pub(crate) inputs: Vec<Op>,
     pub(crate) row: SlotId,
     /// The rows seen or counted; none for UNION ALL, which needs none.
     pub(crate) table: Option<u16>,
     /// Set when a row is to be produced.
     pub(crate) found: SlotId,
-    /// What follows the operator runs for the rows of both inputs, so it is a subroutine
+    /// What follows the operator runs for the rows of all inputs, so it is a subroutine
     /// returning through this register.
     pub(crate) ret: SlotId,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SetOpKind {
     Union,
     Intersect,
@@ -322,6 +322,8 @@ pub(crate) struct GraphSite {
     pub(crate) columns: Option<Vec<(String, Expr, SlotId)>>,
     /// The match's value is the number of its rows, which are not built.
     pub(crate) count: bool,
+    /// Set when the match gives a row per element of one variable, not per match.
+    pub(crate) group: Option<MatchGroup>,
     pub(crate) declared: Vec<String>,
     /// One register per declared variable, and whether an expression of the match reads it.
     pub(crate) var_regs: Vec<SlotId>,
@@ -410,6 +412,7 @@ pub(crate) fn lower(
         graph_scopes: Vec::new(),
         reach_scans: vec![graph_reach::reach_scans(plan, false)],
         reach_next: false,
+        group_next: None,
     };
     let graph = PlanGraph::new(plan);
     let top = graph.single_input(graph.find_sink()?)?;
@@ -570,6 +573,9 @@ struct Lowerer<'a> {
     reach_scans: Vec<FxHashSet<OpId>>,
     /// Set while such a scan's expression is lowered; its graph match takes it.
     reach_next: bool,
+    /// Set while the scan of a graph match that [`graph_lower::grouped_graph_match`] rewrote is
+    /// lowered; its graph match takes it, and is lowered as the rewritten one.
+    group_next: Option<(GraphMatchExpr, MatchGroup)>,
 }
 
 /// A graph match whose expressions are being lowered.
@@ -743,9 +749,7 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Lowered> {
         let op = graph.operator(id)?;
         if let BindingsOp::Scan(_) | BindingsOp::Join(_) = op {
-            let (resolver, layout) = self.layout_from(graph, id, ctx)?;
-            let op = self.lower_from(&layout, &mut vec![])?;
-            return Ok(Lowered::new(op, resolver, None));
+            return self.lower_scan(graph, id, ctx);
         }
         if let BindingsOp::BagOp(bag_op) = op {
             return self.lower_set_op(graph, id, bag_op);
@@ -757,15 +761,47 @@ impl<'a> Lowerer<'a> {
             }
         }
 
+        let grouped = self.group_graph_match(graph, id, op)?;
+        let op = grouped.as_deref().unwrap_or(op);
+
         // What the operators above read, before this operator adds its own reads
         let read_above = matches!(op, BindingsOp::OrderBy(_)).then(|| ctx.clone());
         extract_fields(op, ctx);
+        let input = self.lower_op(graph, graph.single_input(id)?, ctx)?;
+        if self.group_next.take().is_some() {
+            return Err(EngineError::InvalidPlan(
+                "a grouped graph match that no scan ran".to_string(),
+            ));
+        }
+        self.lower_op_over(op, input, read_above)
+    }
+
+    fn lower_scan(
+        &mut self,
+        graph: &PlanGraph<'_>,
+        id: OpId,
+        ctx: &mut CompileContext,
+    ) -> Result<Lowered> {
+        let (resolver, layout) = self.layout_from(graph, id, ctx)?;
+        let op = self.lower_from(&layout, &mut vec![])?;
+        Ok(Lowered::new(op, resolver, None))
+    }
+
+    /// Lower `op`, whose input is lowered. `read_above` is what the operators above an
+    /// `ORDER BY` read. This is apart from [`Self::lower_op`], which recurses once per operator,
+    /// so that what one operator needs is on the stack once.
+    fn lower_op_over(
+        &mut self,
+        op: &BindingsOp,
+        input: Lowered,
+        read_above: Option<CompileContext>,
+    ) -> Result<Lowered> {
         let Lowered {
             op: input,
             resolver,
             shape,
             ordered,
-        } = self.lower_op(graph, graph.single_input(id)?, ctx)?;
+        } = input;
         let mut lowered = match op {
             BindingsOp::Filter(filter) => {
                 let cond = self.lower_cond(&filter.expr, &resolver)?;
@@ -871,34 +907,24 @@ impl<'a> Lowerer<'a> {
     /// Lower a bag operator. Its rows are values (a projection's row made into one), and it
     /// reads nothing of its inputs' bindings.
     fn lower_set_op(&mut self, graph: &PlanGraph<'_>, id: OpId, bag_op: &BagOp) -> Result<Lowered> {
-        let kind = match bag_op.bag_op {
-            BagOperator::OuterUnion => SetOpKind::Union,
-            BagOperator::OuterIntersect => SetOpKind::Intersect,
-            BagOperator::OuterExcept => SetOpKind::Except,
-            // SQL's set operators take operands of compatible columns, by position (RFC-0007),
-            // which needs their static types
-            BagOperator::Union | BagOperator::Intersect | BagOperator::Except => {
-                let name = match bag_op.bag_op {
-                    BagOperator::Union => "UNION",
-                    BagOperator::Intersect => "INTERSECT",
-                    _ => "EXCEPT",
-                };
-                return Err(EngineError::UnsupportedExpr(format!(
-                    "{name} without OUTER (OUTER {name} is supported)"
-                )));
-            }
-            _ => {
-                return Err(EngineError::InvalidPlan(format!(
-                    "unsupported bag operator: {:?}",
-                    bag_op.bag_op
-                )))
-            }
-        };
-        let distinct = bag_op.setq == partiql_logical::SetQuantifier::Distinct;
-        let (left_id, right_id) = graph.two_inputs(id)?;
+        let kind = set_op_kind(&bag_op.bag_op)?;
         let row = self.alloc_reg()?;
-        let left = self.lower_operand(graph, left_id, row)?;
-        let right = self.lower_operand(graph, right_id, row)?;
+        let mut inputs = vec![];
+        for id in set_op_inputs(graph, id, bag_op)? {
+            inputs.push(self.lower_operand(graph, id, row)?);
+        }
+        self.set_op_over(kind, bag_op.setq == SetQuantifier::Distinct, inputs, row)
+    }
+
+    /// The bag operator over `inputs`. This is apart from [`Self::lower_set_op`], which recurses
+    /// once per operator, so that what one operator needs is on the stack once.
+    fn set_op_over(
+        &mut self,
+        kind: SetOpKind,
+        distinct: bool,
+        inputs: Vec<Op>,
+        row: SlotId,
+    ) -> Result<Lowered> {
         let table = match (kind, distinct) {
             (SetOpKind::Union, false) => None,
             _ => Some(self.add_hash_table()?),
@@ -906,8 +932,7 @@ impl<'a> Lowerer<'a> {
         let set_op = SetOp {
             kind,
             distinct,
-            left,
-            right,
+            inputs,
             row,
             table,
             found: self.alloc_reg()?,
@@ -926,43 +951,40 @@ impl<'a> Lowerer<'a> {
     /// An operand of a bag operator, writing each of its rows, as one value, into `row`: a
     /// query's rows, or the elements of a value (coerced to a bag as RFC-0007 does).
     fn lower_operand(&mut self, graph: &PlanGraph<'_>, id: OpId, row: SlotId) -> Result<Op> {
-        if let BindingsOp::ExprQuery(expr_query) = graph.operator(id)? {
-            // A catalog table streams its rows, as in FROM
-            if let Some(scan) = self.table_operand(&expr_query.expr, row)? {
-                return Ok(scan);
+        match graph.operator(id)? {
+            BindingsOp::ExprQuery(query) => self.lower_value_operand(query, row),
+            BindingsOp::BagOp(bag_op) => operand_values(self.lower_set_op(graph, id, bag_op)?, row),
+            _ => {
+                let lowered = self.lower_op(graph, id, &mut CompileContext::new())?;
+                operand_values(lowered, row)
             }
-            let expr = self.lower_expr(&expr_query.expr, &ResolverKind::Empty)?;
-            let src = self.alloc_reg()?;
-            let scan_id = self.whole_value_scan(ScanKind::Expr {
-                src,
-                unbound: false,
-            });
-            return Ok(Op::Scan(ScanLoop {
-                cursor: self.add_cursor(scan_id, row..row + 1, None)?,
-                open: Open::Expr {
-                    src,
-                    expr,
-                    coercion: Coercion::SetOp,
-                    assert_collection: self.mode == EvaluationMode::Strict,
-                    borrow: false,
-                },
-                window: row..row + 1,
-                whole_row: true,
-                position: None,
-            }));
         }
-        let lowered = self.lower_op(graph, id, &mut CompileContext::new())?;
-        let shape = lowered.shape.ok_or_else(|| {
-            EngineError::InvalidPlan("a set operator's operand without a projection".to_string())
-        })?;
-        let outputs = vec![Output::Eval {
-            dst: row,
-            expr: row_value(shape.row_shape()),
-        }];
-        Ok(Op::Project(Box::new(Project {
-            input: lowered.op,
-            outputs,
-        })))
+    }
+
+    fn lower_value_operand(&mut self, query: &ExprQuery, row: SlotId) -> Result<Op> {
+        // A catalog table streams its rows, as in FROM
+        if let Some(scan) = self.table_operand(&query.expr, row)? {
+            return Ok(scan);
+        }
+        let expr = self.lower_expr(&query.expr, &ResolverKind::Empty)?;
+        let src = self.alloc_reg()?;
+        let scan_id = self.whole_value_scan(ScanKind::Expr {
+            src,
+            unbound: false,
+        });
+        Ok(Op::Scan(ScanLoop {
+            cursor: self.add_cursor(scan_id, row..row + 1, None)?,
+            open: Open::Expr {
+                src,
+                expr,
+                coercion: Coercion::SetOp,
+                assert_collection: self.mode == EvaluationMode::Strict,
+                borrow: false,
+            },
+            window: row..row + 1,
+            whole_row: true,
+            position: None,
+        }))
     }
 
     /// A scan of the catalog table `expr` names, its rows read into `row`, if it names one.
@@ -1020,71 +1042,86 @@ impl<'a> Lowerer<'a> {
         ctx: &mut CompileContext,
     ) -> Result<(ResolverKind, Layout<'p>)> {
         match graph.operator(id)? {
-            BindingsOp::Scan(scan) => {
-                let (scan_id, binding, width) = self.compile_scan(scan, ctx)?;
-                let window = self.alloc(width)?;
-                let mut binding = binding.shifted(window.start);
-                // `AT i`: each row's position, in a register of its own
-                let position = match scan.at_key {
-                    Some(_) => Some(self.alloc_reg()?),
-                    None => None,
-                };
-                binding.at_slot = position;
-                let slots = ScanSlots {
-                    scan_id,
-                    expr: &scan.expr,
-                    binding: binding.clone(),
-                    cursor: self.add_cursor(scan_id, window.clone(), binding.row_present)?,
-                    window,
-                    whole_row: binding.base_row_slot.is_some(),
-                    position,
-                    reach: self
-                        .reach_scans
-                        .last()
-                        .is_some_and(|scans| scans.contains(&id)),
-                };
-                Ok((ResolverKind::Pipeline(binding), Layout::Scan(slots)))
-            }
-            BindingsOp::Join(join) => {
-                let (left_id, right_id) = graph.two_inputs(id)?;
-                {
-                    let mut extractor = ExprFieldExtractor::new(ctx);
-                    if let Some(on) = &join.on {
-                        extractor.extract(on);
-                    }
-                    // A lateral right side (`FROM t, t.arr x`) reads fields of the left side.
-                    for expr in from_source_exprs(graph, right_id)? {
-                        extractor.extract(expr);
-                    }
-                }
-                let (left_resolver, left) = self.layout_from(graph, left_id, ctx)?;
-                let (right_resolver, right) = self.layout_from(graph, right_id, ctx)?;
-                let mut bindings = left_resolver.into_bindings()?;
-                bindings.extend(right_resolver.into_bindings()?);
-                let layout = Layout::Join(Box::new(JoinLayout {
-                    kind: match join.kind {
-                        JoinKind::Inner | JoinKind::Cross => JoinType::Inner,
-                        JoinKind::Left => JoinType::Left,
-                        JoinKind::Right => JoinType::Right,
-                        JoinKind::Full => JoinType::Full,
-                        _ => {
-                            return Err(EngineError::InvalidPlan(format!(
-                                "unsupported join kind: {:?}",
-                                join.kind
-                            )))
-                        }
-                    },
-                    on: join.on.as_ref(),
-                    left,
-                    right,
-                }));
-                Ok((ResolverKind::Multi(bindings), layout))
-            }
+            BindingsOp::Scan(scan) => self.layout_scan(id, scan, ctx),
+            BindingsOp::Join(join) => self.layout_join(graph, id, join, ctx),
             other => Err(EngineError::InvalidPlan(format!(
                 "unsupported FROM source: {:?}",
                 std::mem::discriminant(other)
             ))),
         }
+    }
+
+    fn layout_scan<'p>(
+        &mut self,
+        id: OpId,
+        scan: &'p Scan,
+        ctx: &mut CompileContext,
+    ) -> Result<(ResolverKind, Layout<'p>)> {
+        let (scan_id, binding, width) = self.compile_scan(scan, ctx)?;
+        let window = self.alloc(width)?;
+        let mut binding = binding.shifted(window.start);
+        // `AT i`: each row's position, in a register of its own
+        let position = match scan.at_key {
+            Some(_) => Some(self.alloc_reg()?),
+            None => None,
+        };
+        binding.at_slot = position;
+        let slots = ScanSlots {
+            scan_id,
+            expr: &scan.expr,
+            binding: binding.clone(),
+            cursor: self.add_cursor(scan_id, window.clone(), binding.row_present)?,
+            window,
+            whole_row: binding.base_row_slot.is_some(),
+            position,
+            reach: self
+                .reach_scans
+                .last()
+                .is_some_and(|scans| scans.contains(&id)),
+        };
+        Ok((ResolverKind::Pipeline(binding), Layout::Scan(slots)))
+    }
+
+    fn layout_join<'p>(
+        &mut self,
+        graph: &PlanGraph<'p>,
+        id: OpId,
+        join: &'p LogicalJoin,
+        ctx: &mut CompileContext,
+    ) -> Result<(ResolverKind, Layout<'p>)> {
+        let (left_id, right_id) = graph.two_inputs(id)?;
+        {
+            let mut extractor = ExprFieldExtractor::new(ctx);
+            if let Some(on) = &join.on {
+                extractor.extract(on);
+            }
+            // A lateral right side (`FROM t, t.arr x`) reads fields of the left side.
+            for expr in from_source_exprs(graph, right_id)? {
+                extractor.extract(expr);
+            }
+        }
+        let (left_resolver, left) = self.layout_from(graph, left_id, ctx)?;
+        let (right_resolver, right) = self.layout_from(graph, right_id, ctx)?;
+        let mut bindings = left_resolver.into_bindings()?;
+        bindings.extend(right_resolver.into_bindings()?);
+        let layout = Layout::Join(Box::new(JoinLayout {
+            kind: match join.kind {
+                JoinKind::Inner | JoinKind::Cross => JoinType::Inner,
+                JoinKind::Left => JoinType::Left,
+                JoinKind::Right => JoinType::Right,
+                JoinKind::Full => JoinType::Full,
+                _ => {
+                    return Err(EngineError::InvalidPlan(format!(
+                        "unsupported join kind: {:?}",
+                        join.kind
+                    )))
+                }
+            },
+            on: join.on.as_ref(),
+            left,
+            right,
+        }));
+        Ok((ResolverKind::Multi(bindings), layout))
     }
 
     /// Lower a laid-out FROM subtree. `left` holds the bindings to its left, in FROM order;
@@ -1097,49 +1134,61 @@ impl<'a> Lowerer<'a> {
         left: &mut Vec<PipelineSlotResolver>,
     ) -> Result<Op> {
         match layout {
-            Layout::Scan(scan) => {
-                self.reach_next = scan.reach;
-                let open = self.lower_open(scan.scan_id, scan.expr, &scope_of(left.clone()));
-                self.reach_next = false;
-                let open = open?;
-                left.push(scan.binding.clone());
-                Ok(Op::Scan(ScanLoop {
-                    cursor: scan.cursor,
-                    open,
-                    window: scan.window.clone(),
-                    whole_row: scan.whole_row,
-                    position: scan.position,
-                }))
-            }
-            Layout::Join(join) => {
-                let before = left.len();
-                let left_op = self.lower_from(&join.left, left)?;
-                let right_op = match join.kind {
-                    // Only a right side nested in the left one may read it. RIGHT and FULL JOIN
-                    // also run the right side on its own (before the left, or after the left's
-                    // cursor is done), where the left's registers hold no row.
-                    JoinType::Right | JoinType::Full => {
-                        let mut outer = left[..before].to_vec();
-                        let right_op = self.lower_from(&join.right, &mut outer)?;
-                        left.extend(outer.drain(before..));
-                        right_op
-                    }
-                    JoinType::Inner | JoinType::Left => self.lower_from(&join.right, left)?,
-                };
-                let resolver = scope_of(left.clone());
-                Ok(Op::Join(Box::new(Join {
-                    kind: join.kind,
-                    left: left_op,
-                    right: right_op,
-                    on: join
-                        .on
-                        .map(|on| self.lower_cond(on, &resolver))
-                        .transpose()?,
-                    matched: self.alloc_reg()?,
-                    ret: self.alloc_reg()?,
-                })))
-            }
+            Layout::Scan(scan) => self.lower_from_scan(scan, left),
+            Layout::Join(join) => self.lower_from_join(join, left),
         }
+    }
+
+    fn lower_from_scan(
+        &mut self,
+        scan: &ScanSlots<'_>,
+        left: &mut Vec<PipelineSlotResolver>,
+    ) -> Result<Op> {
+        self.reach_next = scan.reach;
+        let open = self.lower_open(scan.scan_id, scan.expr, &scope_of(left.clone()));
+        self.reach_next = false;
+        let open = open?;
+        left.push(scan.binding.clone());
+        Ok(Op::Scan(ScanLoop {
+            cursor: scan.cursor,
+            open,
+            window: scan.window.clone(),
+            whole_row: scan.whole_row,
+            position: scan.position,
+        }))
+    }
+
+    fn lower_from_join(
+        &mut self,
+        join: &JoinLayout<'_>,
+        left: &mut Vec<PipelineSlotResolver>,
+    ) -> Result<Op> {
+        let before = left.len();
+        let left_op = self.lower_from(&join.left, left)?;
+        let right_op = match join.kind {
+            // Only a right side nested in the left one may read it. RIGHT and FULL JOIN
+            // also run the right side on its own (before the left, or after the left's
+            // cursor is done), where the left's registers hold no row.
+            JoinType::Right | JoinType::Full => {
+                let mut outer = left[..before].to_vec();
+                let right_op = self.lower_from(&join.right, &mut outer)?;
+                left.extend(outer.drain(before..));
+                right_op
+            }
+            JoinType::Inner | JoinType::Left => self.lower_from(&join.right, left)?,
+        };
+        let resolver = scope_of(left.clone());
+        Ok(Op::Join(Box::new(Join {
+            kind: join.kind,
+            left: left_op,
+            right: right_op,
+            on: join
+                .on
+                .map(|on| self.lower_cond(on, &resolver))
+                .transpose()?,
+            matched: self.alloc_reg()?,
+            ret: self.alloc_reg()?,
+        })))
     }
 
     fn lower_open(
@@ -1241,6 +1290,8 @@ impl<'a> Lowerer<'a> {
         let patterns = graph_lower::path_patterns(&gm.pattern);
         graph_lower::check_paths(&gm.variables, &gm.paths, patterns).map_err(lower_error)?;
         let reach = std::mem::take(&mut self.reach_next);
+        let (table, group) = self.group_next.take().unzip();
+        let gm = table.as_ref().unwrap_or(gm);
         if self.scopes.len() >= MAX_SUBQUERY_DEPTH {
             return Err(EngineError::TooLarge("subquery nesting"));
         }
@@ -1301,7 +1352,11 @@ impl<'a> Lowerer<'a> {
             var_regs,
             read,
             paths: gm.paths.iter().map(|p| (p.variable, p.pattern)).collect(),
-            reads: StoreReads::of(gm),
+            reads: match &group {
+                Some(group) => group.reads.clone(),
+                None => StoreReads::of(gm),
+            },
+            group,
             depth: self.graph_scopes.len() as u16,
         };
         self.push_graph_subquery(SubqueryBody::Graph(Box::new(site)))
@@ -1338,6 +1393,35 @@ impl<'a> Lowerer<'a> {
             }
         };
         Ok((filters, columns))
+    }
+
+    /// The operator to lower instead of `op`, operator `id`, when it is a `GROUP BY` that
+    /// counts the rows of a graph match by one element of each, as in `partiql-eval`
+    /// ([`graph_lower::grouped_graph_match`]). The graph match below it is then lowered next, as
+    /// one that gives a row per element.
+    fn group_graph_match(
+        &mut self,
+        graph: &PlanGraph<'_>,
+        id: OpId,
+        op: &BindingsOp,
+    ) -> Result<Option<Box<BindingsOp>>> {
+        if !matches!(op, BindingsOp::GroupBy(_)) {
+            return Ok(None);
+        }
+        let scan = graph.operator(graph.single_input(id)?)?;
+        let strict = self.mode == EvaluationMode::Strict;
+        let Some(grouped) = graph_lower::grouped_graph_match(scan, op, strict) else {
+            return Ok(None);
+        };
+        let BindingsOp::Scan(partiql_logical::Scan {
+            expr: ValueExpr::GraphMatch(table),
+            ..
+        }) = &grouped.scan
+        else {
+            return Ok(None);
+        };
+        self.group_next = Some((table.as_ref().clone(), grouped.match_group));
+        Ok(Some(Box::new(grouped.group)))
     }
 
     /// GROUP BY `group` (operator `id`) over a scan of a `GRAPH_TABLE` whose rows it only
@@ -1701,7 +1785,7 @@ impl<'a> Lowerer<'a> {
             let input = record + key_count + i as u16;
             // DISTINCT changes no result of MIN, MAX, ANY and EVERY, which a duplicate can't move, but it
             // still tells the inputs apart, so a value of type JSON is refused there too, as in partiql-eval
-            let distinct = match agg.setq == partiql_logical::SetQuantifier::Distinct {
+            let distinct = match agg.setq == SetQuantifier::Distinct {
                 true => Some(GroupDistinct {
                     table: self.add_hash_table()?,
                     new: self.alloc_reg()?,
@@ -2231,7 +2315,11 @@ fn expr_refs<'e>(expr: &'e ValueExpr, out: &mut ExprRefs<'e>) {
             walk_all(&mut std::iter::once(&**base).chain(step_exprs));
         }
         ValueExpr::UnExpr(_, e) => walk_all(&mut std::iter::once(&**e)),
-        ValueExpr::BinaryExpr(_, lhs, rhs) => walk_all(&mut [&**lhs, &**rhs].into_iter()),
+        ValueExpr::BinaryExpr(..) => {
+            let (first, chain) = expr.operator_chain();
+            let rest = chain.into_iter().rev().map(|(_, right)| right);
+            walk_all(&mut std::iter::once(first).chain(rest));
+        }
         ValueExpr::DynamicLookup(lookups) => walk_all(&mut lookups.iter()),
         ValueExpr::TupleExpr(t) => walk_all(&mut t.attrs.iter().chain(&t.values)),
         ValueExpr::ListExpr(l) => walk_all(&mut l.elements.iter()),
@@ -2273,6 +2361,65 @@ fn expr_refs<'e>(expr: &'e ValueExpr, out: &mut ExprRefs<'e>) {
         ValueExpr::Json(json) => walk_all(&mut crate::json::operands(json).into_iter()),
         // Expression lowering rejects the rest
         _ => {}
+    }
+}
+
+/// The rows of the query `lowered`, each made into one value in `row`.
+fn operand_values(lowered: Lowered, row: SlotId) -> Result<Op> {
+    let shape = lowered.shape.ok_or_else(|| {
+        EngineError::InvalidPlan("a set operator's operand without a projection".to_string())
+    })?;
+    let outputs = vec![Output::Eval {
+        dst: row,
+        expr: row_value(shape.row_shape()),
+    }];
+    Ok(Op::Project(Box::new(Project {
+        input: lowered.op,
+        outputs,
+    })))
+}
+
+/// The inputs of a bag operator, in order. `a UNION b UNION c` is one union of three, whether or
+/// not its first keeps duplicates.
+fn set_op_inputs(graph: &PlanGraph<'_>, id: OpId, bag_op: &BagOp) -> Result<Vec<OpId>> {
+    let (mut first, right) = graph.two_inputs(id)?;
+    let mut inputs = vec![right];
+    while let (BagOperator::OuterUnion, BindingsOp::BagOp(inner)) =
+        (&bag_op.bag_op, graph.operator(first)?)
+    {
+        let absorbed = bag_op.setq == SetQuantifier::Distinct || inner.setq == bag_op.setq;
+        if inner.bag_op != bag_op.bag_op || !absorbed {
+            break;
+        }
+        let (left, right) = graph.two_inputs(first)?;
+        inputs.push(right);
+        first = left;
+    }
+    inputs.push(first);
+    inputs.reverse();
+    Ok(inputs)
+}
+
+fn set_op_kind(op: &BagOperator) -> Result<SetOpKind> {
+    match op {
+        BagOperator::OuterUnion => Ok(SetOpKind::Union),
+        BagOperator::OuterIntersect => Ok(SetOpKind::Intersect),
+        BagOperator::OuterExcept => Ok(SetOpKind::Except),
+        // SQL's set operators take operands of compatible columns, by position (RFC-0007),
+        // which needs their static types
+        BagOperator::Union | BagOperator::Intersect | BagOperator::Except => {
+            let name = match op {
+                BagOperator::Union => "UNION",
+                BagOperator::Intersect => "INTERSECT",
+                _ => "EXCEPT",
+            };
+            Err(EngineError::UnsupportedExpr(format!(
+                "{name} without OUTER (OUTER {name} is supported)"
+            )))
+        }
+        _ => Err(EngineError::InvalidPlan(format!(
+            "unsupported bag operator: {op:?}"
+        ))),
     }
 }
 

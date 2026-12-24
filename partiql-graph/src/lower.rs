@@ -7,13 +7,15 @@
 
 use crate::kernel::{CmpOp, Kernel, Scalar};
 use crate::plan::{self as physical, FilterId, ValueFilter};
+use crate::reach::names as names_variable;
 use crate::seed::{SeedKey, SeedRead};
+use crate::store_read::StoreReads;
 use crate::string_graph::StringGraphTypes;
 use partiql_common::{MAX_GRAPH_GROUP_DEPTH, MAX_GRAPH_QUANTIFIER_BOUND};
 use partiql_logical as logical;
 use partiql_logical::Lit;
 use partiql_logical::{
-    AggFunc, BinaryOp, BindingsOp, GraphMatchExpr, GraphMatchOutput, GroupingStrategy,
+    AggFunc, BinaryOp, BindingsOp, GraphColumn, GraphMatchExpr, GraphMatchOutput, GroupingStrategy,
     PathComponent, SetQuantifier, UnaryOp, ValueExpr, VarRefType,
 };
 use partiql_value::BindingsName;
@@ -501,22 +503,7 @@ pub fn counted_graph_match<'p>(
     else {
         return None;
     };
-    let columns: &[_] = match &graph_match.output {
-        GraphMatchOutput::Payloads => &[],
-        GraphMatchOutput::Columns(columns) => columns,
-        _ => return None,
-    };
-    let elements = graph_match
-        .variables
-        .len()
-        .saturating_sub(graph_match.paths.len());
-    let singletons = no_groups(&graph_match.pattern);
-    if !columns
-        .iter()
-        .all(|c| column_cannot_fail(&c.expr, strict, elements, singletons))
-    {
-        return None;
-    }
+    columns_cannot_fail(graph_match, strict)?;
     let BindingsOp::GroupBy(logical::GroupBy {
         strategy: GroupingStrategy::GroupFull,
         exprs,
@@ -526,17 +513,313 @@ pub fn counted_graph_match<'p>(
     else {
         return None;
     };
-    let counts_rows = |a: &logical::AggregateExpression| {
-        a.func == AggFunc::AggCount
-            && a.setq == SetQuantifier::All
-            && matches!(&a.expr, ValueExpr::Lit(lit)
-                if !matches!(lit.as_ref(), logical::Lit::Null | logical::Lit::Missing))
-    };
     if !exprs.is_empty() || aggregate_exprs.is_empty() || !aggregate_exprs.iter().all(counts_rows) {
         return None;
     }
     let names = aggregate_exprs.iter().map(|a| a.name.to_string()).collect();
     Some((graph_match, names))
+}
+
+/// The columns of `graph_match`, none for a `(g MATCH ...)`, when none can fail.
+fn columns_cannot_fail(graph_match: &GraphMatchExpr, strict: bool) -> Option<&[GraphColumn]> {
+    let columns: &[_] = match &graph_match.output {
+        GraphMatchOutput::Payloads => &[],
+        GraphMatchOutput::Columns(columns) => columns,
+        _ => return None,
+    };
+    let elements = element_count(graph_match);
+    let singletons = no_groups(&graph_match.pattern);
+    columns
+        .iter()
+        .all(|c| column_cannot_fail(&c.expr, strict, elements, singletons))
+        .then_some(columns)
+}
+
+/// The number of element variables of `graph_match`, which come first in its variables.
+fn element_count(graph_match: &GraphMatchExpr) -> usize {
+    graph_match
+        .variables
+        .len()
+        .saturating_sub(graph_match.paths.len())
+}
+
+/// Whether `aggregate` is a `COUNT` of a literal that is not NULL or MISSING, which counts rows.
+fn counts_rows(aggregate: &logical::AggregateExpression) -> bool {
+    aggregate.func == AggFunc::AggCount
+        && aggregate.setq == SetQuantifier::All
+        && matches!(&aggregate.expr, ValueExpr::Lit(lit)
+            if !matches!(lit.as_ref(), Lit::Null | Lit::Missing))
+}
+
+/// A graph match that gives one row per element of one variable with the number of its matches,
+/// not one row per match.
+#[derive(Debug, Clone)]
+pub struct MatchGroup {
+    /// The element variable.
+    pub variable: String,
+    /// The name of the attribute of each row that holds the number of matches.
+    pub matches: String,
+    /// What the match read of each variable before it was grouped, so that a graph store is
+    /// asked for the same names, with the same charges and errors.
+    pub reads: StoreReads,
+}
+
+/// A scan of a graph match and the `GROUP BY` that reads it, rewritten to match in groups.
+#[derive(Debug, Clone)]
+pub struct GroupedScan {
+    /// The scan, of a `GRAPH_TABLE` with only the columns that the keys read, all of
+    /// [`MatchGroup::variable`]. An engine adds [`MatchGroup::matches`] to each row.
+    pub scan: BindingsOp,
+    /// The `GROUP BY`, with a sum of the matches for each `COUNT`.
+    pub group: BindingsOp,
+    /// The element that the scan gives one row for, and where each row has its number of matches.
+    pub match_group: MatchGroup,
+}
+
+/// `scan` and `group` rewritten to count matches per element, when every key of `group` depends
+/// on the element of one variable alone: the matches are first grouped by that element, which
+/// an engine does while it matches, and the `GROUP BY` then groups one row per element, so it
+/// computes and compares each key once per element. The rows come in the order of each element's
+/// first match, so each group keeps its first key and its place.
+///
+/// `scan` scans, with no `AT`, a graph match with no quantified part, whose columns cannot fail
+/// ([`column_cannot_fail`]). `group` has keys that read columns of one element variable, no
+/// `GROUP AS`, and only `COUNT` aggregates of literals that are not NULL or MISSING. The rows
+/// of a `(g MATCH ...)` hold whole payloads, and a key that reads an absent property of one is
+/// an error in strict mode, so there it is only rewritten in permissive mode. For the same reason
+/// a key in strict mode names a column and steps no further into its value.
+pub fn grouped_graph_match(
+    scan: &BindingsOp,
+    group: &BindingsOp,
+    strict: bool,
+) -> Option<GroupedScan> {
+    let BindingsOp::Scan(logical::Scan {
+        expr: ValueExpr::GraphMatch(graph_match),
+        as_key,
+        at_key: None,
+    }) = scan
+    else {
+        return None;
+    };
+    let BindingsOp::GroupBy(logical::GroupBy {
+        strategy: GroupingStrategy::GroupFull,
+        exprs,
+        aggregate_exprs,
+        group_as_alias: None,
+    }) = group
+    else {
+        return None;
+    };
+    if !aggregate_exprs.iter().all(counts_rows) || !no_groups(&graph_match.pattern) {
+        return None;
+    }
+    let mut keys = vec![];
+    if !exprs
+        .values()
+        .all(|key| columns_read(key, as_key, strict, &mut keys))
+    {
+        return None;
+    }
+    let all = columns_cannot_fail(graph_match, strict)?;
+    let whole: Vec<GraphColumn>;
+    let columns = match &graph_match.output {
+        GraphMatchOutput::Payloads if strict => return None,
+        GraphMatchOutput::Payloads => {
+            whole = payload_columns(&graph_match.pattern);
+            &whole
+        }
+        _ => all,
+    };
+    let mut read: Vec<&GraphColumn> = vec![];
+    for key in keys {
+        // The lookup of a key in a row finds one column whatever the others hold.
+        let mut found = columns.iter().filter(|c| names_variable(key, &c.name));
+        let (column, None) = (found.next()?, found.next()) else {
+            return None;
+        };
+        if !read.iter().any(|c| c.name == column.name) {
+            read.push(column);
+        }
+    }
+    let mut variable: Option<&str> = None;
+    for column in &read {
+        let of = match &column.expr {
+            ValueExpr::Lit(_) => continue,
+            expr => column_variable(expr, graph_match)?,
+        };
+        if variable.is_some_and(|v| v != of) {
+            return None;
+        }
+        variable = Some(of);
+    }
+    let variable = variable?.to_string();
+    // A key may name a column in any case, and must not find the number of matches.
+    let mut matches = "$matches".to_string();
+    while columns.iter().any(|c| {
+        names_variable(
+            &BindingsName::CaseInsensitive(matches.as_str().into()),
+            &c.name,
+        )
+    }) {
+        matches.push('$');
+    }
+    let sum = |count: &logical::AggregateExpression| logical::AggregateExpression {
+        name: count.name.clone(),
+        // A value that is no graph is scanned as one row, with no count.
+        expr: ValueExpr::CoalesceExpr(logical::CoalesceExpr {
+            elements: vec![
+                ValueExpr::Path(
+                    Box::new(ValueExpr::VarRef(
+                        BindingsName::CaseSensitive(as_key.clone().into()),
+                        VarRefType::Local,
+                    )),
+                    vec![PathComponent::Key(BindingsName::CaseSensitive(
+                        matches.clone().into(),
+                    ))],
+                ),
+                ValueExpr::Lit(Box::new(Lit::Int64(1))),
+            ],
+        }),
+        func: AggFunc::AggSum,
+        setq: SetQuantifier::All,
+    };
+    let group = BindingsOp::GroupBy(logical::GroupBy {
+        strategy: GroupingStrategy::GroupFull,
+        exprs: exprs.clone(),
+        aggregate_exprs: aggregate_exprs.iter().map(sum).collect(),
+        group_as_alias: None,
+    });
+    let mut table = graph_match.as_ref().clone();
+    table.output = GraphMatchOutput::Columns(read.into_iter().cloned().collect());
+    Some(GroupedScan {
+        scan: BindingsOp::Scan(logical::Scan {
+            expr: ValueExpr::GraphMatch(Box::new(table)),
+            as_key: as_key.clone(),
+            at_key: None,
+        }),
+        group,
+        match_group: MatchGroup {
+            variable,
+            matches,
+            reads: StoreReads::of(graph_match),
+        },
+    })
+}
+
+/// Whether `key`, a key of a `GROUP BY` over the rows `row`, reads nothing that differs from row
+/// to row but columns by name, which it adds to `columns`, and raises no error of its own. A step
+/// into the value of a column is an error in strict mode when the value has no such part.
+fn columns_read<'e>(
+    key: &'e ValueExpr,
+    row: &str,
+    strict: bool,
+    columns: &mut Vec<&'e BindingsName<'static>>,
+) -> bool {
+    match key {
+        ValueExpr::Lit(_) => true,
+        ValueExpr::Path(base, steps) => match steps.as_slice() {
+            [PathComponent::Key(column), rest @ ..] => {
+                columns.push(column);
+                is_row(base, row)
+                    && (rest.is_empty() || !strict)
+                    && rest
+                        .iter()
+                        .all(|s| matches!(s, PathComponent::Key(_) | PathComponent::Index(_)))
+            }
+            _ => false,
+        },
+        // A name with no qualifier is the first of these that is not MISSING.
+        ValueExpr::DynamicLookup(lookups) => lookups.iter().all(|e| {
+            matches!(e, ValueExpr::VarRef(_, VarRefType::Global))
+                || columns_read(e, row, strict, columns)
+        }),
+        _ => false,
+    }
+}
+
+/// Whether `expr` is the variable `row` of the `FROM`, or a global of its name where `row` is
+/// MISSING.
+fn is_row(expr: &ValueExpr, row: &str) -> bool {
+    let local = match expr {
+        ValueExpr::DynamicLookup(lookups) => match lookups.as_slice() {
+            [first, rest @ ..]
+                if rest
+                    .iter()
+                    .all(|e| matches!(e, ValueExpr::VarRef(_, VarRefType::Global))) =>
+            {
+                first
+            }
+            _ => return false,
+        },
+        expr => expr,
+    };
+    matches!(local, ValueExpr::VarRef(name, VarRefType::Local) if names_variable(name, row))
+}
+
+/// The one element variable that `expr`, a column that cannot fail and is not a literal, reads.
+fn column_variable<'g>(expr: &ValueExpr, graph_match: &'g GraphMatchExpr) -> Option<&'g str> {
+    let variables = &graph_match.variables[..element_count(graph_match)];
+    match expr {
+        ValueExpr::Path(base, _) => column_variable(base, graph_match),
+        ValueExpr::VarRef(name, VarRefType::GraphElement) => {
+            let mut found = pattern_variables(&graph_match.pattern)
+                .into_iter()
+                .filter(|v| names_variable(name, v));
+            match (found.next(), found.next()) {
+                (Some(one), None) => Some(one),
+                _ => None,
+            }
+        }
+        ValueExpr::GraphElementCall(call) => match call.args.as_slice() {
+            [arg] => variables.get(arg.index).map(String::as_str),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The attributes of a row of a `(g MATCH ...)`, as `GRAPH_TABLE` columns: each named variable's
+/// payload.
+fn payload_columns(pattern: &logical::graph::PathPatternMatch) -> Vec<GraphColumn> {
+    pattern_variables(pattern)
+        .into_iter()
+        .map(|name| {
+            let element = ValueExpr::VarRef(
+                BindingsName::CaseSensitive(name.to_string().into()),
+                VarRefType::GraphElement,
+            );
+            GraphColumn::new(name.to_string(), element)
+        })
+        .collect()
+}
+
+/// The named variables of a `pattern` with [`no_groups`], each once.
+fn pattern_variables(pattern: &logical::graph::PathPatternMatch) -> Vec<&str> {
+    use logical::graph::{PathPatternMatch as P, TripleMatch};
+    fn of_triple(triple: &TripleMatch) -> Vec<&logical::graph::BindSpec> {
+        let (left, edge, right) = &triple.binders;
+        vec![left, edge, right]
+    }
+    fn add<'p>(pattern: &'p P, binders: &mut Vec<&'p logical::graph::BindSpec>) {
+        match pattern {
+            P::Node(node) => binders.push(&node.binder),
+            P::Match(triple) => binders.extend(of_triple(triple)),
+            P::Concat(series, _) => {
+                binders.extend(series.iter().flat_map(|s| &s.triples).flat_map(of_triple));
+            }
+            P::Graph(graph) => graph.patterns.iter().for_each(|p| add(p, binders)),
+            _ => {}
+        }
+    }
+    let mut binders = vec![];
+    add(pattern, &mut binders);
+    let mut names: Vec<&str> = vec![];
+    for binder in binders {
+        if !binder.is_anon() && !names.contains(&binder.0.as_str()) {
+            names.push(&binder.0);
+        }
+    }
+    names
 }
 
 /// Whether evaluating `expr` as a `GRAPH_TABLE` column records no error and does no work, so a
@@ -630,27 +913,32 @@ pub fn node_only_reads(
         // Each of these operators reads only its operands. One added later is not kept until it
         // is checked and listed here.
         ValueExpr::UnExpr(UnaryOp::Pos | UnaryOp::Neg | UnaryOp::Not, e) => each(e),
-        ValueExpr::BinaryExpr(
-            BinaryOp::And
-            | BinaryOp::Or
-            | BinaryOp::Concat
-            | BinaryOp::Eq
-            | BinaryOp::Neq
-            | BinaryOp::Gt
-            | BinaryOp::Gteq
-            | BinaryOp::Lt
-            | BinaryOp::Lteq
-            | BinaryOp::Add
-            | BinaryOp::Sub
-            | BinaryOp::Mul
-            | BinaryOp::Div
-            | BinaryOp::Mod
-            | BinaryOp::Exp
-            | BinaryOp::BitwiseAnd
-            | BinaryOp::In,
-            l,
-            r,
-        ) => each(l) && each(r),
+        ValueExpr::BinaryExpr(..) => {
+            let (first, chain) = expr.operator_chain();
+            chain.iter().all(|(op, _)| {
+                matches!(
+                    op,
+                    BinaryOp::And
+                        | BinaryOp::Or
+                        | BinaryOp::Concat
+                        | BinaryOp::Eq
+                        | BinaryOp::Neq
+                        | BinaryOp::Gt
+                        | BinaryOp::Gteq
+                        | BinaryOp::Lt
+                        | BinaryOp::Lteq
+                        | BinaryOp::Add
+                        | BinaryOp::Sub
+                        | BinaryOp::Mul
+                        | BinaryOp::Div
+                        | BinaryOp::Mod
+                        | BinaryOp::Exp
+                        | BinaryOp::BitwiseAnd
+                        | BinaryOp::In
+                )
+            }) && each(first)
+                && chain.iter().rev().all(|(_, right)| each(right))
+        }
         ValueExpr::BetweenExpr(logical::BetweenExpr { value, from, to }) => {
             each(value) && each(from) && each(to)
         }
@@ -710,11 +998,21 @@ pub fn plan_kernel(expr: &ValueExpr) -> Option<Kernel> {
             _ => return None,
         },
         ValueExpr::UnExpr(UnaryOp::Not, e) => Kernel::Not(Box::new(plan_kernel(e)?)),
-        ValueExpr::BinaryExpr(BinaryOp::And, l, r) => {
-            Kernel::And(Box::new(plan_kernel(l)?), Box::new(plan_kernel(r)?))
-        }
-        ValueExpr::BinaryExpr(BinaryOp::Or, l, r) => {
-            Kernel::Or(Box::new(plan_kernel(l)?), Box::new(plan_kernel(r)?))
+        ValueExpr::BinaryExpr(op @ (BinaryOp::And | BinaryOp::Or), ..) => {
+            let (mut first, mut kernels) = (expr, vec![]);
+            while let ValueExpr::BinaryExpr(link, l, r) = first {
+                if link != op {
+                    break;
+                }
+                kernels.push(plan_kernel(r)?);
+                first = l;
+            }
+            kernels.push(plan_kernel(first)?);
+            kernels.reverse();
+            match op {
+                BinaryOp::And => Kernel::And(kernels),
+                _ => Kernel::Or(kernels),
+            }
         }
         ValueExpr::BinaryExpr(op, l, r) => {
             let op = match op {
@@ -755,13 +1053,13 @@ pub fn seed_conjunct(
     elements: usize,
 ) -> Option<(BindingsName<'static>, SeedRead, &ValueExpr, SeedKey)> {
     fn conjuncts<'e>(expr: &'e ValueExpr, out: &mut Vec<&'e ValueExpr>) {
-        match expr {
-            ValueExpr::BinaryExpr(BinaryOp::And, l, r) => {
-                conjuncts(l, out);
-                conjuncts(r, out);
-            }
-            _ => out.push(expr),
+        let (mut first, mut rest) = (expr, vec![]);
+        while let ValueExpr::BinaryExpr(BinaryOp::And, l, r) = first {
+            rest.push(r);
+            first = l;
         }
+        out.push(first);
+        rest.into_iter().rev().for_each(|r| conjuncts(r, out));
     }
     let mut all = vec![];
     conjuncts(expr, &mut all);
@@ -798,8 +1096,15 @@ pub fn test_cannot_fail(expr: &ValueExpr, elements: usize) -> bool {
     match expr {
         ValueExpr::Lit(lit) => matches!(lit.as_ref(), Lit::Null | Lit::Missing | Lit::Bool(_)),
         ValueExpr::UnExpr(UnaryOp::Not, e) => test_cannot_fail(e, elements),
-        ValueExpr::BinaryExpr(BinaryOp::And | BinaryOp::Or, l, r) => {
-            test_cannot_fail(l, elements) && test_cannot_fail(r, elements)
+        ValueExpr::BinaryExpr(BinaryOp::And | BinaryOp::Or, ..) => {
+            let mut first = expr;
+            while let ValueExpr::BinaryExpr(BinaryOp::And | BinaryOp::Or, l, r) = first {
+                if !test_cannot_fail(r, elements) {
+                    return false;
+                }
+                first = l;
+            }
+            test_cannot_fail(first, elements)
         }
         ValueExpr::BinaryExpr(BinaryOp::Eq | BinaryOp::Neq, l, r) => {
             (element_id(l) && plain(r)) || (plain(l) && element_id(r))

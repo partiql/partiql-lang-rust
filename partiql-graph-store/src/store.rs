@@ -293,8 +293,14 @@ pub trait GraphStore: 'static {
     where
         F: FnMut(Self::Edge, Self::Node) -> ControlFlow<()>;
 
-    /// The number of edges [`Self::for_each_neighbor`] gives, when the store can tell without
-    /// reading them. A store gives `None` for every call or for none. The default is `None`.
+    /// The number of edges [`Self::for_each_neighbor`] gives, when the store can tell for less
+    /// than it costs to list them, for example by reading only that node's records. A count of
+    /// matches then reads no edge of its last step, or none at all. The query's budget is charged
+    /// one unit for each answer, whatever the store reads for it.
+    ///
+    /// A store gives `None` for every call or for none. The default is `None`. Matching takes an
+    /// answer to mean that the store has an index of the node's edges in `dir`, and may read edges
+    /// backward to save work.
     fn degree(
         &self,
         node: Self::Node,

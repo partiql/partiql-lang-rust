@@ -7,6 +7,7 @@
 use crate::arena::SlotId;
 use partiql_graph::element::ElementFn;
 use partiql_graph::kernel::KernelHint;
+use partiql_graph::lower::MatchGroup;
 use partiql_graph::plan::{FilterId, PathPatternMatch};
 use partiql_graph::seed::{SeedKey, SeedRead};
 use partiql_graph::store_read::StoreReads;
@@ -46,6 +47,8 @@ pub(crate) struct GraphSiteCode {
     pub(crate) paths: Vec<(usize, usize)>,
     /// What the expressions read of each variable, for a graph in a store.
     pub(crate) reads: StoreReads,
+    /// Set when the match gives a row per element of one variable, not per match.
+    pub(crate) group: Option<MatchGroup>,
     /// How many graph matches this one is inside: the frame it binds.
     pub(crate) depth: u16,
 }
