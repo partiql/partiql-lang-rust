@@ -7,6 +7,7 @@ use crate::error::LexError;
 
 use crate::lexer::{InternalLexResult, LexResult, PartiqlLexer, Spanned, Token};
 
+use crate::nesting::MAX_NESTING;
 use crate::token_parser::{BufferedToken, TokenParser};
 use once_cell::sync::Lazy;
 use partiql_common::syntax::line_offset_tracker::LineOffsetTracker;
@@ -283,6 +284,8 @@ where
     fn_exprs: &'input FnExprSet<'input>,
     parser: TokenParser<'input, 'tracker>,
     buff: VecDeque<InternalLexResult<'input>>,
+    /// The function expressions being rewritten, each inside the one before it.
+    depth: usize,
 }
 
 type Substitutions<'input> = Vec<Option<SpannedTokenVec<'input>>>;
@@ -302,6 +305,7 @@ where
             fn_exprs,
             parser: TokenParser::new(PartiqlLexer::new(input, tracker)),
             buff: VecDeque::with_capacity(20),
+            depth: 0,
         }
     }
 
@@ -347,11 +351,16 @@ where
             (_, tok, _) => tok.is_fn_non_reserved().then_some(tok_txt),
         };
 
-        if let Some(id) = fn_candidate {
+        // The nesting check stops a query whose brackets match before it gets this deep. One whose
+        // brackets don't match can get here. Its tokens stay as written, and the parser reports it.
+        if let Some(id) = fn_candidate.filter(|_| self.depth < MAX_NESTING) {
             if let Some(((_, Token::OpenParen, _), _)) = self.parser.peek_n(next_idx) {
                 if let Some(fn_expr) = self.fn_exprs.find(id) {
                     let mark = self.parser.consumed();
-                    let replacement = match self.rewrite_fn_expr(fn_expr) {
+                    self.depth += 1;
+                    let rewritten = self.rewrite_fn_expr(fn_expr);
+                    self.depth -= 1;
+                    let replacement = match rewritten {
                         Ok(rewrites) => rewrites,
                         // Defensive only: `rewrite_fn_expr` fails only when the token after the
                         // name is not `(`, which the `peek_n` above has ruled out. A function

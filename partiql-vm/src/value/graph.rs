@@ -421,7 +421,9 @@ fn datetime_from_value(value: &partiql_value::DateTime) -> std::result::Result<V
 pub(super) fn to_value(value: &ValueOwned) -> std::result::Result<Value, String> {
     Ok(match value {
         ValueOwned::Json(node) => {
-            Value::from(crate::json::item_of(node).map_err(|e| e.to_string())?)
+            let item = crate::json::item_of(node)
+                .map_err(|e| format!("has a value of type JSON that cannot be copied: {e}"))?;
+            Value::from(item)
         }
         ValueOwned::Missing => Value::Missing,
         ValueOwned::Null => Value::Null,
