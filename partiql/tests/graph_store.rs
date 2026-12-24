@@ -239,9 +239,10 @@ fn queries(query: &str) -> [String; 2] {
 
 #[test]
 fn a_store_gives_what_the_same_graph_in_memory_gives() {
-    let counting = handle(store().with_label_counts());
+    // A graph in memory lists the nodes of each label, so a store that does the same work does too.
+    let counting = handle(store().with_label_lists().with_label_counts());
     // Graphs in memory count the edges of a node, which changes the work of a search.
-    let store = handle(store().with_kept_degrees());
+    let store = handle(store().with_label_lists().with_kept_degrees());
     let memory = graph_value(in_memory());
     let whole = "SELECT VALUE r FROM (g MATCH (x:Person) -[e]-> (y)) AS r".to_string();
     for query in QUERIES.iter().flat_map(|q| queries(q)).chain([whole]) {
@@ -289,6 +290,7 @@ fn every_kind_of_graph_keeps_the_rules_of_a_store() {
     let labels = ["Person", "Admin", "City", "Knows", "Inside", "Of", "Nobody"];
     let keys = [SeedKey::Int(25), SeedKey::Int(1), SeedKey::Str("Ann")];
     check_store(&store(), &labels, &keys).expect("the store");
+    check_store(&store().with_label_lists(), &labels, &keys).expect("the store with label lists");
     check_store(&store().with_seeds(), &labels, &keys).expect("the store with an index");
     check_store(&store().with_label_counts(), &labels, &keys).expect("the store with counts");
     check_store(&store().with_degrees(), &labels, &keys).expect("the store with degrees");
@@ -317,6 +319,29 @@ fn every_kind_of_graph_keeps_the_rules_of_a_store() {
         .expect("a graph");
     check_store(&graph, &labels, &keys).expect("a graph with undirected edges");
     check_store(&**graph.topology(), &labels, &keys).expect("a topology");
+}
+
+/// A store that lists the nodes of a label gives the rows of one that does not, for one unit less
+/// for each node without the label.
+#[test]
+fn a_label_list_of_the_store_saves_a_scan() {
+    let scanned = handle(store());
+    let listed = handle(store().with_label_lists());
+    // A conjunction and a union are read by a scan in both.
+    for (label, without) in [
+        ("Person", 2),
+        ("City", 5),
+        ("Knows", 6),
+        ("Person&Admin", 0),
+    ] {
+        let text = rows(&format!("MATCH (x:{label}) COLUMNS (ELEMENT_ID(x) AS i)"));
+        for strict in [false, true] {
+            let (expected, scan) = both(&scanned, strict, usize::MAX, &text);
+            let (found, used) = both(&listed, strict, usize::MAX, &text);
+            assert_eq!(found, expected, "{text}");
+            assert_eq!(used + without, scan, "{text}");
+        }
+    }
 }
 
 /// Wherever the store fails, the query is an error on each engine and never a short answer.
@@ -349,11 +374,17 @@ fn a_store_failure_is_an_error_at_every_call() {
             .to_string(),
         "SELECT VALUE r FROM (g MATCH ANY SHORTEST (x WHERE x.name = 'Ann') -[e]->+ (y WHERE y.name = 'Cy')) AS r".to_string(),
     ];
-    // A store that keeps no counts by label has its nodes read instead, and one with no degrees
-    // has its edges listed.
+    // A store that keeps no counts or lists by label has its nodes read instead, and one with no
+    // degrees has its edges listed.
     let stores = [
         || store().with_seeds(),
-        || store().with_seeds().with_label_counts().with_degrees(),
+        || {
+            store()
+                .with_seeds()
+                .with_label_lists()
+                .with_label_counts()
+                .with_degrees()
+        },
     ];
     for (text, stored) in texts
         .iter()

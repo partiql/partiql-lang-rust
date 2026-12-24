@@ -1467,16 +1467,17 @@ fn run_with_limit(mode: EvaluationMode, query: &str, limit: usize) -> Result<Val
 #[test]
 fn the_graph_binding_limit_is_fatal_in_both_modes() {
     // Past max_graph_bindings, the query stops with an error, also in PERMISSIVE mode. Each
-    // of the three path patterns costs 14 nodes tested and 6 paths, the cross product of the
-    // first two 36 rows of width 3, past a limit of 80, and all of it 60 + 108 + 648 = 816.
+    // of the three path patterns costs 6 nodes tested, those with the label, and 6 paths, the
+    // cross product of the first two 36 rows of width 3, past a limit of 80, and all of it
+    // 36 + 108 + 648 = 792.
     let query = "SELECT * FROM (g MATCH (a:Account), (b:Account), (c:Account))";
     let limited = |pattern: usize, limit: usize| {
         vec![format!("the query's graph matching passed its limit of {limit} units of work (max_graph_bindings) at path pattern {pattern} of 3")]
     };
     for strict in [false, true] {
         assert_eq!(run_with_limit(mode(strict), query, 80), Err(limited(2, 80)));
-        assert_eq!(run_with_limit(mode(strict), query, 50), Err(limited(3, 50)));
-        let rows = run_with_limit(mode(strict), query, 816).expect("within the limit");
+        assert_eq!(run_with_limit(mode(strict), query, 30), Err(limited(3, 30)));
+        let rows = run_with_limit(mode(strict), query, 792).expect("within the limit");
         assert!(matches!(rows, Value::Bag(b) if b.len() == 216));
         // `usize::MAX` is in effect no limit; `0` allows no work.
         assert!(run_with_limit(mode(strict), query, usize::MAX).is_ok());
@@ -1492,22 +1493,22 @@ fn the_graph_binding_limit_is_fatal_in_both_modes() {
         Err(limited(2, 80))
     );
     // One budget covers the query: a lateral match spends it across the outer rows. Each row
-    // costs 2 * 20 for its patterns and 36 rows of width 2, so three rows cost 336.
+    // costs 2 * 12 for its patterns and 36 rows of width 2, so three rows cost 288.
     let lateral = "SELECT * FROM << 1, 2, 3 >> AS t, (g MATCH (a:Account), (b:Account))";
-    assert!(run_with_limit(mode(false), lateral, 336).is_ok());
+    assert!(run_with_limit(mode(false), lateral, 288).is_ok());
     assert_eq!(
-        run_with_limit(mode(false), lateral, 335),
+        run_with_limit(mode(false), lateral, 287),
         Err(vec![
-            "the query's graph matching passed its limit of 335 units of work (max_graph_bindings) at path pattern 2 of 2"
+            "the query's graph matching passed its limit of 287 units of work (max_graph_bindings) at path pattern 2 of 2"
                 .to_string()
         ])
     );
-    assert!(run_with_limit(mode(false), lateral, 112).is_err());
+    assert!(run_with_limit(mode(false), lateral, 96).is_err());
     // So does a match in a subquery, evaluated once per outer row.
     let nested = "SELECT VALUE (SELECT VALUE COUNT(*) FROM (g MATCH (a:Account), (b:Account))) FROM << 1, 2, 3 >>";
     for strict in [false, true] {
-        assert!(run_with_limit(mode(strict), nested, 336).is_ok());
-        assert!(run_with_limit(mode(strict), nested, 335).is_err());
+        assert!(run_with_limit(mode(strict), nested, 288).is_ok());
+        assert!(run_with_limit(mode(strict), nested, 287).is_err());
     }
     // Path expansion and hash joins stop partway in PERMISSIVE mode too.
     for (query, pattern, patterns) in [
