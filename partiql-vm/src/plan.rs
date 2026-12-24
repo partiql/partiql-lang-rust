@@ -1473,6 +1473,15 @@ impl<'vm> QueryIterator<'vm> {
                     regs[*dst as usize] = regs[*src as usize];
                 }
 
+                Inst::LoadConst { dst, const_idx } => {
+                    let Some(value) = program.constant(*const_idx) else {
+                        return Some(Err(EngineError::IllegalState(
+                            "invalid const index".to_string(),
+                        )));
+                    };
+                    regs[*dst as usize] = value;
+                }
+
                 Inst::Json {
                     site,
                     input,
