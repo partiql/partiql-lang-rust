@@ -1097,9 +1097,9 @@ mod tests {
             panic!("one column");
         };
         let c = *c;
-        let ExecutionResult::Query(rows) = vm.execute().expect("execute");
+        let ExecutionResult::Query(mut rows) = vm.execute().expect("execute");
         let mut out = vec![];
-        for row in rows {
+        while let Some(row) = rows.next() {
             let row = row.expect("a row");
             let view = row.get_value_view(c).expect("column c");
             out.push(match view.get_type() {

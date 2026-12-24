@@ -933,7 +933,27 @@ pub struct Program {
 // 2. After construction, the arena is never mutated - it only serves as backing storage
 // 3. All ValueRef references into the arena are read-only
 // 4. The arena and consts are co-owned by Program and dropped together
+// 5. Every other field is Sync, which the check below holds to
 unsafe impl Sync for Program {}
+
+// Does not compile if a field of [`Program`] other than its arena is not `Sync`.
+const _: fn(&Program) = |program| {
+    fn sync<T: Sync>(_: &T) {}
+    let Program {
+        insts,
+        consts,
+        arena: _,
+        const_refs,
+        keys,
+        reg_count,
+        slot_count,
+        graph,
+        json_sites,
+        strict,
+    } = program;
+    sync(&(insts, consts, const_refs, keys));
+    sync(&(reg_count, slot_count, graph, json_sites, strict));
+};
 
 impl Clone for Program {
     fn clone(&self) -> Self {
