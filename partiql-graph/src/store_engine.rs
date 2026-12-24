@@ -83,6 +83,19 @@ impl<'o, S: GraphStore, H: GraphHost> StoreEngine<'o, S, H> {
         usize::try_from(self.store.node_count()).unwrap_or(usize::MAX)
     }
 
+    /// The work of one answer of [`GraphStore::degree`]. Where the store reads each edge to count
+    /// it, that is the work of listing them. It is charged after the read, so a match reads at
+    /// most one node's edges past its budget.
+    fn degree_cost(&self, degree: &Result<u64, StoreError>) -> usize {
+        match degree {
+            Ok(steps) if self.store.degree_reads_steps() => usize::try_from(*steps)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(STEP_READ_COST)
+                .max(STEP_COUNT_COST),
+            _ => STEP_COUNT_COST,
+        }
+    }
+
     /// Stops the match because the store failed.
     fn store_failed(&self, error: StoreError) -> Stop {
         let (pattern, patterns) = self.pattern.get();
@@ -376,6 +389,41 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
         Ok(result)
     }
 
+    fn steps_to_read(
+        &self,
+        from: &S::Node,
+        step: &TripleStepMatch<StoreTypes<S>>,
+    ) -> Option<Result<usize, Stop>> {
+        // The slots and the label `expand` reads.
+        let label = match &step.spec.triple.e.label {
+            LabelFilter::Never => return Some(Ok(0)),
+            LabelFilter::Named(label) => Some(*label),
+            _ => None,
+        };
+        let (in_, undirected, out) = slots(&step.spec.dir);
+        let mut steps = 0usize;
+        for (wanted, adjacent) in [
+            (undirected, Adjacent::Undirected),
+            (out, Adjacent::Out),
+            (in_, Adjacent::In),
+        ] {
+            if !wanted {
+                continue;
+            }
+            let degree = self.store.degree(*from, adjacent, label)?;
+            if let Err(stop) = self.charge(self.degree_cost(&degree)) {
+                return Some(Err(stop));
+            }
+            match degree {
+                Ok(degree) => {
+                    steps = steps.saturating_add(usize::try_from(degree).unwrap_or(usize::MAX));
+                }
+                Err(e) => return Some(Err(self.store_failed(e))),
+            }
+        }
+        Some(Ok(steps))
+    }
+
     fn work_done(&self) -> usize {
         self.stats.work.get()
     }
@@ -631,18 +679,10 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
             _ => return None,
         };
         let steps = self.store.degree(*from, adjacent, label)?;
-        // Where the store reads each edge to count it, the work is that of listing them. It is
-        // charged after the read, so a match reads at most one node's edges past its budget.
-        let read = match &steps {
-            Ok(steps) if self.store.degree_reads_steps() => usize::try_from(*steps)
-                .unwrap_or(usize::MAX)
-                .saturating_mul(STEP_READ_COST),
-            _ => 0,
-        };
         let units = except
             .len()
             .saturating_mul(EDGE_LOOKUP_COST)
-            .saturating_add(read.max(STEP_COUNT_COST));
+            .saturating_add(self.degree_cost(&steps));
         if let Err(stop) = self.charge(units) {
             return Some(Err(stop));
         }

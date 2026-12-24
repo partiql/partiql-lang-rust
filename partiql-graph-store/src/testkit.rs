@@ -88,12 +88,13 @@ pub struct ShardedTestStore {
     /// Whether [`GraphStore::seed`] answers, and whether it breaks its order.
     seeds: bool,
     seeds_backwards: bool,
+    /// Whether [`GraphStore::degree`] answers, and whether the store says that it reads each edge
+    /// for it.
+    degrees: bool,
+    degree_reads_steps: bool,
     /// Whether the store counts its elements by label, and whether it counts one too many.
     counts: bool,
     miscounts: Option<ElemKind>,
-    /// Whether the store answers [`GraphStore::degree`], and then whether it says that it reads
-    /// each edge for it.
-    degrees: Option<bool>,
 }
 
 impl ShardedTestStore {
@@ -109,9 +110,10 @@ impl ShardedTestStore {
             all_labeled: false,
             seeds: false,
             seeds_backwards: false,
+            degrees: false,
+            degree_reads_steps: true,
             counts: false,
             miscounts: None,
-            degrees: None,
         }
     }
 
@@ -127,6 +129,18 @@ impl ShardedTestStore {
         self.with_seeds()
     }
 
+    /// The store with the number of edges of each node.
+    pub fn with_degrees(mut self) -> Self {
+        self.degrees = true;
+        self
+    }
+
+    /// The store with the number of edges of each node, which says that it reads no edge for it.
+    pub fn with_kept_degrees(mut self) -> Self {
+        self.degree_reads_steps = false;
+        self.with_degrees()
+    }
+
     /// The store with counts of its elements by label. It gives a group per element, so the same
     /// labels come many times. A real store that could do no better would keep no counts.
     pub fn with_label_counts(mut self) -> Self {
@@ -139,13 +153,6 @@ impl ShardedTestStore {
     pub fn with_wrong_label_counts(mut self, kind: ElemKind) -> Self {
         self.miscounts = Some(kind);
         self.with_label_counts()
-    }
-
-    /// The store with an answer to [`GraphStore::degree`]. `reads_steps` is what it says of
-    /// [`GraphStore::degree_reads_steps`].
-    pub fn with_degrees(mut self, reads_steps: bool) -> Self {
-        self.degrees = Some(reads_steps);
-        self
     }
 
     /// The store, failing every call after the first `calls`.
@@ -345,31 +352,20 @@ impl GraphStore for ShardedTestStore {
             Adjacent::In => &shard.nodes[at].into,
             Adjacent::Undirected => return Ok(()),
         };
-        for (edge, has, other) in steps {
-            if label.is_none_or(|label| label == *has) && f(*edge, *other).is_break() {
+        // The edges that end at a node come in another order than those that start there.
+        let last = steps.len().saturating_sub(1);
+        for at in 0..steps.len() {
+            let at = if dir == Adjacent::In { last - at } else { at };
+            let (edge, has, other) = steps[at];
+            if label.is_none_or(|label| label == has) && f(edge, other).is_break() {
                 break;
             }
         }
         Ok(())
     }
 
-    fn degree(
-        &self,
-        node: u64,
-        dir: Adjacent,
-        label: Option<u32>,
-    ) -> Option<Result<u64, StoreError>> {
-        self.degrees?;
-        let mut steps = 0;
-        let read = self.for_each_neighbor(node, dir, label, |_, _| {
-            steps += 1;
-            ControlFlow::Continue(())
-        });
-        Some(read.map(|()| steps))
-    }
-
     fn degree_reads_steps(&self) -> bool {
-        self.degrees.unwrap_or(true)
+        self.degree_reads_steps
     }
 
     fn read(&self, elem: ElemKey, prop: u32) -> Result<PropRead<'_, NoNative>, StoreError> {
@@ -398,6 +394,22 @@ impl GraphStore for ShardedTestStore {
             }
         }
         Ok(())
+    }
+
+    fn degree(
+        &self,
+        node: u64,
+        dir: Adjacent,
+        label: Option<u32>,
+    ) -> Option<Result<u64, StoreError>> {
+        self.degrees.then(|| {
+            let mut steps = 0;
+            self.for_each_neighbor(node, dir, label, |_, _| {
+                steps += 1;
+                ControlFlow::Continue(())
+            })?;
+            Ok(steps)
+        })
     }
 
     fn element_id(&self, elem: ElemKey) -> Result<Cow<'_, str>, StoreError> {

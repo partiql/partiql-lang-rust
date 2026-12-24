@@ -59,8 +59,8 @@ pub(crate) const GROUP_COUNT_COST: usize = 1;
 ///   [`Self::count_two_steps`] visits;
 /// - one unit per head kept as a path of length 0, in [`Self::heads`];
 /// - one unit per adjacency entry read: each step [`Self::expand`] reads, each step count
-///   [`Self::count_steps`], [`Self::count_steps_except`] and [`Self::count_two_steps`] read
-///   from the index, and each edge [`Self::count_steps_except`] looks up;
+///   [`Self::count_steps`], [`Self::count_steps_except`], [`Self::count_two_steps`] and
+///   [`Self::steps_to_read`] read from the index, and each edge [`Self::count_steps_except`] looks up;
 /// - one unit per group of elements [`Self::count_nodes`] and [`Self::count_edges`] read;
 /// - the units of each WHERE it evaluates.
 ///
@@ -86,6 +86,18 @@ pub trait GraphExpand<GT: GraphTypes> {
     /// [`GraphEvaluator::count_rows`](crate::evaluator::GraphEvaluator::count_rows) count paths
     /// without keeping them in a set.
     fn expand(&self, from: &GT::NodeId, step: &TripleStepMatch<GT>) -> Result<Steps<GT>, Stop>;
+
+    /// The number of steps [`Self::expand`] reads from the graph for `from` and `step`, before
+    /// any test, for one unit of work per slot of the index read, or per step where the store
+    /// reads each to count them. `None`, with nothing charged, when the graph cannot tell. A
+    /// search for a path between two nodes then starts from the first node alone.
+    fn steps_to_read(
+        &self,
+        _from: &GT::NodeId,
+        _step: &TripleStepMatch<GT>,
+    ) -> Option<Result<usize, Stop>> {
+        None
+    }
 
     /// Spends `units` units of work, for paths kept and join rows.
     fn charge(&self, units: usize) -> Result<(), Stop>;
