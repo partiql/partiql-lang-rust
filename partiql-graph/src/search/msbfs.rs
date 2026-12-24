@@ -21,7 +21,7 @@ use crate::result::{PathPatternNodes, Slot};
 use crate::types::GraphTypes;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
-use std::rc::Rc;
+use std::ops::Range;
 
 /// The most sources a batch runs together.
 pub(super) const LANES: usize = 512;
@@ -229,8 +229,9 @@ type Pending = (usize, SmallVec<[u32; 4]>, SmallVec<[Slot; 4]>);
 /// The parents of a state for one lane: each state before it, with the edge between.
 type Parents<GT> = SmallVec<[(u32, <GT as GraphTypes>::EdgeId); 1]>;
 
-/// The states node-only moves reach, shared, and the units of work finding them took.
-type Closure<GT> = (Rc<[Reached<GT>]>, usize);
+/// The states node-only moves reach, as a range of [`Batch::arena`], and the units of work
+/// finding them took.
+type Closure = (Range<usize>, usize);
 
 /// The search of one batch of sources.
 struct Batch<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> {
@@ -247,7 +248,12 @@ struct Batch<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> {
     reached: Vec<FxHashSet<GT::NodeId>>,
     /// The result of each [`Self::closure`] so far, so that lanes and the rebuild share it.
     /// Memory follows charged work: each entry is an arrival a lane paid for.
-    memo: FxHashMap<State<GT>, Closure<GT>>,
+    memo: FxHashMap<State<GT>, Closure>,
+    /// The states of every closure in `memo`, one after another, so that a new vertex
+    /// allocates no list of its own.
+    arena: Vec<Reached<GT>>,
+    /// The stack of [`Self::closure`], kept for its capacity.
+    pending: Vec<Pending>,
 }
 
 impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
@@ -258,7 +264,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
         pc: usize,
         vertex: &GT::NodeId,
         counts: &SmallVec<[u32; 4]>,
-    ) -> Result<Closure<GT>, Stop> {
+    ) -> Result<Closure, Stop> {
         let at = State {
             vertex: vertex.clone(),
             pc,
@@ -269,30 +275,30 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
             return Ok((reached.clone(), *units));
         }
         let before = self.graph.work_done();
-        let reached = self.closure(pc, vertex, counts)?;
+        let start = self.arena.len();
+        self.closure(pc, vertex, counts)?;
         // What the closure charged, its WHEREs included.
         let units = self.graph.work_done().saturating_sub(before);
-        let reached: Rc<[Reached<GT>]> = reached.into();
+        let reached = start..self.arena.len();
         self.memo.insert(at, (reached.clone(), units));
         Ok((reached, units))
     }
 
-    /// The states that node-only moves reach from `pc` at `vertex` with `counts`, in the order
-    /// the depth-first search tries them.
+    /// Appends to the arena the states that node-only moves reach from `pc` at `vertex` with
+    /// `counts`, in the order the depth-first search tries them.
     fn closure(
-        &self,
+        &mut self,
         pc: usize,
         vertex: &GT::NodeId,
         counts: &SmallVec<[u32; 4]>,
-    ) -> Result<Vec<Reached<GT>>, Stop> {
+    ) -> Result<(), Stop> {
         let program = self.program;
-        let mut out = vec![];
-        let mut stack: Vec<Pending> = vec![(pc, counts.clone(), SmallVec::new())];
-        while let Some((mut pc, mut counts, mut slots)) = stack.pop() {
+        self.pending.push((pc, counts.clone(), SmallVec::new()));
+        while let Some((mut pc, mut counts, mut slots)) = self.pending.pop() {
             loop {
                 match program.ops[pc] {
                     Op::Edge { .. } | Op::End => {
-                        out.push((
+                        self.arena.push((
                             State {
                                 vertex: vertex.clone(),
                                 pc,
@@ -330,7 +336,8 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
                             if leave {
                                 // Tried after leaving, as the depth-first search does.
                                 self.graph.charge(cost)?;
-                                stack.push((info.enter + 1, counts.clone(), slots.clone()));
+                                self.pending
+                                    .push((info.enter + 1, counts.clone(), slots.clone()));
                             } else {
                                 self.graph.charge(cost)?;
                                 pc = info.enter + 1;
@@ -347,8 +354,8 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
                 }
             }
         }
-        // `stack` is LIFO, so a repetition pushed while leaving is tried after the leave.
-        Ok(out)
+        // `pending` is LIFO, so a repetition pushed while leaving is tried after the leave.
+        Ok(())
     }
 
     fn intern(&mut self, state: State<GT>) -> u32 {
@@ -374,9 +381,9 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
         for (lane, source) in sources.iter().enumerate() {
             active = active.or(M::bit(lane));
             let (reached, _) = self.reach(0, source, &SmallVec::new())?;
-            for (state, _) in reached.iter() {
+            for at in reached {
                 self.graph.charge(1)?;
-                let id = self.intern(state.clone());
+                let id = self.intern(self.arena[at].0.clone());
                 let bits = next.entry(id).or_default();
                 *bits = bits.or(M::bit(lane));
             }
@@ -428,8 +435,8 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
                 for (edge, vertex) in steps {
                     let (reached, units) = self.reach(state.pc + 1, &vertex, &state.counts)?;
                     self.graph.charge(units.saturating_mul(others))?;
-                    for (to, _) in reached.iter() {
-                        let to = self.intern(to.clone());
+                    for at in reached {
+                        let to = self.intern(self.arena[at].0.clone());
                         let new = lanes.and_not(self.seen[to as usize]);
                         if new.is_empty() {
                             continue;
@@ -574,7 +581,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'_, GT, G, M> {
         to: &State<GT>,
     ) -> Result<SmallVec<[Slot; 4]>, Stop> {
         let (reached, _) = self.reach(pc, vertex, counts)?;
-        reached
+        self.arena[reached]
             .iter()
             .find(|(state, _)| state == to)
             .map(|(_, slots)| slots.clone())
@@ -625,6 +632,8 @@ fn batch<GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask>(
         ends: vec![vec![]; sources.len()],
         reached: vec![FxHashSet::default(); sources.len()],
         memo: FxHashMap::default(),
+        arena: vec![],
+        pending: vec![],
     };
     batch.run(sources, targets)?;
     for (lane, source) in sources.iter().enumerate() {
