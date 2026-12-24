@@ -73,6 +73,7 @@ use crate::error::{JsonError, JsonLimit};
 use crate::num::{Dec, NumericCause};
 
 use item::{Computed, Item, Tag};
+pub(crate) use run::member_steps_bound;
 
 /// The most work one SQL/JSON path call may do. One step is one item visited or added, one pair compared, or one
 /// item converted, at the places where PLK's evaluator checks for an interrupt. A key scan, a long string or a big

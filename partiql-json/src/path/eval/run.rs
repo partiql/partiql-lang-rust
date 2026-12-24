@@ -43,6 +43,19 @@ const RANGE_BYTES: usize = mem::size_of::<(i64, i64)>();
 /// A string comparison or scan costs one step per this many bytes it reads.
 pub(super) const BYTES_PER_STEP: usize = 64;
 
+/// The fewest bytes of text a step of a member scan takes, for [`member_steps_bound`].
+const MEMBER_BYTES_PER_STEP: usize = 4;
+
+/// At least the steps that `keys` member steps, such as `$.a.b`, take over a text of `text_len` bytes. Keep it in step
+/// with the charges in `Run::member_into`.
+///
+/// Each key takes 1 step, and this counts 2. A member examined takes 1 step and at least 5 bytes of text. Comparing
+/// its key takes 1 step for each [`BYTES_PER_STEP`] bytes of the key, which are in the text too.
+pub(crate) fn member_steps_bound(text_len: usize, keys: usize) -> usize {
+    const { assert!(MEMBER_BYTES_PER_STEP <= 5 && MEMBER_BYTES_PER_STEP <= BYTES_PER_STEP) };
+    (text_len / MEMBER_BYTES_PER_STEP).saturating_add(keys.saturating_mul(2))
+}
+
 /// The bytes an arena entry takes in the arena's buffer.
 const COMPUTED_BYTES: usize = mem::size_of::<Computed>();
 
@@ -694,9 +707,9 @@ impl<'a, 'm> Run<'a, 'm> {
                 }
                 Some(k) => {
                     // UA075: the first member with the key. Each member examined beyond the first costs a step,
-                    // and each key compare one step per 64 bytes. The scan is charged when it ends: one scan
-                    // reads at most one object, which the tape cap bounds. `text_member` in `ops/run.rs` bounds these
-                    // charges without running this, so change the two together.
+                    // and each key compare one step per `BYTES_PER_STEP` bytes. The scan is charged when it
+                    // ends: one scan reads at most one object, which the tape cap bounds. `member_steps_bound` must
+                    // stay at or above these charges.
                     let found = obj.find(k.as_bytes());
                     self.tick(u64::try_from(found.examined.saturating_sub(1)).unwrap_or(u64::MAX))?;
                     let per_key = k.len() / BYTES_PER_STEP;

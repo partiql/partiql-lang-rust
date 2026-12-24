@@ -248,7 +248,8 @@ fn target(
 }
 
 /// Checks the value that starts with `b` at `pos`, inside `open` containers, by the rules of the fast path. Returns
-/// where it ends. `objects` is room for its stack: whether each container opened here is an object, outermost first.
+/// where it ends. When `fast.rs` gets a new reason to give up, it belongs here too. `objects` is room for its stack:
+/// whether each container opened here is an object, outermost first.
 #[allow(clippy::too_many_arguments)]
 fn skip_value(
     s: &[u8],
@@ -315,7 +316,8 @@ fn skip_value(
     }
 }
 
-/// Checks a number that starts at `start`, as `number` in `fast.rs` does. Returns where it ends.
+/// Checks a number that starts at `start`, as `number` in `fast.rs` does, so change the two together. Returns where
+/// it ends.
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn skip_number(s: &[u8], text: &str, start: usize) -> Option<usize> {
     let int_start = start + usize::from(s[start] == b'-');
