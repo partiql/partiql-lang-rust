@@ -28,7 +28,7 @@ pub enum Expr {
     Neq(Box<Expr>, Box<Expr>),
     Compare(Comparison, Box<Expr>, Box<Expr>),
     /// `left AND right` (`dominant` false) or `left OR right` (`dominant` true). If `skip`, `right`
-    /// is not evaluated when `left` is `dominant` (see `ValueExpr::is_always_boolean`).
+    /// is not evaluated when `left` is `dominant` (see `ValueExpr::is_boolean_or_unknown`).
     Logical {
         dominant: bool,
         left: Box<Expr>,
@@ -2999,7 +2999,7 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
             }
             ValueExpr::BinaryExpr(op, left, right) => {
                 let left = self.lower_expr(left)?;
-                let skip = right.is_always_boolean();
+                let skip = right.is_boolean_or_unknown();
                 let right = self.lower_expr(right)?;
                 match op {
                     partiql_logical::BinaryOp::Add => Ok(Expr::Add(left.into(), right.into())),

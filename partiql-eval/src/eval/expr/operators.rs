@@ -121,7 +121,7 @@ impl BindEvalExpr for EvalOpUnary {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum EvalOpBinary {
     // Logical ops. The left operand skips the right one when it decides the result, if `skip`
-    // (see `ValueExpr::is_always_boolean`).
+    // (see `ValueExpr::is_boolean_or_unknown`).
     And { skip: bool },
     Or { skip: bool },
 
