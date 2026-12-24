@@ -182,6 +182,7 @@ impl Arena {
         }
     }
 
+    #[inline]
     fn graph_count(&self) -> usize {
         // SAFETY: a length read; no reference into the list escapes
         unsafe { (*self.graphs.get()).len() }
