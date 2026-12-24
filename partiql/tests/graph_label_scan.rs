@@ -217,7 +217,8 @@ fn an_index_and_a_label_give_what_the_scan_gives() {
                         // partiql-eval reads the same graph value in each run: the first asks for
                         // the index, and the second builds it. The VM makes its own graph each time.
                         for _ in 0..2 {
-                            assert_eq!(run(&graph, strict, usize::MAX, &seeded).0, expected);
+                            let rows = run(&graph, strict, usize::MAX, &seeded).0;
+                            assert_eq!(rows, expected, "{what}");
                         }
                         let (rows, used) = run(&graph, strict, usize::MAX, &seeded);
                         assert_eq!((&rows, used), (&expected, scan), "{what}");
