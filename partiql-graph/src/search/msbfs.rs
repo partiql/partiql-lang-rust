@@ -13,6 +13,8 @@
 //! The state, parents and finished lanes of a batch are one owned [`Batch`], so batches could
 //! run on other threads. Work is charged per lane: what a search from that source alone would
 //! read, so the budget does not depend on how sources are batched.
+//!
+//! One source and one target can be searched from both ends instead: see [`meet`].
 
 use super::{Op, PathProgram, HEAD};
 use crate::engine::{GraphEngine, Stop};
@@ -21,7 +23,12 @@ use crate::result::{PathPatternNodes, Slot};
 use crate::types::GraphTypes;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
+use std::hash::Hash;
 use std::ops::Range;
+
+use meet::Meet;
+
+mod meet;
 
 /// The most sources a batch runs together.
 pub(super) const LANES: usize = 512;
@@ -257,6 +264,23 @@ struct Batch<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> {
 }
 
 impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
+    fn new(program: &'p PathProgram<GT>, graph: &'p G, kind: SearchKind, lanes: usize) -> Self {
+        Batch {
+            program,
+            graph,
+            kind,
+            ids: FxHashMap::default(),
+            states: vec![],
+            seen: vec![],
+            parents: FxHashMap::default(),
+            ends: vec![vec![]; lanes],
+            reached: vec![FxHashSet::default(); lanes],
+            memo: FxHashMap::default(),
+            arena: vec![],
+            pending: vec![],
+        }
+    }
+
     /// [`Self::closure`], computed once per batch. Every call charges its units of work, as a
     /// search from one source alone would.
     fn reach(
@@ -600,6 +624,14 @@ pub(super) fn run<GT: GraphTypes, G: GraphEngine<GT>>(
     targets: Option<&FxHashSet<GT::NodeId>>,
 ) -> Result<Vec<PathPatternNodes<GT>>, Stop> {
     let mut rows = vec![];
+    if let Some((source, target)) = one_pair(heads, targets) {
+        if let Some(meet) = Meet::new(program, graph) {
+            let mut batch = Batch::<'_, GT, G, u64>::new(program, graph, kind, 1);
+            batch.meet(&meet, source, target)?;
+            batch.rows(0, source, &mut rows)?;
+            return Ok(rows);
+        }
+    }
     if heads.len() <= NARROW_LANES {
         batch::<GT, G, u64>(program, graph, kind, heads, targets, &mut rows)?;
     } else {
@@ -613,6 +645,20 @@ pub(super) fn run<GT: GraphTypes, G: GraphEngine<GT>>(
     Ok(rows)
 }
 
+/// The one source and the one target, when they are two vertices. A closed path is left to the
+/// search from the source, since both ends would start on the same vertex.
+fn one_pair<'a, N: Eq + Hash>(
+    heads: &'a [N],
+    targets: Option<&'a FxHashSet<N>>,
+) -> Option<(&'a N, &'a N)> {
+    let ([source], Some(targets)) = (heads, targets) else {
+        return None;
+    };
+    let target = targets.iter().next()?;
+    (targets.len() == 1 && target != source && super::both_ends_allowed())
+        .then_some((source, target))
+}
+
 fn batch<GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask>(
     program: &PathProgram<GT>,
     graph: &G,
@@ -621,20 +667,7 @@ fn batch<GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask>(
     targets: Option<&FxHashSet<GT::NodeId>>,
     rows: &mut Vec<PathPatternNodes<GT>>,
 ) -> Result<(), Stop> {
-    let mut batch: Batch<'_, GT, G, M> = Batch {
-        program,
-        graph,
-        kind,
-        ids: FxHashMap::default(),
-        states: vec![],
-        seen: vec![],
-        parents: FxHashMap::default(),
-        ends: vec![vec![]; sources.len()],
-        reached: vec![FxHashSet::default(); sources.len()],
-        memo: FxHashMap::default(),
-        arena: vec![],
-        pending: vec![],
-    };
+    let mut batch: Batch<'_, GT, G, M> = Batch::new(program, graph, kind, sources.len());
     batch.run(sources, targets)?;
     for (lane, source) in sources.iter().enumerate() {
         batch.rows(lane, source, rows)?;

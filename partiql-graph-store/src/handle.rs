@@ -96,6 +96,7 @@ trait DynStore: Send + Sync {
         label: Option<u64>,
         f: &mut dyn FnMut(u64, u64) -> ControlFlow<()>,
     ) -> Result<(), StoreError>;
+    fn reads_backward(&self) -> bool;
     fn degree(
         &self,
         node: u64,
@@ -178,6 +179,10 @@ impl<S: GraphStore<Native = NoNative> + Send + Sync> DynStore for S {
         GraphStore::for_each_neighbor(self, key(node)?, dir, label, |e, n| {
             f(e.to_u64(), n.to_u64())
         })
+    }
+
+    fn reads_backward(&self) -> bool {
+        GraphStore::reads_backward(self)
     }
 
     fn degree(
@@ -278,6 +283,10 @@ impl GraphStore for GraphStoreHandle {
         F: FnMut(u64, u64) -> ControlFlow<()>,
     {
         self.0.for_each_neighbor(node, dir, label, &mut f)
+    }
+
+    fn reads_backward(&self) -> bool {
+        self.0.reads_backward()
     }
 
     fn degree(

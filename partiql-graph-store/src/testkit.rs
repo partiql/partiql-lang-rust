@@ -88,6 +88,7 @@ pub struct ShardedTestStore {
     /// Whether [`GraphStore::seed`] answers, and whether it breaks its order.
     seeds: bool,
     seeds_backwards: bool,
+    one_way: bool,
 }
 
 impl ShardedTestStore {
@@ -103,6 +104,7 @@ impl ShardedTestStore {
             all_labeled: false,
             seeds: false,
             seeds_backwards: false,
+            one_way: false,
         }
     }
 
@@ -116,6 +118,12 @@ impl ShardedTestStore {
     pub fn with_backward_seeds(mut self) -> Self {
         self.seeds_backwards = true;
         self.with_seeds()
+    }
+
+    /// Says that the store does not read edges backward fast.
+    pub fn one_way(mut self) -> Self {
+        self.one_way = true;
+        self
     }
 
     /// The store, failing every call after the first `calls`.
@@ -315,8 +323,12 @@ impl GraphStore for ShardedTestStore {
             Adjacent::In => &shard.nodes[at].into,
             Adjacent::Undirected => return Ok(()),
         };
-        for (edge, has, other) in steps {
-            if label.is_none_or(|label| label == *has) && f(*edge, *other).is_break() {
+        // The edges that end at a node come in another order than those that start there.
+        let last = steps.len().saturating_sub(1);
+        for at in 0..steps.len() {
+            let at = if dir == Adjacent::In { last - at } else { at };
+            let (edge, has, other) = steps[at];
+            if label.is_none_or(|label| label == has) && f(edge, other).is_break() {
                 break;
             }
         }
@@ -349,6 +361,10 @@ impl GraphStore for ShardedTestStore {
             }
         }
         Ok(())
+    }
+
+    fn reads_backward(&self) -> bool {
+        !self.one_way
     }
 
     fn element_id(&self, elem: ElemKey) -> Result<Cow<'_, str>, StoreError> {

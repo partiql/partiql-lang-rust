@@ -81,6 +81,13 @@ pub trait GraphExpand<GT: GraphTypes> {
     /// without keeping them in a set.
     fn expand(&self, from: &GT::NodeId, step: &TripleStepMatch<GT>) -> Result<Steps<GT>, Stop>;
 
+    /// Whether [`Self::expand`] reads the edges that end at a node about as fast as those that
+    /// start there. If not, a search for a path between two nodes starts from the first node
+    /// alone. The default is `false`.
+    fn expands_backward(&self) -> bool {
+        false
+    }
+
     /// Spends `units` units of work, for paths kept and join rows.
     fn charge(&self, units: usize) -> Result<(), Stop>;
 

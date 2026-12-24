@@ -283,6 +283,14 @@ pub trait GraphStore: 'static {
     where
         F: FnMut(Self::Edge, Self::Node) -> ControlFlow<()>;
 
+    /// Whether [`Self::for_each_neighbor`] reads `In` about as fast as `Out`. A store with no
+    /// index of the edges that end at a node gives `false`. A search for a shortest path between
+    /// two nodes then never reads edges backward to save work. A pattern that asks for incoming
+    /// edges still does. The default is `true`.
+    fn reads_backward(&self) -> bool {
+        true
+    }
+
     /// The number of edges [`Self::for_each_neighbor`] gives, when the store can tell without
     /// reading them. A store gives `None` for every call or for none. The default is `None`.
     fn degree(

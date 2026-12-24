@@ -354,6 +354,10 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
         Ok(result)
     }
 
+    fn expands_backward(&self) -> bool {
+        self.store.reads_backward()
+    }
+
     fn work_done(&self) -> usize {
         self.stats.work.get()
     }
