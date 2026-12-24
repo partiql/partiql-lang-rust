@@ -23,32 +23,39 @@ use std::cmp::Ordering;
 const EMPTY: ValueRef<'static> = ValueRef::Missing;
 const INVALID: ValueRef<'static> = ValueRef::Null;
 
-/// Fold `input` into `accum`.
+/// The registers of SUM's accumulator: the sum so far, and its carry. A sum of integers wraps, and the carry counts
+/// the 2^64s it lost, so the total is exact and doesn't depend on the order of the inputs. The carry is written
+/// only when a sum wraps.
+pub(crate) const SUM_REGS: usize = 2;
+const CARRY: usize = 1;
+
+/// Fold `input` into the accumulator at the start of `accum`.
 pub(crate) fn step<'a>(
     func: AggFunc,
-    accum: ValueRef<'a>,
+    accum: &mut [ValueRef<'a>],
     input: ValueRef<'a>,
     strict: bool,
-) -> Result<ValueRef<'a>> {
+) -> Result<()> {
     if matches!(input, ValueRef::Null | ValueRef::Missing) {
-        return Ok(accum);
+        return Ok(());
     }
     if let AggFunc::Count = func {
-        return Ok(match accum {
-            ValueRef::I64(n) => ValueRef::I64(n.checked_add(1).ok_or_else(overflow)?),
+        accum[0] = match accum[0] {
+            ValueRef::I64(n) => ValueRef::I64(n.checked_add(1).ok_or_else(out_of_range)?),
             _ => ValueRef::I64(1),
-        });
+        };
+        return Ok(());
     }
-    if matches!(accum, ValueRef::Null) {
-        return Ok(INVALID);
+    if matches!(accum[0], ValueRef::Null) {
+        return Ok(());
     }
     let taken = match func {
-        AggFunc::Sum | AggFunc::Avg => match (accum, is_number(input)) {
+        AggFunc::Sum | AggFunc::Avg => match (accum[0], is_number(input)) {
             (_, false) => None,
             (ValueRef::Missing, true) => Some(input),
-            (accum, true) => Some(add(accum, input, strict)?),
+            (_, true) => Some(add(accum, input, strict)?),
         },
-        AggFunc::Min | AggFunc::Max => Some(match accum {
+        AggFunc::Min | AggFunc::Max => Some(match accum[0] {
             ValueRef::Missing => input,
             // Comparing the input with the result so far would reach a value of type JSON
             accum if compare::contains_json(&input) || compare::contains_json(&accum) => {
@@ -65,7 +72,7 @@ pub(crate) fn step<'a>(
                 }
             }
         }),
-        AggFunc::Any | AggFunc::Every => match (accum, input) {
+        AggFunc::Any | AggFunc::Every => match (accum[0], input) {
             (ValueRef::Missing, ValueRef::Bool(b)) => Some(ValueRef::Bool(b)),
             (ValueRef::Bool(a), ValueRef::Bool(b)) => Some(ValueRef::Bool(match func {
                 AggFunc::Any => a || b,
@@ -75,46 +82,56 @@ pub(crate) fn step<'a>(
         },
         AggFunc::Count => unreachable!("counted above"),
     };
-    match taken {
-        Some(value) => Ok(value),
-        None if strict => Err(EngineError::TypeError(format!(
-            "{} cannot aggregate a value of type {}",
-            name(func),
-            type_name(&input)
-        ))),
-        None => Ok(INVALID),
-    }
+    accum[0] = match taken {
+        Some(value) => value,
+        None if strict => {
+            return Err(EngineError::TypeError(format!(
+                "{} cannot aggregate a value of type {}",
+                name(func),
+                type_name(&input)
+            )))
+        }
+        None => INVALID,
+    };
+    Ok(())
 }
 
-/// The result of an aggregate from its accumulator. AVG's also needs its count.
-pub(crate) fn finish<'a>(
-    func: AggFunc,
-    accum: ValueRef<'a>,
-    count: ValueRef<'a>,
-) -> Result<ValueRef<'a>> {
-    Ok(match (func, accum) {
+/// The result of an aggregate from its accumulator. AVG keeps its count after its sum.
+///
+/// SQL:2023 leaves the type of SUM of integers to the implementation. As in Kotlin 1.9.0, it is an INTEGER if the
+/// total fits, and a DECIMAL if not. A total out of the range of a DECIMAL is an error in both modes.
+pub(crate) fn finish<'a>(func: AggFunc, accum: &[ValueRef<'a>]) -> Result<ValueRef<'a>> {
+    Ok(match (func, accum[0]) {
         (AggFunc::Count, ValueRef::Missing) => ValueRef::I64(0),
-        (AggFunc::Count, accum) => accum,
+        (AggFunc::Count, count) => count,
         (_, ValueRef::Missing) => ValueRef::Null,
         (_, ValueRef::Null) => ValueRef::Missing,
+        (AggFunc::Sum, ValueRef::I64(low)) => {
+            let total = integer_total(low, accum);
+            match i64::try_from(total) {
+                Ok(total) => ValueRef::I64(total),
+                Err(_) => ValueRef::Decimal(decimal(total)?),
+            }
+        }
         (AggFunc::Avg, sum) => {
-            let ValueRef::I64(count) = count else {
-                return Err(EngineError::IllegalState(format!("AVG count {count:?}")));
+            let ValueRef::I64(count) = accum[SUM_REGS] else {
+                return Err(EngineError::IllegalState(format!(
+                    "AVG count {:?}",
+                    accum[SUM_REGS]
+                )));
+            };
+            let average = |total: Decimal| {
+                let average = total.checked_div(Decimal::from(count));
+                average.map(ValueRef::Decimal).ok_or_else(out_of_range)
             };
             match sum {
-                ValueRef::I64(n) => ValueRef::Decimal(
-                    Decimal::from(n)
-                        .checked_div(Decimal::from(count))
-                        .ok_or_else(overflow)?,
-                ),
-                ValueRef::Decimal(d) => {
-                    ValueRef::Decimal(d.checked_div(Decimal::from(count)).ok_or_else(overflow)?)
-                }
+                ValueRef::I64(low) => average(decimal(integer_total(low, accum))?)?,
+                ValueRef::Decimal(total) => average(total)?,
                 ValueRef::F64(f) => ValueRef::F64(f / count as f64),
                 other => other,
             }
         }
-        (_, accum) => accum,
+        (_, result) => result,
     })
 }
 
@@ -151,12 +168,12 @@ pub(crate) fn over_collection<'a>(
         true => compare::distinct(&items, arena)?,
         false => items,
     };
-    let (mut accum, mut count) = (EMPTY, EMPTY);
+    let mut accum = [EMPTY; SUM_REGS + 1];
     for item in items {
-        accum = step(func, accum, item, strict)?;
-        count = step(AggFunc::Count, count, item, strict)?;
+        step(func, &mut accum, item, strict)?;
+        step(AggFunc::Count, &mut accum[SUM_REGS..], item, strict)?;
     }
-    finish(func, accum, count)
+    finish(func, &accum)
 }
 
 fn is_number(v: ValueRef<'_>) -> bool {
@@ -178,21 +195,27 @@ fn name(func: AggFunc) -> &'static str {
     }
 }
 
-/// `a + b` for two numbers. A float with no decimal value (NaN, infinity) meeting a decimal
-/// makes the sum invalid (MISSING), or in strict mode is an error, as in the legacy evaluator.
-fn add<'a>(a: ValueRef<'a>, b: ValueRef<'a>, strict: bool) -> Result<ValueRef<'a>> {
-    let checked = |sum: Option<Decimal>| sum.map(ValueRef::Decimal).ok_or_else(overflow);
-    Ok(match (a, b) {
+/// The sum of the accumulator `accum` and `input`, two numbers. A float with no decimal value (NaN, infinity) meeting
+/// a decimal makes the sum invalid (MISSING), or in strict mode is an error, as in the legacy evaluator.
+fn add<'a>(accum: &mut [ValueRef<'a>], input: ValueRef<'a>, strict: bool) -> Result<ValueRef<'a>> {
+    let checked = |sum: Option<Decimal>| sum.map(ValueRef::Decimal).ok_or_else(out_of_range);
+    Ok(match (accum[0], input) {
         (ValueRef::I64(a), ValueRef::I64(b)) => {
-            ValueRef::I64(a.checked_add(b).ok_or_else(overflow)?)
+            let (sum, wrapped) = a.overflowing_add(b);
+            if wrapped {
+                carry(accum, b)
+            }
+            ValueRef::I64(sum)
         }
         (ValueRef::F64(a), ValueRef::F64(b)) => ValueRef::F64(a + b),
-        (ValueRef::I64(i), ValueRef::F64(f)) | (ValueRef::F64(f), ValueRef::I64(i)) => {
-            ValueRef::F64(i as f64 + f)
+        (ValueRef::I64(low), ValueRef::F64(f)) => {
+            ValueRef::F64(integer_total(low, accum) as f64 + f)
         }
-        (ValueRef::I64(i), ValueRef::Decimal(d)) | (ValueRef::Decimal(d), ValueRef::I64(i)) => {
-            checked(d.checked_add(Decimal::from(i)))?
+        (ValueRef::F64(f), ValueRef::I64(i)) => ValueRef::F64(f + i as f64),
+        (ValueRef::I64(low), ValueRef::Decimal(d)) => {
+            checked(decimal(integer_total(low, accum))?.checked_add(d))?
         }
+        (ValueRef::Decimal(d), ValueRef::I64(i)) => checked(d.checked_add(Decimal::from(i)))?,
         (ValueRef::Decimal(a), ValueRef::Decimal(b)) => checked(a.checked_add(b))?,
         (ValueRef::F64(f), ValueRef::Decimal(d)) | (ValueRef::Decimal(d), ValueRef::F64(f)) => {
             match Decimal::from_f64(f).filter(|_| f.is_finite()) {
@@ -211,8 +234,32 @@ fn add<'a>(a: ValueRef<'a>, b: ValueRef<'a>, strict: bool) -> Result<ValueRef<'a
     })
 }
 
-fn overflow() -> EngineError {
-    EngineError::Arithmetic("overflow".to_string())
+/// Counts a sum of integers that wrapped when it took `input`.
+#[cold]
+#[inline(never)]
+fn carry(accum: &mut [ValueRef<'_>], input: i64) {
+    accum[CARRY] = ValueRef::I64(carried(accum) + input.signum());
+}
+
+fn carried(accum: &[ValueRef<'_>]) -> i64 {
+    match accum[CARRY] {
+        ValueRef::I64(carry) => carry,
+        _ => 0,
+    }
+}
+
+/// The exact total of an accumulator of integers whose sum so far is `low`.
+fn integer_total(low: i64, accum: &[ValueRef<'_>]) -> i128 {
+    (i128::from(carried(accum)) << i64::BITS) + i128::from(low)
+}
+
+fn decimal(total: i128) -> Result<Decimal> {
+    Decimal::try_from_i128_with_scale(total, 0).map_err(|_| out_of_range())
+}
+
+#[cold]
+fn out_of_range() -> EngineError {
+    EngineError::Arithmetic("the total is out of range".to_string())
 }
 
 #[cfg(test)]
