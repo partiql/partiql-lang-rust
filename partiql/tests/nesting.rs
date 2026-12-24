@@ -534,7 +534,7 @@ fn assert_too_large(query: String, expected: &'static [LexicalError<'static>]) {
             let [ParseError::LexicalError(error)] = &errors[..] else {
                 panic!("{errors:?}: {query}");
             };
-            assert!(expected.contains(&error.inner), "{error}: {query}");
+            assert!(expected.contains(&error.inner), "{}: {query}", error.inner);
         }
     });
 }
