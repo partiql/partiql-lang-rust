@@ -133,7 +133,7 @@ impl GraphStore for GraphTopology {
     }
 
     #[inline]
-    fn degree_reads_steps(&self) -> bool {
+    fn degree_reads_edges(&self) -> bool {
         false
     }
 
@@ -282,8 +282,8 @@ impl GraphStore for SimpleGraph {
         GraphStore::degree(&**self.topology(), node, dir, label)
     }
 
-    fn degree_reads_steps(&self) -> bool {
-        false
+    fn degree_reads_edges(&self) -> bool {
+        GraphStore::degree_reads_edges(&**self.topology())
     }
 
     fn read(&self, elem: GElemRef, prop: u32) -> Result<PropRead<'_, Value>, StoreError> {

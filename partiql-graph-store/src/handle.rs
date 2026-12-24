@@ -105,7 +105,7 @@ trait DynStore: Send + Sync {
         dir: Adjacent,
         label: Option<u64>,
     ) -> Option<Result<u64, StoreError>>;
-    fn degree_reads_steps(&self) -> bool;
+    fn degree_reads_edges(&self) -> bool;
     fn read(&self, elem: ElemKey, prop: u64) -> Result<PropRead<'_, NoNative>, StoreError>;
     fn for_each_prop(
         &self,
@@ -209,8 +209,8 @@ impl<S: GraphStore<Native = NoNative> + Send + Sync> DynStore for S {
         }
     }
 
-    fn degree_reads_steps(&self) -> bool {
-        GraphStore::degree_reads_steps(self)
+    fn degree_reads_edges(&self) -> bool {
+        GraphStore::degree_reads_edges(self)
     }
 
     fn read(&self, e: ElemKey, prop: u64) -> Result<PropRead<'_, NoNative>, StoreError> {
@@ -324,8 +324,8 @@ impl GraphStore for GraphStoreHandle {
         self.0.degree(node, dir, label)
     }
 
-    fn degree_reads_steps(&self) -> bool {
-        self.0.degree_reads_steps()
+    fn degree_reads_edges(&self) -> bool {
+        self.0.degree_reads_edges()
     }
 
     fn read(&self, elem: ElemKey, prop: u64) -> Result<PropRead<'_, NoNative>, StoreError> {

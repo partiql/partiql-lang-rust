@@ -88,7 +88,7 @@ impl<'o, S: GraphStore, H: GraphHost> StoreEngine<'o, S, H> {
     /// most one node's edges past its budget.
     fn degree_cost(&self, degree: &Result<u64, StoreError>) -> usize {
         match degree {
-            Ok(steps) if self.store.degree_reads_steps() => usize::try_from(*steps)
+            Ok(steps) if self.store.degree_reads_edges() => usize::try_from(*steps)
                 .unwrap_or(usize::MAX)
                 .saturating_mul(STEP_READ_COST)
                 .max(STEP_COUNT_COST),
@@ -553,7 +553,7 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
         // The count reads the store at each node of a scan, and a scan that collects its nodes
         // first would hold them all before anything is charged. It charges at the end, so it
         // would also read every edge first where a degree does.
-        if !S::REENTRANT || self.store.degree_reads_steps() {
+        if !S::REENTRANT || self.store.degree_reads_edges() {
             return None;
         }
         // One direction each, so no directed self-loop is skipped. The paths that reach a
