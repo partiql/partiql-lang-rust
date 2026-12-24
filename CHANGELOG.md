@@ -237,6 +237,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
+- partiql-vm: a subquery runs only when its value is read. One on the right of `AND` or `OR`, or in a later argument of `COALESCE`, no longer runs, or raises its errors, when the operands before it decide.
 - partiql-eval: `MISSING OR TRUE` is `TRUE`, `MISSING AND FALSE` is `FALSE` and `NOT MISSING` is `NULL`, as with `NULL`. `NULL AND 1` and `NULL OR 1` are now `MISSING` ([#958](https://github.com/partiql/partiql-lang-rust/pull/958)).
 - partiql-vm (EXPERIMENTAL): `AND` and `OR` skip a comparison or another predicate on the right when the left operand decides the result, as in partiql-eval ([#958](https://github.com/partiql/partiql-lang-rust/pull/958)).
 - partiql-ast: pretty-printing `SELECT DISTINCT` and `SELECT ALL` no longer panics.

@@ -24,7 +24,7 @@
 use crate::arena::SlotId;
 use crate::catalog::CompilationContext;
 use crate::error::{count_u16, EngineError, Result};
-use crate::expr::{Expr, Inst, Program, ProgramBuilder};
+use crate::expr::{Expr, Inst, Program, ProgramBuilder, SubqueryCall};
 use crate::graph_match::{GraphSiteCode, GroupSiteCode, Routine, SiteOutput};
 use crate::lower_ir::{
     self, Aggregate, Collect, Cond, Distinct, Filter, GraphSite, GroupSite, Join, JoinType, Limit,
@@ -34,7 +34,7 @@ use crate::lower_ir::{
 use crate::plan::{CompiledPlan, EvaluationMode};
 use crate::value::ValueOwned;
 use partiql_logical::{BindingsOp, LogicalPlan};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 pub struct PlanCompiler<'a> {
     compilation_context: &'a CompilationContext,
@@ -262,8 +262,18 @@ type Row<'r, 'q> = &'r mut dyn FnMut(&mut Emitter<'q>) -> Result<()>;
 struct Emitter<'q> {
     query: &'q Query,
     asm: Asm,
-    /// The entry of each subquery's subroutine, once emitted. Index = subquery id.
-    subqueries: Vec<Option<Label>>,
+    /// The subroutine of each subquery that is called. Index = subquery id.
+    subqueries: Vec<Option<Subroutine>>,
+    /// The subqueries from this id up have been emitted.
+    emitted_from: usize,
+}
+
+/// The subroutine of a subquery, emitted after everything that calls it.
+#[derive(Clone, Copy)]
+struct Subroutine {
+    entry: Label,
+    /// Where its temporaries start: past those of every expression that calls it.
+    free_reg: SlotId,
 }
 
 impl<'q> Emitter<'q> {
@@ -274,6 +284,7 @@ impl<'q> Emitter<'q> {
             query,
             asm: Asm::new(builder),
             subqueries: vec![None; query.subqueries.len()],
+            emitted_from: query.subqueries.len(),
         }
     }
 
@@ -290,6 +301,15 @@ impl<'q> Emitter<'q> {
                     Ok(())
                 })?;
                 self.asm.push(Inst::Halt);
+            }
+        }
+        // A subquery is lowered after those inside it, and after the catalog objects it reads, so
+        // everything that calls it has a higher id, or is the query itself
+        for id in (0..self.subqueries.len()).rev() {
+            self.emitted_from = id;
+            if let Some(sub) = self.subqueries[id] {
+                self.asm.b.next_reg = sub.free_reg;
+                self.emit_subquery(&self.query.subqueries[id], sub.entry)?;
             }
         }
         self.asm.check_len()?;
@@ -963,36 +983,48 @@ impl<'q> Emitter<'q> {
         Ok(())
     }
 
-    /// Emit `expr`, evaluated into `dst`, after the subqueries it reads. Every expression is
-    /// emitted here: compiling one that reads a subquery anywhere else fails. Each subquery
-    /// runs once, though lowering may copy an operand (`a >= b` reads `b` twice).
+    /// Emit `expr`, evaluated into `dst`. Every expression is emitted here. A subquery runs where
+    /// `expr` reads it, so one in an operand that `AND`, `OR` or `COALESCE` skips does not run.
     fn emit_expr(&mut self, expr: &'q Expr, dst: SlotId) -> Result<()> {
-        let mut ids = vec![];
-        expr.for_each_subquery(&mut |id| {
-            if !ids.contains(&id) {
-                ids.push(id)
+        self.asm.b.emit_expr(expr, dst)?;
+        let mut called = FxHashSet::default();
+        for call in std::mem::take(&mut self.asm.b.calls) {
+            // Running a correlated subquery again frees the value of the last run, which the
+            // expression may still read. Lowering gives each one in the query its own id
+            let once = self.query.subqueries[call.id as usize].once.is_some();
+            if !called.insert(call.id) && !once {
+                return Err(EngineError::IllegalState(format!(
+                    "an expression runs subquery {} twice",
+                    call.id
+                )));
             }
-        });
-        for id in ids {
-            self.call_subquery(id as usize)?;
+            self.complete_call(&call)?;
         }
-        self.asm.b.subqueries_run = true;
-        let emitted = self.asm.b.emit_expr(expr, dst);
-        self.asm.b.subqueries_run = false;
-        emitted
+        Ok(())
     }
 
-    /// Run subquery `id`: a call of its subroutine, emitted the first time.
-    fn call_subquery(&mut self, id: usize) -> Result<()> {
-        let entry = match self.subqueries[id] {
-            Some(entry) => entry,
-            None => {
-                let entry = self.emit_subquery(&self.query.subqueries[id])?;
-                self.subqueries[id] = Some(entry);
-                entry
-            }
+    /// Fill in the operands of `call`, in the current routine.
+    fn complete_call(&mut self, call: &SubqueryCall) -> Result<()> {
+        let id = call.id as usize;
+        if id >= self.emitted_from {
+            return Err(EngineError::IllegalState(format!(
+                "subquery {id} is called after it was emitted"
+            )));
+        }
+        let mut sub = match self.subqueries[id] {
+            Some(sub) => sub,
+            None => Subroutine {
+                entry: self.asm.label(),
+                free_reg: call.free_reg,
+            },
         };
-        self.asm.gosub(self.query.subqueries[id].ret, entry);
+        sub.free_reg = sub.free_reg.max(call.free_reg);
+        self.subqueries[id] = Some(sub);
+        self.asm.b.insts[call.at] = Inst::Gosub {
+            ret_reg: self.query.subqueries[id].ret,
+            target: 0,
+        };
+        self.asm.fixups.push((self.asm.current, call.at, sub.entry));
         Ok(())
     }
 
@@ -1004,7 +1036,7 @@ impl<'q> Emitter<'q> {
     /// subquery never calls itself, so its return register is free whenever it is called. Its
     /// scans would reset the scratch bank, which holds the temporaries of the expression
     /// reading it (and of the others of the same step), so it raises the bank's floor while
-    /// it runs:
+    /// it runs. Its temporary registers are above the ones that expression is using:
     /// ```text
     ///   SUB:  [if once: goto done]
     ///         ScratchEnter
@@ -1017,8 +1049,7 @@ impl<'q> Emitter<'q> {
     ///         [once = true]
     ///   done: Return
     /// ```
-    fn emit_subquery(&mut self, subquery: &'q Subquery) -> Result<Label> {
-        let entry = self.asm.label();
+    fn emit_subquery(&mut self, subquery: &'q Subquery, entry: Label) -> Result<()> {
         let caller = self.asm.begin_routine(entry);
         let done = self.asm.label();
         if let Some(once) = subquery.once {
@@ -1078,7 +1109,7 @@ impl<'q> Emitter<'q> {
             ret_reg: subquery.ret,
         });
         self.asm.resume(caller);
-        Ok(entry)
+        Ok(())
     }
 
     /// A routine that a graph instruction runs in a nested run of the dispatch loop: `body`,
