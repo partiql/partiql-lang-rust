@@ -62,6 +62,7 @@ const FORMS: &[Form] = &[
     expr((2, 0), "(1 + ", ")"),
     expr((1, 1), "(", " + 1)"),
     expr((1, 0), "x[", "]"),
+    expr((2, 0), "x[CAST(", " AS STRING)]"),
     // Function calls and special forms
     expr((1, 0), "ABS(", ")"),
     expr((1, 0), "COLL_SUM(", ")"),
@@ -748,6 +749,7 @@ fn long_lists_run() {
     for (first, next, last) in [
         ("x", ".a", ""),
         ("x", "[1]['a']", ""),
+        ("x", "[CAST(x AS STRING)]", ""),
         ("[1", ", x", "]"),
         ("x IN (1", ", x", ")"),
         ("CASE", " WHEN x = 2 THEN 1", " END"),

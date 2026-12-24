@@ -130,6 +130,8 @@ pub enum PathStep {
     Key(BindingsName<'static>),
     /// `[index]`: the element of a list at a position.
     Index(Expr),
+    /// `[CAST(key AS STRING)]`: the attribute of a tuple with the name a string gives.
+    ComputedKey(Expr),
 }
 
 // TODO: Implement fully
@@ -487,6 +489,16 @@ pub enum Inst {
         base: SlotId,
         key_idx: u16,
         exact: bool,
+        strict: bool,
+    },
+    /// `base[key]`: the attribute of the tuple `base` with the name the string `key` gives, in its own case.
+    /// A NULL key of a tuple gives NULL. A step that finds no value is MISSING, or in strict mode an error
+    /// unless `base` is NULL. A NULL `base` is MISSING, as for `PropertyStep`, where partiql-lang-kotlin gives
+    /// NULL for a NULL struct (see #844).
+    GetKey {
+        dst: u16,
+        base: u16,
+        key: u16,
         strict: bool,
     },
     /// `base[index]`: element `index` (from 0) of the list `base`. A NULL or MISSING base is
@@ -1958,6 +1970,15 @@ impl Program {
                     }
                 };
             }
+            Inst::GetKey {
+                dst,
+                base,
+                key,
+                strict,
+            } => {
+                let (base, key) = (regs[*base as usize], regs[*key as usize]);
+                regs[*dst as usize] = computed_key(base, key, *strict)?;
+            }
             Inst::CallUdf {
                 dst,
                 func_idx,
@@ -2670,6 +2691,16 @@ impl ExprCompiler<'_> {
                     strict,
                 })
             }
+            PathStep::ComputedKey(key) => {
+                let key = self.compile_expr(key)?;
+                let strict = self.builder.strict;
+                self.emit(|dst| Inst::GetKey {
+                    dst,
+                    base,
+                    key,
+                    strict,
+                })
+            }
             PathStep::Key(name) => self.compile_key_step(base, name),
         })
     }
@@ -3001,10 +3032,7 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
     }
 
     /// Apply path `components` to `base`: a key step reads an attribute, an index step an
-    /// element of a list. The planner writes `a['k']` as a key step, so a computed key
-    /// (`KeyExpr`) never reaches the VM. A computed index the VM can't type is read as a list
-    /// index, so `{'a': 1}[CAST('a' AS STRING)]`, which the spec reads as tuple navigation, is
-    /// MISSING here, as in the legacy evaluator (see #750).
+    /// element of a list.
     fn path_tail(&self, base: Expr, components: &[PathComponent]) -> Result<Expr> {
         let steps = components
             .iter()
@@ -3020,6 +3048,7 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
         match component {
             &PathComponent::Index(i) => Ok(PathStep::Index(Expr::Literal(ValueOwned::I64(i)))),
             PathComponent::IndexExpr(index) => self.lower_expr(index).map(PathStep::Index),
+            PathComponent::KeyExpr(key) => self.lower_expr(key).map(PathStep::ComputedKey),
             _ => Err(EngineError::UnsupportedExpr(format!(
                 "unsupported path component: {component:?}"
             ))),
@@ -3586,6 +3615,40 @@ fn path_step_on_json() -> EngineError {
     EngineError::Json(JsonError::not_supported(feature::PATH_STEP))
 }
 
+/// The most characters of a computed key that an error shows, as it can be as large as the input.
+const KEY_PREVIEW_CHARS: usize = 32;
+
+/// The attribute of `base` with the name `key` gives (see [`Inst::GetKey`]). It stays out of the interpreter loop.
+#[inline(never)]
+fn computed_key<'a>(base: ValueRef<'a>, key: ValueRef<'a>, strict: bool) -> Result<ValueRef<'a>> {
+    match (base, key) {
+        (ValueRef::Json(_), _) => return Err(path_step_on_json()),
+        (ValueRef::Null, _) => return Ok(ValueRef::Missing),
+        (ValueRef::Tuple(_), ValueRef::Null) => return Ok(ValueRef::Null),
+        (ValueRef::Tuple(tuple), ValueRef::Str(key)) => {
+            if let Some(field) = tuple.fields.iter().find(|f| f.name == key) {
+                return Ok(field.value);
+            }
+        }
+        _ => {}
+    }
+    if !strict {
+        return Ok(ValueRef::Missing);
+    }
+    let step = match key {
+        ValueRef::Str(key) => {
+            let start: String = key.chars().take(KEY_PREVIEW_CHARS).collect();
+            let cut = if start.len() < key.len() { "..." } else { "" };
+            format!("{start:?}{cut}")
+        }
+        key => compare::type_name(&key).to_string(),
+    };
+    Err(EngineError::TypeError(format!(
+        "path step `[{step}]` found no value in a value of type `{}`",
+        compare::type_name(&base)
+    )))
+}
+
 /// `operator`, as written, doesn't take an operand of type JSON: FUNCTION_TYPE_MISMATCH, an error in strict mode and
 /// MISSING in permissive mode, before any NULL or MISSING rule, as partiql-lang-kotlin 1.9.0's dispatch gives.
 fn undefined_on_json<'a>(operator: &'static str, strict: bool) -> Result<ValueRef<'a>> {
@@ -3770,6 +3833,7 @@ impl ValueOperands {
             Inst::GetIndex {
                 dst, base, index, ..
             } => ops(Some(dst), &[base, index]),
+            Inst::GetKey { dst, base, key, .. } => ops(Some(dst), &[base, key]),
             Inst::LikeMatch { dst, value, .. } => ops(Some(dst), &[value]),
             Inst::Overlaps { dst, lhs, rhs, .. } => ops(Some(dst), &[lhs, rhs]),
             Inst::LikeDynamicMatch {

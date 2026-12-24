@@ -303,11 +303,13 @@ impl Lowerer<'_> {
         let mut steps = Vec::with_capacity(path.steps.len());
         for step in &path.steps {
             let step = match step {
-                PathStep::PathProject(step) | PathStep::PathIndex(step) => match &*step.index {
-                    // In `a.b` and `a[b]`, `b` is an attribute name, not a variable.
+                PathStep::PathProject(step) => match &*step.index {
+                    // In `a.b`, `b` is an attribute name, not a variable.
                     Expr::VarRef(var) => PathComponent::Key(symprim_to_binding(&var.node.name)?),
-                    index => self.lower_index(index, cx)?,
+                    // The parser writes no other step after a dot
+                    _ => return Err(nyi("Unsupported path step")),
                 },
+                PathStep::PathIndex(step) => self.lower_index(&step.index, cx)?,
                 PathStep::PathForEach => return Err(nyi("PathStep::PathForEach")),
                 PathStep::PathUnpivot => return Err(nyi("PathStep::PathUnpivot")),
                 _ => return Err(nyi("Unsupported path step")),
@@ -318,21 +320,24 @@ impl Lowerer<'_> {
     }
 
     fn lower_index(&mut self, index: &Expr, cx: Cx<'_>) -> Result<PathComponent> {
+        let is_key = is_key(index);
         let index = self.lower_expr(index, cx)?;
-        Ok(match &index {
-            ValueExpr::Lit(lit) => match &**lit {
-                logical::Lit::Int8(idx) => PathComponent::Index((*idx).into()),
-                logical::Lit::Int16(idx) => PathComponent::Index((*idx).into()),
-                logical::Lit::Int32(idx) => PathComponent::Index((*idx).into()),
-                logical::Lit::Int64(idx) => PathComponent::Index(*idx),
-                logical::Lit::String(key) => {
-                    PathComponent::Key(BindingsName::CaseSensitive(Cow::Owned(key.clone())))
+        if let ValueExpr::Lit(lit) = &index {
+            match (&**lit, is_key) {
+                (logical::Lit::String(key), true) => {
+                    let key = Cow::Owned(key.clone());
+                    return Ok(PathComponent::Key(BindingsName::CaseSensitive(key)));
                 }
-                _ => PathComponent::IndexExpr(Box::new(index)),
-            },
-            ValueExpr::VarRef(name, _) => PathComponent::Key(name.clone()),
-            // TODO if type is statically STRING, then use KeyExpr
-            _ => PathComponent::IndexExpr(Box::new(index)),
+                (logical::Lit::Int8(i), false) => return Ok(PathComponent::Index((*i).into())),
+                (logical::Lit::Int16(i), false) => return Ok(PathComponent::Index((*i).into())),
+                (logical::Lit::Int32(i), false) => return Ok(PathComponent::Index((*i).into())),
+                (logical::Lit::Int64(i), false) => return Ok(PathComponent::Index(*i)),
+                _ => {}
+            }
+        }
+        Ok(match is_key {
+            true => PathComponent::KeyExpr(Box::new(index)),
+            false => PathComponent::IndexExpr(Box::new(index)),
         })
     }
 
@@ -819,6 +824,24 @@ pub(super) fn lit_to_lit(lit: &Lit) -> Result<logical::Lit> {
         _ => return Err(nyi("literal variant")),
     };
     Ok(val)
+}
+
+/// Whether `e` in `a[e]` names an attribute. Its form decides: a string literal or an explicit `CAST` to STRING does,
+/// and anything else is a position, a variable included, even if it turns out to be a string (the specification's
+/// section on tuple navigation with array notation).
+fn is_key(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(lit) => matches!(
+            lit.node,
+            Lit::CharStringLit(_) | Lit::NationalCharStringLit(_)
+        ),
+        Expr::Call(call) if call.node.func_name.value.eq_ignore_ascii_case("cast") => {
+            call.node.args.iter().any(|arg| {
+                cast::is_target(&arg.node) && cast::target(&arg.node) == Ok(Type::StringType)
+            })
+        }
+        _ => false,
+    }
 }
 
 /// The SQL aggregate named `name`, in lowercase: one list for GROUP BY aggregates and for
