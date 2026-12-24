@@ -383,6 +383,35 @@ mod tests {
     }
 
     #[test]
+    fn checked_arithmetic_has_no_result_out_of_range_or_for_a_zero_divisor() {
+        let (one, zero, minus_one) = (Value::from(1), Value::from(0), Value::from(-1));
+        let (min, max) = (Value::from(i64::MIN), Value::from(i64::MAX));
+        let decimal_max = Value::from(RustDecimal::MAX);
+        for out_of_range in [
+            max.checked_add(&one),
+            min.checked_sub(&one),
+            max.checked_mul(&max),
+            min.checked_div(&minus_one),
+            min.checked_neg(),
+            decimal_max.checked_add(&one),
+            decimal_max.checked_mul(&max),
+            one.checked_div(&zero),
+            one.checked_rem(&zero),
+            Value::from(dec!(1.5)).checked_div(&zero),
+            Value::from(dec!(1.5)).checked_rem(&zero),
+        ] {
+            assert_eq!(out_of_range, None);
+        }
+        assert_eq!(min.checked_rem(&minus_one), Some(zero.clone()));
+        assert_eq!(Value::Null.checked_div(&zero), Some(Value::Null));
+        assert_eq!(Value::from("a").checked_div(&zero), Some(Value::Missing));
+
+        assert_eq!(&max + &one, Value::Missing);
+        assert_eq!(&one / &zero, Value::Missing);
+        assert_eq!(-min, Value::Missing);
+    }
+
+    #[test]
     fn partiql_value_logical() {
         // Unary NOT
         assert_eq!(Value::Null, !&Value::Missing);

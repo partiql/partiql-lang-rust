@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Changed
 - *BREAKING* partiql-vm: a row now borrows its `QueryIterator`, so it must be read or copied before the next one. `QueryIterator` is no longer an `Iterator`: replace `for row in rows` with `while let Some(row) = rows.next()` ([#976](https://github.com/partiql/partiql-lang-rust/pull/976)).
+- *BREAKING* partiql-eval: arithmetic reports an error, in both modes, when the result is out of range or the divisor is zero, as in partiql-vm. A zero divisor of a float gives infinity or NaN ([#978](https://github.com/partiql/partiql-lang-rust/pull/978)).
+- partiql-vm: `MOD(a, b)` is `a % b`, so it takes decimals and a zero divisor is an error ([#978](https://github.com/partiql/partiql-lang-rust/pull/978)).
 - *BREAKING* partiql-logical-planner: a string in brackets, as in `t['Id']`, matches only an attribute of that case, as `t."Id"` does. It matched any case ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - *BREAKING* partiql-vm (EXPERIMENTAL): `DataSourceMetadata::resolve`, `ScanSource::field` and `ScanSourceType::FieldPath` take a `BindingsName`, which says whether case matters. `source::field_matches` compares one with a field, and a source calls `RegisterWriter::mark_null_row` for a NULL row ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - *BREAKING* partiql-json-item (EXPERIMENTAL): a real datetime past what an SQL/JSON item holds is `BuildError::DatetimeRange`. It was `Datetime`, which now means a date or time that is not a real one ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
@@ -127,6 +129,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - partiql-vm: `RegisterReader::to_value` copies a row to a `Value` that outlives it ([#976](https://github.com/partiql/partiql-lang-rust/pull/976)).
+- partiql-value: `Value` has `checked_add`, `checked_sub`, `checked_mul`, `checked_div`, `checked_rem` and `checked_neg`, which give `None` when there is no result in range ([#978](https://github.com/partiql/partiql-lang-rust/pull/978)).
 - partiql-vm: `CASE`, searched and simple. A branch runs only when it is taken ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - partiql-logical-planner, partiql-eval, partiql-vm: `<expr> IS [NOT] STRING`, `STRUCT` and `LIST` ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - partiql-graph-store (EXPERIMENTAL): a new crate with `GraphStore`, the trait a graph that PartiQL does not own implements. Its `testkit` feature has `check_store`, which checks a store against the trait's rules ([#966](https://github.com/partiql/partiql-lang-rust/pull/966)).

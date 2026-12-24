@@ -104,7 +104,9 @@ impl BindEvalExpr for EvalOpUnary {
                 UnaryValueExpr::create_typed::<{ STRICT }, _>([any_num], args, Value::clone)
             }
             EvalOpUnary::Neg => {
-                UnaryValueExpr::create_typed::<{ STRICT }, _>([any_num], args, |operand| -operand)
+                UnaryValueExpr::create_typed_with_ctx::<{ STRICT }, _>([any_num], args, |v, ctx| {
+                    arithmetic(v.checked_neg(), ctx)
+                })
             }
             EvalOpUnary::Not => {
                 let bool_type = [type_bool!(bld)];
@@ -267,9 +269,16 @@ impl BindEvalExpr for EvalOpBinary {
         }
 
         macro_rules! math {
-            ($f:expr) => {{
+            ($checked:expr) => {{
                 let nums = type_numeric!(&mut bld);
-                create!(MathCheck<STRICT>, [nums.clone(), nums], $f)
+                EvalExprWrapper::create_checked::<{ STRICT }, 2, MathCheck<STRICT>>(
+                    BinaryValueExpr::default(),
+                    [nums.clone(), nums],
+                    args,
+                    |lhs: &Value, rhs: &Value, ctx: &dyn EvalContext| {
+                        arithmetic($checked(lhs, rhs), ctx)
+                    },
+                )
             }};
         }
 
@@ -290,11 +299,11 @@ impl BindEvalExpr for EvalOpBinary {
             EvalOpBinary::Gteq => comparison!(NullableOrd::gteq),
             EvalOpBinary::Lt => comparison!(NullableOrd::lt),
             EvalOpBinary::Lteq => comparison!(NullableOrd::lteq),
-            EvalOpBinary::Add => math!(|lhs, rhs| lhs + rhs),
-            EvalOpBinary::Sub => math!(|lhs, rhs| lhs - rhs),
-            EvalOpBinary::Mul => math!(|lhs, rhs| lhs * rhs),
-            EvalOpBinary::Div => math!(|lhs, rhs| lhs / rhs),
-            EvalOpBinary::Mod => math!(|lhs, rhs| lhs % rhs),
+            EvalOpBinary::Add => math!(Value::checked_add),
+            EvalOpBinary::Sub => math!(Value::checked_sub),
+            EvalOpBinary::Mul => math!(Value::checked_mul),
+            EvalOpBinary::Div => math!(Value::checked_div),
+            EvalOpBinary::Mod => math!(Value::checked_rem),
             EvalOpBinary::Exp => Err(BindError::NotYetImplemented("exp".to_string())),
             EvalOpBinary::BitwiseAnd => {
                 // NULL and MISSING propagate and a non-number is a mismatch, as for the other
@@ -496,6 +505,28 @@ impl BindEvalExpr for EvalFnExists {
     }
 }
 
+/// The result of checked arithmetic, or a fatal error if there is none.
+///
+/// SQL:2023 makes a result out of range (22003) and a zero divisor (22012) an error. PartiQL's permissive mode
+/// covers only a wrong type, so the error stops a query in both modes, as in partiql-vm. Kotlin 1.9.0 gives MISSING
+/// for a result out of range in permissive mode. To follow it, make [`EvaluationError::Arithmetic`] not fatal for
+/// that case, here and in partiql-vm.
+fn arithmetic(result: Option<Value>, ctx: &dyn EvalContext) -> Value {
+    result.unwrap_or_else(|| no_result(ctx))
+}
+
+#[cold]
+#[inline(never)]
+fn no_result(ctx: &dyn EvalContext) -> Value {
+    // A permissive plan operator reads its other rows before it stops, so only the first error is kept
+    if !ctx.has_fatal_error() {
+        ctx.add_error(EvaluationError::Arithmetic(
+            "overflow or division by zero".to_string(),
+        ));
+    }
+    Missing
+}
+
 /// Represents an `ABS` function, e.g. `abs(-1)`.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct EvalFnAbs {}
@@ -508,11 +539,11 @@ impl BindEvalExpr for EvalFnAbs {
         // use DummyShapeBuilder, as we don't care about shape Ids for evaluation dispatch
         let mut bld = PartiqlNoIdShapeBuilder::default();
         let nums = type_numeric!(&mut bld);
-        UnaryValueExpr::create_typed::<{ STRICT }, _>([nums], args, |v| {
+        UnaryValueExpr::create_typed_with_ctx::<{ STRICT }, _>([nums], args, |v, ctx| {
             match NullableOrd::lt(v, &Value::from(0)) {
                 Null => Null,
                 Missing => Missing,
-                Value::Boolean(true) => -v,
+                Value::Boolean(true) => arithmetic(v.checked_neg(), ctx),
                 _ => v.clone(),
             }
         })

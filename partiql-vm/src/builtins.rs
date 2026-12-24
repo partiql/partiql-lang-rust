@@ -32,7 +32,6 @@ impl UdfRegistry for BuiltinFunctions {
             "Position" => builtin_position(args),
             "Overlay" => builtin_overlay(args, arena),
             "Abs" => builtin_abs(args),
-            "Mod" => builtin_mod(args),
             "Cardinality" => builtin_cardinality(args),
             "LTrim" => builtin_ltrim(args),
             "BTrim" => builtin_btrim(args),
@@ -217,24 +216,6 @@ fn builtin_abs<'a>(args: &[ValueRef<'a>]) -> Result<ValueRef<'a>> {
         }
         Some(ValueRef::Null) => Ok(ValueRef::Null),
         Some(ValueRef::Missing) => Ok(ValueRef::Missing),
-        _ => Ok(ValueRef::Missing),
-    }
-}
-
-fn builtin_mod<'a>(args: &[ValueRef<'a>]) -> Result<ValueRef<'a>> {
-    match (args.first(), args.get(1)) {
-        (Some(ValueRef::I64(a)), Some(ValueRef::I64(b))) => {
-            if *b == 0 {
-                Ok(ValueRef::Missing)
-            } else {
-                a.checked_rem(*b)
-                    .map(ValueRef::I64)
-                    .ok_or_else(|| EngineError::Arithmetic("overflow".to_string()))
-            }
-        }
-        (Some(ValueRef::F64(a)), Some(ValueRef::F64(b))) => Ok(ValueRef::F64(a % b)),
-        (Some(ValueRef::Null), _) | (_, Some(ValueRef::Null)) => Ok(ValueRef::Null),
-        (Some(ValueRef::Missing), _) | (_, Some(ValueRef::Missing)) => Ok(ValueRef::Missing),
         _ => Ok(ValueRef::Missing),
     }
 }

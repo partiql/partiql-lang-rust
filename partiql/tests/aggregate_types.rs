@@ -1,5 +1,5 @@
 //! SUM, AVG, ANY, EVERY and arithmetic over a value they do not take, on both engines: an error in strict mode, and
-//! MISSING in permissive mode.
+//! MISSING in permissive mode. Arithmetic with no result in range is an error in both modes.
 
 use partiql_catalog::catalog::PartiqlCatalog;
 use partiql_eval::env::basic::MapBindings;
@@ -135,6 +135,105 @@ fn arithmetic_refuses_a_value_that_is_not_a_number() {
                     }
                 }
             }
+        }
+    }
+}
+
+const INT_MAX: &str = "9223372036854775807";
+const INT_MIN: &str = "(-9223372036854775807 - 1)";
+const DECIMAL_MAX: &str = "79228162514264337593543950335.";
+
+/// Asserts that each engine refuses `query` with an arithmetic error, in both modes.
+fn assert_arithmetic_error(query: &str) {
+    for strict in [false, true] {
+        let [legacy, vm] = both(query, strict).map(|r| r.expect_err(query));
+        assert!(
+            legacy.contains("[Arithmetic(") && !legacy.contains("), "),
+            "partiql-eval: strict={strict}: {query}: {legacy}"
+        );
+        assert!(
+            vm.contains("arithmetic error"),
+            "partiql-vm: strict={strict}: {query}: {vm}"
+        );
+    }
+}
+
+#[test]
+fn arithmetic_out_of_range_is_an_error() {
+    for expr in [
+        format!("{INT_MAX} + v"),
+        format!("{INT_MIN} - v"),
+        format!("{INT_MAX} * (v + 1)"),
+        format!("{INT_MIN} / -v"),
+        format!("-{INT_MIN}"),
+        format!("ABS({INT_MIN})"),
+        format!("{DECIMAL_MAX} + v"),
+        format!("-{DECIMAL_MAX} - v"),
+        format!("{DECIMAL_MAX} * 10.0"),
+        format!("{DECIMAL_MAX} / 0.1"),
+        format!("CAST({INT_MAX} + v AS STRING)"),
+    ] {
+        assert_arithmetic_error(&format!("SELECT VALUE {expr} FROM <<1, 1>> AS v"));
+    }
+}
+
+#[test]
+fn a_zero_divisor_is_an_error() {
+    for expr in [
+        "v / 0",
+        "v % 0",
+        "MOD(v, 0)",
+        "v / 0.0",
+        "v % 0.0",
+        "1.5 / (v - 1)",
+        "1.5 % (v - 1)",
+        "MOD(1.5, 0)",
+    ] {
+        assert_arithmetic_error(&format!("SELECT VALUE {expr} FROM <<1, 1>> AS v"));
+        assert_arithmetic_error(&format!(
+            "SELECT VALUE v FROM <<1, 1>> AS v WHERE {expr} = 1"
+        ));
+    }
+}
+
+#[test]
+fn arithmetic_at_the_ends_of_the_range_has_a_result() {
+    for (expr, want) in [
+        (format!("{INT_MAX} - 1 + v"), INT_MAX),
+        (format!("{INT_MIN} + 1 - v"), "-9223372036854775808"),
+        (format!("{INT_MIN} % -v"), "0"),
+        (format!("MOD({INT_MIN}, -v)"), "0"),
+        (format!("ABS({INT_MIN} + v)"), INT_MAX),
+        (format!("{DECIMAL_MAX} - 1. + v"), DECIMAL_MAX),
+        // An unknown or a value of the wrong type decides before the divisor does
+        ("NULL / (v - 1)".to_string(), "NULL"),
+        ("MOD(NULL, 0)".to_string(), "NULL"),
+        ("MISSING / (v - 1)".to_string(), "MISSING"),
+    ] {
+        let query = format!("SELECT VALUE {expr} FROM <<1>> AS v");
+        let want = legacy(&format!("<<{want}>>"), false).unwrap();
+        for strict in [false, true] {
+            assert_eq!(
+                both(&query, strict),
+                [Ok(want.clone()), Ok(want.clone())],
+                "strict={strict}: {query}"
+            );
+        }
+    }
+}
+
+/// An operand that is never evaluated raises no error.
+#[test]
+fn an_arithmetic_error_needs_an_evaluated_operand() {
+    for expr in ["CASE WHEN true THEN 1 ELSE 1 / 0 END", "COALESCE(1, 1 / 0)"] {
+        let query = format!("SELECT VALUE {expr} FROM <<0>> AS v");
+        let want = legacy("<<1>>", false).unwrap();
+        for strict in [false, true] {
+            assert_eq!(
+                both(&query, strict),
+                [Ok(want.clone()), Ok(want.clone())],
+                "{query}"
+            );
         }
     }
 }
