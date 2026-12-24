@@ -567,9 +567,27 @@ impl Lowerer<'_> {
     /// place. A query operator reports at most one error, the first in PLK's order: the `RETURNING` type, the
     /// path, the behaviors, and then the input's type.
     pub(super) fn lower_json(&mut self, json: &ast::JsonExpr, cx: Cx<'_>) -> Result<ValueExpr> {
+        let input = match json {
+            ast::JsonExpr::Parse(parse) => &parse.input,
+            ast::JsonExpr::Value(v) => &v.common.input,
+            ast::JsonExpr::Query(q) => &q.common.input,
+            ast::JsonExpr::Exists(e) => &e.common.input,
+            _ => return Err(super::nyi("JSON operator")),
+        };
+        // Apart from the rest, so that an operator nested in the input does not hold it
+        let input = self.lower_expr(input, cx.coerce(true))?;
+        self.lower_json_call(json, input, cx)
+    }
+
+    /// Lowers a JSON operator whose input is lowered.
+    fn lower_json_call(
+        &mut self,
+        json: &ast::JsonExpr,
+        input: ValueExpr,
+        cx: Cx<'_>,
+    ) -> Result<ValueExpr> {
         let (operator, lowered) = match json {
             ast::JsonExpr::Parse(parse) => {
-                let input = self.lower_expr(&parse.input, cx.coerce(true))?;
                 if let Some(actual) = known_type(&input).filter(|t| *t != Known::String) {
                     self.errors.push(AstTransformError::JsonTypeUnexpected {
                         operator: JSON_PARSE_OPERATOR,
@@ -582,9 +600,9 @@ impl Lowerer<'_> {
                     logical::JsonParseExpr::new(Box::new(input), parse.unique_keys),
                 )));
             }
-            ast::JsonExpr::Value(v) => ("JSON_VALUE", self.lower_json_value(v, cx)?),
-            ast::JsonExpr::Query(q) => ("JSON_QUERY", self.lower_json_query(q, cx)?),
-            ast::JsonExpr::Exists(e) => ("JSON_EXISTS", self.lower_json_exists(e, cx)?),
+            ast::JsonExpr::Value(v) => ("JSON_VALUE", self.lower_json_value(v, input, cx)?),
+            ast::JsonExpr::Query(q) => ("JSON_QUERY", self.lower_json_query(q, input, cx)?),
+            ast::JsonExpr::Exists(e) => ("JSON_EXISTS", self.lower_json_exists(e, input, cx)?),
             _ => return Err(super::nyi("JSON operator")),
         };
         match lowered {
@@ -599,13 +617,14 @@ impl Lowerer<'_> {
     fn lower_json_value(
         &mut self,
         v: &ast::JsonValue,
+        input: ValueExpr,
         cx: Cx<'_>,
     ) -> Result<std::result::Result<logical::JsonExpr, Refusal>> {
         let returning = match &v.returning {
             None => Ok(SqlJsonType::String),
             Some(ty) => returning_type(ty, Returning::Value),
         };
-        let api = self.lower_json_api(&v.common, cx)?;
+        let api = self.lower_json_api(&v.common, input, cx)?;
         let mut defaults = Vec::with_capacity(2);
         for (behavior, clause) in [(&v.on_empty, "ON EMPTY"), (&v.on_error, "ON ERROR")] {
             defaults.push(match behavior {
@@ -645,6 +664,7 @@ impl Lowerer<'_> {
     fn lower_json_query(
         &mut self,
         q: &ast::JsonQuery,
+        input: ValueExpr,
         cx: Cx<'_>,
     ) -> Result<std::result::Result<logical::JsonExpr, Refusal>> {
         let returning = q
@@ -652,7 +672,7 @@ impl Lowerer<'_> {
             .as_ref()
             .map(|ty| returning_type(ty, Returning::Query))
             .transpose();
-        let api = self.lower_json_api(&q.common, cx)?;
+        let api = self.lower_json_api(&q.common, input, cx)?;
         let behavior = |b: Option<ast::JsonQueryBehavior>, clause: &str| match b {
             None | Some(ast::JsonQueryBehavior::Null) => Ok(logical::JsonQueryOn::Null),
             Some(ast::JsonQueryBehavior::EmptyArray) => Ok(logical::JsonQueryOn::EmptyArray),
@@ -711,9 +731,10 @@ impl Lowerer<'_> {
     fn lower_json_exists(
         &mut self,
         e: &ast::JsonExists,
+        input: ValueExpr,
         cx: Cx<'_>,
     ) -> Result<std::result::Result<logical::JsonExpr, Refusal>> {
-        let api = self.lower_json_api(&e.common, cx)?;
+        let api = self.lower_json_api(&e.common, input, cx)?;
         Ok((|| {
             let api = api?;
             // Without ON ERROR, it is FALSE ON ERROR (§8.23 SR 1).
@@ -733,15 +754,15 @@ impl Lowerer<'_> {
         })())
     }
 
-    /// Lowers the input and the `PASSING` values, and compiles the path with the `PASSING` names, as PLK's
+    /// Lowers the `PASSING` values, and compiles the path with the `PASSING` names, as PLK's
     /// `jsonCommon` checks it when the query compiles (`RexConverter.kt:1142-1173`). A name binds the variable
     /// spelled the same, quoted or not.
     fn lower_json_api(
         &mut self,
         common: &ast::JsonApiCommon,
+        input: ValueExpr,
         cx: Cx<'_>,
     ) -> Result<std::result::Result<JsonApiExpr, Refusal>> {
-        let input = self.lower_expr(&common.input, cx.coerce(true))?;
         let mut passing = Vec::with_capacity(common.passing.len());
         for p in &common.passing {
             let value = self.lower_expr(&p.value, cx.coerce(true))?;

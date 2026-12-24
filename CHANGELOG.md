@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-parser: a query that nests more than `MAX_NESTING` (200) levels deep, or chains more than `MAX_CHAIN` (1,024) operators, is a parse error. A join, `INTERSECT` or `EXCEPT` counts as 5 ([#827](https://github.com/partiql/partiql-lang-rust/issues/827)).
 - partiql-eval: ORDER BY evaluates each row's sort keys at most once, the first time the sort compares them, where it evaluated them in every comparison ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
 - partiql-vm: a query stops at its first error, so reading on after it gives no more rows ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
 - partiql-eval (EXPERIMENTAL): an SQL/JSON array element outside its array's tape is INTERNAL_ERROR, not a MISSING row ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).

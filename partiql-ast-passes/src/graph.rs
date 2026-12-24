@@ -1495,6 +1495,45 @@ mod tests {
     const E2_X: &str =
         "element variable `x` can only be used in a property reference, such as `x.name`, or in an element function, such as `ELEMENT_ID(x)`";
 
+    /// The parser's own nesting limit is lower, so only an AST that another program builds
+    /// reaches this one.
+    #[test]
+    fn groups_nest_at_most_256_deep() {
+        let parsed = partiql_parser::Parser::default()
+            .parse("SELECT 1 FROM (g MATCH ((a) -[]-> (b)))")
+            .expect("parse");
+        let mut find = FindMatch(None);
+        parsed.statements[0].visit(&mut find);
+        let mut graph_match = find.0.expect("a graph match").clone();
+        let mut analyze_at = |levels: usize| {
+            for _ in 0..levels {
+                let path = &mut graph_match.pattern.node.patterns[0].node.path;
+                let id = path.id;
+                let inner = path.clone();
+                let node = ast::GraphPathSubPattern {
+                    variable: None,
+                    mode: None,
+                    path: inner,
+                    where_clause: None,
+                };
+                path.node = ast::GraphMatchPathPattern::Sub(Box::new(ast::AstNode { id, node }));
+            }
+            analyze_graph_match(&graph_match, GraphForm::Match)
+                .map(|_| ())
+                .map_err(|errors| errors.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        // The pattern's own group is the first level
+        assert_eq!(analyze_at(255), Ok(()));
+        let errors = analyze_at(1).expect_err("one level more");
+        assert_eq!(errors.len(), 1);
+        assert!(
+            errors[0].ends_with(
+                "a graph pattern nests parenthesized paths and quantifiers more than 256 deep"
+            ),
+            "{errors:?}"
+        );
+    }
+
     /// Element functions take element variables of the GRAPH_TABLE (§10.10, §4.7.5).
     #[test]
     fn element_function_arguments() {

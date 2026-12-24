@@ -2,6 +2,7 @@
 
 //! [`Error`] and [`Result`] types for parsing `PartiQL`.
 
+use crate::{MAX_CHAIN, MAX_NESTING};
 use std::borrow::Cow;
 use std::fmt::{Debug, Display};
 
@@ -28,6 +29,14 @@ pub enum LexError<'input> {
     /// Comment is not properly terminated.
     #[error("Lexing error: unterminated comment")]
     UnterminatedComment,
+    /// The query nests more than [`MAX_NESTING`] levels deep. The location is the token that
+    /// opens the first level past the limit.
+    #[error("The query nests more than {MAX_NESTING} levels deep")]
+    NestingTooDeep,
+    /// The query has a chain of more than [`MAX_CHAIN`] operators. The location is the token
+    /// that takes it past the limit.
+    #[error("The query has a chain of more than {MAX_CHAIN} operators")]
+    ChainTooLong,
     /// Any other lexing error.
     #[error("Lexing error: unknown error")]
     Unknown,

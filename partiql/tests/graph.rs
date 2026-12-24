@@ -2190,33 +2190,6 @@ fn searches_with_long_paths_of_names_are_charged() {
 }
 
 #[test]
-fn groups_nest_at_most_256_deep() {
-    // Each parenthesized path and each quantifier nests one level: `depth - 1` parentheses
-    // around a quantified node make `depth` levels.
-    let pattern = |depth: usize| {
-        format!(
-            "(a) {}() -[]-> (){{1}}{} (b)",
-            "(".repeat(depth - 1),
-            ")".repeat(depth - 1)
-        )
-    };
-    let too_deep = "a graph pattern nests parenthesized paths and quantifiers more than 256 deep";
-    for strict in [false, true] {
-        for form in [
-            "SELECT VALUE 1 FROM (g MATCH {p})",
-            "SELECT VALUE 1 FROM GRAPH_TABLE (g MATCH {p} COLUMNS (1 AS c)) AS r",
-        ] {
-            let query = |depth| form.replace("{p}", &pattern(depth));
-            assert!(
-                run_graph_query(GPML, mode(strict), &query(256)).is_ok(),
-                "`{form}` at 256"
-            );
-            graph_error(GPML, mode(strict), &query(257), too_deep);
-        }
-    }
-}
-
-#[test]
 fn a_hand_built_group_is_refused_before_it_is_searched() {
     // Evaluation planning checks every group again: a plan built without the planner, here an
     // empty group or an unbounded quantifier under WALK, is refused rather than searched.

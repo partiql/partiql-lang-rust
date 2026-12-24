@@ -195,7 +195,7 @@ jobs:
           cargo test --target wasm32-wasip1 -p partiql-value --lib -- graph::
           # Every partiql/tests/graph*.rs, so a new graph test file runs here too
           tests=$(for f in partiql/tests/graph*.rs; do printf -- '--test %s ' "$(basename "$f" .rs)"; done)
-          cargo test --target wasm32-wasip1 -p partiql $tests
+          cargo test --target wasm32-wasip1 -p partiql --test nesting $tests
   # Miri checks the VM arena's unsafe code, which hands out references to graphs it owns, and that no
   # register outlives the row it points into.
   # The nightly is pinned so that a new Miri cannot fail CI on its own.

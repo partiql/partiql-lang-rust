@@ -1,0 +1,460 @@
+//! A query nested up to the parser's limit, or with a chain of operators up to its limit, goes
+//! through every pass of both engines on a small stack. One past either is a parse error.
+
+use partiql_catalog::catalog::PartiqlCatalog;
+use partiql_common::pretty::ToPretty;
+use partiql_eval::eval::DEFAULT_MAX_GRAPH_BINDINGS;
+use partiql_eval::plan::EvaluationMode;
+use partiql_extension_ion::decode::{IonDecoderBuilder, IonDecoderConfig};
+use partiql_extension_ion::Encoding;
+use partiql_parser::{LexicalError, ParseError, Parser, MAX_CHAIN, MAX_NESTING};
+use partiql_value::{bag, tuple, Bag, Value};
+
+use crate::common::{compile, evaluate, lower, parse, CountingContext};
+
+mod common;
+mod vm_runner;
+
+/// A form that nests: `prefix`, then `open` once per repetition, `middle`, `close` once per
+/// repetition and `suffix`.
+struct Form {
+    /// The levels of nesting that each repetition of `open` adds.
+    levels: usize,
+    /// The levels around all the repetitions and inside them.
+    others: usize,
+    prefix: &'static str,
+    open: &'static str,
+    middle: &'static str,
+    close: &'static str,
+    suffix: &'static str,
+}
+
+const fn form(
+    (levels, others): (usize, usize),
+    prefix: &'static str,
+    open: &'static str,
+    middle: &'static str,
+    close: &'static str,
+    suffix: &'static str,
+) -> Form {
+    Form {
+        levels,
+        others,
+        prefix,
+        open,
+        middle,
+        close,
+        suffix,
+    }
+}
+
+const fn expr(levels: (usize, usize), open: &'static str, close: &'static str) -> Form {
+    form(levels, "SELECT VALUE ", open, "x", close, " FROM g AS x")
+}
+
+const FORMS: &[Form] = &[
+    // Constructors, parentheses and paths
+    expr((1, 0), "[", "]"),
+    expr((1, 0), "<<", ">>"),
+    expr((1, 0), "{'a': ", "}"),
+    expr((1, 0), "(", ")"),
+    expr((1, 0), "(1, ", ")"),
+    expr((2, 0), "(1 + ", ")"),
+    expr((1, 1), "(", " + 1)"),
+    expr((1, 0), "x[", "]"),
+    // Function calls and special forms
+    expr((1, 0), "ABS(", ")"),
+    expr((1, 0), "COLL_SUM(", ")"),
+    expr((1, 0), "CAST(", " AS INT)"),
+    expr((1, 0), "TRIM(LEADING ' ' FROM ", ")"),
+    expr((1, 0), "SUBSTRING(", " FROM 1 FOR 2)"),
+    expr((2, 0), "POSITION('a' IN ", ")"),
+    expr((1, 0), "OVERLAY(", " PLACING 'b' FROM 1)"),
+    expr((1, 0), "EXTRACT(DAY FROM ", ")"),
+    expr((1, 0), "JSON(", ")"),
+    expr((1, 0), "JSON_VALUE(", ", '$')"),
+    // CASE
+    expr((1, 1), "CASE WHEN x = 1 THEN ", " ELSE 0 END"),
+    expr((1, 1), "CASE WHEN x = 2 THEN 0 ELSE ", " END"),
+    expr((1, 0), "CASE ", " WHEN 1 THEN 1 END"),
+    // Operators
+    expr((1, 0), "NOT ", ""),
+    expr((1, 0), "- ", ""),
+    expr((1, 0), "+ ", ""),
+    expr((1, 0), "", " IS NULL"),
+    expr((1, 0), "", " BETWEEN 1 AND 2"),
+    expr(
+        (11, 0),
+        "(true OR true AND NOT 1 = 1 < 1 IN 1 || 1 + 1 * - ",
+        ")",
+    ),
+    // Subqueries, set operations and joins
+    expr((2, 0), "(SELECT VALUE ", " FROM g AS y)"),
+    form(
+        (2, 0),
+        "SELECT * FROM ",
+        "(SELECT * FROM ",
+        "g AS x",
+        ") AS x",
+        "",
+    ),
+    form(
+        (2, 0),
+        "SELECT * FROM g AS x WHERE ",
+        "EXISTS (SELECT * FROM g AS x WHERE ",
+        "true",
+        ")",
+        "",
+    ),
+    form(
+        (3, 1),
+        "SELECT * FROM g AS x WHERE x IN ",
+        "(SELECT VALUE y FROM g AS y WHERE y IN ",
+        "g",
+        ")",
+        "",
+    ),
+    form(
+        (3, 0),
+        "",
+        "(SELECT VALUE 1 OUTER UNION ALL ",
+        "SELECT VALUE 2",
+        ")",
+        "",
+    ),
+    form(
+        (2, 0),
+        "SELECT 1 FROM ",
+        "(g AS a CROSS JOIN ",
+        "g AS b",
+        ")",
+        "",
+    ),
+    // Graph patterns
+    form(
+        (1, 3),
+        "SELECT 1 FROM (g MATCH ",
+        "(",
+        "(a) -[e]-> (b)",
+        ")",
+        ")",
+    ),
+    form(
+        (1, 3),
+        "SELECT 1 FROM (g MATCH ",
+        "(",
+        "(a) -[e]-> (b)",
+        "){1}",
+        ")",
+    ),
+    form((1, 3), "SELECT 1 FROM (g MATCH (a:", "(A|", "B", ")", "))"),
+    form((1, 3), "SELECT 1 FROM (g MATCH (a:", "!(", "B", ")", "))"),
+    form(
+        (1, 2),
+        "SELECT 1 FROM (g MATCH (a) -/",
+        "(",
+        "A",
+        ")",
+        "/-> (b))",
+    ),
+    form(
+        (2, 3),
+        "SELECT 1 FROM (g MATCH (a WHERE ",
+        "(true AND ",
+        "true",
+        ")",
+        "))",
+    ),
+    form(
+        (4, 2),
+        "SELECT 1 FROM (g MATCH (a) WHERE ",
+        "EXISTS (SELECT 1 FROM (g MATCH (b) WHERE ",
+        "true",
+        "))",
+        ")",
+    ),
+];
+
+impl Form {
+    /// The most repetitions within the limit.
+    fn most(&self) -> usize {
+        (MAX_NESTING - self.others) / self.levels
+    }
+
+    fn query(&self, n: usize) -> String {
+        let (open, close) = (self.open.repeat(n), self.close.repeat(n));
+        format!("{}{open}{}{close}{}", self.prefix, self.middle, self.suffix)
+    }
+}
+
+/// Runs `f` on a 2 MiB stack, the default of a spawned thread. `wasm32-wasip1` has no threads,
+/// and its stack is smaller.
+fn on_small_stack(f: impl FnOnce() + Send + 'static) {
+    if cfg!(target_family = "wasm") {
+        return f();
+    }
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(f)
+        .expect("a thread")
+        .join()
+        .expect("the test body");
+}
+
+fn small_graph() -> Value {
+    let text = r#"$graph::{
+        nodes: [ { id: a, labels: ["A"] }, { id: b, labels: ["B"] } ],
+        edges: [ { id: e, labels: ["A"], ends: (a -> b) } ] }"#;
+    let reader = ion_rs_old::ReaderBuilder::new()
+        .build(text)
+        .expect("an Ion reader");
+    IonDecoderBuilder::new(IonDecoderConfig::default().with_mode(Encoding::PartiqlEncodedAsIon))
+        .build(reader)
+        .expect("a decoder")
+        .next()
+        .expect("a value")
+        .expect("a graph")
+}
+
+/// Plans `query` with both engines, and runs what they compile. The outcome does not matter
+/// here: a form that an engine does not support is an error, and errors nest as deeply.
+fn run(query: &str) {
+    let parsed = parse(query).unwrap_or_else(|e| panic!("{}: {query}", e.errors[0]));
+    drop(format!("{:?}", parsed.statements.clone()));
+    for statement in &parsed.statements {
+        let _ = statement.to_pretty_string(80);
+    }
+    let g = match query.contains("MATCH") {
+        true => small_graph(),
+        false => Value::from(1),
+    };
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    if let Ok(lowered) = lower(&catalog, &parsed) {
+        if let Ok(plan) = compile(EvaluationMode::Permissive, &catalog, lowered.clone()) {
+            let ctx =
+                CountingContext::new(tuple![("g", g.clone())].into(), DEFAULT_MAX_GRAPH_BINDINGS);
+            let _ = plan.execute(&ctx);
+        }
+    }
+    let _ = vm_runner::run_vm(&g, false, DEFAULT_MAX_GRAPH_BINDINGS, query);
+}
+
+#[test]
+fn queries_nest_up_to_the_limit() {
+    for form in FORMS {
+        let query = form.query(form.most());
+        on_small_stack(move || run(&query));
+    }
+}
+
+#[test]
+fn one_level_more_is_a_parse_error() {
+    for form in FORMS {
+        assert_too_large(form.query(form.most() + 1), LexicalError::NestingTooDeep);
+    }
+}
+
+/// Checks that every way to parse `query` fails with `expected`.
+fn assert_too_large(query: String, expected: LexicalError<'static>) {
+    on_small_stack(move || {
+        let parser = Parser::default();
+        for errors in [
+            parser.parse(&query).expect_err(&query).errors,
+            parser.parse_statements(&query).expect_err(&query).errors,
+        ] {
+            let [ParseError::LexicalError(error)] = &errors[..] else {
+                panic!("{errors:?}: {query}");
+            };
+            assert_eq!(error.inner, expected, "{query}");
+        }
+    });
+}
+
+#[test]
+fn the_error_names_the_limit_and_the_position() {
+    let query = format!(
+        "SELECT VALUE\n{}1{}",
+        "[".repeat(MAX_NESTING + 9),
+        "]".repeat(MAX_NESTING + 9)
+    );
+    let error = parse(&query).expect_err("nested too deeply");
+    let at = 13 + MAX_NESTING;
+    assert_eq!(
+        error.errors[0].to_string(),
+        format!(
+            "The query nests more than {MAX_NESTING} levels deep at `(b{at}..b{})`",
+            at + 1
+        )
+    );
+}
+
+/// Only what is open at once counts: not siblings, and not the operators of a chain.
+#[test]
+fn wide_queries_are_not_nested() {
+    let n = MAX_NESTING * 2;
+    for query in [
+        format!(
+            "[{}1]",
+            "[1], (2), {'a': 3}, <<4>>, ABS(1), CASE WHEN true THEN 1 END, -1, ".repeat(n)
+        ),
+        format!("SELECT VALUE x{} FROM g AS x", ".a[1]".repeat(n)),
+        format!("[1{}]", ", 1 - 1 + -1, NOT true".repeat(n)),
+        "[1]; ".repeat(n),
+    ] {
+        on_small_stack(move || {
+            let parsed = Parser::default().parse_statements(&query);
+            assert!(parsed.is_ok(), "{query}");
+        });
+    }
+}
+
+/// Chains that count one per operator: the first operand, what repeats, and the value.
+fn expression_chains(links: usize) -> [(&'static str, &'static str, Value); 5] {
+    [
+        ("x = 1", " AND x = 1", true.into()),
+        ("x = 2", " OR x = 2", false.into()),
+        ("x", " + 1", (1 + links as i64).into()),
+        ("x", " - 1", (1 - links as i64).into()),
+        ("'a'", " || 'a'", "a".repeat(links + 1).into()),
+    ]
+}
+
+/// A chain of operators is not nested: 1,000 of them plan and run on both engines.
+#[test]
+fn long_chains_run() {
+    on_small_stack(|| {
+        const LINKS: usize = 1_000;
+        for (first, next, expected) in expression_chains(LINKS) {
+            let chain = next.repeat(LINKS);
+            assert_result(
+                &format!("SELECT VALUE {first}{chain} FROM g AS x"),
+                bag![expected],
+            );
+        }
+        for (op, links, rows) in [
+            ("OUTER UNION ALL", LINKS, LINKS + 1),
+            ("OUTER UNION", LINKS, 1),
+            (
+                "OUTER UNION ALL SELECT VALUE x FROM g AS x OUTER UNION",
+                LINKS / 2,
+                1,
+            ),
+            ("OUTER INTERSECT", LINKS / 5, 1),
+            ("OUTER EXCEPT ALL", LINKS / 5, 0),
+        ] {
+            let chain = format!(" {op} SELECT VALUE x FROM g AS x").repeat(links);
+            assert_result(
+                &format!("SELECT VALUE x FROM g AS x{chain}"),
+                vec![Value::from(1); rows].into(),
+            );
+        }
+        for join in [", g AS y", " CROSS JOIN g AS y", " JOIN g AS y ON x = 1"] {
+            let joins = join.repeat(LINKS / 5);
+            assert_result(&format!("SELECT VALUE x FROM g AS x{joins}"), bag![1]);
+        }
+    });
+}
+
+#[test]
+fn longer_chains_are_a_parse_error() {
+    for links in [MAX_CHAIN + 1, 10_000, 100_000] {
+        for (first, next, _) in expression_chains(links) {
+            let query = format!("SELECT VALUE {first}{} FROM g AS x", next.repeat(links));
+            assert_too_large(query, LexicalError::ChainTooLong);
+        }
+        for next in [
+            ", g AS y",
+            " JOIN g AS y ON x = 1",
+            " UNION SELECT VALUE x FROM g AS x",
+            " OUTER UNION ALL SELECT VALUE x FROM g AS x",
+            " EXCEPT SELECT VALUE x FROM g AS x",
+        ] {
+            let query = format!("SELECT VALUE x FROM g AS x{}", next.repeat(links));
+            assert_too_large(query, LexicalError::ChainTooLong);
+        }
+    }
+}
+
+#[test]
+fn the_chain_error_names_the_limit_and_the_position() {
+    let query = format!("1{}", "+1".repeat(MAX_CHAIN + 9));
+    let error = parse(&query).expect_err("a long chain");
+    let at = 1 + 2 * MAX_CHAIN;
+    assert_eq!(
+        error.errors[0].to_string(),
+        format!(
+            "The query has a chain of more than {MAX_CHAIN} operators at `(b{at}..b{})`",
+            at + 1
+        )
+    );
+}
+
+/// The levels around a chain add to it, so both limits together fit on the stack too.
+#[test]
+fn chains_run_at_the_nesting_limit() {
+    for (levels, open, first, next, close) in [
+        (1, "ABS(", "x", " + 1", ")"),
+        (1, "NOT ", "(x = 1", " OR x = 1", ""),
+        (
+            2,
+            "EXISTS (SELECT 1 FROM g AS x WHERE ",
+            "x = 1",
+            " AND x = 1",
+            ")",
+        ),
+    ] {
+        let n = (MAX_NESTING - 4) / levels;
+        let (open, tail) = (open.repeat(n), close.repeat(n));
+        let tail = if close.is_empty() { ")" } else { &tail };
+        let query = |links| {
+            let chain = next.repeat(links);
+            format!("SELECT VALUE {open}{first}{chain}{tail} FROM g AS x")
+        };
+        let links = (0..=MAX_CHAIN)
+            .rev()
+            .find(|&links| parse(&query(links)).is_ok())
+            .expect("a chain that fits");
+        assert!(links > MAX_CHAIN / 3, "{links}");
+        let query = query(links);
+        on_small_stack(move || run(&query));
+    }
+}
+
+/// Steps of a path, items and branches are side by side in the query, so nothing limits them.
+#[test]
+fn long_lists_run() {
+    const N: usize = 10_000;
+    for (first, next, last) in [
+        ("x", ".a", ""),
+        ("x", "[1]['a']", ""),
+        ("[1", ", x", "]"),
+        ("x IN (1", ", x", ")"),
+        ("CASE", " WHEN x = 2 THEN 1", " END"),
+    ] {
+        let query = format!("SELECT VALUE {first}{}{last} FROM g AS x", next.repeat(N));
+        on_small_stack(move || run(&query));
+    }
+}
+
+/// Checks the result of `query` on both engines.
+fn assert_result(query: &str, expected: Bag) {
+    let g = Value::from(1);
+    let expected = Value::from(expected);
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let lowered = lower(&catalog, &parse(query).expect("parses")).expect("lowers");
+    let plan = compile(EvaluationMode::Permissive, &catalog, lowered).expect("plans");
+    let evaluated = evaluate(plan, tuple![("g", g.clone())].into()).expect("runs");
+    assert_eq!(evaluated.result, expected);
+    let vm = vm_runner::run_vm(&g, false, DEFAULT_MAX_GRAPH_BINDINGS, query);
+    assert_eq!(vm.result, Ok(expected));
+}
+
+/// Neither engine runs `UNION` without `OUTER` yet, but a long chain of it plans.
+#[test]
+fn long_union_chains_plan() {
+    let query = format!("SELECT 1 AS a{}", " UNION ALL SELECT 1 AS a".repeat(1_000));
+    on_small_stack(move || {
+        let catalog = PartiqlCatalog::default().to_shared_catalog();
+        assert!(lower(&catalog, &parse(&query).expect("parses")).is_ok());
+    });
+}
