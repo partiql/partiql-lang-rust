@@ -23,10 +23,17 @@ pub(crate) fn validate(bytes: &[u8]) -> Result<()> {
 /// Ion annotations are dropped (`a::1` is 1), as in the legacy evaluator. A variant the VM
 /// has no type for (a timestamp) stays as it is; so does one nested in a decoded collection
 /// (or an annotated one), as a variant of its own.
+#[inline]
 pub(crate) fn lower<'a>(value: ValueRef<'a>, arena: &'a Arena) -> Result<ValueRef<'a>> {
-    let ValueRef::Variant(bytes, _) = value else {
-        return Ok(value);
-    };
+    match value {
+        ValueRef::Variant(bytes, _) => lower_variant(value, bytes, arena),
+        value => Ok(value),
+    }
+}
+
+/// [`lower`] of a variant. Out of line, because most values are none.
+#[inline(never)]
+fn lower_variant<'a>(value: ValueRef<'a>, bytes: &[u8], arena: &'a Arena) -> Result<ValueRef<'a>> {
     let element = Element::read_one(bytes).map_err(|e| EngineError::InvalidIon(e.to_string()))?;
     Ok(decode(&element, arena).unwrap_or(value))
 }
