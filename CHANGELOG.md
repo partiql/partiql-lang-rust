@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-eval, partiql-vm (EXPERIMENTAL): a path that starts with a label and an equality, such as `(a:Person WHERE a.id = 4)`, finds its start in the index too ([#987](https://github.com/partiql/partiql-lang-rust/pull/987)).
+- partiql-eval, partiql-vm (EXPERIMENTAL): a node pattern with one label, such as `(t:Table)`, starts from the graph's list of that label's nodes. Nodes without the label are no longer charged, so `used()` drops ([#987](https://github.com/partiql/partiql-lang-rust/pull/987)).
+- *BREAKING* partiql-graph (EXPERIMENTAL): `kernel::NodePayloads` gives a property by its position, in `property_position` and `property_at`. `kernel::Proven` is private ([#987](https://github.com/partiql/partiql-lang-rust/pull/987)).
 - partiql-eval, partiql-vm: a `GROUP BY` that counts the matches of a graph pattern by columns of one element counts them per element while it matches, and reads each key once per element. `used()` usually drops ([#983](https://github.com/partiql/partiql-lang-rust/pull/983)).
 - partiql-graph: `ANY`, `ANY SHORTEST` and `ALL SHORTEST` between two fixed nodes over one quantified edge search from both ends when the graph can count a node's edges. Results are unchanged, and `used()` usually drops ([#986](https://github.com/partiql/partiql-lang-rust/pull/986)).
 - partiql-graph-store (EXPERIMENTAL): a store that answers `GraphStore::degree` opts in to that search, which may read edges backward. The budget charges each edge counted, unless `GraphStore::degree_reads_edges` says that the store reads none for it. An engine opts in with the new `GraphExpand::steps_to_read` ([#986](https://github.com/partiql/partiql-lang-rust/pull/986), [#988](https://github.com/partiql/partiql-lang-rust/pull/988)).
@@ -139,11 +142,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-value: `Tuple::attr_position`, `Tuple::value_at` and `GraphTopology::labeled_nodes` ([#987](https://github.com/partiql/partiql-lang-rust/pull/987)).
 - partiql-graph (EXPERIMENTAL): `lower::grouped_graph_match`, `MatchGroup`, `GroupedScan` and `GraphEvaluator::visit_groups`, so that an engine counts the matches of a `GROUP BY` per element ([#983](https://github.com/partiql/partiql-lang-rust/pull/983)).
 - partiql-vm (EXPERIMENTAL): `RegisterReader::to_value` copies a row to a `Value` that outlives it ([#976](https://github.com/partiql/partiql-lang-rust/pull/976)).
 - partiql-vm: `CASE`, searched and simple. A branch runs only when it is taken ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - partiql-logical-planner, partiql-eval, partiql-vm: `<expr> IS [NOT] STRING`, `STRUCT` and `LIST` ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
-- partiql-graph-store (EXPERIMENTAL): a new crate with `GraphStore`, the trait a graph that PartiQL does not own implements. Its `testkit` feature has `check_store`, which checks a store against the trait's rules. A store may also keep counts by label ([#966](https://github.com/partiql/partiql-lang-rust/pull/966), [#979](https://github.com/partiql/partiql-lang-rust/pull/979)).
+- partiql-graph-store (EXPERIMENTAL): a new crate with `GraphStore`, the trait a graph that PartiQL does not own implements. Its `testkit` feature has `check_store`, which checks a store against the trait's rules. A store may also keep counts by label and a list of the nodes of each label ([#966](https://github.com/partiql/partiql-lang-rust/pull/966), [#979](https://github.com/partiql/partiql-lang-rust/pull/979), [#987](https://github.com/partiql/partiql-lang-rust/pull/987)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): graph matching runs over a graph store, bound as `Graph::Store` or `GraphHandle::Store`. A store that fails is a fatal error in both modes ([#966](https://github.com/partiql/partiql-lang-rust/pull/966)).
 - partiql-logical: `ValueExpr::is_boolean_or_unknown` tells whether an expression can only be a boolean, `NULL` or `MISSING` ([#968](https://github.com/partiql/partiql-lang-rust/pull/968)).
 - pqlite (EXPERIMENTAL): `CREATE PROPERTY GRAPH` and `DROP PROPERTY GRAPH` run, and `MATCH` reads the graph by name, built from its tables' rows for each statement. The first one stamps schema version 5.

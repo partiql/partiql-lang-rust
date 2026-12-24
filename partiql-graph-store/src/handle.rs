@@ -92,6 +92,11 @@ trait DynStore: Send + Sync {
     fn has_any_label(&self, elem: ElemKey) -> Result<bool, StoreError>;
     fn ends(&self, edge: u64) -> Result<EdgeEnds<u64>, StoreError>;
     fn for_each_node(&self, f: &mut dyn FnMut(u64) -> ControlFlow<()>) -> Result<(), StoreError>;
+    fn for_each_labeled_node(
+        &self,
+        label: u64,
+        f: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Option<Result<(), StoreError>>;
     fn for_each_neighbor(
         &self,
         node: u64,
@@ -181,6 +186,17 @@ impl<S: GraphStore<Native = NoNative> + Send + Sync> DynStore for S {
 
     fn for_each_node(&self, f: &mut dyn FnMut(u64) -> ControlFlow<()>) -> Result<(), StoreError> {
         GraphStore::for_each_node(self, |n| f(n.to_u64()))
+    }
+
+    fn for_each_labeled_node(
+        &self,
+        label: u64,
+        f: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Option<Result<(), StoreError>> {
+        match key(label) {
+            Ok(label) => GraphStore::for_each_labeled_node(self, label, |n| f(n.to_u64())),
+            Err(e) => Some(Err(e)),
+        }
     }
 
     fn for_each_neighbor(
@@ -300,6 +316,13 @@ impl GraphStore for GraphStoreHandle {
         F: FnMut(u64) -> ControlFlow<()>,
     {
         self.0.for_each_node(&mut f)
+    }
+
+    fn for_each_labeled_node<F>(&self, label: u64, mut f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(u64) -> ControlFlow<()>,
+    {
+        self.0.for_each_labeled_node(label, &mut f)
     }
 
     fn for_each_neighbor<F>(

@@ -49,9 +49,9 @@ pub trait GraphHost {
     /// when it is not. A list that leaves out a node the WHERE is true for gives wrong
     /// results. `None` when the host has no such index; the engine then tests every node.
     ///
-    /// The engine still evaluates `filter` on each node in the list, and charges the work that
-    /// testing every node charges, so the results, the errors and the work are those of the
-    /// scan. The default has no index.
+    /// The engine still tests each node in the list, its label included, and charges the work that
+    /// the scan charges, so the results, the errors and the work are those of the scan. The
+    /// default has no index.
     fn seed(&self, variable: &str, filter: FilterId) -> Option<Vec<u64>> {
         let _ = (variable, filter);
         None
