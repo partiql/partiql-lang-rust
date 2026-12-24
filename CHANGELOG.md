@@ -9,9 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Changed
 - partiql-eval, partiql-vm: a `GROUP BY` that counts the matches of a graph pattern by columns of one element counts them per element while it matches, and reads each key once per element. `used()` usually drops ([#983](https://github.com/partiql/partiql-lang-rust/pull/983)).
+- *BREAKING* partiql-eval, partiql-vm: SUM and AVG of integers use the exact total, and SUM is a DECIMAL when the total does not fit an INTEGER. A total out of the range of a DECIMAL is an error in both modes, and COLL_AVG of floats is a float ([#982](https://github.com/partiql/partiql-lang-rust/pull/982)).
 - *BREAKING* partiql-logical-planner: a bare variable in brackets, as in `t[v]`, is a list index, where it read the field named `v`. To read a field, write `t.v`, `t['v']` or `t[CAST(v AS STRING)]` ([#975](https://github.com/partiql/partiql-lang-rust/pull/975)).
 - *BREAKING* partiql-logical-planner, partiql-ast-passes: `SELECT t[v]` without `AS` names its column `_1`, not `v`. `x[name]` on a graph element variable is an error ([#975](https://github.com/partiql/partiql-lang-rust/pull/975)).
-- *BREAKING* partiql-vm: a row now borrows its `QueryIterator`, so it must be read or copied before the next one. `QueryIterator` is no longer an `Iterator`: replace `for row in rows` with `while let Some(row) = rows.next()` ([#976](https://github.com/partiql/partiql-lang-rust/pull/976)).
+- *BREAKING* partiql-vm (EXPERIMENTAL): a row now borrows its `QueryIterator`, so it must be read or copied before the next one. `QueryIterator` is no longer an `Iterator`: replace `for row in rows` with `while let Some(row) = rows.next()` ([#976](https://github.com/partiql/partiql-lang-rust/pull/976)).
+- *BREAKING* partiql-tools: `render_query_text` and `render_query_ion` take the rows as `&mut CountingRows` ([#976](https://github.com/partiql/partiql-lang-rust/pull/976)).
 - partiql-eval, partiql-vm: a `COUNT(*)` of nodes, or of one step, that tests only labels reads counts by label that a graph value keeps, so `used()` usually drops. `COUNT(*)` over `(g MATCH ...)` counts without building rows, as over `GRAPH_TABLE` ([#979](https://github.com/partiql/partiql-lang-rust/pull/979)).
 - *BREAKING* partiql-logical-planner: a string in brackets, as in `t['Id']`, matches only an attribute of that case, as `t."Id"` does. It matched any case ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - *BREAKING* partiql-vm (EXPERIMENTAL): `DataSourceMetadata::resolve`, `ScanSource::field` and `ScanSourceType::FieldPath` take a `BindingsName`, which says whether case matters. `source::field_matches` compares one with a field, and a source calls `RegisterWriter::mark_null_row` for a NULL row ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
@@ -132,8 +134,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - partiql-graph-store (EXPERIMENTAL): `GraphStore::degree_reads_steps` says whether a store reads each edge to count a node's edges. The budget then charges each edge, not one unit per count.
-- partiql-graph (EXPERIMENTAL): `GraphEvaluator::visit_groups` and `lower::grouped_graph_match` count matches per element, for an engine that groups them.
-- partiql-vm: `RegisterReader::to_value` copies a row to a `Value` that outlives it ([#976](https://github.com/partiql/partiql-lang-rust/pull/976)).
+- partiql-graph (EXPERIMENTAL): `lower::grouped_graph_match`, `MatchGroup`, `GroupedScan` and `GraphEvaluator::visit_groups`, so that an engine counts the matches of a `GROUP BY` per element ([#983](https://github.com/partiql/partiql-lang-rust/pull/983)).
+- partiql-vm (EXPERIMENTAL): `RegisterReader::to_value` copies a row to a `Value` that outlives it ([#976](https://github.com/partiql/partiql-lang-rust/pull/976)).
 - partiql-vm: `CASE`, searched and simple. A branch runs only when it is taken ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - partiql-logical-planner, partiql-eval, partiql-vm: `<expr> IS [NOT] STRING`, `STRUCT` and `LIST` ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - partiql-graph-store (EXPERIMENTAL): a new crate with `GraphStore`, the trait a graph that PartiQL does not own implements. Its `testkit` feature has `check_store`, which checks a store against the trait's rules. A store may also keep counts by label ([#966](https://github.com/partiql/partiql-lang-rust/pull/966), [#979](https://github.com/partiql/partiql-lang-rust/pull/979)).

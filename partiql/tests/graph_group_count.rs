@@ -136,6 +136,13 @@ const KEYS: &[(&str, &str)] = &[
     ),
     ("b IS LABELED A AS x", "r.x AS x"),
     ("ELEMENT_ID(e) AS x", "x AS x"),
+    // The rewritten rows hold their number of matches as `$matches`.
+    ("a.k AS \"$Matches\"", "r.$matches AS x"),
+    ("a.k AS \"$matche\u{17f}\"", "r.$matches AS x"),
+    (
+        "a.k AS \"$Matches\", a.w AS \"$MATCHES$\"",
+        "r.$Matches AS x, r.$matches$ AS y",
+    ),
 ];
 
 /// Checks that `grouped` gives what `reference` gives on each engine, that both engines do the

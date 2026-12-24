@@ -572,8 +572,8 @@ pub struct GroupedScan {
     pub scan: BindingsOp,
     /// The `GROUP BY`, with a sum of the matches for each `COUNT`.
     pub group: BindingsOp,
-    /// How the engine gives one row per element, with its number of matches.
-    pub rows: MatchGroup,
+    /// The element that the scan gives one row for, and where each row has its number of matches.
+    pub match_group: MatchGroup,
 }
 
 /// `scan` and `group` rewritten to count matches per element, when every key of `group` depends
@@ -652,8 +652,14 @@ pub fn grouped_graph_match(
         variable = Some(of);
     }
     let variable = variable?.to_string();
+    // A key may name a column in any case, and must not find the number of matches.
     let mut matches = "$matches".to_string();
-    while columns.iter().any(|c| c.name == matches) {
+    while columns.iter().any(|c| {
+        names_variable(
+            &BindingsName::CaseInsensitive(matches.as_str().into()),
+            &c.name,
+        )
+    }) {
         matches.push('$');
     }
     let sum = |count: &logical::AggregateExpression| logical::AggregateExpression {
@@ -691,7 +697,7 @@ pub fn grouped_graph_match(
             at_key: None,
         }),
         group,
-        rows: MatchGroup {
+        match_group: MatchGroup {
             variable,
             matches,
             reads: StoreReads::of(graph_match),

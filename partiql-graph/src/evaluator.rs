@@ -186,7 +186,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         mut group: F,
     ) -> bool
     where
-        F: FnMut(GraphElement<'_, GT>, usize),
+        F: FnMut(GraphElement<'_, GT>, i64),
     {
         let matcher = self.graph.convert_pathpattern_match(matcher);
         let mut count = Count {
@@ -222,6 +222,11 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             return false;
         }
         for (element, matches) in count.groups.into_iter().flat_map(|g| g.matches) {
+            // At most `MAX_COUNTED_ROWS` in all, so it always fits.
+            let Ok(matches) = i64::try_from(matches) else {
+                self.graph.too_large();
+                return false;
+            };
             match &element {
                 GroupElement::Node(n) => group(GraphElement::Node(n), matches),
                 GroupElement::Edge(e) => group(GraphElement::Edge(e), matches),
@@ -232,7 +237,8 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
 
     /// Adds `found` paths, where the variable of the groups binds `element`, to `count`. Stops
     /// as too large when the sum passes the rows a join can index, [`MAX_COUNTED_ROWS`], or a
-    /// `usize`, as matching the paths would, so the count never wraps or saturates.
+    /// `usize`, as matching the paths would, so the count never wraps or saturates. With groups
+    /// and no `element`, the plan is not valid: the groups would add up to fewer than the paths.
     fn add_count(
         &self,
         count: &mut Count<'_, GT>,
@@ -240,8 +246,10 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         found: usize,
     ) -> Result<(), Stop> {
         count.rows = add_counted_rows(&self.graph, count.rows, found)?;
-        if let (Some(groups), Some(element), 1..) = (&mut count.groups, element, found) {
-            groups.add(&element, found);
+        match (&mut count.groups, element) {
+            (Some(groups), Some(element)) if found > 0 => groups.add(&element, found),
+            (Some(_), None) => return Err(self.graph.invalid_plan(UNKNOWN_GROUP)),
+            _ => {}
         }
         Ok(())
     }
