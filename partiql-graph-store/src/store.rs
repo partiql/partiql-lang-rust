@@ -295,6 +295,8 @@ pub trait GraphStore: 'static {
 
     /// The number of edges [`Self::for_each_neighbor`] gives, when the store can tell without
     /// reading them. A store gives `None` for every call or for none. The default is `None`.
+    /// Matching takes an answer to mean that the store has an index of the node's edges in `dir`,
+    /// and may read edges backward to save work.
     fn degree(
         &self,
         node: Self::Node,
