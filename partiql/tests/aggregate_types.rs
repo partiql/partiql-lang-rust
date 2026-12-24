@@ -127,12 +127,15 @@ fn arithmetic_refuses_a_value_that_is_not_a_number() {
                     let query = format!("SELECT VALUE {expr} FROM <<0>> AS z");
                     let want = [Ok(missing.clone()), Ok(missing.clone())];
                     assert_eq!(both(&query, false), want, "{expr}");
-                    for result in both(&query, true) {
-                        let error = result.expect_err(&expr);
-                        let mismatch = error.contains("arithmetic takes numbers")
-                            || error.contains("expected `(");
-                        assert!(mismatch, "{expr}: {error}");
-                    }
+                    let [legacy, vm] = both(&query, true).map(|r| r.expect_err(&expr));
+                    assert!(
+                        legacy.contains("expected `("),
+                        "partiql-eval: {expr}: {legacy}"
+                    );
+                    assert!(
+                        vm.contains("arithmetic takes numbers"),
+                        "partiql-vm: {expr}: {vm}"
+                    );
                 }
             }
         }
