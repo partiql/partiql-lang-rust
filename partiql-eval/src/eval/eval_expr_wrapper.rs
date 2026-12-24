@@ -1,7 +1,7 @@
 use crate::error::EvaluationError;
 use partiql_json::{feature, JsonError};
 
-use crate::eval::expr::{BindError, EvalExpr};
+use crate::eval::expr::{value_type_name, BindError, EvalExpr};
 use crate::eval::EvalContext;
 use itertools::Itertools;
 
@@ -121,8 +121,9 @@ pub(crate) enum ArgCheckControlFlow<B, C, R = B> {
     Continue(C),
     /// Immediately short-circuit return a `B`
     ShortCircuit(B),
-    /// Immediately Error in strict mode or short-circuit return a `B` in permissive mode
-    ErrorOrShortCircuit(B),
+    /// Immediately Error in strict mode or short-circuit return a `B` in permissive mode. The name is that of
+    /// the type found, for the error.
+    ErrorOrShortCircuit(B, &'static str),
     /// Continue checking args, but propagate a `R` rather than executing the function
     Propagate(R),
     /// Immediately give MISSING, and record the error in strict mode, or in both modes when it is fatal. For an
@@ -213,9 +214,12 @@ impl<const STRICT: bool, OnMissing: ArgShortCircuit> ArgChecker
         typ: &PartiqlShape,
         arg: Cow<'a, Value>,
     ) -> ArgCheckControlFlow<Value, Cow<'a, Value>> {
-        let err = || {
+        let err = |found: &Value| {
             if OnMissing::is_strict_error() {
-                ArgCheckControlFlow::ErrorOrShortCircuit(OnMissing::propagate())
+                ArgCheckControlFlow::ErrorOrShortCircuit(
+                    OnMissing::propagate(),
+                    value_type_name(found),
+                )
             } else {
                 ArgCheckControlFlow::ShortCircuit(OnMissing::propagate())
             }
@@ -228,7 +232,7 @@ impl<const STRICT: bool, OnMissing: ArgShortCircuit> ArgChecker
                 if typ.satisfies(val) {
                     ArgCheckControlFlow::Continue(arg)
                 } else {
-                    err()
+                    err(val)
                 }
             }
         }
@@ -466,16 +470,15 @@ where
                 }
                 return ControlFlow::Break(Missing);
             }
-            ArgCheckControlFlow::ErrorOrShortCircuit(v) => {
+            ArgCheckControlFlow::ErrorOrShortCircuit(v, found) => {
                 if STRICT {
                     let arg_end = args.len();
                     let arg_count = 0..arg_end;
 
                     let signature = (arg_count).map(types).map(|typ| format!("{typ}")).join(",");
                     let before = (0..idx).map(|_| "_");
-                    let arg = "MISSING"; // TODO display actual argument?
                     let after = (idx + 1..arg_end).map(|_| "_");
-                    let arg_pattern = before.chain(std::iter::once(arg)).chain(after).join(",");
+                    let arg_pattern = before.chain(std::iter::once(found)).chain(after).join(",");
                     let msg = format!("expected `({signature})`, found `({arg_pattern})`");
                     ctx.add_error(EvaluationError::IllegalState(msg));
                 }
@@ -909,6 +912,7 @@ mod tests {
     use crate::env::basic::MapBindings;
     use crate::error::EvaluationError;
     use crate::eval::expr::EvalExpr;
+    use crate::eval::expr::{BindEvalExpr, EvalLitExpr, EvalOpBinary};
     use crate::eval::{BasicContext, EvalContext};
     use partiql_catalog::context::SystemContext;
     use partiql_types::{ArrayType, PartiqlShape, Static, StructType, VariantType};
@@ -995,5 +999,23 @@ mod tests {
             );
             assert_eq!(ctx.errors().len(), 1);
         }
+    }
+
+    #[test]
+    fn a_strict_mismatch_names_the_type_it_found() {
+        let lit = |v: Value| Box::new(EvalLitExpr::new(v)) as Box<dyn EvalExpr>;
+        let and = EvalOpBinary::And { skip: false }
+            .bind::<true>(vec![lit(Value::Boolean(false)), lit(Value::from("secret"))])
+            .unwrap();
+        let sys = SystemContext {
+            now: DateTime::from_system_now_utc(),
+        };
+        let ctx = BasicContext::new(MapBindings::default(), sys);
+        let row = Tuple::new();
+        and.evaluate(&DatumTupleRef::Tuple(&row), &ctx);
+        let errors = ctx.errors();
+        assert_eq!(errors.len(), 1);
+        let message = errors[0].to_string();
+        assert!(message.ends_with("found `(_,STRING)`"), "{message}");
     }
 }

@@ -28,7 +28,7 @@ pub enum Expr {
     Neq(Box<Expr>, Box<Expr>),
     Compare(Comparison, Box<Expr>, Box<Expr>),
     /// `left AND right` (`dominant` false) or `left OR right` (`dominant` true). If `skip`, `right`
-    /// is not evaluated when `left` is `dominant` (see `ValueExpr::is_always_boolean`).
+    /// is not evaluated when `left` is `dominant` (see `ValueExpr::is_boolean_or_unknown`).
     Logical {
         dominant: bool,
         left: Box<Expr>,
@@ -79,8 +79,8 @@ pub enum Expr {
     Bag {
         elements: Vec<Expr>,
     },
-    /// The value of subquery `id` (an index into the query's subqueries), which the emitter
-    /// evaluates into register `dst` before the expression that reads it.
+    /// The value of subquery `id` (an index into the query's subqueries), which is run into
+    /// register `dst` where the expression reads it, so not at all in an operand that is skipped.
     Subquery {
         id: u32,
         dst: SlotId,
@@ -90,8 +90,7 @@ pub enum Expr {
     /// NULLIF(a, b): NULL when `a = b` is true, else `a`.
     NullIf(Box<Expr>, Box<Expr>),
     /// COALESCE: the first value that is neither NULL nor MISSING, else NULL. Each argument
-    /// is evaluated only if those before it are absent; the subqueries an argument reads,
-    /// though, run with the expression's others, before any of its code.
+    /// is evaluated only if those before it are absent.
     Coalesce(Vec<Expr>),
     /// `v BETWEEN lo AND hi`, each evaluated once.
     Between(Box<Expr>, Box<Expr>, Box<Expr>),
@@ -105,80 +104,6 @@ pub enum Expr {
     PropertyStep(Box<Expr>, BindingsName<'static>),
     /// `JSON(...)`, `JSON_VALUE`, `JSON_QUERY` or `JSON_EXISTS` (EXPERIMENTAL; see `json`).
     Json(Box<crate::json::JsonCall>),
-}
-
-impl Expr {
-    /// Call `f` with the id of each subquery in the expression, in evaluation order.
-    pub(crate) fn for_each_subquery(&self, f: &mut dyn FnMut(u32)) {
-        match self {
-            Expr::Subquery { id, .. } => f(*id),
-            Expr::Literal(_) | Expr::SlotRef(_) | Expr::GraphCall(_) => {}
-            Expr::Like { value, .. } => value.for_each_subquery(f),
-            Expr::Add(a, b)
-            | Expr::Sub(a, b)
-            | Expr::Mul(a, b)
-            | Expr::Div(a, b)
-            | Expr::Mod(a, b)
-            | Expr::Exp(a, b)
-            | Expr::Eq(a, b)
-            | Expr::Neq(a, b)
-            | Expr::Compare(_, a, b)
-            | Expr::Logical {
-                left: a, right: b, ..
-            }
-            | Expr::Concat(a, b)
-            | Expr::In(a, b)
-            | Expr::BitwiseAnd(a, b)
-            | Expr::Index(a, b) => {
-                a.for_each_subquery(f);
-                b.for_each_subquery(f);
-            }
-            Expr::Not(e)
-            | Expr::Neg(e)
-            | Expr::Pos(e)
-            | Expr::GetField(e, _)
-            | Expr::PropertyStep(e, _)
-            | Expr::CollToScalar(e)
-            | Expr::IsNull(e)
-            | Expr::IsMissing(e)
-            | Expr::IsDatetime { expr: e, .. }
-            | Expr::Cast(e, _) => e.for_each_subquery(f),
-            Expr::NullIf(a, b) | Expr::Overlaps(a, b) => {
-                a.for_each_subquery(f);
-                b.for_each_subquery(f);
-            }
-            Expr::Coalesce(exprs) => exprs.iter().for_each(|e| e.for_each_subquery(f)),
-            Expr::Between(v, lo, hi) => {
-                for e in [v, lo, hi] {
-                    e.for_each_subquery(f);
-                }
-            }
-            Expr::LikeDynamic {
-                value,
-                pattern,
-                escape,
-            } => {
-                for e in [value, pattern, escape] {
-                    e.for_each_subquery(f);
-                }
-            }
-            Expr::UdfCall { args: exprs, .. }
-            | Expr::List { elements: exprs }
-            | Expr::Bag { elements: exprs } => {
-                exprs.iter().for_each(|e| e.for_each_subquery(f));
-            }
-            Expr::Tuple { attrs, values } => {
-                attrs
-                    .iter()
-                    .chain(values)
-                    .for_each(|e| e.for_each_subquery(f));
-            }
-            Expr::Json(call) => {
-                call.input.for_each_subquery(f);
-                call.passing.iter().for_each(|e| e.for_each_subquery(f));
-            }
-        }
-    }
 }
 
 // TODO: Implement fully
@@ -2136,6 +2061,16 @@ pub trait SlotResolver {
     }
 }
 
+/// A `Gosub` to a subquery, whose operands only the emitter knows.
+pub(crate) struct SubqueryCall {
+    pub(crate) id: u32,
+    /// Its position in the instructions.
+    pub(crate) at: usize,
+    /// The first register that holds no temporary of the expression at the call. The subquery's
+    /// own temporaries start here or above, because the expression still reads those below.
+    pub(crate) free_reg: SlotId,
+}
+
 #[derive(Default)]
 pub struct ProgramBuilder {
     pub(crate) insts: Vec<Inst>,
@@ -2143,13 +2078,13 @@ pub struct ProgramBuilder {
     /// The index of each constant that is shared rather than pushed again.
     shared_consts: FxHashMap<ValueOwned, u16>,
     keys: Vec<String>,
-    next_reg: u16,
+    /// The next free temporary.
+    pub(crate) next_reg: u16,
     /// Registers used: the high-water mark of `next_reg`.
     reg_count: u16,
     slot_count: u16,
-    /// Set while the emitter compiles an expression whose subqueries it has just run, so
-    /// that reading a subquery's register before it ran fails to compile.
-    pub(crate) subqueries_run: bool,
+    /// The calls of subqueries in the expression being compiled, for the emitter to complete.
+    pub(crate) calls: Vec<SubqueryCall>,
     /// Strict mode: an operator given values it can't take fails, rather than giving MISSING.
     pub(crate) strict: bool,
     /// The graph matches, group aggregates and graph functions the program runs.
@@ -2168,7 +2103,7 @@ impl ProgramBuilder {
             next_reg: slot_count,
             reg_count: slot_count,
             slot_count,
-            subqueries_run: false,
+            calls: Vec::new(),
             strict: false,
             graph: GraphCode::default(),
             json_sites: Vec::new(),
@@ -2279,7 +2214,7 @@ struct ExprCompiler<'b> {
 
 impl ExprCompiler<'_> {
     /// Compiles an [`Expr::Logical`]. A `right` that is skipped raises no error, as in partiql-eval:
-    /// `FALSE AND CAST('a' AS INT) = 1` is FALSE. A subquery in `right` has already run.
+    /// `FALSE AND CAST('a' AS INT) = 1` is FALSE.
     fn compile_logical(
         &mut self,
         left: &Expr,
@@ -2676,11 +2611,19 @@ impl ExprCompiler<'_> {
                 });
                 Ok(dst)
             }
-            // The emitter has already evaluated the subquery into its register
-            Expr::Subquery { dst, .. } if self.builder.subqueries_run => Ok(*dst),
-            Expr::Subquery { id, .. } => Err(EngineError::IllegalState(format!(
-                "subquery {id} read without running it"
-            ))),
+            Expr::Subquery { id, dst } => {
+                // The emitter completes the call
+                self.builder.calls.push(SubqueryCall {
+                    id: *id,
+                    at: self.builder.insts.len(),
+                    free_reg: self.builder.next_reg,
+                });
+                self.builder.insts.push(Inst::Gosub {
+                    ret_reg: 0,
+                    target: 0,
+                });
+                Ok(*dst)
+            }
             Expr::NullIf(a, b) => {
                 let value = self.compile_expr(a)?;
                 let other = self.compile_expr(b)?;
@@ -3056,7 +2999,7 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
             }
             ValueExpr::BinaryExpr(op, left, right) => {
                 let left = self.lower_expr(left)?;
-                let skip = right.is_always_boolean();
+                let skip = right.is_boolean_or_unknown();
                 let right = self.lower_expr(right)?;
                 match op {
                     partiql_logical::BinaryOp::Add => Ok(Expr::Add(left.into(), right.into())),

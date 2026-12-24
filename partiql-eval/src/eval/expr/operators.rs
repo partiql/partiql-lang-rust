@@ -6,7 +6,7 @@ use crate::eval::eval_expr_wrapper::{
 };
 
 use crate::error::EvaluationError;
-use crate::eval::expr::{refuse_json, BindError, BindEvalExpr, EvalExpr};
+use crate::eval::expr::{refuse_json, value_type_name, BindError, BindEvalExpr, EvalExpr};
 use crate::eval::EvalContext;
 use partiql_json::feature;
 
@@ -121,7 +121,7 @@ impl BindEvalExpr for EvalOpUnary {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum EvalOpBinary {
     // Logical ops. The left operand skips the right one when it decides the result, if `skip`
-    // (see `ValueExpr::is_always_boolean`).
+    // (see `ValueExpr::is_boolean_or_unknown`).
     And { skip: bool },
     Or { skip: bool },
 
@@ -162,7 +162,7 @@ impl<const TARGET: bool, const SKIP: bool> ArgChecker for LogicalArgChecker<TARG
         match arg.borrow() {
             Boolean(b) if SKIP && *b == TARGET => ArgCheckControlFlow::ShortCircuit(Boolean(*b)),
             Boolean(_) | Null | Missing => ArgCheckControlFlow::Continue(arg),
-            _ => ArgCheckControlFlow::ErrorOrShortCircuit(Missing),
+            value => ArgCheckControlFlow::ErrorOrShortCircuit(Missing, value_type_name(value)),
         }
     }
 }

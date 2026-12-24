@@ -143,7 +143,7 @@ impl TryFrom<&UnaryOp> for EvalOpUnary {
 impl EvalOpBinary {
     /// The operator `op`, whose right operand is `rhs`.
     fn try_new(op: &BinaryOp, rhs: &ValueExpr) -> Result<Self, BindError> {
-        let skip = rhs.is_always_boolean();
+        let skip = rhs.is_boolean_or_unknown();
         Ok(match op {
             BinaryOp::And => EvalOpBinary::And { skip },
             BinaryOp::Or => EvalOpBinary::Or { skip },
