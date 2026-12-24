@@ -443,10 +443,6 @@ impl<const STRICT: bool> CountRows for BoundGraphMatch<STRICT> {
     where
         'c: 'a,
     {
-        let GraphOutput::Columns(_) = &self.output else {
-            // Payload rows are not counted: `bind_count` is only for `GRAPH_TABLE`.
-            return RowCount::Value(self.evaluate(bindings, ctx).into_owned());
-        };
         match self.with_graph(bindings, ctx, Count(&self.pattern)) {
             Ok(Some(rows)) => RowCount::Rows(rows),
             // Matching stopped, and recorded why.

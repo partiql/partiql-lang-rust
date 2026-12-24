@@ -1,7 +1,12 @@
-use super::internal::ValueRef;
+use super::graph::to_value;
+use super::internal::{value_ref_to_owned, ValueRef};
 use super::shape::{FieldName, FieldShape, RowShape};
 use super::value_view::ValueView;
+use crate::error::{EngineError, Result};
+use partiql_value::{Tuple, Value};
 
+/// One row, or the registers a table function reads its arguments from. It lends its values,
+/// so copy what must outlive it: a whole row with [`RegisterReader::to_value`].
 pub struct RegisterReader<'a> {
     pub(crate) slots: &'a [ValueRef<'a>],
 }
@@ -40,6 +45,32 @@ impl<'a> RegisterReader<'a> {
     /// ```
     pub fn get_value_view(&self, col: usize) -> Option<ValueView<'a>> {
         self.slots.get(col).map(|v| ValueView::from_ref(*v))
+    }
+
+    /// A copy of the row, which outlives it. `shape` is the
+    /// [`row_shape`](super::Shape::row_shape) of the query's shape.
+    ///
+    /// # Errors
+    /// [`EngineError::TypeError`] for a value that a [`Value`] made here cannot hold: an Ion
+    /// variant, or a date outside the years -9999 to 9999. [`EngineError::IllegalState`] for a
+    /// shape that names a register the row does not have.
+    pub fn to_value(&self, shape: &RowShape) -> Result<Value> {
+        match shape {
+            RowShape::Struct(fields) => {
+                let mut tuple = Tuple::new();
+                for (name, shape) in self.attributes(fields) {
+                    tuple.insert(name, self.to_value(shape)?);
+                }
+                Ok(Value::from(tuple))
+            }
+            RowShape::Register(reg, _) => {
+                let value = self.slots.get(*reg).ok_or_else(|| {
+                    EngineError::IllegalState(format!("the row has no register {reg}"))
+                })?;
+                to_value(&value_ref_to_owned(*value))
+                    .map_err(|why| EngineError::TypeError(format!("the row {why}")))
+            }
+        }
     }
 
     /// The attributes of a tuple row shaped `fields`: each one's name, and the shape of its

@@ -108,6 +108,16 @@ pub struct EdgeEnds<N> {
     pub direction: EdgeDirection,
 }
 
+/// What [`GraphStore::count_edges_by_labels`] tells apart besides labels: how many matches an edge
+/// gives a step from one end to the other depends on it.
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EdgeShape {
+    /// Whether the edge is directed.
+    pub direction: EdgeDirection,
+    /// Whether the edge has one node at both ends.
+    pub self_loop: bool,
+}
+
 /// A property's value at one element. `N` is the store's [`GraphStore::Native`].
 #[derive(Debug)]
 #[non_exhaustive]
@@ -338,6 +348,32 @@ pub trait GraphStore: 'static {
         F: FnMut(Self::Node) -> ControlFlow<()>,
     {
         let _ = (prop, key, f);
+        None
+    }
+
+    /// Calls `f` with the labels of a group of nodes and the number of nodes in it, for groups
+    /// that hold each node once. The nodes of a group have exactly the labels given, each listed
+    /// once. A group with no labels holds the nodes that have none. Two groups may have the same
+    /// labels.
+    ///
+    /// `None`, with `f` not called, when the store does not keep such counts; a count of nodes
+    /// then reads every node. A query is charged for each group, so a store that would give about
+    /// as many groups as it has nodes gains nothing, and may give `None`. The default is `None`.
+    fn count_nodes_by_labels<F>(&self, f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(&[Self::Label], u64) -> ControlFlow<()>,
+    {
+        let _ = f;
+        None
+    }
+
+    /// [`Self::count_nodes_by_labels`] for edges. The edges of a group also have one
+    /// [`EdgeShape`].
+    fn count_edges_by_labels<F>(&self, f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(&[Self::Label], EdgeShape, u64) -> ControlFlow<()>,
+    {
+        let _ = f;
         None
     }
 }

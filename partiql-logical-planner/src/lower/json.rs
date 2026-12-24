@@ -341,6 +341,9 @@ fn literal_of(e: &ValueExpr) -> Option<Lit> {
 }
 
 /// The integer width of a `PASSING` value, where lowering knows it.
+///
+/// TODO: where it doesn't, the engines take the width from the integer's size, so a BIGINT 1 from the data is an
+/// INT. partiql-lang-kotlin keeps it a BIGINT. A `Value` doesn't say which integer type it had.
 fn int_width(value: &ValueExpr) -> Option<IntWidth> {
     match known_type(value)? {
         Known::Number(Num::SmallInt | Num::Int) => Some(IntWidth::Int),

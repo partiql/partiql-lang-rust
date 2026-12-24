@@ -910,8 +910,7 @@ mod tests {
     use super::{TypeSatisfier, UnaryValueExpr};
     use crate::env::basic::MapBindings;
     use crate::error::EvaluationError;
-    use crate::eval::expr::EvalExpr;
-    use crate::eval::expr::{BindEvalExpr, EvalLitExpr, EvalOpBinary};
+    use crate::eval::expr::{BindEvalExpr, EvalExpr, EvalLitExpr, EvalOpBinary};
     use crate::eval::{BasicContext, EvalContext};
     use partiql_catalog::context::SystemContext;
     use partiql_types::{ArrayType, PartiqlShape, Static, StructType, VariantType};
@@ -1003,18 +1002,31 @@ mod tests {
     #[test]
     fn a_strict_mismatch_names_the_type_it_found() {
         let lit = |v: Value| Box::new(EvalLitExpr::new(v)) as Box<dyn EvalExpr>;
-        let and = EvalOpBinary::And { skip: false }
-            .bind::<true>(vec![lit(Value::Boolean(false)), lit(Value::from("secret"))])
-            .unwrap();
-        let sys = SystemContext {
-            now: DateTime::from_system_now_utc(),
-        };
-        let ctx = BasicContext::new(MapBindings::default(), sys);
-        let row = Tuple::new();
-        and.evaluate(&DatumTupleRef::Tuple(&row), &ctx);
-        let errors = ctx.errors();
-        assert_eq!(errors.len(), 1);
-        let message = errors[0].to_string();
-        assert!(message.ends_with("found `(_,STRING)`"), "{message}");
+        // `And` checks its arguments with `LogicalArgChecker`, and `Add` with `DefaultArgChecker`
+        for (op, args, found) in [
+            (
+                EvalOpBinary::And { skip: false },
+                [Value::Boolean(false), Value::from("secret")],
+                "(_,STRING)",
+            ),
+            (
+                EvalOpBinary::Add,
+                [Value::from("secret"), Value::from(1)],
+                "(STRING,_)",
+            ),
+        ] {
+            let expr = op.bind::<true>(args.map(lit).into()).unwrap();
+            let sys = SystemContext {
+                now: DateTime::from_system_now_utc(),
+            };
+            let ctx = BasicContext::new(MapBindings::default(), sys);
+            let row = Tuple::new();
+            expr.evaluate(&DatumTupleRef::Tuple(&row), &ctx);
+            let errors = ctx.errors();
+            assert_eq!(errors.len(), 1);
+            let message = errors[0].to_string();
+            assert!(message.ends_with(&format!("found `{found}`")), "{message}");
+            assert!(!message.contains("secret"), "{message}");
+        }
     }
 }

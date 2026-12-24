@@ -160,7 +160,8 @@ let mut vm = PartiQLVM::new((*plan_arc).clone(), None)?;
 // First execution
 match vm.execute()? {
     ExecutionResult::Query(mut iter) => {
-        while let Some(row) = iter.next()? {
+        while let Some(row) = iter.next() {
+            let row = row?;
             // Process row
         }
     }
@@ -182,7 +183,8 @@ let mut vm = PartiQLVM::new(plan1, None)?;
 // Execute first plan
 match vm.execute()? {
     ExecutionResult::Query(mut iter) => {
-        while let Some(row) = iter.next()? {
+        while let Some(row) = iter.next() {
+            let row = row?;
             // Process row
         }
     }
@@ -206,7 +208,8 @@ for compiled_plan in compiled_statements {
     match vm.execute()? {
         ExecutionResult::Query(mut iter) => {
             // Process SELECT results
-            while let Some(row) = iter.next()? {
+            while let Some(row) = iter.next() {
+                let row = row?;
                 println!("{:?}", row);
             }
         }
@@ -941,10 +944,13 @@ impl<'vm> QueryIterator<'vm> {
         QueryIterator { vm, opened: false }
     }
     
-    pub fn next(&mut self) -> Result<Option<RowView<'_>>> {
+    /// The row borrows the iterator, so read or copy it before the next one
+    pub fn next(&mut self) -> Option<Result<RowView<'_>>> {
         // Lazy open on first iteration
         if !self.opened {
-            self.vm.open_operators()?;
+            if let Err(e) = self.vm.open_operators() {
+                return Some(Err(e));
+            }
             self.opened = true;
         }
         
@@ -954,10 +960,10 @@ impl<'vm> QueryIterator<'vm> {
         let regs = &mut self.vm.registers[0..self.vm.slot_count];
         let op = &mut self.vm.operators[self.vm.root];
         
-        if op.next_row(&self.vm.arena, regs)? {
-            Ok(Some(RowView::new(regs)))
-        } else {
-            Ok(None)
+        match op.next_row(&self.vm.arena, regs) {
+            Ok(true) => Some(Ok(RowView::new(regs))),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
         }
     }
 }
@@ -1053,7 +1059,8 @@ impl<'a> ValueView<'a> {
 let mut vm = PartiQLVM::new(compiled_select, None)?;
 match vm.execute()? {
     ExecutionResult::Query(mut iter) => {
-        while let Some(row) = iter.next()? {
+        while let Some(row) = iter.next() {
+            let row = row?;
             let id = row.get_i64(0).unwrap_or(0);
             let name = row.get_str(1).unwrap_or("");
             println!("id: {}, name: {}", id, name);
@@ -1070,7 +1077,8 @@ for plan in compiled_statements {
     vm.load_plan(plan, None)?;
     match vm.execute()? {
         ExecutionResult::Query(mut iter) => {
-            while let Some(row) = iter.next()? {
+            while let Some(row) = iter.next() {
+                let row = row?;
                 // Process row
             }
         }

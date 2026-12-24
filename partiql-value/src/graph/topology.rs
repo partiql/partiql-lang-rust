@@ -1,6 +1,7 @@
 //! The topology of a graph: everything but its payloads.
 
 use super::canonical::CanonicalOrder;
+use super::tally::LabelTally;
 use super::{EdgeEnds, GEdgeId, GElemRef, GLabelId, GNodeId, GraphBuildError, GraphIndex};
 use std::fmt::{Debug, Formatter};
 
@@ -35,6 +36,7 @@ pub struct GraphTopology {
     ends: Box<[EdgeEnds]>,
     index: GraphIndex,
     order: CanonicalOrder,
+    tally: LabelTally,
 }
 
 const _: () = {
@@ -156,9 +158,11 @@ impl GraphTopology {
             ends: ends.into_boxed_slice(),
             index: GraphIndex::empty(),
             order: CanonicalOrder::default(),
+            tally: LabelTally::default(),
         };
         topology.index = GraphIndex::build(&topology);
         topology.order = CanonicalOrder::new(&topology);
+        topology.tally = LabelTally::build(&topology);
         Ok(topology)
     }
 
@@ -270,6 +274,11 @@ impl GraphTopology {
     /// The adjacency index, built with the topology.
     pub fn index(&self) -> &GraphIndex {
         &self.index
+    }
+
+    /// The number of elements with each list of labels, built with the topology.
+    pub(super) fn tally(&self) -> &LabelTally {
+        &self.tally
     }
 
     pub(super) fn order(&self) -> &CanonicalOrder {

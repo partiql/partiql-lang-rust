@@ -3,7 +3,7 @@
 use super::{Adjacent, EdgeEnds, GEdgeId, GElemRef, GLabelId, GNodeId, GraphTopology, SimpleGraph};
 use crate::{Bag, DateTime, Value};
 use partiql_graph_store::{
-    ElemKind, GraphStore, NoNative, PropRead, ScalarRef, StoreError, StoreKey,
+    EdgeShape, ElemKind, GraphStore, NoNative, PropRead, ScalarRef, StoreError, StoreKey,
 };
 use rust_decimal::Decimal;
 use std::borrow::Cow;
@@ -159,6 +159,34 @@ impl GraphStore for GraphTopology {
     fn element_id(&self, elem: GElemRef) -> Result<Cow<'_, str>, StoreError> {
         self.id(elem).map(Cow::Borrowed).ok_or(NOT_HERE)
     }
+
+    fn count_nodes_by_labels<F>(&self, mut f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(&[GLabelId], u64) -> ControlFlow<()>,
+    {
+        for (labels, count) in &self.tally().nodes {
+            if f(labels, *count).is_break() {
+                break;
+            }
+        }
+        Some(Ok(()))
+    }
+
+    fn count_edges_by_labels<F>(&self, mut f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(&[GLabelId], EdgeShape, u64) -> ControlFlow<()>,
+    {
+        for group in &self.tally().edges {
+            let shape = EdgeShape {
+                direction: group.direction,
+                self_loop: group.self_loop,
+            };
+            if f(&group.labels, shape, group.count).is_break() {
+                break;
+            }
+        }
+        Some(Ok(()))
+    }
 }
 
 /// The names of the properties of a graph's payloads, sorted. A property's key is its position.
@@ -297,6 +325,20 @@ impl GraphStore for SimpleGraph {
 
     fn element_id(&self, elem: GElemRef) -> Result<Cow<'_, str>, StoreError> {
         GraphStore::element_id(&**self.topology(), elem)
+    }
+
+    fn count_nodes_by_labels<F>(&self, f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(&[GLabelId], u64) -> ControlFlow<()>,
+    {
+        GraphStore::count_nodes_by_labels(&**self.topology(), f)
+    }
+
+    fn count_edges_by_labels<F>(&self, f: F) -> Option<Result<(), StoreError>>
+    where
+        F: FnMut(&[GLabelId], EdgeShape, u64) -> ControlFlow<()>,
+    {
+        GraphStore::count_edges_by_labels(&**self.topology(), f)
     }
 }
 
