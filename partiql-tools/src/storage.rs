@@ -16,9 +16,11 @@ pub(crate) const TABLES_DB: &str = "_tables";
 /// `CREATE PROPERTY GRAPH` makes it, together with the schema version stamp.
 pub(crate) const PROPERTY_GRAPHS_DB: &str = "_property_graphs";
 
-/// The schema version that first has property graphs. From it on, `_property_graphs` is the
-/// system table. A later version must keep that true: when it stamps a file older than this one,
-/// it makes the table too, and refuses a file with a user table of that name.
+/// Set when `_property_graphs` is the system table, and not a user table of that name from an older
+/// pqlite. The schema version cannot tell, since another feature can stamp a later one.
+const PROPERTY_GRAPHS_KEY: &str = "\0property_graphs";
+
+/// The schema version that first has property graphs.
 pub(crate) const PROPERTY_GRAPH_SCHEMA_VERSION: u32 = 5;
 
 /// NUL-prefixed so a user table (names can't contain NUL) can't collide.
@@ -113,7 +115,7 @@ impl std::fmt::Display for StorageError {
             StorageError::Heed(e) => write!(f, "storage engine error: {e}"),
             StorageError::TableExists(name) => write!(f, "table already exists: {name}"),
             StorageError::PropertyGraphExists(name) => {
-                write!(f, "property graph already exists: {}", quoted_name(name))
+                write!(f, "property graph {} already exists", quoted_name(name))
             }
             StorageError::PropertyGraphMissing(name) => {
                 write!(f, "property graph {} does not exist", quoted_name(name))
@@ -128,7 +130,7 @@ impl std::fmt::Display for StorageError {
                  use property graphs"
             ),
             StorageError::SystemTableReadOnly(name) => {
-                write!(f, "cannot modify system table '{name}'")
+                write!(f, "cannot modify system table {}", quoted_name(name))
             }
             StorageError::InvalidName(name) => {
                 write!(f, "invalid table name {name:?}: contains a NUL byte")
@@ -306,7 +308,7 @@ impl HeedDB {
     /// Open `_property_graphs` for reading. `None` if the file has never had a property graph; an
     /// older file can have a user table of that name.
     fn property_graphs_ro(&self, txn: &heed::RoTxn<'_>) -> Result<Option<TablesDb>, StorageError> {
-        if self.schema_version_in(txn)? < PROPERTY_GRAPH_SCHEMA_VERSION {
+        if self.default_db.get(txn, PROPERTY_GRAPHS_KEY)?.is_none() {
             return Ok(None);
         }
         Ok(self.env.open_database(txn, Some(PROPERTY_GRAPHS_DB))?)
@@ -361,7 +363,7 @@ impl HeedDB {
                 return Err(StorageError::TableMissing(table.clone()));
             }
         }
-        if self.schema_version_in(&wtxn)? < PROPERTY_GRAPH_SCHEMA_VERSION {
+        if self.default_db.get(&wtxn, PROPERTY_GRAPHS_KEY)?.is_none() {
             if all_tables.get(&wtxn, PROPERTY_GRAPHS_DB)?.is_some() {
                 return Err(StorageError::PropertyGraphsNameTaken);
             }
@@ -371,7 +373,9 @@ impl HeedDB {
                     Some(PROPERTY_GRAPHS_DB),
                 )?;
             all_tables.put(&mut wtxn, PROPERTY_GRAPHS_DB, system_row)?;
-            let version = PROPERTY_GRAPH_SCHEMA_VERSION.to_le_bytes();
+            self.default_db.put(&mut wtxn, PROPERTY_GRAPHS_KEY, &[1])?;
+            let version = self.schema_version_in(&wtxn)?;
+            let version = version.max(PROPERTY_GRAPH_SCHEMA_VERSION).to_le_bytes();
             self.default_db
                 .put(&mut wtxn, SCHEMA_VERSION_KEY, &version)?;
         }

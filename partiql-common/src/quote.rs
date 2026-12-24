@@ -14,7 +14,8 @@ pub fn quoted_name(name: &str) -> String {
     for c in name.chars().take(MAX_QUOTED_NAME_CHARS) {
         match c {
             '"' => out.push_str("\"\""),
-            '\'' => out.push(c),
+            // An identifier has no escapes, so these stay as written
+            '\'' | '\\' => out.push(c),
             _ => out.extend(c.escape_debug()),
         }
     }

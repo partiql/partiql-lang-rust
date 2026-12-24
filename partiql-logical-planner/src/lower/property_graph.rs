@@ -181,12 +181,11 @@ impl GraphLowerer<'_> {
             // an error is reported, so the definition is not used
             false => vec![],
         };
-        Ok(PropertyGraphDef {
-            name: symprim_to_binding(&create.name)?,
-            vertex_tables: tables,
-            edge_tables,
-            tables: std::mem::take(&mut self.tables),
-        })
+        let mut def = PropertyGraphDef::new(symprim_to_binding(&create.name)?);
+        def.vertex_tables = tables;
+        def.edge_tables = edge_tables;
+        def.tables = std::mem::take(&mut self.tables);
+        Ok(def)
     }
 
     fn element_table(
@@ -262,15 +261,12 @@ impl GraphLowerer<'_> {
         let project = plan.add_operator(BindingsOp::Project(Project { exprs }));
         let sink = plan.add_operator(BindingsOp::Sink);
         plan.extend_with_flows(&[(scan, project), (project, sink)]);
-        let def = ElementTableDef {
-            alias: alias.value.clone(),
-            rows: plan,
-            key: key_names,
-            ends,
-            labels: labels.iter().map(|l| l.name.clone()).collect(),
-            all_columns,
-            properties: names,
-        };
+        let mut def = ElementTableDef::new(alias.value.clone(), plan);
+        def.key = key_names;
+        def.ends = ends;
+        def.labels = labels.iter().map(|l| l.name.clone()).collect();
+        def.all_columns = all_columns;
+        def.properties = names;
         Ok((def, labels))
     }
 
@@ -375,11 +371,9 @@ impl GraphLowerer<'_> {
             .map(|k| columns.iter().position(|c| same_name(c, k)))
             .collect();
         match key_order {
-            Some(key_order) if columns.len() == vertex_key.len() => Some(EdgeEndDef {
-                key,
-                vertex_table,
-                key_order,
-            }),
+            Some(key_order) if columns.len() == vertex_key.len() => {
+                Some(EdgeEndDef::new(key, vertex_table, key_order))
+            }
             _ => {
                 self.error(format!(
                     "{which} of {what} must reference the KEY columns of vertex table {alias}, \
