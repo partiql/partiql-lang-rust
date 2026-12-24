@@ -949,7 +949,27 @@ pub struct Program {
 // 2. After construction, the arena is never mutated - it only serves as backing storage
 // 3. All ValueRef references into the arena are read-only
 // 4. The arena and consts are co-owned by Program and dropped together
+// 5. Every other field is Sync, which the check below holds to
 unsafe impl Sync for Program {}
+
+// Does not compile if a field of [`Program`] other than its arena is not `Sync`.
+const _: fn(&Program) = |program| {
+    fn sync<T: Sync>(_: &T) {}
+    let Program {
+        insts,
+        consts,
+        arena: _,
+        const_refs,
+        keys,
+        reg_count,
+        slot_count,
+        graph,
+        json_sites,
+        strict,
+    } = program;
+    sync(&(insts, consts, const_refs, keys));
+    sync(&(reg_count, slot_count, graph, json_sites, strict));
+};
 
 impl Clone for Program {
     fn clone(&self) -> Self {
@@ -3589,7 +3609,24 @@ fn undefined_on_json<'a>(operator: &'static str, strict: bool) -> Result<ValueRe
 /// Three-valued AND (`dominant` false) or OR (`dominant` true). The dominant value decides
 /// the result even next to an unknown; otherwise an unknown makes NULL. A mismatch is MISSING, or an
 /// error in `strict` mode.
+#[inline]
 fn logic<'a>(
+    a: ValueRef<'a>,
+    b: ValueRef<'a>,
+    dominant: bool,
+    strict: bool,
+) -> Result<ValueRef<'a>> {
+    match (a, b) {
+        (ValueRef::Bool(x), ValueRef::Bool(y)) => {
+            Ok(ValueRef::Bool(if dominant { x || y } else { x && y }))
+        }
+        (a, b) => logic_of_unknowns(a, b, dominant, strict),
+    }
+}
+
+/// [`logic`] when an operand is not a boolean. Kept out of the dispatch loop.
+#[inline(never)]
+fn logic_of_unknowns<'a>(
     a: ValueRef<'a>,
     b: ValueRef<'a>,
     dominant: bool,
@@ -3598,9 +3635,6 @@ fn logic<'a>(
     let logical =
         |v: &ValueRef<'_>| matches!(v, ValueRef::Null | ValueRef::Missing | ValueRef::Bool(_));
     Ok(match (a, b) {
-        (ValueRef::Bool(x), ValueRef::Bool(y)) => {
-            ValueRef::Bool(if dominant { x || y } else { x && y })
-        }
         (ValueRef::Bool(x), other) | (other, ValueRef::Bool(x))
             if x == dominant && matches!(other, ValueRef::Null | ValueRef::Missing) =>
         {

@@ -172,8 +172,13 @@ fn bench_scan(c: &mut Criterion) {
             let mut vm = vm(query, rows, mode);
             group.bench_function(BenchmarkId::new(name, mode_name), |b| {
                 b.iter(|| {
-                    let ExecutionResult::Query(rows) = vm.execute().expect("execute");
-                    rows.fold(0, |n, row| row.map(|_| n + 1).expect("a row"))
+                    let ExecutionResult::Query(mut rows) = vm.execute().expect("execute");
+                    let mut n = 0;
+                    while let Some(row) = rows.next() {
+                        row.expect("a row");
+                        n += 1;
+                    }
+                    n
                 });
             });
         }
