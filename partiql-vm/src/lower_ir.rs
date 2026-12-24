@@ -62,7 +62,9 @@ pub(crate) struct Query {
     pub(crate) expr_scan_ids: Vec<ScanId>,
     pub(crate) table_fn_scans: HashMap<ScanId, TableFnScanMetadata>,
     pub(crate) sorters: Vec<SorterMetadata>,
-    /// Index = the `id` of `Expr::Subquery`.
+    /// Index = the `id` of `Expr::Subquery`. A subquery is pushed after every subquery its own code
+    /// reads, so all that call it have a higher id, or are the query itself. The emitter relies on
+    /// this order. Each one but a catalog object is read in one place.
     pub(crate) subqueries: Vec<Subquery>,
     /// How many hash tables the operators use.
     pub(crate) hash_tables: usize,
