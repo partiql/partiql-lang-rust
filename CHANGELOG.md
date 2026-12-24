@@ -252,6 +252,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - partiql-eval: SUM, AVG, ANY and EVERY of a value they don't take, such as `SUM(<<'a'>>)`, is MISSING, or an error in strict mode, as in partiql-vm. It could return the value itself ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - partiql-vm (EXPERIMENTAL): arithmetic on a value of the wrong type, such as `'a' + 1`, is MISSING in permissive mode, where it was an error. `+'a'`, which gave `'a'`, is MISSING, or an error in strict mode ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
+- partiql-eval: a computed key in a logical plan (`PathComponent::KeyExpr`) matches only an attribute of its own case, as `t['Id']` does ([#973](https://github.com/partiql/partiql-lang-rust/pull/973)).
 - partiql-eval: `CASE WHEN` takes an Ion `true` as true ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - *BREAKING* partiql-vm: a quoted name in a path step, as in `t."Id"`, matches only its own case ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - pqlite: an unquoted name reads a field of any case from a JSON or Ion file, where it read only the exact name. A field that comes twice in a row reads as its first value, not its last ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
