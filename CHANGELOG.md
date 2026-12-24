@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-eval, partiql-vm: a `GROUP BY` that counts the matches of a graph pattern by columns of one element counts them per element while it matches, and reads each key once per element. `used()` usually drops ([#983](https://github.com/partiql/partiql-lang-rust/pull/983)).
 - partiql-graph: `ANY`, `ANY SHORTEST` and `ALL SHORTEST` between two fixed nodes over one quantified edge search from both ends when the graph can count a node's edges. Results are unchanged, and `used()` usually drops ([#986](https://github.com/partiql/partiql-lang-rust/pull/986)).
 - partiql-graph-store (EXPERIMENTAL): a store that answers `GraphStore::degree` opts in to that search, which may read edges backward. An engine opts in with the new `GraphExpand::steps_to_read` ([#986](https://github.com/partiql/partiql-lang-rust/pull/986)).
 - *BREAKING* partiql-parser: a query that nests more than `MAX_NESTING` (200) levels deep, or has a chain past `MAX_CHAIN` (6,144 operators, 1,024 `UNION`s, or 256 joins, `INTERSECT`s or `EXCEPT`s), is a parse error ([#827](https://github.com/partiql/partiql-lang-rust/issues/827)).
@@ -137,6 +138,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-graph (EXPERIMENTAL): `lower::grouped_graph_match`, `MatchGroup`, `GroupedScan` and `GraphEvaluator::visit_groups`, so that an engine counts the matches of a `GROUP BY` per element ([#983](https://github.com/partiql/partiql-lang-rust/pull/983)).
 - partiql-vm (EXPERIMENTAL): `RegisterReader::to_value` copies a row to a `Value` that outlives it ([#976](https://github.com/partiql/partiql-lang-rust/pull/976)).
 - partiql-vm: `CASE`, searched and simple. A branch runs only when it is taken ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - partiql-logical-planner, partiql-eval, partiql-vm: `<expr> IS [NOT] STRING`, `STRUCT` and `LIST` ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).

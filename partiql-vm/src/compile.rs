@@ -1261,6 +1261,7 @@ impl<'q> Emitter<'q> {
             var_regs,
             paths: site.paths.clone(),
             reads: site.reads.clone(),
+            group: site.group.clone(),
             depth: site.depth,
         });
         self.asm.push(Inst::GraphMatch {

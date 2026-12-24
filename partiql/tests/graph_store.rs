@@ -337,15 +337,25 @@ fn a_store_failure_is_an_error_at_every_call() {
         "SELECT COUNT(*) AS n FROM (g MATCH (x:Person)) AS r".to_string(),
         "SELECT COUNT(*) AS n FROM (g MATCH (x) -[:Knows]-> (y)) AS r".to_string(),
         "SELECT VALUE r FROM (g MATCH (x:Person) -[e]-> (y)) AS r".to_string(),
+        "SELECT i, COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (x) -[:Knows]-> (y) COLUMNS (x.name AS i)) AS r GROUP BY r.i AS i"
+            .to_string(),
         "SELECT VALUE r FROM (g MATCH ANY SHORTEST (x WHERE x.name = 'Ann') -[e]->+ (y WHERE y.name = 'Cy')) AS r".to_string(),
     ];
-    let store = || store().with_seeds().with_label_counts().with_degrees();
-    for text in &texts {
+    // A store that keeps no counts by label has its nodes read instead, and one with no degrees
+    // has its edges listed.
+    let stores = [
+        || store().with_seeds(),
+        || store().with_seeds().with_label_counts().with_degrees(),
+    ];
+    for (text, stored) in texts
+        .iter()
+        .flat_map(|t| stores.iter().map(move |s| (t, s)))
+    {
         for strict in [false, true] {
-            let expected = both(&handle(store()), strict, usize::MAX, text).0;
+            let expected = both(&handle(stored()), strict, usize::MAX, text).0;
             for vm in [false, true] {
                 let run = |calls| {
-                    let graph = handle(store().failing_after(calls));
+                    let graph = handle(stored().failing_after(calls));
                     match vm {
                         false => eval(&graph, strict, usize::MAX, text).0,
                         true => vm_runner::run_vm(&graph, strict, usize::MAX, text).result,
@@ -369,6 +379,27 @@ fn a_store_failure_is_an_error_at_every_call() {
             }
         }
     }
+}
+
+/// A count of the rows of `(g MATCH ...)` reads no payload, so it does not fail on one that the
+/// store cannot read.
+#[test]
+fn a_count_reads_no_payload() {
+    let run = |select: &str, calls| {
+        let graph = handle(store().with_label_counts().failing_after(calls));
+        let text = format!("SELECT {select} FROM (g MATCH (x:Person)) AS r");
+        let eval = eval(&graph, false, usize::MAX, &text).0;
+        [
+            eval,
+            vm_runner::run_vm(&graph, false, usize::MAX, &text).result,
+        ]
+    };
+    // The calls that a count makes, and no more.
+    let calls = (0..100)
+        .find(|calls| run("COUNT(*) AS n", *calls).iter().all(Result::is_ok))
+        .expect("a count");
+    assert!(run("VALUE r", calls).iter().all(Result::is_err));
+    assert_eq!(run("COUNT(*) AS n", calls), run("COUNT(*) AS n", u64::MAX));
 }
 
 /// An index of the store gives the rows of a scan, for less work, and its budget errors are the
