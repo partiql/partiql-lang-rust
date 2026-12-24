@@ -86,10 +86,12 @@ fn main() {
         missing_tests(&orig_ignored, &new_passing, &new_failing, &new_ignored);
     let new_and_failing =
         new_failing_tests(&orig_passing, &orig_failing, &orig_ignored, &new_failing);
-    let new_not_failing: HashSet<String> = new_passing.union(&new_ignored).cloned().collect();
-    let new_and_not_failing = absent_from(
-        &new_not_failing,
-        [&orig_passing, &orig_failing, &orig_ignored],
+    let new_and_not_failing = new_not_failing_tests(
+        &orig_passing,
+        &orig_failing,
+        &orig_ignored,
+        &new_passing,
+        &new_ignored,
     );
 
     let mut comparison_report_file =
@@ -179,7 +181,9 @@ Number new in {} and not failing: {}
 
     // The partiql-vm step of `.github/workflows/ci_build_test.yml` cuts these sections out of the
     // PR comment by matching their headings (":interrobang:", "previously failing but now pass",
-    // "but are missing from", "are new in .. and fail"); keep the two in step.
+    // "but are missing from", "are new in .. and fail"); keep the two in step. "but are missing
+    // from" matches both the `missing_section`s and `unknown_in_base_section`, and cuts everything
+    // after it.
     let mut sections = Vec::new();
     if !passing_orig_failing_new.is_empty() {
         sections.push(listed_section(
@@ -252,6 +256,22 @@ fn new_failing_tests<'a>(
     new_failing: &'a HashSet<String>,
 ) -> Vec<&'a String> {
     absent_from(new_failing, [orig_passing, orig_failing, orig_ignored])
+}
+
+/// The tests that pass or are ignored in the second run and are in none of the first run's sets,
+/// sorted: tests this run adds, or tests the first run lacks.
+fn new_not_failing_tests<'a>(
+    orig_passing: &HashSet<String>,
+    orig_failing: &HashSet<String>,
+    orig_ignored: &HashSet<String>,
+    new_passing: &'a HashSet<String>,
+    new_ignored: &'a HashSet<String>,
+) -> Vec<&'a String> {
+    let orig = [orig_passing, orig_failing, orig_ignored];
+    let mut tests = absent_from(new_passing, orig);
+    tests.extend(absent_from(new_ignored, orig));
+    tests.sort();
+    tests
 }
 
 /// The names of `names` that are in none of `others`, sorted: the one rule behind the missing and
@@ -420,13 +440,36 @@ mod tests {
     }
 
     #[test]
+    fn new_not_failing_tests_are_listed() {
+        let (orig_passing, orig_failing, orig_ignored) = (
+            set(&["a::was_passing"]),
+            set(&["a::was_failing"]),
+            set(&["a::was_ignored"]),
+        );
+        let new_passing = set(&["a::b_added_passes", "a::was_passing", "a::was_failing"]);
+        let new_ignored = set(&["a::a_added_ignored", "a::was_ignored"]);
+        let listed = new_not_failing_tests(
+            &orig_passing,
+            &orig_failing,
+            &orig_ignored,
+            &new_passing,
+            &new_ignored,
+        );
+        assert_eq!(listed, vec!["a::a_added_ignored", "a::b_added_passes"]);
+    }
+
+    // The heading must keep matching the workflow's `/but are missing from/` sed.
+    #[test]
     fn unknown_in_base_section_warns() {
         let names = [String::from("a::graph")];
         let section = unknown_in_base_section("base", "head", &names.iter().collect::<Vec<_>>());
-        assert!(section.starts_with(
-            "\n:warning: The following test(s) are in head but are missing from Base (base)."
-        ));
-        assert!(section.contains("\n- a::graph\n"));
+        assert!(
+            section.starts_with(
+                "\n:warning: The following test(s) are in head but are missing from Base (base)."
+            ),
+            "{section}"
+        );
+        assert!(section.contains("\n- a::graph\n"), "{section}");
     }
 
     #[test]

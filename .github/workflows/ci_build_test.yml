@@ -295,7 +295,8 @@ jobs:
       - name: Cargo Test of the conformance tests (can fail) and save to json file
         continue-on-error: true
         run: cargo test --verbose --package partiql-conformance-tests --test mod --features "$CONFORMANCE_FEATURES" --release -- -Z unstable-options --format json > ${{ env.CARGO_TEST_RESULT_NAME }}
-      # Create a conformance report from the `cargo test` json file
+      # Create a conformance report from the `cargo test` json file. This fails if the run did not complete (compile
+      # failure, abort partway through), since a comparison with a partial report can miss a regression.
       - run: cargo run --features report_tool --bin generate_cts_report ${{ env.CARGO_TEST_RESULT_NAME }} ${GITHUB_SHA} ${{ env.CONFORMANCE_REPORT_NAME }}
       # Upload conformance report for comparison with future runs
       - name: Upload conformance report
@@ -364,18 +365,13 @@ jobs:
         run: |
           cd ${{ github.event.pull_request.base.sha }}
           cargo test --verbose --package partiql-conformance-tests --test mod --features "$CONFORMANCE_FEATURES" --release -- -Z unstable-options --format json > ${{ env.CARGO_TEST_RESULT_NAME }}
+      # Uses this commit's `generate_cts_report`, not the target branch's, so a run that did not complete is refused for
+      # every target branch. There is then nothing to compare with, so this fails the job; the error names the base SHA.
       - name: (If download of target branch conformance report fails) Generate conformance test report for target branch
         if: github.event_name == 'pull_request' && steps.download-report.outcome == 'failure'
-        continue-on-error: true
         run: |
-          cd ${{ github.event.pull_request.base.sha }}
-          cargo run --features report_tool --bin generate_cts_report ${{ env.CARGO_TEST_RESULT_NAME }} ${{ github.event.pull_request.base.sha }} ${{ env.CONFORMANCE_REPORT_NAME }}
-      - name: (If download of target branch conformance report fails) Move conformance test report of target branch to ./artifact directory
-        if: github.event_name == 'pull_request' && steps.download-report.outcome == 'failure'
-        continue-on-error: true
-        run: |
-          mkdir -p $GITHUB_WORKSPACE/artifact
-          cp -r $GITHUB_WORKSPACE/${{ github.event.pull_request.base.sha }}/$CONFORMANCE_REPORT_NAME $GITHUB_WORKSPACE/artifact/$CONFORMANCE_REPORT_NAME
+          mkdir -p artifact
+          cargo run --features report_tool --bin generate_cts_report ${{ github.event.pull_request.base.sha }}/$CARGO_TEST_RESULT_NAME ${{ github.event.pull_request.base.sha }} artifact/$CONFORMANCE_REPORT_NAME
       # Run conformance report comparison. Generates comparison report
       - name: Create comparison report
         if: github.event_name == 'pull_request'

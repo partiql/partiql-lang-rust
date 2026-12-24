@@ -4,13 +4,17 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::process::exit;
 
+#[path = "../test_run.rs"]
+mod test_run;
+use test_run::read_test_run;
+
 /// Generates a [shields.io endpoint badge](https://shields.io/badges/endpoint-badge) JSON file
 /// summarizing the pass rate of a conformance test run.
 ///
 /// Reads the libtest JSON output of `cargo test` (as consumed by `generate_cts_report`) rather
-/// than the conformance report, so that it can check that the run completed. If it did not (no
-/// test suite ran, or a suite started but never finished, e.g. a compile failure or an abort), it
-/// writes nothing and exits non-zero, so that a broken run never replaces a published badge.
+/// than the conformance report, so that it can check that the run completed. If [`read_test_run`]
+/// rejects the run as incomplete, it writes nothing and exits non-zero, so that a broken run never
+/// replaces a published badge.
 ///
 /// Requires passing in the following arguments:
 /// 1. Path to source cargo test run as json
@@ -35,15 +39,15 @@ fn main() {
     let lines = BufReader::new(file)
         .lines()
         .map(|line| line.expect("Error reading line"));
-    let counts = match count_tests(lines) {
-        Ok(counts) => counts,
+    let run = match read_test_run(lines) {
+        Ok(run) => run,
         Err(e) => {
             eprintln!("Not generating a badge for `{cargo_test_source_file}`: {e}");
             exit(1);
         }
     };
 
-    let badge = badge(label, counts.passing, counts.failing);
+    let badge = badge(label, run.passing.len(), run.failing.len());
 
     File::create(output_file_name)
         .expect("File create")
@@ -55,51 +59,12 @@ fn main() {
         .expect("Failure when writing to file")
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct Counts {
-    passing: usize,
-    failing: usize,
-}
-
-/// Counts the passing and failing tests of a complete `cargo test` run, given its libtest JSON
-/// output lines. Errors if the run is incomplete or empty.
-fn count_tests(lines: impl IntoIterator<Item = String>) -> Result<Counts, String> {
-    let mut counts = Counts {
-        passing: 0,
-        failing: 0,
-    };
-    let (mut suites_started, mut suites_finished) = (0usize, 0usize);
-    for line in lines {
-        let v: Value =
-            serde_json::from_str(&line).map_err(|e| format!("invalid line `{line}`: {e}"))?;
-        match (v["type"].as_str(), v["event"].as_str()) {
-            (Some("suite"), Some("started")) => suites_started += 1,
-            (Some("suite"), Some("ok" | "failed")) => suites_finished += 1,
-            (Some("test"), Some("ok")) => counts.passing += 1,
-            (Some("test"), Some("failed")) => counts.failing += 1,
-            _ => {}
-        }
-    }
-    if suites_started == 0 {
-        return Err("no test suite ran".to_string());
-    }
-    if suites_finished != suites_started {
-        return Err(format!(
-            "{suites_started} test suite(s) started but {suites_finished} finished"
-        ));
-    }
-    if counts.passing + counts.failing == 0 {
-        return Err("no tests passed or failed".to_string());
-    }
-    Ok(counts)
-}
-
 /// Builds the badge for `passing` of `passing + failing` tests. Ignored tests are not counted.
 fn badge(label: &str, passing: usize, failing: usize) -> Value {
     let total = passing + failing;
     // Rounded down so the badge never claims a higher rate than was achieved (e.g. 100%).
     let (message, color) = match (passing * 1000).checked_div(total) {
-        // Unreachable from `main`, since `count_tests` rejects runs with no passing or failing tests; kept so that
+        // Unreachable from `main`, since `read_test_run` rejects runs with no passing or failing tests; kept so that
         // `badge` is total rather than dividing by zero.
         None => ("no tests".to_string(), "lightgrey"),
         Some(tenths) => {
@@ -130,65 +95,6 @@ fn color(tenths: usize) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn lines(lines: &[&str]) -> Vec<String> {
-        lines.iter().map(|l| l.to_string()).collect()
-    }
-
-    const STARTED: &str = r#"{ "type": "suite", "event": "started", "test_count": 3 }"#;
-    const PASS: &str = r#"{ "type": "test", "name": "a", "event": "ok" }"#;
-    const FAIL: &str = r#"{ "type": "test", "name": "b", "event": "failed", "stdout": "" }"#;
-    const IGNORE: &str = r#"{ "type": "test", "name": "c", "event": "ignored" }"#;
-    const TEST_STARTED: &str = r#"{ "type": "test", "event": "started", "name": "a" }"#;
-    const FINISHED: &str = r#"{ "type": "suite", "event": "failed", "passed": 1, "failed": 1 }"#;
-
-    #[test]
-    fn counts_complete_run() {
-        let run = lines(&[
-            STARTED,
-            TEST_STARTED,
-            PASS,
-            FAIL,
-            IGNORE,
-            FINISHED,
-            STARTED,
-            PASS,
-            r#"{ "type": "suite", "event": "ok" }"#,
-        ]);
-        assert_eq!(
-            count_tests(run),
-            Ok(Counts {
-                passing: 2,
-                failing: 1
-            })
-        );
-    }
-
-    #[test]
-    fn rejects_incomplete_runs() {
-        let err = |s: &str| Err(s.to_string());
-        // Compile failure: nothing on stdout.
-        assert_eq!(count_tests(lines(&[])), err("no test suite ran"));
-        // Abort partway through a suite.
-        assert_eq!(
-            count_tests(lines(&[STARTED, PASS, FAIL])),
-            err("1 test suite(s) started but 0 finished")
-        );
-        // A later suite aborted.
-        assert_eq!(
-            count_tests(lines(&[STARTED, PASS, FINISHED, STARTED, PASS])),
-            err("2 test suite(s) started but 1 finished")
-        );
-        // Every test filtered out or ignored.
-        assert_eq!(
-            count_tests(lines(&[STARTED, IGNORE, FINISHED])),
-            err("no tests passed or failed")
-        );
-        // Not libtest JSON.
-        assert!(count_tests(lines(&["error: could not compile"]))
-            .unwrap_err()
-            .starts_with("invalid line `error: could not compile`"));
-    }
 
     #[test]
     fn rate_is_rounded_down() {
