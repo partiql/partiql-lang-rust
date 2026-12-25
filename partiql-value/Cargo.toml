@@ -27,6 +27,8 @@ partiql-graph-store = { path = "../partiql-graph-store", version = "0.15.*" }
 partiql-types = { path = "../partiql-types", version = "0.15.*" }
 partiql-json-item = { path = "../partiql-json-item", version = "0.15.*" }
 delegate = "0.13"
+# `GraphBuilder` finds ids in its own buffer. An `IndexSet` holds a `String` for each, and is slower.
+hashbrown = { version = "0.17", default-features = false }
 ordered-float = "5"
 itertools = "0.14"
 unicase = "2.7"

@@ -46,8 +46,9 @@ const _: () = {
     send_sync::<GraphTopology>();
 };
 
-/// A `u32` offset into an array whose length the builder checked against `u32::MAX`.
-fn offset(n: usize) -> u32 {
+/// `n` as an offset or a position in 32 bits. The builder checks each length against `u32::MAX`,
+/// and what does not fit is `u32::MAX` until then.
+pub(super) fn offset(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
@@ -88,61 +89,6 @@ pub(super) struct Elements {
 }
 
 impl GraphTopology {
-    /// Builds the topology of elements given as `(id, labels)`, the nodes and then the edges,
-    /// where the last `ends.len()` are the edges. The caller has checked ids, endpoints and
-    /// every other count against `limit`, which is at most `u32::MAX`.
-    pub(super) fn build(
-        elems: Vec<(String, Vec<String>)>,
-        ends: Vec<EdgeEnds>,
-        limit: u64,
-    ) -> Result<GraphTopology, GraphBuildError> {
-        let mut names: Vec<&str> = elems
-            .iter()
-            .flat_map(|(_, labels)| labels.iter().map(String::as_str))
-            .collect();
-        names.sort_unstable();
-        names.dedup();
-
-        let mut elem_label_offsets = Vec::with_capacity(elems.len() + 1);
-        let mut elem_labels = Vec::with_capacity(elems.iter().map(|(_, l)| l.len()).sum());
-        elem_label_offsets.push(0);
-        let mut ids = String::with_capacity(elems.iter().map(|(id, _)| id.len()).sum());
-        let mut id_offsets = Vec::with_capacity(elems.len() + 1);
-        id_offsets.push(0);
-        for (id, labels) in &elems {
-            ids.push_str(id);
-            id_offsets.push(offset(ids.len()));
-            let start = elem_labels.len();
-            for label in labels {
-                // Every label is in `names`.
-                if let Ok(pos) = names.binary_search(&label.as_str()) {
-                    elem_labels.push(GLabelId(offset(pos)));
-                }
-            }
-            elem_labels[start..].sort_unstable();
-            let mut kept = start;
-            for i in start..elem_labels.len() {
-                if kept == start || elem_labels[kept - 1] != elem_labels[i] {
-                    elem_labels[kept] = elem_labels[i];
-                    kept += 1;
-                }
-            }
-            elem_labels.truncate(kept);
-            elem_label_offsets.push(offset(elem_labels.len()));
-        }
-        let names: Vec<String> = names.into_iter().map(String::from).collect();
-        // Freed before the index is built, which takes more memory
-        drop(elems);
-        let elements = Elements {
-            ids,
-            id_offsets,
-            elem_label_offsets,
-            elem_labels,
-            ends,
-        };
-        Self::assemble(&names, elements, limit)
-    }
-
     /// The topology of `elements`, whose labels are positions in `names`, which is sorted and
     /// distinct. The caller has checked the ends and every count but the bytes of `names`
     /// against `limit`, which is at most `u32::MAX`.
