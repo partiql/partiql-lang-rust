@@ -2135,7 +2135,7 @@ fn multi_statement_exec_shares_one_db() {
     assert!(ok, "stderr: {stderr}");
     assert_eq!(stdout, "<<\n  { 'id': 1 }\n>>\n");
     assert!(
-        stderr.contains("Created table t") && stderr.contains("Inserted 1 rows into t"),
+        stderr.contains("Created table t") && stderr.contains("Inserted 1 row into t"),
         "stderr: {stderr}"
     );
 }
@@ -2205,7 +2205,7 @@ fn timing_is_one_line_per_statement_plus_total() {
             .unwrap_or_else(|| panic!("missing {prefix:?} line; stderr: {stderr}"))
     };
     // Statement lines omit parse (the script is parsed once, up front).
-    let s1 = find("Statement 1: (1 rows in ", "ms, lower: ");
+    let s1 = find("Statement 1: (1 row in ", "ms, lower: ");
     let s2 = find("Statement 2: (2 rows in ", "ms, lower: ");
     let total = find("Total Timing: (3 rows in ", "ms, parse: ");
     assert!(s1 < s2 && s2 < total, "lines out of order: {stderr}");
@@ -2223,7 +2223,7 @@ fn single_statement_prints_only_total_timing() {
     let (ok, _, stderr) = run_exec("SELECT VALUE 1 FROM << 1 >>", None);
     assert!(ok, "stderr: {stderr}");
     assert!(
-        stderr.starts_with("Total Timing: (1 rows in ") && stderr.contains("ms, parse: "),
+        stderr.starts_with("Total Timing: (1 row in ") && stderr.contains("ms, parse: "),
         "stderr: {stderr}"
     );
     assert_eq!(stderr.lines().count(), 1, "stderr: {stderr}");
@@ -2248,7 +2248,7 @@ fn format_none_prints_nothing_to_stdout_but_keeps_timing() {
         "stderr: {stderr}"
     );
     assert!(
-        stderr.contains("Statement 2: (1 rows in "),
+        stderr.contains("Statement 2: (1 row in "),
         "stderr: {stderr}"
     );
     assert!(
@@ -2335,6 +2335,46 @@ fn run_in(dir: &std::path::Path, args: &[&str], stdin: &str) -> (Option<i32>, St
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+/// The commands of the guide's two-minute start, as they are in the guide.
+#[cfg(unix)]
+#[test]
+fn the_two_minute_start_runs() {
+    let guide = include_str!("../PQLITE.md");
+    let (_, start) = guide.split_once("## Two-minute start\n").unwrap();
+    let (start, _) = start.split_once("\n## ").unwrap();
+    let blocks: Vec<&str> = start.split("```\n").skip(1).step_by(2).collect();
+    let [files, open, entries @ .., scripts] = blocks.as_slice() else {
+        panic!("{blocks:?}");
+    };
+    let script = format!(
+        "{files}{} <<'END'\n{}END\n{scripts}",
+        open.trim(),
+        entries.concat()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let bin = std::path::Path::new(PQLITE).parent().unwrap().display();
+    let out = Command::new("sh")
+        .args(["-ec", &script])
+        .env("PATH", format!("{bin}:{path}"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let ok = out.status.success();
+    let (out, err) = [out.stdout, out.stderr]
+        .map(|t| String::from_utf8(t).unwrap())
+        .into();
+    assert!(ok, "{out}\n{err}");
+    for rows in [
+        "  { 'name': 'Ada' },\n  { 'name': 'Cy' }\n",
+        "  { 'reached': 'Bob' },\n  { 'reached': 'Cy' }\n]",
+        "id,name\n1,Ada\n2,Bob\n3,Cy\n4,Di\n",
+        "  { 'people': 4 }\n",
+    ] {
+        assert!(out.contains(rows), "{rows}\n{out}\n{err}");
+    }
 }
 
 /// An error says what is wrong in words, and names what a misspelled word may mean.
