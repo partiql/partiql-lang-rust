@@ -209,7 +209,7 @@ fn in_follows_the_equality_of_partiql_eval() {
         for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
             let q = format!("[{a} = {b}, {a} IN <<{b}>>, {b} IN <<{a}>>]");
             let found = eval_query(&q, mode).expect("evaluate").result;
-            assert_eq!(found, list![true, true, true].into(), "{mode:?}: {q}");
+            assert_eq!(found, list![true, true, true].into(), "{q}");
         }
     }
 }
