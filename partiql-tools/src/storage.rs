@@ -17,8 +17,9 @@ pub const DEFAULT_MAX_DB_BYTES: usize = if cfg!(all(unix, target_pointer_width =
 /// The map size must be a multiple of the page size: this is one of every page size in use.
 const MAP_SIZE_STEP: usize = 1 << 20;
 
-/// The most tables, the system tables included. Each transaction takes about 53 bytes for each.
-const MAX_DBS: u32 = 1024;
+/// The most tables, the system tables included. Each transaction clears about 53 bytes for each,
+/// and a scan opens one per 64 rows.
+const MAX_DBS: u32 = 512;
 
 pub(crate) const TABLES_DB: &str = "_tables";
 
