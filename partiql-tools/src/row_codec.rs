@@ -171,6 +171,8 @@ pub struct GraphRead {
 #[derive(Debug, Default)]
 struct ReadState {
     used: usize,
+    /// How many times the statement has read a stored graph whose place is known.
+    stored_reads: usize,
     /// The stored graphs this statement has claimed, by place: the units the first read charged,
     /// or `None` while that read is still decoding.
     charged: std::collections::HashMap<crate::graph_cache::GraphPlace, Option<usize>>,
@@ -227,6 +229,7 @@ impl GraphRead {
     /// once cannot both charge it.
     pub(crate) fn claim(&self, place: &crate::graph_cache::GraphPlace) -> Claim {
         let mut state = self.lock();
+        state.stored_reads += 1;
         match state.charged.get(place) {
             Some(Some(units)) => Claim::Charged(*units),
             Some(None) => Claim::Pending,
@@ -250,6 +253,11 @@ impl GraphRead {
                 state.charged.remove(place);
             }
         }
+    }
+
+    /// How many times the statement has read a stored graph from a row of a table.
+    pub(crate) fn stored_reads(&self) -> usize {
+        self.lock().stored_reads
     }
 
     /// How many places the statement has recorded.

@@ -1,4 +1,7 @@
-//! A cache of decoded stored graphs, kept across the statements of one session.
+//! A cache of graphs, kept across the statements of one session: decoded stored graphs, and
+//! property graphs built from tables.
+//!
+//! # Stored graphs
 //!
 //! Decoding a stored graph parses its whole row and builds its index again, which takes most of a
 //! second at a million edges. The cache keeps each decoded graph by where it is stored: its open
@@ -7,10 +10,21 @@
 //! drops every entry of that database, made in this process or another one. A session also drops
 //! them itself when it commits a write.
 //!
-//! Entries count against a memory cap (`--graph-cache-bytes`), and the least recently used go
-//! first. A hit charges the units its decode did, once per statement, so the graph work counted
-//! (`used()`) is the same with and without the cache; see [`crate::row_codec::GraphRead`].
+//! # Property graphs
+//!
+//! A property graph is kept by its database and name, with what it was built from
+//! ([`GraphSource`]): its stored definition, and the version of each table it reads. The next
+//! statement reads those again in its own snapshot, and uses the graph only if they are equal. So
+//! a commit that changes neither leaves the graph in use, whichever process made it.
+//!
+//! # Memory and budget
+//!
+//! Entries of both kinds count against one memory cap (`--graph-cache-bytes`), and the least
+//! recently used go first. A hit charges the units its decode or build did, once per statement, so
+//! the graph work counted (`used()`) is the same with and without the cache; see
+//! [`crate::row_codec::GraphRead`] and [`BuildCost`].
 
+use crate::storage::TableVersion;
 use partiql_vm::value::VmGraph;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -85,22 +99,77 @@ pub struct CachedGraph {
     pub stored_bytes: usize,
 }
 
+/// What a property graph was built from, all read in one snapshot. Equal sources give equal
+/// graphs, as [`TableVersion`] says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphSource {
+    /// The graph's row of `_property_graphs`, which holds its definition.
+    pub definition: Vec<u8>,
+    /// Every table the definition reads, those of its subqueries included.
+    pub tables: Vec<(String, TableVersion)>,
+}
+
+/// What building a property graph charged and needed, so that a statement that reuses the graph
+/// charges the same and fails at the same budget.
+#[derive(Debug, Clone)]
+pub struct BuildCost {
+    /// The units to copy each table of [`GraphSource::tables`], in that order. A statement
+    /// charges a table once, whichever of its graphs read it.
+    pub copies: Vec<usize>,
+    /// The estimate of the largest row that the definition's expressions could build, in bytes.
+    pub largest_built_row: usize,
+    /// The units charged after the copies.
+    pub units: usize,
+    /// The units that had to be left after the copies. Reading a row needs room for all of it,
+    /// so this can be more than `units`.
+    pub needed: usize,
+}
+
+/// A property graph built from its tables.
+#[derive(Debug, Clone)]
+pub struct BuiltGraph {
+    pub graph: Arc<VmGraph>,
+    pub source: GraphSource,
+    pub cost: BuildCost,
+    /// The memory the graph is counted at.
+    pub bytes: usize,
+}
+
+/// Where an entry is found.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Key {
+    Stored(GraphKey),
+    /// The property graph `name` of database `db`. There is one entry for each, so a graph built
+    /// again replaces the one before.
+    Built {
+        db: u64,
+        name: Arc<str>,
+    },
+}
+
+enum Kept {
+    Stored {
+        cached: CachedGraph,
+        head: [u8; HEAD_BYTES],
+    },
+    Built(Arc<BuiltGraph>),
+}
+
 struct Entry {
-    cached: CachedGraph,
-    head: [u8; HEAD_BYTES],
+    kept: Kept,
     size: usize,
     tick: u64,
 }
 
 #[derive(Default)]
 struct Inner {
-    /// Per database, the transaction every entry of it was read in; entries of older ones are
-    /// gone. Each database counts its transactions on its own. One 16-byte entry stays per
+    /// Per database, the transaction every stored graph of it was read in; those of older ones
+    /// are gone. Each database counts its transactions on its own. One 16-byte entry stays per
     /// database the cache has seen: a pqlite session opens one, so this does not grow with use.
     txns: HashMap<u64, u64>,
-    entries: HashMap<GraphKey, Entry>,
+    entries: HashMap<Key, Entry>,
     /// Entries by last use, oldest first.
-    by_use: BTreeMap<u64, GraphKey>,
+    by_use: BTreeMap<u64, Key>,
     tick: u64,
     bytes: usize,
     hits: u64,
@@ -108,7 +177,7 @@ struct Inner {
 }
 
 impl Inner {
-    /// Drops every entry of `key`'s database if `key`'s transaction is newer than theirs.
+    /// Drops every stored graph of `key`'s database if `key`'s transaction is newer than theirs.
     /// Returns whether entries of that transaction may be kept: not for one older than the
     /// database's entries.
     fn at_txn(&mut self, key: &GraphKey) -> bool {
@@ -123,26 +192,51 @@ impl Inner {
         txn >= seen
     }
 
-    /// Drops every entry of database `db`.
+    /// Drops every stored graph of database `db`.
     fn drop_db(&mut self, db: u64) {
-        let gone: Vec<GraphKey> = self
-            .entries
-            .keys()
-            .filter(|k| k.place.db == db)
-            .cloned()
-            .collect();
+        self.drop_where(|key| matches!(key, Key::Stored(k) if k.place.db == db));
+    }
+
+    fn drop_where(&mut self, gone: impl Fn(&Key) -> bool) {
+        let gone: Vec<Key> = self.entries.keys().filter(|k| gone(k)).cloned().collect();
         for key in gone {
-            if let Some(e) = self.entries.remove(&key) {
-                self.by_use.remove(&e.tick);
-                self.bytes -= e.size;
-            }
+            self.remove(&key);
         }
     }
 
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.by_use.clear();
-        self.bytes = 0;
+    fn remove(&mut self, key: &Key) {
+        if let Some(e) = self.entries.remove(key) {
+            self.by_use.remove(&e.tick);
+            self.bytes -= e.size;
+        }
+    }
+
+    /// Marks the entry at `key` as the last used. It may have gone in the meantime.
+    fn touch(&mut self, key: &Key) {
+        let tick = self.next_tick();
+        if let Some(e) = self.entries.get_mut(key) {
+            let old = std::mem::replace(&mut e.tick, tick);
+            self.by_use.remove(&old);
+            self.by_use.insert(tick, key.clone());
+        }
+    }
+
+    /// Keeps `kept` at `key`, dropping the least recently used entries until its `size`, which
+    /// is at most `cap`, fits.
+    fn keep(&mut self, cap: usize, key: Key, kept: Kept, size: usize) {
+        self.remove(&key);
+        while self.bytes + size > cap {
+            let Some((_, oldest)) = self.by_use.pop_first() else {
+                break;
+            };
+            if let Some(gone) = self.entries.remove(&oldest) {
+                self.bytes -= gone.size;
+            }
+        }
+        let tick = self.next_tick();
+        self.by_use.insert(tick, key.clone());
+        self.bytes += size;
+        self.entries.insert(key, Entry { kept, size, tick });
     }
 
     fn next_tick(&mut self) -> u64 {
@@ -151,7 +245,7 @@ impl Inner {
     }
 }
 
-/// Decoded stored graphs within a memory cap, least recently used first out.
+/// Graphs within a memory cap, least recently used first out.
 pub struct GraphCache {
     cap: usize,
     inner: Mutex<Inner>,
@@ -169,8 +263,8 @@ impl std::fmt::Debug for GraphCache {
 }
 
 impl GraphCache {
-    /// A cache that keeps at most `cap` bytes of decoded graphs, by [`estimated_bytes`]. A cap of
-    /// 0 keeps nothing.
+    /// A cache that keeps at most `cap` bytes of graphs, by [`estimated_bytes`] and
+    /// [`BuiltGraph::bytes`]. A cap of 0 keeps nothing.
     pub fn new(cap: usize) -> Self {
         GraphCache {
             cap,
@@ -200,13 +294,17 @@ impl GraphCache {
         stored: &[u8],
         fits: impl FnOnce(usize) -> bool,
     ) -> Option<CachedGraph> {
+        let entry_key = Key::Stored(key.clone());
         let found = {
             let mut inner = self.lock();
             match inner.at_txn(key) {
-                true => inner.entries.get(key).and_then(|e| {
-                    let same = stored.len() >= e.cached.stored_bytes
-                        && stored.starts_with(&e.head[..HEAD_BYTES.min(e.cached.stored_bytes)]);
-                    same.then(|| e.cached.clone())
+                true => inner.entries.get(&entry_key).and_then(|e| match &e.kept {
+                    Kept::Stored { cached, head } => {
+                        let same = stored.len() >= cached.stored_bytes
+                            && stored.starts_with(&head[..HEAD_BYTES.min(cached.stored_bytes)]);
+                        same.then(|| cached.clone())
+                    }
+                    Kept::Built(_) => None,
                 }),
                 false => None,
             }
@@ -217,15 +315,7 @@ impl GraphCache {
             Some(_) => {
                 inner.hits += 1;
                 // The entry may have gone while the lock was released; the hit stands
-                let tick = inner.next_tick();
-                if let Some(old) = inner
-                    .entries
-                    .get_mut(key)
-                    .map(|e| std::mem::replace(&mut e.tick, tick))
-                {
-                    inner.by_use.remove(&old);
-                    inner.by_use.insert(tick, key.clone());
-                }
+                inner.touch(&entry_key);
             }
             None => inner.misses += 1,
         }
@@ -244,38 +334,61 @@ impl GraphCache {
         if !inner.at_txn(&key) {
             return;
         }
-        if let Some(old) = inner.entries.remove(&key) {
-            inner.by_use.remove(&old.tick);
-            inner.bytes -= old.size;
-        }
-        while inner.bytes + size > self.cap {
-            let Some((_, oldest)) = inner.by_use.pop_first() else {
-                break;
-            };
-            if let Some(gone) = inner.entries.remove(&oldest) {
-                inner.bytes -= gone.size;
-            }
-        }
         let mut head = [0u8; HEAD_BYTES];
         let n = HEAD_BYTES.min(stored.len());
         head[..n].copy_from_slice(&stored[..n]);
-        let tick = inner.next_tick();
-        inner.by_use.insert(tick, key.clone());
-        inner.bytes += size;
-        inner.entries.insert(
-            key,
-            Entry {
-                cached,
-                head,
-                size,
-                tick,
-            },
-        );
+        let kept = Kept::Stored { cached, head };
+        inner.keep(self.cap, Key::Stored(key), kept, size);
     }
 
-    /// Drops every entry, as after a commit.
-    pub fn clear(&self) {
-        self.lock().clear();
+    /// The property graph `name` of database `db`, if it was built from `source`. A graph built
+    /// from anything else is dropped, so its memory is free before the graph is built again.
+    pub fn get_built(&self, db: u64, name: &str, source: &GraphSource) -> Option<Arc<BuiltGraph>> {
+        let key = Key::Built {
+            db,
+            name: Arc::from(name),
+        };
+        let mut inner = self.lock();
+        let found = match inner.entries.get(&key).map(|e| &e.kept) {
+            Some(Kept::Built(built)) if built.source == *source => Some(Arc::clone(built)),
+            _ => None,
+        };
+        match &found {
+            Some(_) => {
+                inner.hits += 1;
+                inner.touch(&key);
+            }
+            None => {
+                inner.misses += 1;
+                inner.remove(&key);
+            }
+        }
+        found
+    }
+
+    /// Keeps `built` as the property graph `name` of database `db`, dropping the least recently
+    /// used entries to fit the cap. A graph larger than the cap is not kept.
+    pub fn insert_built(&self, db: u64, name: &str, built: BuiltGraph) {
+        let size = built.bytes;
+        if size > self.cap {
+            return;
+        }
+        let name = Arc::from(name);
+        let kept = Kept::Built(Arc::new(built));
+        self.lock()
+            .keep(self.cap, Key::Built { db, name }, kept, size);
+    }
+
+    /// Drops the property graph `name` of database `db`, as after its DROP.
+    pub fn drop_built(&self, db: u64, name: &str) {
+        let name = Arc::from(name);
+        self.lock().remove(&Key::Built { db, name });
+    }
+
+    /// Drops every stored graph, as after a commit. A property graph stays: the next statement
+    /// that names it compares what it was built from.
+    pub fn clear_stored(&self) {
+        self.lock().drop_where(|key| matches!(key, Key::Stored(_)));
     }
 
     /// How many graphs are cached.
@@ -288,7 +401,7 @@ impl GraphCache {
         self.len() == 0
     }
 
-    /// The memory the cached graphs are counted at, by [`estimated_bytes`].
+    /// The memory the cached graphs are counted at.
     pub fn bytes(&self) -> usize {
         self.lock().bytes
     }
@@ -303,6 +416,7 @@ impl GraphCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::{HeedDB, TABLES_DB};
     use partiql_value::{GraphBuilder, Value};
 
     fn graph(nodes: u32) -> Arc<VmGraph> {
@@ -370,7 +484,7 @@ mod tests {
         assert!(cache.is_empty(), "an older snapshot is not kept");
         assert!(cache.get(&key(0, 5), STORED, |_| true).is_none());
         cache.insert(key(0, 6), STORED, cached(3, STORED.len()));
-        cache.clear();
+        cache.clear_stored();
         assert!(cache.is_empty());
         assert_eq!(cache.bytes(), 0);
     }
@@ -454,6 +568,78 @@ mod tests {
         assert_eq!(cache.hits_and_misses(), (0, 1));
         assert!(cache.get(&key(0, 5), STORED, |units| units == 3).is_some());
         assert_eq!(cache.hits_and_misses(), (1, 1));
+    }
+
+    fn built(rows: Option<u8>, bytes: usize) -> BuiltGraph {
+        let dir = tempfile::tempdir().unwrap();
+        let db = HeedDB::open(&dir.path().join("t.pqlite")).unwrap();
+        for name in [TABLES_DB, "t"] {
+            db.create_table(name, &[0]).unwrap().commit().unwrap();
+        }
+        if let Some(row) = rows {
+            let mut writer = db.open_table_for_append("t").unwrap();
+            writer.push_row(&[row]).unwrap();
+            writer.commit().unwrap();
+        }
+        let version = db.table_version(&db.read_txn().unwrap(), "t").unwrap();
+        BuiltGraph {
+            graph: graph(1),
+            source: GraphSource {
+                definition: vec![1],
+                tables: vec![("t".to_string(), version)],
+            },
+            cost: BuildCost {
+                copies: vec![1],
+                largest_built_row: 0,
+                units: 1,
+                needed: 1,
+            },
+            bytes,
+        }
+    }
+
+    /// A built graph is found by its database, name and source, and one built from another source
+    /// is dropped by the lookup.
+    #[test]
+    fn a_built_graph_is_found_by_its_source() {
+        let cache = GraphCache::new(100);
+        let (old, new) = (built(None, 10), built(Some(1), 10));
+        assert_ne!(old.source, new.source);
+        cache.insert_built(1, "g", old.clone());
+        assert!(cache.get_built(2, "g", &old.source).is_none());
+        assert!(cache.get_built(1, "h", &old.source).is_none());
+        assert!(cache.get_built(1, "g", &old.source).is_some());
+        assert_eq!((cache.len(), cache.hits_and_misses()), (1, (1, 2)));
+        assert!(cache.get_built(1, "g", &new.source).is_none());
+        assert_eq!((cache.len(), cache.bytes()), (0, 0));
+
+        cache.insert_built(1, "g", old.clone());
+        let mut other = old.source.clone();
+        other.definition = vec![2];
+        assert!(cache.get_built(1, "g", &other).is_none());
+        cache.insert_built(1, "g", old);
+        cache.drop_built(1, "g");
+        assert!(cache.is_empty());
+    }
+
+    /// Both kinds of graph share the cap, and only a stored graph goes with a commit.
+    #[test]
+    fn built_and_stored_graphs_share_the_cap() {
+        let one = estimated_bytes(STORED.len(), 3);
+        let cache = GraphCache::new(2 * one);
+        let graph = built(None, one);
+        cache.insert_built(1, "g", graph.clone());
+        cache.insert(key(0, 5), STORED, cached(3, STORED.len()));
+        cache.insert(key(0, 6), STORED, cached(3, STORED.len()));
+        assert_eq!(cache.len(), 2, "the commit dropped the stored graph only");
+        assert!(cache.get_built(1, "g", &graph.source).is_some());
+        cache.insert_built(1, "h", graph.clone());
+        assert!(cache.get(&key(0, 6), STORED, |_| true).is_none(), "evicted");
+        assert_eq!((cache.len(), cache.bytes()), (2, 2 * one));
+        cache.insert_built(1, "big", built(None, 2 * one + 1));
+        assert_eq!(cache.len(), 2);
+        cache.clear_stored();
+        assert_eq!(cache.len(), 2);
     }
 
     /// The estimate is the larger of 9 bytes per byte stored and 48 per unit, without overflow.

@@ -364,6 +364,11 @@ impl RowBlock {
         Ok(())
     }
 
+    /// The bytes of all its rows.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// The bytes of its largest row.
     pub(crate) fn largest_row(&self) -> Option<usize> {
         self.offsets.iter().map(ExactSizeIterator::len).max()

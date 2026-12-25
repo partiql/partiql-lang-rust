@@ -350,9 +350,9 @@ fn exec_ctas(
         }
         writer.commit().map_err(|e| format!("Error: {}", e))?
     };
-    // The commit's new id already makes the cached graphs unreachable; clearing frees their
-    // memory now rather than at the next read
-    ctx.graphs.graph_cache().clear();
+    // The commit's new id already makes the decoded stored graphs unreachable; clearing frees
+    // their memory now rather than at the next read
+    ctx.graphs.graph_cache().clear_stored();
     let exec_time = exec_start.elapsed();
 
     Ok(StatementOutcome::CreateTableAs {
@@ -411,9 +411,9 @@ fn exec_insert(
         }
         writer.commit().map_err(|e| format!("Error: {}", e))?;
     }
-    // The commit's new id already makes the cached graphs unreachable; clearing frees their
-    // memory now rather than at the next read
-    ctx.graphs.graph_cache().clear();
+    // The commit's new id already makes the decoded stored graphs unreachable; clearing frees
+    // their memory now rather than at the next read
+    ctx.graphs.graph_cache().clear_stored();
     let exec_time = exec_start.elapsed();
 
     Ok(StatementOutcome::InsertInto {
@@ -483,6 +483,7 @@ fn exec_drop_property_graph(
     let exec_start = Instant::now();
     db.drop_property_graph(&key)
         .map_err(|e| format!("Error: {e}"))?;
+    ctx.graphs.graph_cache().drop_built(db.id(), &key);
     let exec_time = exec_start.elapsed();
 
     Ok(StatementOutcome::DropPropertyGraph {

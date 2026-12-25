@@ -6,10 +6,13 @@
 //! text goes through, so a row that a file's author crafted, or a table that is gone, fails that
 //! graph only.
 //!
-//! A graph is built from its tables for each statement that names it, before the statement runs.
-//! The definitions and the rows are copied in one read transaction, so all the property graphs of
-//! a statement see one state of the tables. The other tables of the statement are read as it
-//! runs.
+//! A statement builds the graphs it names from their tables before it runs. The definitions and
+//! the rows are copied in one read transaction, so all the property graphs of a statement see one
+//! state of the tables. The other tables of the statement are read as it runs.
+//!
+//! The session's cache keeps a built graph for the next statements. A statement reuses it when its
+//! own read transaction sees the same definition and the same version of every table the graph
+//! reads ([`GraphSource`]), so a kept graph is the one the statement would build.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -22,7 +25,7 @@ use partiql_common::quote::quoted_name;
 use partiql_common::syntax::line_offset_tracker::LineOffsetTracker;
 use partiql_graph::materialize::{MaterializeError, Materializer};
 use partiql_logical::{ElementTableDef, LogicalStatement, PropertyGraphDef};
-use partiql_value::BindingsName;
+use partiql_value::{BindingsName, GElemRef};
 use partiql_vm::value::VmGraph;
 use partiql_vm::{
     CompilationContext, CompiledPlan, EngineError, EvaluationMode, ExecutionCatalog,
@@ -34,6 +37,7 @@ use crate::catalog::{
     OVER_BUDGET,
 };
 use crate::common;
+use crate::graph_cache::{BuildCost, BuiltGraph, GraphSource};
 use crate::lexer::{PartiqlLexer, Token};
 use crate::row_codec::{
     serialize_name_row, take_array, take_byte, take_str, DeserializeError, GraphRead,
@@ -57,6 +61,15 @@ const MAX_CHAR_BYTES: usize = 1 << 20;
 /// The bytes a row may take for each unit the statement has left, before it is copied out of the
 /// engine. A unit covers one value and up to this much text.
 const ROW_BYTES_PER_UNIT: usize = 64;
+
+/// The word that a definition needs for its graph to depend on the clock, see [`reads_clock`].
+const CLOCK_WORD: &str = "timestamp";
+
+/// The memory a kept graph is counted at: this much for each unit its build charged, which covers
+/// an element, or one value and up to 64 bytes of text. A tuple in a tuple takes the most.
+const KEPT_BYTES_PER_UNIT: usize = 192;
+/// ... and this much for each label of each element, which units do not cover.
+const KEPT_BYTES_PER_LABEL: usize = 64;
 
 /// The name both the planner's and the VM's catalog have.
 const CATALOG_NAME: &str = "default";
@@ -369,6 +382,15 @@ fn built_bytes(text: &str, row: usize) -> usize {
     copies.saturating_mul(input).saturating_add(padded)
 }
 
+/// Whether the graph of the definition `text` can depend on when it is built, so that it is never
+/// kept. The only clock that a definition reaches is today's date, which `JSON_VALUE ... RETURNING
+/// TIMESTAMP`, with or without a time zone, gives to a TIME: from the path when the query runs, or
+/// from a DEFAULT when it is planned. Both need the word TIMESTAMP in the text, so any definition
+/// with that word, in a string or a name too, counts.
+fn reads_clock(text: &str) -> bool {
+    text.to_ascii_lowercase().contains(CLOCK_WORD)
+}
+
 /// Plans the `CREATE PROPERTY GRAPH` that `text` is.
 fn plan_definition(text: &str, names: &Names) -> Result<PropertyGraphDef> {
     if nested_tokens(text) > MAX_NESTED_TOKENS {
@@ -443,7 +465,9 @@ fn compile(
 ) -> std::result::Result<(CompiledPlan, ExecutionContext), EngineError> {
     let mut context = CompilationContext::new();
     let id = context.add_catalog(CATALOG_NAME, Arc::new(catalog.clone()));
-    // As queries run. An expression that fails gives MISSING, so its property is absent.
+    // As queries run. An expression that fails gives MISSING, so its property is absent. The mode
+    // is the same for every session, so a kept graph's key does not have it. If a session can
+    // choose the mode of a definition's queries, the key needs it.
     let compiled = PlanCompiler::new(&context, EvaluationMode::Permissive).compile(&table.rows)?;
     let mut catalog = catalog.clone();
     catalog.prepare(&compiled.scans_for_catalog(id));
@@ -452,11 +476,40 @@ fn compile(
     Ok((compiled, execution))
 }
 
-/// Builds the property graphs among `entries`, the catalog objects a statement reads. Every
-/// other entry is a table, and is left to the statement's own scans.
+/// A property graph of a statement, before it is built.
+struct Wanted {
+    id: EntryId,
+    name: String,
+    def: PropertyGraphDef,
+    source: GraphSource,
+    state: State,
+}
+
+/// Whether a [`Wanted`] graph is at hand.
+enum State {
+    /// An earlier statement built it from the same source.
+    Kept(Arc<BuiltGraph>),
+    ToBuild {
+        /// See [`BuildCost::copies`].
+        copies: Vec<usize>,
+        /// See [`BuildCost::largest_built_row`].
+        largest_built_row: usize,
+        keep: bool,
+    },
+}
+
+/// The property graphs among `entries`, the catalog objects a statement reads: each one from the
+/// session's cache, or built from its tables. Every other entry is a table, and is left to the
+/// statement's own scans.
 ///
 /// Reading and building charge `graphs`, the statement's budget for stored graphs: one unit for
-/// each started 64 bytes of table rows and for each read of a row, besides what [`Materializer`] charges.
+/// each started 64 bytes of table rows and for each read of a row, besides what [`Materializer`]
+/// charges. A graph from the cache charges what its build did, in the same order, and needs as much
+/// left, so a statement fails at the same budget with and without the cache.
+///
+/// The tables are read in a transaction that this function opens, so a graph is only ever built
+/// from, or compared with, committed rows. A statement that writes reads all its rows before it
+/// opens its write transaction (`drain_source_rows`).
 pub(super) fn build(
     db: &Arc<HeedDB>,
     entries: &HashSet<EntryId>,
@@ -489,33 +542,67 @@ pub(super) fn build(
     }
 
     let mut blocks: HashMap<String, Arc<RowBlock>> = HashMap::new();
-    let mut defs = Vec::with_capacity(stored.len());
+    // The tables whose copy the statement has paid for. A kept graph pays without a copy.
+    let mut paid: HashSet<String> = HashSet::new();
+    let mut wanted = Vec::with_capacity(stored.len());
     for (id, name) in stored {
         let row = db
             .property_graph_row(&rtxn, &name)?
             .ok_or_else(|| StorageError::PropertyGraphMissing(name.clone()))?;
         let (def, text) = load(row, &name, &names)
             .map_err(|e| in_graph(&name, &format!("its stored definition is not valid: {e}")))?;
-        for table in tables_of(&def)? {
-            if blocks.contains_key(&table) {
-                continue;
-            }
-            let mut bytes = 0;
-            let block = RowBlock::copy_table(db, &rtxn, txn, &table, |row| {
-                let before = usize::div_ceil(bytes, ROW_BYTES_PER_UNIT);
-                bytes += row;
-                let units = usize::div_ceil(bytes, ROW_BYTES_PER_UNIT) - before;
-                match graphs.charge_hit(units) {
-                    true => Ok(()),
-                    false => Err(over_budget(&name, graphs)),
+        let tables = tables_of(&def)?;
+        let versions = tables
+            .iter()
+            .map(|t| Ok((t.clone(), db.table_version(&rtxn, t)?)));
+        let source = GraphSource {
+            definition: row.to_vec(),
+            tables: versions.collect::<Result<_>>()?,
+        };
+        let cache = graphs.cache();
+        let state = match cache.and_then(|c| c.get_built(db.id(), &name, &source)) {
+            Some(kept) => {
+                for (table, units) in tables.into_iter().zip(&kept.cost.copies) {
+                    if paid.insert(table) && !graphs.charge_hit(*units) {
+                        return Err(over_budget(&name, graphs));
+                    }
                 }
-            })?;
-            blocks.insert(table, Arc::new(block));
-        }
-        let largest = tables_of(&def)?;
-        let largest = largest.iter().filter_map(|t| blocks.get(t)?.largest_row());
-        let room = graphs.left().saturating_mul(ROW_BYTES_PER_UNIT);
-        if built_bytes(&text, largest.max().unwrap_or(0)) > room {
+                State::Kept(kept)
+            }
+            None => {
+                let mut copies = Vec::with_capacity(tables.len());
+                let mut largest_row = 0;
+                for table in tables {
+                    let block = match blocks.get(&table) {
+                        Some(block) => Arc::clone(block),
+                        None => {
+                            let pays = paid.insert(table.clone());
+                            let block = copy_table(db, &rtxn, txn, &table, |units| {
+                                match !pays || graphs.charge_hit(units) {
+                                    true => Ok(()),
+                                    false => Err(over_budget(&name, graphs)),
+                                }
+                            })?;
+                            Arc::clone(blocks.entry(table).or_insert(Arc::new(block)))
+                        }
+                    };
+                    copies.push(usize::div_ceil(block.bytes(), ROW_BYTES_PER_UNIT));
+                    largest_row = largest_row.max(block.largest_row().unwrap_or(0));
+                }
+                State::ToBuild {
+                    copies,
+                    largest_built_row: built_bytes(&text, largest_row),
+                    keep: !reads_clock(&text),
+                }
+            }
+        };
+        let largest_built_row = match &state {
+            State::Kept(kept) => kept.cost.largest_built_row,
+            State::ToBuild {
+                largest_built_row, ..
+            } => *largest_built_row,
+        };
+        if largest_built_row > graphs.left().saturating_mul(ROW_BYTES_PER_UNIT) {
             let limit = graphs.budget();
             return Err(in_graph(
                 &name,
@@ -526,14 +613,99 @@ pub(super) fn build(
                 ),
             ));
         }
-        defs.push((id, name, def));
+        wanted.push(Wanted {
+            id,
+            name,
+            def,
+            source,
+            state,
+        });
     }
     drop(rtxn);
 
     let catalog = SnapshotCatalog::new(db, graphs, blocks)?;
-    defs.into_iter()
-        .map(|(id, name, def)| Ok((id, build_one(&name, &def, &catalog, graphs)?)))
+    wanted
+        .into_iter()
+        .map(|graph| Ok((graph.id, graph.get(db, &catalog, graphs)?)))
         .collect()
+}
+
+/// Every row of `table` as `rtxn` sees it. `charge` gets one unit for each started 64 bytes of the
+/// rows, before they are copied.
+fn copy_table(
+    db: &HeedDB,
+    rtxn: &heed::RoTxn<'_>,
+    txn: Option<u64>,
+    table: &str,
+    charge: impl Fn(usize) -> Result<()>,
+) -> Result<RowBlock> {
+    let mut bytes = 0;
+    RowBlock::copy_table(db, rtxn, txn, table, |row| {
+        let before = usize::div_ceil(bytes, ROW_BYTES_PER_UNIT);
+        bytes += row;
+        charge(usize::div_ceil(bytes, ROW_BYTES_PER_UNIT) - before)
+    })
+}
+
+impl Wanted {
+    /// The graph, which charges `graphs` its units after the copies of its tables. A graph built
+    /// here is kept for the statements that follow, if nothing but its source decides what it is.
+    fn get(
+        self,
+        db: &HeedDB,
+        catalog: &SnapshotCatalog,
+        graphs: &GraphRead,
+    ) -> Result<Arc<VmGraph>> {
+        let name = &self.name;
+        let (copies, largest_built_row, keep) = match self.state {
+            State::Kept(kept) => {
+                let cost = &kept.cost;
+                if graphs.left() < cost.needed || !graphs.charge_hit(cost.units) {
+                    return Err(over_budget(name, graphs));
+                }
+                return Ok(Arc::clone(&kept.graph));
+            }
+            State::ToBuild {
+                copies,
+                largest_built_row,
+                keep,
+            } => (copies, largest_built_row, keep),
+        };
+        let stored_reads = graphs.stored_reads();
+        let before = graphs.used();
+        let (graph, needed) = build_one(name, &self.def, catalog, graphs)?;
+        let units = graphs.used() - before;
+        // A statement charges a stored graph once, wherever it reads it, so what a build with
+        // stored graphs in its rows charges depends on the rest of the statement
+        let same_charge = graphs.stored_reads() == stored_reads;
+        if let (Some(cache), true) = (graphs.cache(), keep && same_charge) {
+            let built = BuiltGraph {
+                graph: Arc::clone(&graph),
+                source: self.source,
+                cost: BuildCost {
+                    copies,
+                    largest_built_row,
+                    units,
+                    needed,
+                },
+                bytes: kept_bytes(&graph, units),
+            };
+            cache.insert_built(db.id(), name, built);
+        }
+        Ok(graph)
+    }
+}
+
+/// The memory that `graph`, whose build charged `units`, is counted at while it is kept, with the
+/// indexes that matching adds to it. An estimate at or above what each shape of small rows was
+/// measured to take.
+fn kept_bytes(graph: &VmGraph, units: usize) -> usize {
+    let topology = graph.topology();
+    let elements = topology.nodes().map(GElemRef::Node);
+    let elements = elements.chain(topology.edges().map(GElemRef::Edge));
+    let labels: usize = elements.map(|e| topology.labels(e).len()).sum();
+    let labels = labels.saturating_mul(KEPT_BYTES_PER_LABEL);
+    labels.saturating_add(units.saturating_mul(KEPT_BYTES_PER_UNIT))
 }
 
 fn in_graph(name: &str, what: &str) -> Box<dyn std::error::Error> {
@@ -567,12 +739,15 @@ fn load(row: &[u8], name: &str, names: &Names) -> Result<(PropertyGraphDef, Stri
     Ok((def, stored.definition))
 }
 
+/// Builds the property graph `name`. Also returns the units that had to be left at the start.
 fn build_one(
     name: &str,
     def: &PropertyGraphDef,
     catalog: &SnapshotCatalog,
     graphs: &GraphRead,
-) -> Result<Arc<VmGraph>> {
+) -> Result<(Arc<VmGraph>, usize)> {
+    let before = graphs.used();
+    let mut needed = 0;
     let charge = |units| graphs.charge_hit(units);
     let mut materializer = Materializer::new(def, &charge);
     let failed = |e: MaterializeError| match e {
@@ -609,25 +784,32 @@ fn build_one(
         while let Some(row) = rows.next() {
             let room = graphs.left().saturating_mul(ROW_BYTES_PER_UNIT);
             let row = row_to_columns(&row.map_err(unreadable)?, &shape, columns, room);
-            let row = row.map_err(|why| match why.0 == TOO_LARGE {
+            let (row, bytes) = row.map_err(|why| match why.0 == TOO_LARGE {
                 true => over_budget(name, graphs),
                 // The conversion's own text can quote the value
                 false => cannot_read("one of its values has no PartiQL value"),
             })?;
+            let units = graphs.used() - before;
+            needed = needed.max(units + usize::div_ceil(bytes, ROW_BYTES_PER_UNIT));
             materializer.row(row).map_err(failed)?;
         }
         materializer.end_table().map_err(failed)?;
     }
     let graph = materializer.finish().map_err(failed)?;
     // This error names an element's position and a type, never its data
-    VmGraph::try_from_simple(&graph).map_err(|e| in_graph(name, &e.to_string()))
+    let graph = VmGraph::try_from_simple(&graph).map_err(|e| in_graph(name, &e.to_string()))?;
+    Ok((graph, needed.max(graphs.used() - before)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{Commands, DebugFlags, GraphSettings, PqliteSession, RunOutcome};
+    use crate::session::{
+        render_query_text, Commands, DebugFlags, GraphSettings, PqliteSession, RunOutcome,
+    };
     use crate::storage::PROPERTY_GRAPH_SCHEMA_VERSION;
+    use partiql_json_item::ClockDate;
+    use partiql_value::DateTime;
 
     /// Data that no message may repeat.
     const SECRET: &str = "sentinel-7f3a";
@@ -1086,6 +1268,457 @@ mod tests {
         assert!(
             error.contains("22G0L") && !error.contains(SECRET),
             "{error}"
+        );
+    }
+
+    /// The ids of the graph `g`'s vertices.
+    const IDS: &str = "SELECT VALUE v.id FROM GRAPH_TABLE (g MATCH (a) COLUMNS (a.id AS id)) AS v \
+                       ORDER BY v.id";
+
+    /// The rows of `query` as text, on one line.
+    fn rows(session: &PqliteSession, query: &str) -> String {
+        let query = query.to_string();
+        let RunOutcome::Query(handle) = session.run(&Commands::Exec { query }).0.unwrap() else {
+            panic!("not a query");
+        };
+        let mut out = Vec::new();
+        handle
+            .drain(|rows, shape| Ok(render_query_text(rows, shape, &mut out)?))
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn run_each(session: &PqliteSession, statements: &[&str]) {
+        for statement in statements {
+            run(session, statement).unwrap();
+        }
+    }
+
+    /// The hits and misses of the session's cache.
+    fn lookups(session: &PqliteSession) -> (u64, u64) {
+        session.graphs.graph_cache().hits_and_misses()
+    }
+
+    /// People 1 and 2, who know each other, in the graph `g`, and a table that it does not read.
+    fn open_people() -> (tempfile::TempDir, PqliteSession) {
+        let (dir, session) = open();
+        run_each(
+            &session,
+            &[
+                "CREATE TABLE person AS (SELECT * FROM << {'id': 1}, {'id': 2} >>)",
+                "CREATE TABLE knows AS (SELECT * FROM << {'id': 1, 'src': 1, 'dst': 2} >>)",
+                "CREATE TABLE other AS (SELECT * FROM << {'id': 1} >>)",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (person KEY (id)) EDGE TABLES (knows KEY (id) \
+                 SOURCE KEY (src) REFERENCES person (id) DESTINATION KEY (dst) REFERENCES person (id))",
+            ],
+        );
+        (dir, session)
+    }
+
+    #[test]
+    fn the_second_statement_reuses_the_graph() {
+        let (_dir, session) = open_people();
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        assert_eq!(lookups(&session), (0, 1));
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        assert_eq!(run(&session, "SELECT * FROM (g MATCH -[e]->) AS m"), Ok(1));
+        assert_eq!(lookups(&session), (2, 1));
+        assert_eq!(session.graphs.graph_cache().len(), 1);
+    }
+
+    #[test]
+    fn an_insert_into_a_table_of_the_graph_builds_it_again() {
+        let (_dir, session) = open_people();
+        let edges = "SELECT * FROM (g MATCH -[e]->) AS m";
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        run(&session, "INSERT INTO person SELECT * FROM << {'id': 3} >>").unwrap();
+        assert_eq!(rows(&session, IDS), "[ 1, 2, 3 ]");
+        assert_eq!(run(&session, edges), Ok(1));
+        assert_eq!(lookups(&session), (1, 2));
+        let edge = "INSERT INTO knows SELECT * FROM << {'id': 2, 'src': 2, 'dst': 3} >>";
+        run(&session, edge).unwrap();
+        assert_eq!(run(&session, edges), Ok(2));
+        assert_eq!(lookups(&session), (1, 3));
+        assert_eq!(
+            session.graphs.graph_cache().len(),
+            1,
+            "it replaced the old one"
+        );
+        // an edge that matches no vertex is an error on the first statement after it
+        run(
+            &session,
+            "INSERT INTO knows SELECT * FROM << {'id': 3, 'src': 9, 'dst': 1} >>",
+        )
+        .unwrap();
+        assert!(run(&session, edges).unwrap_err().contains("22G0L"));
+    }
+
+    #[test]
+    fn a_write_that_the_graph_does_not_read_keeps_it() {
+        let (_dir, session) = open_people();
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        let writes = [
+            "INSERT INTO other SELECT * FROM << {'id': 2} >>",
+            "CREATE TABLE more AS (SELECT * FROM person)",
+            "CREATE TABLE id",
+            "CREATE PROPERTY GRAPH h VERTEX TABLES (other KEY (id))",
+            "DROP PROPERTY GRAPH h RESTRICT",
+            // these read the graph itself
+            "INSERT INTO other SELECT v.id FROM GRAPH_TABLE (g MATCH (a) COLUMNS (a.id AS id)) AS v",
+            "CREATE TABLE ids AS (SELECT * FROM GRAPH_TABLE (g MATCH (a) COLUMNS (a.id AS id)))",
+        ];
+        run_each(&session, &writes);
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        assert_eq!(lookups(&session), (3, 1));
+    }
+
+    /// Every way that a graph can be read again after its definition changed.
+    #[test]
+    fn a_graph_made_again_is_built_again() {
+        let (_dir, session) = open_people();
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        run(&session, "DROP PROPERTY GRAPH g RESTRICT").unwrap();
+        assert!(session.graphs.graph_cache().is_empty());
+        assert!(run(&session, IDS).is_err());
+        let other = "CREATE PROPERTY GRAPH g VERTEX TABLES \
+                     ((SELECT p.id + 10 AS id FROM person AS p) AS person KEY (id))";
+        run(&session, other).unwrap();
+        assert_eq!(rows(&session, IDS), "[ 11, 12 ]");
+
+        // the same without this session's DROP, as another process does it
+        run_each(
+            &session,
+            &["DROP PROPERTY GRAPH g RESTRICT", CREATE_PEOPLE_ONLY],
+        );
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        let row = stored("g", other, &["person"]).encode().unwrap();
+        db(&session).inject_property_graph_for_tests("g", &row);
+        assert_eq!(rows(&session, IDS), "[ 11, 12 ]");
+        assert_eq!(lookups(&session).0, 0);
+    }
+
+    const CREATE_PEOPLE_ONLY: &str = "CREATE PROPERTY GRAPH g VERTEX TABLES (person KEY (id))";
+
+    /// The bytes of a row `{'id': id}`.
+    fn id_row(session: &PqliteSession, id: i64) -> Vec<u8> {
+        let row = db(session).read_row_for_tests("person", 0);
+        let at = row.len() - size_of::<i64>();
+        assert_eq!(row[at..], 1i64.to_le_bytes());
+        [&row[..at], &id.to_le_bytes()].concat()
+    }
+
+    /// A write that rolls back frees its row ids, and the next write uses them for other rows. No
+    /// statement sees the first rows, not even while that write is open.
+    #[test]
+    fn a_rolled_back_write_changes_nothing() {
+        let (_dir, session) = open_people();
+        let (third, fourth) = (id_row(&session, 3), id_row(&session, 4));
+        let write = |row: &[u8]| {
+            let mut writer = db(&session).open_table_for_append("person").unwrap();
+            writer.push_row(row).unwrap();
+            writer
+        };
+        // the graph is first built while the write is open
+        let writer = write(&third);
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        assert_eq!(lookups(&session), (0, 1));
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        drop(writer);
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        assert_eq!(lookups(&session), (2, 1));
+
+        write(&fourth).commit().unwrap();
+        assert_eq!(db(&session).read_row_for_tests("person", 2), fourth);
+        assert_eq!(rows(&session, IDS), "[ 1, 2, 4 ]");
+    }
+
+    /// A statement that reads the graph and writes to its tables builds it from the rows before
+    /// the write, and the next statement sees the new rows.
+    #[test]
+    fn a_statement_that_writes_reads_committed_rows() {
+        let (_dir, session) = open_people();
+        let next = |step: u32| {
+            format!(
+                "INSERT INTO person SELECT v.id + {step} AS id FROM \
+                 GRAPH_TABLE (g MATCH (a) COLUMNS (a.id AS id)) AS v"
+            )
+        };
+        run(&session, &next(2)).unwrap();
+        assert_eq!(rows(&session, IDS), "[ 1, 2, 3, 4 ]");
+        run(&session, &next(4)).unwrap();
+        assert_eq!(rows(&session, IDS), "[ 1, 2, 3, 4, 5, 6, 7, 8 ]");
+        // these read the graph, then fail
+        let into = |table: &str| next(9).replace("INTO person", &format!("INTO {table}"));
+        run(&session, &into("missing")).unwrap_err();
+        let again = "CREATE TABLE person AS \
+                     (SELECT * FROM GRAPH_TABLE (g MATCH (a) COLUMNS (a.id AS id)))";
+        run(&session, again).unwrap_err();
+        assert_eq!(rows(&session, IDS), "[ 1, 2, 3, 4, 5, 6, 7, 8 ]");
+    }
+
+    /// A graph kept from a file is not used for the file opened again, or for another file whose
+    /// tables have as many rows.
+    #[test]
+    fn a_file_opened_again_builds_its_graphs_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let graphs = GraphSettings::default();
+        let cache = Arc::clone(graphs.graph_cache());
+        let open = |name: &str| {
+            let path = dir.path().join(name);
+            let session = PqliteSession::open(&path, DebugFlags::default()).unwrap();
+            session.with_graph_settings(graphs.clone())
+        };
+        let make = |session: &PqliteSession, id: u32| {
+            let person = format!("CREATE TABLE person AS (SELECT * FROM << {{'id': {id}}} >>)");
+            run_each(session, &[&person, CREATE_PEOPLE_ONLY]);
+        };
+        let session = open("a.pqlite");
+        make(&session, 1);
+        assert_eq!(rows(&session, IDS), "[ 1 ]");
+        drop(session);
+        let session = open("a.pqlite");
+        assert_eq!(rows(&session, IDS), "[ 1 ]");
+        assert_eq!(cache.hits_and_misses(), (0, 2));
+
+        let session = open("b.pqlite");
+        make(&session, 2);
+        assert_eq!(rows(&session, IDS), "[ 2 ]");
+        assert_eq!(cache.hits_and_misses(), (0, 3));
+    }
+
+    #[test]
+    fn a_graph_over_the_cache_limit_is_built_for_each_statement() {
+        let (_dir, session) = open_people();
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        let bytes = session.graphs.graph_cache().bytes();
+        assert!(bytes > 0);
+        for (limit, hits) in [(0, 0), (bytes - 1, 0), (bytes, 1)] {
+            let session = PqliteSession {
+                db: session.db.clone(),
+                debug: DebugFlags::default(),
+                graphs: GraphSettings::default().with_graph_cache_bytes(limit),
+            };
+            for _ in 0..2 {
+                assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+            }
+            assert_eq!(lookups(&session).0, hits, "{limit}");
+            assert_eq!(session.graphs.graph_cache().len() as u64, hits, "{limit}");
+        }
+    }
+
+    /// With every budget, a statement charges the same, and fails with the same message, whichever
+    /// of its graphs are kept.
+    #[test]
+    fn a_kept_graph_charges_what_its_build_did() {
+        let (_dir, session) = open_people();
+        let text = "x".repeat(1_000);
+        let wide = format!("INSERT INTO other SELECT * FROM << {{'id': 0, 'x': '{text}'}} >>");
+        let small: Vec<_> = (2..=100).map(|id| format!("{{'id': {id}}}")).collect();
+        let small = small.join(", ");
+        run_each(
+            &session,
+            &[
+                &format!("INSERT INTO other SELECT * FROM << {small} >>"),
+                &wide,
+                // It reads a table of `g`. Its last row needs more room than it charges, and the
+                // rows before it charge more than the estimate of its largest row.
+                "CREATE PROPERTY GRAPH h VERTEX TABLES (person KEY (id), \
+                 other KEY (id) PROPERTIES (CHAR_LENGTH(x || x) AS n))",
+            ],
+        );
+        let entries: HashSet<EntryId> = ["g", "h"].map(hash_to_entry_id).into();
+        // The units charged, or the error, with the graphs of `names` kept
+        let build_with = |names: &[&str], budget: usize| {
+            let settings = GraphSettings::default();
+            let cache = settings.graph_cache();
+            for name in names {
+                let read = GraphRead::new(usize::MAX).with_cache(Arc::clone(cache));
+                build(
+                    db(&session),
+                    &HashSet::from([hash_to_entry_id(name)]),
+                    &Arc::new(read),
+                )
+                .unwrap();
+            }
+            let read = Arc::new(GraphRead::new(budget).with_cache(Arc::clone(cache)));
+            let built = build(db(&session), &entries, &read);
+            if built.is_ok() {
+                assert_eq!(cache.hits_and_misses().0, names.len() as u64);
+            }
+            built.map(|_| read.used()).map_err(|e| e.to_string())
+        };
+        let enough = build_with(&[], usize::MAX).unwrap();
+        let (mut failed, mut passed) = (0, 0);
+        for budget in 0..enough + 50 {
+            let expected = build_with(&[], budget);
+            match &expected {
+                Ok(_) => passed += 1,
+                Err(_) => failed += 1,
+            }
+            for kept in [&["g"][..], &["h"], &["g", "h"]] {
+                assert_eq!(build_with(kept, budget), expected, "{budget} {kept:?}");
+            }
+        }
+        assert!(
+            failed > enough,
+            "no row needed more room than it charged: {failed} {enough}"
+        );
+        assert!(passed > 0, "{failed} {enough}");
+    }
+
+    /// The key has the tables that nested subqueries read.
+    #[test]
+    fn an_insert_into_a_table_of_a_nested_subquery_builds_the_graph_again() {
+        let (_dir, session) = open_people();
+        run_each(
+            &session,
+            &[
+                "DROP PROPERTY GRAPH g RESTRICT",
+                "CREATE TABLE deep AS (SELECT * FROM << {'id': 1} >>)",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES ((SELECT p.id FROM person AS p WHERE p.id IN \
+                 (SELECT VALUE o.id FROM other AS o WHERE o.id IN (SELECT VALUE d.id FROM deep AS d))) \
+                 AS v KEY (id))",
+            ],
+        );
+        assert_eq!(rows(&session, IDS), "[ 1 ]");
+        run(&session, "INSERT INTO other SELECT * FROM << {'id': 2} >>").unwrap();
+        assert_eq!(rows(&session, IDS), "[ 1 ]");
+        assert_eq!(lookups(&session), (0, 2));
+        run(&session, "INSERT INTO deep SELECT * FROM << {'id': 2} >>").unwrap();
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        assert_eq!(lookups(&session), (1, 3));
+    }
+
+    /// Each expression that gives a TIME today's date, and each that could, is not kept.
+    #[test]
+    fn a_graph_that_reads_the_clock_is_not_kept() {
+        let (_dir, session) = open();
+        let row =
+            r#"{'id': 1, 'j': '{"t": "10:00:00", "d": "2024-01-31"}', 'time': TIME '10:00:00'}"#;
+        run(
+            &session,
+            &format!("CREATE TABLE t AS (SELECT * FROM << {row} >>)"),
+        )
+        .unwrap();
+        let property = |value: &str| {
+            format!("CREATE PROPERTY GRAPH g VERTEX TABLES (t KEY (id) PROPERTIES ({value} AS p))")
+        };
+        let query = |value: &str| {
+            format!(
+                "CREATE PROPERTY GRAPH g VERTEX TABLES \
+                 ((SELECT t.id, {value} AS p FROM t) AS v KEY (id))"
+            )
+        };
+        // The definition, whether its value has today's date, and whether it is kept
+        let cases = [
+            ("JSON_VALUE(t.j, 'lax $.t.time()' RETURNING TIMESTAMP)", true, false),
+            ("json_value(t.j, 'lax $.t.time()' returning Timestamp)", true, false),
+            ("JSON_VALUE(t.j, 'lax $.t.time()' RETURNING TIMESTAMP WITH TIME ZONE)", true, false),
+            ("JSON_VALUE(t.j, 'lax $x' PASSING t.\"time\" AS x RETURNING TIMESTAMP)", true, false),
+            (
+                "JSON_VALUE(t.j, 'lax $.none' RETURNING TIMESTAMP DEFAULT TIME '09:00:00' ON EMPTY)",
+                true,
+                false,
+            ),
+            ("CAST(t.\"time\" AS TIMESTAMP)", false, false),
+            ("t.\"time\" < TIMESTAMP '2024-01-31 10:00:00'", false, false),
+            ("JSON_VALUE(t.j, 'lax $.t.time().timestamp()')", false, false),
+            ("JSON_VALUE(t.j, 'lax $.t.time().timestamp_tz()')", false, false),
+            // these have no clock to read, and neither do comparisons of a TIME in a path
+            ("JSON_VALUE(t.j, 'lax $.t.time()' RETURNING TIME)", false, true),
+            ("JSON_VALUE(t.j, 'lax $.t.time()' RETURNING DATE)", false, true),
+            ("JSON_VALUE(t.j, 'lax $.d.date()' RETURNING DATE)", false, true),
+            ("JSON_EXISTS(t.j, 'lax $.t.time() ? (@ < $.d.date())')", false, true),
+            ("CAST(t.\"time\" AS DATE)", false, true),
+        ];
+        let values = "SELECT v.p FROM GRAPH_TABLE (g MATCH (a) COLUMNS (a.p AS p)) AS v";
+        let today = || match ClockDate::from(&DateTime::from_system_now_utc()) {
+            ClockDate::Date { year, month, day } => format!("{year:04}-{month:02}-{day:02}"),
+            _ => panic!("the clock has no date"),
+        };
+        let mut ran = 0;
+        for (value, has_today, kept) in cases {
+            for create in [property(&value.replace("t.j", "j")), query(value)] {
+                if let Err(e) = run(&session, &create) {
+                    // a path method that the engine does not have yet cannot read a clock
+                    assert!(!has_today && !kept, "{create}: {e}");
+                    continue;
+                }
+                ran += 1;
+                // midnight can pass between these
+                let before = today();
+                let text = rows(&session, values);
+                let days = [before, today()];
+                let found = days.iter().any(|day| text.contains(day.as_str()));
+                assert_eq!(found, has_today, "{create}: {text}");
+                let len = session.graphs.graph_cache().len();
+                assert_eq!(len, usize::from(kept), "{create}");
+                run(&session, "DROP PROPERTY GRAPH g RESTRICT").unwrap();
+            }
+        }
+        assert!(ran >= 20, "{ran}");
+    }
+
+    /// What a build with stored graphs charges depends on the statement, so it is not kept.
+    #[test]
+    fn a_graph_with_stored_graphs_in_its_rows_is_not_kept() {
+        let (dir, session) = open();
+        let input = dir.path().join("g.ion");
+        let row = "{id: 1, x: $graph::{nodes: [{id: a}], edges: []}}";
+        std::fs::write(&input, row).unwrap();
+        let create = format!(
+            "CREATE TABLE t AS (SELECT * FROM read('{}') AS r)",
+            input.display()
+        );
+        run_each(&session, &[&create, CREATE_G]);
+        for _ in 0..2 {
+            assert_eq!(run(&session, MATCH_G), Ok(1));
+            // the stored graph itself
+            assert_eq!(session.graphs.graph_cache().len(), 1);
+        }
+    }
+
+    /// pqlite cannot drop a table. If a file has a table that was dropped and made again, a graph
+    /// over it is built again, as long as the number of rows or the last row id is another.
+    #[test]
+    fn a_table_with_other_rows_builds_the_graph_again() {
+        let (_dir, session) = open_people();
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        let row = id_row(&session, 7);
+        run_each(
+            &session,
+            &["DROP PROPERTY GRAPH g RESTRICT", CREATE_PEOPLE_ONLY],
+        );
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        db(&session).replace_table_for_tests("person", &[&row]);
+        assert_eq!(rows(&session, IDS), "[ 7 ]");
+        assert_eq!(lookups(&session).0, 0);
+    }
+
+    /// A kept graph's key says which rows its tables have only because no statement changes or
+    /// removes a row. If one of these runs now, [`TableVersion`](crate::storage::TableVersion)
+    /// must change with it.
+    #[test]
+    fn no_statement_changes_or_removes_rows() {
+        let (_dir, session) = open_people();
+        for statement in [
+            "DROP TABLE person",
+            "DELETE FROM person",
+            "DELETE FROM person AS p WHERE p.id = 1",
+            "UPDATE person AS p SET p.id = 3 WHERE p.id = 1",
+            "UPDATE person SET id = 3",
+            "UPSERT INTO person SELECT * FROM << {'id': 1} >>",
+            "REPLACE INTO person SELECT * FROM << {'id': 1} >>",
+            "TRUNCATE TABLE person",
+            "ALTER TABLE person RENAME TO people",
+        ] {
+            assert!(run(&session, statement).is_err(), "{statement} runs now");
+        }
+        assert_eq!(
+            rows(&session, "SELECT VALUE p.id FROM person AS p"),
+            "<< 1, 2 >>"
         );
     }
 }
