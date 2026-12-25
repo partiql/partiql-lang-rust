@@ -1,9 +1,11 @@
 use crate::common::eval_query;
+use crate::vm_runner::run_vm;
 use assert_matches::assert_matches;
 use partiql_eval::plan::EvaluationMode;
 use partiql_value::{bag, tuple, Value};
 
 mod common;
+mod vm_runner;
 
 #[track_caller]
 fn eval(q: &str) -> Value {
@@ -23,15 +25,78 @@ fn sql_select_subquery_coerces_to_scalar() {
     );
 }
 
-/// Non-singleton results coerce to `MISSING` (permissive; never fails).
+/// Checks that `query` gives the value of `expected` on both engines and in both modes.
+#[track_caller]
+fn check(query: &str, expected: &str) {
+    let expected = eval(expected);
+    for (strict, mode) in [
+        (false, EvaluationMode::Permissive),
+        (true, EvaluationMode::Strict),
+    ] {
+        let value = eval_query(query, mode).expect("evaluates").result;
+        assert_eq!(value, expected, "partiql-eval, strict: {strict}, `{query}`");
+        let value = run_vm(&Value::Missing, strict, usize::MAX, query)
+            .result
+            .expect("runs");
+        assert_eq!(value, expected, "partiql-vm, strict: {strict}, `{query}`");
+    }
+}
+
+/// A subquery without rows coerces to `NULL`, wherever a subquery is coerced.
 #[test]
-fn empty_and_multi_row_coerce_to_missing() {
-    // empty
-    assert_matches!(
-        eval("1 + (SELECT v.n FROM [{'n': 41}] AS v WHERE v.n > 100)"),
-        Value::Missing
-    );
-    // more than one row
+fn empty_coerces_to_null() {
+    let none = "(SELECT v.n FROM [{'n': 41}] AS v WHERE v.n > 100)";
+    let row = "FROM [{'x': 1}] AS t";
+    for (query, expected) in [
+        (format!("SELECT {none} AS s {row}"), "<<{'s': NULL}>>"),
+        (
+            format!("SELECT (SELECT * FROM <<>>) AS s {row}"),
+            "<<{'s': NULL}>>",
+        ),
+        (
+            format!("SELECT (SELECT * FROM <<>> ORDER BY true) AS s {row}"),
+            "<<{'s': NULL}>>",
+        ),
+        (format!("SELECT 1 = {none} AS e {row}"), "<<{'e': NULL}>>"),
+        (format!("1 + {none}"), "NULL"),
+        (format!("{none} < 1"), "NULL"),
+        (format!("CAST({none} AS INT)"), "NULL"),
+        (format!("SELECT t.x {row} WHERE t.x = {none}"), "<<>>"),
+        // the row's own values reach the subquery
+        (
+            "SELECT t.x, (SELECT v.n FROM [{'n': 1}] AS v WHERE v.n = t.x) AS s
+             FROM [{'x': 1}, {'x': 2}] AS t"
+                .to_string(),
+            "<<{'x': 1, 's': 1}, {'x': 2, 's': NULL}>>",
+        ),
+    ] {
+        check(&query, expected);
+    }
+}
+
+/// These places do not coerce a subquery, so one without rows is an empty collection.
+#[test]
+fn empty_stays_a_collection_where_nothing_coerces() {
+    let none = "(SELECT v.n FROM [{'n': 41}] AS v WHERE v.n > 100)";
+    for (query, expected) in [
+        (format!("{{'a': {none}}}"), "{'a': <<>>}"),
+        (format!("[{none}]"), "[<<>>]"),
+        (format!("CASE WHEN true THEN {none} ELSE 0 END"), "<<>>"),
+        (format!("CARDINALITY({none})"), "0"),
+        (format!("EXISTS({none})"), "FALSE"),
+        (format!("1 IN {none}"), "FALSE"),
+        (
+            "SELECT (SELECT VALUE v FROM <<>> AS v) AS s FROM [0] AS t".to_string(),
+            "<<{'s': <<>>}>>",
+        ),
+    ] {
+        check(&query, expected);
+    }
+}
+
+/// More than one row coerces to `MISSING` (permissive; never fails).
+#[test]
+fn multi_row_coerces_to_missing() {
     assert_matches!(
         eval("1 + (SELECT v.n FROM [{'n': 1}, {'n': 2}] AS v)"),
         Value::Missing
