@@ -36,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-eval: in permissive mode, `FALSE AND 1`, `1 AND FALSE`, `TRUE OR 1` and `1 OR TRUE` are `MISSING`, as in partiql-vm ([#968](https://github.com/partiql/partiql-lang-rust/pull/968)).
 - *BREAKING* partiql-eval, partiql-vm: `NULL` or `MISSING` `IN` an empty collection is false and `NOT IN` is true, as in SQL:2023. Both were `NULL` ([#981](https://github.com/partiql/partiql-lang-rust/pull/981)).
 - pqlite: a planner error prints its text, not its Rust debug form.
-- pqlite: a syntax error prints its line and column, the source line with the spot underlined, and what was unexpected, not its Rust debug form. A keyword used as a name gets a hint to quote it.
+- pqlite: a syntax error prints its line and column, the source line with the spot underlined, and what was unexpected, not its Rust debug form. A keyword used as a name gets a hint to quote it ([#996](https://github.com/partiql/partiql-lang-rust/pull/996)).
 - partiql-json (EXPERIMENTAL): `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS` read a path of member steps, such as `lax $.a.b`, from JSON text in one pass that still checks the whole text. Results and errors are unchanged ([#959](https://github.com/partiql/partiql-lang-rust/pull/959)).
 - pqlite (EXPERIMENTAL): `_property_graphs` is a system table name. A table that already has it can be read but not inserted into, and its file cannot have property graphs.
 - partiql-vm (EXPERIMENTAL): `COUNT`, `SUM`, `AVG`, `ANY` and `EVERY` without `GROUP BY` no longer keep the rows they read, unless the query also has `MIN`, `MAX` or a `DISTINCT` aggregate ([#980](https://github.com/partiql/partiql-lang-rust/pull/980)).
