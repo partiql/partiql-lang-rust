@@ -113,6 +113,7 @@ In the REPL an entry runs once it ends with `;`, so a script can span several li
                  ^^^^^^
     `tables` is a keyword. To use it as a name, put it in double quotes: "tables"
   ```
+  At most 10 errors are shown. A control character in the source line is shown as `�`.
 - Otherwise statements run in order. The first failing statement stops the run
   and its error is labeled `Statement N: ...`. Earlier statements' output and
   writes are kept. `exec` then exits 1; the REPL skips the rest of that entry and

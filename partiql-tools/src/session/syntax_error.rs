@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use partiql_common::syntax::location::{BytePosition, LineAndColumn, Location};
+use partiql_common::syntax::location::{BytePosition, Location};
 use partiql_parser::{LexicalError, ParseError, ParserError};
 
 use crate::common::parse_statements;
@@ -14,14 +14,41 @@ const SHOWN: usize = 120;
 const SHOWN_BEFORE: usize = 60;
 const CUT: &str = "...";
 
-/// The text of every error in `error`, each starting with `Parse error:`.
+/// The most errors to show: the parser goes on after an error, and may find very many.
+const MAX_ERRORS: usize = 10;
+
+/// What ends a line, as in the parser's lexer.
+const LINE_BREAKS: [char; 4] = ['\n', '\u{85}', '\u{2028}', '\u{2029}'];
+
+/// The clauses that may follow a missing item, as in `SELECT a, FROM t`. Quotes do not help there.
+const CLAUSES: [&str; 8] = [
+    "FROM",
+    "WHERE",
+    "HAVING",
+    "LIMIT",
+    "OFFSET",
+    "UNION",
+    "INTERSECT",
+    "EXCEPT",
+];
+
+/// The text of the first [`MAX_ERRORS`] errors in `error`, each starting with `Parse error:`.
 pub(super) fn syntax_errors(error: &ParserError<'_>) -> String {
-    let texts: Vec<String> = error.errors.iter().map(|e| describe(error, e)).collect();
+    let shown = error.errors.iter().take(MAX_ERRORS);
+    let mut texts: Vec<String> = shown.map(|e| describe(error.text, e)).collect();
+    // The hint parses the text again, so only the first error gets one
+    if let Some(hint) = error.errors.first().and_then(|e| quote_hint(error.text, e)) {
+        texts[0].push_str(&hint);
+    }
+    match error.errors.len().saturating_sub(MAX_ERRORS) {
+        0 => {}
+        1 => texts.push("... and 1 more error".to_string()),
+        more => texts.push(format!("... and {more} more errors")),
+    }
     texts.join("\n")
 }
 
-fn describe(all: &ParserError<'_>, error: &ParseError<'_>) -> String {
-    let text = all.text;
+fn describe(text: &str, error: &ParseError<'_>) -> String {
     let (what, span) = match error {
         ParseError::UnexpectedToken(token) => {
             let span = bytes(&token.location);
@@ -38,7 +65,10 @@ fn describe(all: &ParserError<'_>, error: &ParseError<'_>) -> String {
                 LexicalError::InvalidInput(input) => {
                     format!("invalid input `{}`", first_line(input))
                 }
-                other => other.to_string(),
+                other => {
+                    let what = other.to_string();
+                    what.trim_start_matches("Lexing error: ").to_string()
+                }
             };
             (what, bytes(&e.location))
         }
@@ -46,12 +76,15 @@ fn describe(all: &ParserError<'_>, error: &ParseError<'_>) -> String {
         // The others have no place in the source to show
         other => return format!("Parse error: {other}"),
     };
-    let Ok(at) = all.offsets.at(text, span.start.into()) else {
+    let what = printable(&what);
+    let Some((before, after)) = text.split_at_checked(span.start) else {
         return format!("Parse error: {what}");
     };
-    let at = LineAndColumn::from(at);
-    let (line, column) = (at.line.get(), at.column.get());
-    let source = text.lines().nth(line - 1).unwrap_or_default();
+    // The parser's own line numbers miss the line breaks inside quotes
+    let line = before.matches(LINE_BREAKS).count() + 1;
+    let line_start = last_line(before);
+    let column = line_start.chars().count() + 1;
+    let source = printable(&format!("{line_start}{}", first_line(after)));
     let skipped = (column - 1).saturating_sub(SHOWN_BEFORE);
     let mut rest = source.chars().skip(skipped);
     let shown: String = rest.by_ref().take(SHOWN).collect();
@@ -67,41 +100,54 @@ fn describe(all: &ParserError<'_>, error: &ParseError<'_>) -> String {
     let marked = first_line(text.get(span.clone()).unwrap_or_default());
     let width = marked.chars().count().clamp(1, SHOWN - SHOWN_BEFORE);
     let underline = "^".repeat(width);
-    let mut out = format!(
+    format!(
         "Parse error: line {line}, column {column}: {what}\n  {before}{shown}{after}\n  {indent}{underline}"
-    );
-    if let Some(name) = keyword_as_name(text, error, &span) {
-        out.push_str(&format!(
-            "\n  `{name}` is a keyword. To use it as a name, put it in double quotes: \"{name}\""
-        ));
-    }
-    out
+    )
 }
 
-/// The unexpected token at `span`, if it is a keyword and the parser takes a quoted name there.
-fn keyword_as_name<'a>(
-    text: &'a str,
-    error: &ParseError<'_>,
-    span: &Range<usize>,
-) -> Option<&'a str> {
-    let ParseError::UnexpectedToken(_) = error else {
+/// The hint to quote the unexpected token, if it is a keyword and the parser takes a quoted name
+/// there.
+fn quote_hint(text: &str, error: &ParseError<'_>) -> Option<String> {
+    let ParseError::UnexpectedToken(token) = error else {
         return None;
     };
+    let span = bytes(&token.location);
     let word = text.get(span.clone())?;
     let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     if !word.starts_with(|c: char| c.is_ascii_alphabetic()) || !word.chars().all(is_word) {
         return None;
     }
-    let quoted = format!("{}\"{word}\"", &text[..span.start]);
-    let taken = match parse_statements(&quoted) {
+    if CLAUSES.iter().any(|c| word.eq_ignore_ascii_case(c)) {
+        return None;
+    }
+    // The quoted name must fit, and so must what comes right after it: in `SELECT 1 SELECT 2` a
+    // `;` is missing, not quotes. A single statement is parsed by the same grammar rule as each
+    // statement of a script.
+    let rest = &text[span.end..];
+    let quoted = format!("{}\"{word}\"{rest}", &text[..span.start]);
+    let next = quoted.len() - rest.trim_start().len();
+    let fits = match parse_statements(&quoted) {
         Ok(_) => true,
-        Err(e) => !e.errors.iter().any(|e| starts_at(e, span.start)),
+        Err(e) => !e.errors.iter().any(|e| starts_by(e, next)),
     };
-    taken.then_some(word)
+    let case = match word.contains(|c: char| c.is_ascii_uppercase()) {
+        true => ". A quoted name matches only that exact case",
+        false => "",
+    };
+    fits.then(|| {
+        format!(
+            "\n  `{word}` is a keyword. To use it as a name, put it in double quotes: \"{word}\"{case}"
+        )
+    })
 }
 
-fn starts_at(error: &ParseError<'_>, at: usize) -> bool {
-    matches!(error, ParseError::UnexpectedToken(token) if bytes(&token.location).start == at)
+/// Whether the parser failed at or before `at`.
+fn starts_by(error: &ParseError<'_>, at: usize) -> bool {
+    match error {
+        ParseError::UnexpectedToken(token) => bytes(&token.location).start <= at,
+        ParseError::UnexpectedEndOfInput(end) => end.0.to_usize() <= at,
+        _ => false,
+    }
 }
 
 fn bytes(location: &Location<BytePosition>) -> Range<usize> {
@@ -109,7 +155,25 @@ fn bytes(location: &Location<BytePosition>) -> Range<usize> {
 }
 
 fn first_line(text: &str) -> &str {
-    text.lines().next().unwrap_or_default()
+    let line = text.split(LINE_BREAKS).next().unwrap_or_default();
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+fn last_line(text: &str) -> &str {
+    text.rsplit(LINE_BREAKS).next().unwrap_or_default()
+}
+
+/// `text` with each control character but a tab replaced, so that none reaches the terminal.
+fn printable(text: &str) -> String {
+    let safe = |c: char| c == '\t' || !c.is_control();
+    let shown = |c| {
+        if safe(c) {
+            c
+        } else {
+            char::REPLACEMENT_CHARACTER
+        }
+    };
+    text.chars().map(shown).collect()
 }
 
 #[cfg(test)]
@@ -130,6 +194,8 @@ mod tests {
              `tables` is a keyword. To use it as a name, put it in double quotes: \"tables\""
         );
         assert!(errors("SELECT 1 AS order FROM t").contains("quotes: \"order\""));
+        // A later error is another mistake
+        assert!(errors("SELECT 1 AS order; SELECT 1 AS order").contains("quotes: \"order\""));
         assert!(parse_statements("CREATE TABLE \"tables\" AS (SELECT 1 AS a)").is_ok());
     }
 
@@ -142,6 +208,11 @@ mod tests {
             ("SELECT 1 AS 'x'", "'x'"),
             ("SELECT 1 2", "2"),
             ("SELECT (1", ""),
+            ("SELECT FROM", "FROM"),
+            ("SELECT a, from t", "from"),
+            ("SELECT a, ORDER BY a", "ORDER"),
+            ("SELECT 1 SELECT 2", "SELECT"),
+            ("SELECT * FROM t CREATE TABLE u", "CREATE"),
         ] {
             let error = errors(text);
             assert!(error.contains(token), "{error}");
@@ -157,6 +228,52 @@ mod tests {
             errors("SELECT 1;\r\nSELECT\t'\u{e9}' FROM t WHERE )\r\nLIMIT 1"),
             "Parse error: line 2, column 25: unexpected `)`\n  \
              SELECT\t'\u{e9}' FROM t WHERE )\n        \t                 ^"
+        );
+    }
+
+    /// A line break inside quotes counts, and so does each one the lexer knows.
+    #[test]
+    fn the_line_shown_is_the_one_named() {
+        let below = "  FROM t WHERE )\n               ^";
+        for (text, line) in [
+            ("SELECT 'a\nb'\nFROM t WHERE )", 3),
+            ("SELECT \"a\r\nb\"\r\nFROM t WHERE )", 3),
+            ("SELECT 1\u{2028}FROM t WHERE )", 2),
+            ("SELECT 1\u{2029}FROM t WHERE )", 2),
+            ("SELECT 1\u{85}FROM t WHERE )", 2),
+        ] {
+            let want = format!("Parse error: line {line}, column 14: unexpected `)`\n{below}");
+            assert_eq!(errors(text), want, "{text:?}");
+        }
+        assert_eq!(
+            errors("SELECT 'a\nb' FROM t WHERE )"),
+            "Parse error: line 2, column 17: unexpected `)`\n  \
+             b' FROM t WHERE )\n                  ^"
+        );
+    }
+
+    /// A control character in the source is not sent to the terminal.
+    #[test]
+    fn control_characters_are_replaced() {
+        assert_eq!(
+            errors("SELECT '\u{1b}]0;x\u{7}' )"),
+            "Parse error: line 1, column 17: unexpected `)`\n  \
+             SELECT '\u{fffd}]0;x\u{fffd}' )\n                  ^"
+        );
+        let error = errors("SELECT 1 AS '\u{1b}[2J'");
+        assert!(
+            error.contains("`'\u{fffd}[2J'`") && !error.contains('\u{1b}'),
+            "{error}"
+        );
+    }
+
+    /// A quoted name is read in its exact case, unlike a bare one.
+    #[test]
+    fn the_hint_tells_that_quotes_keep_the_case() {
+        let error = errors("CREATE TABLE Tables");
+        assert!(
+            error.ends_with("quotes: \"Tables\". A quoted name matches only that exact case"),
+            "{error}"
         );
     }
 
@@ -176,7 +293,7 @@ mod tests {
         );
         assert_eq!(
             errors("SELECT 1 /* open"),
-            "Parse error: line 1, column 10: Lexing error: unterminated comment\n  \
+            "Parse error: line 1, column 10: unterminated comment\n  \
              SELECT 1 /* open\n           ^^^^^^^"
         );
     }
@@ -199,5 +316,15 @@ mod tests {
     fn every_error_is_shown() {
         let error = errors("SELECT (1 +) FROM t WHERE (2 *)");
         assert_eq!(error.matches("Parse error: line 1").count(), 2, "{error}");
+    }
+
+    #[test]
+    fn many_errors_are_cut() {
+        let error = |n: usize| errors(&format!("SELECT {}1", "(1 +), ".repeat(n)));
+        let one_more = error(MAX_ERRORS + 1);
+        assert_eq!(one_more.matches("Parse error:").count(), MAX_ERRORS);
+        assert!(one_more.ends_with("\n... and 1 more error"), "{one_more}");
+        assert!(error(MAX_ERRORS + 5).ends_with("\n... and 5 more errors"));
+        assert!(!error(MAX_ERRORS).contains("more error"));
     }
 }
