@@ -107,6 +107,8 @@ pub enum Expr {
     Between(Box<Expr>, Box<Expr>, Box<Expr>),
     /// `p1 OVERLAPS p2` (see `overlaps`).
     Overlaps(Box<Expr>, Box<Expr>),
+    /// `row IN rows` ([`compare::in_rows`]).
+    InRows(Box<Expr>, Box<Expr>),
     /// A graph function or predicate of the current graph match.
     GraphCall(Box<GraphCallCode>),
     /// Field `key`, as the query writes it, of a scan's row, which the scan loaded into `slot` by name. In
@@ -384,6 +386,12 @@ pub enum Inst {
         src: u16,
         on: bool,
         skip: u32,
+    },
+    /// `row IN rows` ([`compare::in_rows`]).
+    InRows {
+        dst: u16,
+        row: u16,
+        rows: u16,
     },
     /// COLL_TO_SCALAR (spec 9.1): a collection of one tuple with one attribute becomes that
     /// attribute's value; anything else becomes MISSING.
@@ -1787,6 +1795,10 @@ impl Program {
                     _ => regs[*value as usize],
                 };
             }
+            Inst::InRows { dst, row, rows } => {
+                regs[*dst as usize] =
+                    compare::in_rows(regs[*row as usize], regs[*rows as usize], arena)?;
+            }
             Inst::CollToScalar { dst, src } => {
                 regs[*dst as usize] = match regs[*src as usize] {
                     ValueRef::Bag([ValueRef::Tuple(t)]) | ValueRef::List([ValueRef::Tuple(t)]) => {
@@ -2499,7 +2511,8 @@ impl ExprCompiler<'_> {
             | Expr::BitwiseAnd(..)
             | Expr::Concat(..)
             | Expr::In(..)
-            | Expr::Overlaps(..) => self.compile_binary(expr),
+            | Expr::Overlaps(..)
+            | Expr::InRows(..) => self.compile_binary(expr),
             Expr::Not(expr) => {
                 self.compile_unary(expr, |dst, src| Inst::NotBool { dst, src, strict })
             }
@@ -2702,6 +2715,11 @@ impl ExprCompiler<'_> {
                 value: a,
                 collection: b,
                 strict,
+            }),
+            Expr::InRows(..) => self.emit(|dst| Inst::InRows {
+                dst,
+                row: a,
+                rows: b,
             }),
             Expr::Overlaps(..) => self.emit(|dst| Inst::Overlaps {
                 dst,
@@ -3224,6 +3242,15 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                 [arg] => self.lower_boxed(arg).map(Expr::CollToScalar),
                 _ => Err(unsupported(expr)),
             },
+            ValueExpr::Call(CallExpr {
+                name: CallName::InRows,
+                arguments,
+            }) => match arguments.as_slice() {
+                [row, rows] => self
+                    .lower_pair(row, rows)
+                    .map(|(row, rows)| Expr::InRows(row, rows)),
+                _ => Err(unsupported(expr)),
+            },
             ValueExpr::Call(call) => self.lower_exprs(&call.arguments).map(|args| Expr::UdfCall {
                 name: call_name(call),
                 args,
@@ -3524,7 +3551,8 @@ fn operands(expr: &Expr) -> Option<(&Expr, &Expr)> {
         | Expr::BitwiseAnd(left, right)
         | Expr::Concat(left, right)
         | Expr::In(left, right)
-        | Expr::Overlaps(left, right) => Some((left, right)),
+        | Expr::Overlaps(left, right)
+        | Expr::InRows(left, right) => Some((left, right)),
         _ => None,
     }
 }
@@ -3543,7 +3571,8 @@ fn left_operand(expr: &mut Expr) -> Option<&mut Expr> {
         | Expr::BitwiseAnd(left, _)
         | Expr::Concat(left, _)
         | Expr::In(left, _)
-        | Expr::Overlaps(left, _) => Some(left),
+        | Expr::Overlaps(left, _)
+        | Expr::InRows(left, _) => Some(left),
         _ => None,
     }
 }
@@ -3632,7 +3661,7 @@ pub(crate) fn lit_to_value(lit: &Lit) -> Result<ValueOwned> {
                 .iter()
                 .map(|(name, field_lit)| {
                     Ok(super::value::TupleFieldOwned {
-                        name: name.clone(),
+                        name: name.as_str().into(),
                         value: lit_to_value(field_lit)?,
                     })
                 })
@@ -3960,6 +3989,7 @@ impl ValueOperands {
             Inst::GetKey { dst, base, key, .. } => ops(Some(dst), &[base, key]),
             Inst::LikeMatch { dst, value, .. } => ops(Some(dst), &[value]),
             Inst::Overlaps { dst, lhs, rhs, .. } => ops(Some(dst), &[lhs, rhs]),
+            Inst::InRows { dst, row, rows } => ops(Some(dst), &[row, rows]),
             Inst::LikeDynamicMatch {
                 dst,
                 value,

@@ -8,6 +8,8 @@ use pretty::{DocAllocator, DocBuilder};
 mod graph;
 mod graph_ddl;
 
+use graph_ddl::pretty_drop;
+
 impl<T> PrettyDoc for AstNode<T>
 where
     T: PrettyDoc,
@@ -158,8 +160,10 @@ impl PrettyDoc for DdlOp {
     {
         match self {
             DdlOp::CreateTable(create_table) => create_table.pretty_doc(arena),
+            DdlOp::DropTable(drop) => {
+                pretty_drop("DROP TABLE", &drop.table_name, drop.behavior, arena)
+            }
             // The remaining DDL operations are not yet produced by the grammar.
-            DdlOp::DropTable(_) => todo!("DdlOp::DropTable"),
             DdlOp::CreateIndex(_) => todo!("DdlOp::CreateIndex"),
             DdlOp::DropIndex(_) => todo!("DdlOp::DropIndex"),
             DdlOp::CreatePropertyGraph(create) => create.pretty_doc(arena),

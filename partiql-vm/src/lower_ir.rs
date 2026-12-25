@@ -3261,7 +3261,7 @@ fn try_expr_to_single_value(expr: &ValueExpr) -> Option<ValueOwned> {
             for (attr, val) in tuple.attrs.iter().zip(tuple.values.iter()) {
                 let name = match attr {
                     ValueExpr::Lit(lit) => match lit.as_ref() {
-                        partiql_logical::Lit::String(s) => s.clone(),
+                        partiql_logical::Lit::String(s) => s.as_str().into(),
                         _ => return None,
                     },
                     _ => return None,

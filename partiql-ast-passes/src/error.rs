@@ -43,6 +43,10 @@ pub enum AstTransformError {
     #[error("Unsupported aggregation function: {0}")]
     UnsupportedAggregationFunction(String),
 
+    /// Indicates a query whose plan would grow past a limit.
+    #[error("Limit exceeded: {0}")]
+    LimitExceeded(String),
+
     /// Any other lowering error.
     #[error("Lowering error: {0}")]
     Unknown(String),
