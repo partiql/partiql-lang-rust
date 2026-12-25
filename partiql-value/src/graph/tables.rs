@@ -265,10 +265,13 @@ impl TopologyBuilder {
         Ok(())
     }
 
-    /// Makes room for this many more nodes and edges.
+    /// Makes room for this many more nodes and edges, or for as many as a graph can still have.
     pub fn reserve(&mut self, nodes: usize, edges: usize) {
-        self.id_offsets.reserve_exact(nodes.saturating_add(edges));
-        self.ends.reserve_exact(edges);
+        let most = usize::try_from(self.limit).unwrap_or(usize::MAX);
+        let room = most.saturating_sub(self.len());
+        self.id_offsets
+            .reserve_exact(nodes.saturating_add(edges).min(room));
+        self.ends.reserve_exact(edges.min(room));
     }
 
     /// Builds the topology, whose elements are in the order they were added.
@@ -498,6 +501,13 @@ mod tests {
         let (a, b) = (b.build().unwrap(), one.build().unwrap());
         assert_eq!(graph(&a), graph(&b));
         assert_eq!(format!("{:?}", a.index()), format!("{:?}", b.index()));
+    }
+
+    #[test]
+    fn room_is_made_for_no_more_than_a_graph_can_have() {
+        let mut b = TopologyBuilder::within(10);
+        b.reserve(usize::MAX, usize::MAX);
+        assert!(b.id_offsets.capacity() < 100 && b.ends.capacity() < 100);
     }
 
     /// It fails at the same limits, though what it reports first can differ.

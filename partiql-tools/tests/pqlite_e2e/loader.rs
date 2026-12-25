@@ -11,6 +11,7 @@ const EXPECT_SUCCESS_FIELDS: &[&str] = &[
     "created_table",
     "created_property_graph",
     "dropped_property_graph",
+    "dropped_table",
 ];
 
 #[derive(Debug)]

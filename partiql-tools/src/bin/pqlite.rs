@@ -14,6 +14,7 @@ use partiql_tools::session::{
     render_total_timing, DebugFlags, GraphSettings, OutputFormat, PqliteSession, RunOutcome,
     Script, StatementTiming, DEFAULT_MAX_MATCH_WORK, MAX_GRAPH_BUILD_THREADS,
 };
+use partiql_tools::viewer::{Ran, Viewer};
 
 use clap::builder::{PossibleValue, PossibleValuesParser};
 use clap::{CommandFactory, Parser, Subcommand, ValueHint};
@@ -136,6 +137,22 @@ enum CliCommand {
         #[arg(long)]
         no_color: bool,
     },
+    /// Open a database file in the REPL, with a page in the browser that shows a property graph
+    /// and lights up what each query on it matched. The page is only for this computer.
+    Graph {
+        /// Path to the database file. The parent directory must already exist.
+        #[arg(value_hint = ValueHint::FilePath)]
+        db: std::path::PathBuf,
+        /// The property graph. Needed only when the database has several.
+        #[arg(value_hint = ValueHint::Other)]
+        name: Option<String>,
+        /// Print the page's address and open no browser.
+        #[arg(long)]
+        no_open: bool,
+        /// Disable syntax highlighting, as in `open`.
+        #[arg(long)]
+        no_color: bool,
+    },
     /// Execute one or more `;`-separated statements immediately, optionally
     /// against a database file. Statements run in order; the first failure
     /// stops the run and exits non-zero.
@@ -202,12 +219,33 @@ fn main() {
             .with_graph_settings(graphs);
             let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
-            if let Err(e) = run_script(&session, &script, format, &mut stdout, &mut stderr) {
+            if let Err(e) = run_script(
+                &session,
+                &script,
+                format,
+                &mut stdout,
+                &mut stderr,
+                &mut |_, _| {},
+            ) {
                 eprintln!("{}", e);
                 std::process::exit(1);
             }
         }
-        CliCommand::Open { db, no_color } => run_repl(debug, graphs, &db, color_enabled(no_color)),
+        CliCommand::Open { db, no_color } => {
+            run_repl(debug, graphs, &db, color_enabled(no_color), None);
+        }
+        CliCommand::Graph {
+            db,
+            name,
+            no_open,
+            no_color,
+        } => {
+            let page = GraphPage {
+                name,
+                open: !no_open,
+            };
+            run_repl(debug, graphs, &db, color_enabled(no_color), Some(page));
+        }
         CliCommand::Completions { shell } => {
             let mut command = Cli::command();
             let bin_name = command.get_name().to_string();
@@ -216,6 +254,9 @@ fn main() {
     }
 }
 
+/// A statement's rows (as [`dispatch`] gives them) and timing, or its error.
+type StatementResult = Result<(Option<u64>, StatementTiming), String>;
+
 /// Run a parsed script's statements in order. Stops at the first failure and
 /// returns its error labeled with the 1-based statement number; output of the
 /// statements before it has already been written.
@@ -223,12 +264,15 @@ fn main() {
 /// Outside Ion mode, timing goes to stderr: with several statements, one
 /// `Statement N:` line after each, then a `Total Timing:` line (which adds the
 /// script's parse time); with one statement, just the `Total Timing:` line.
+///
+/// `ended` gets each statement's number, from 0, and how it ended.
 fn run_script(
     session: &PqliteSession,
     script: &Script<'_>,
     format: OutputFormat,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
+    ended: &mut dyn FnMut(usize, StatementResult),
 ) -> Result<(), String> {
     let io_err = |e: std::io::Error| e.to_string();
     flush_debug(&script.debug, stderr).map_err(io_err)?;
@@ -243,8 +287,9 @@ fn run_script(
     let mut total_rows: Option<u64> = None;
     for (i, stmt) in statements.iter().enumerate() {
         let n = i + 1;
-        let (rows, timing) = dispatch(session, stmt, format, stdout, stderr)
-            .map_err(|e| format!("Statement {n}: {e}"))?;
+        let result = dispatch(session, stmt, format, stdout, stderr).map_err(|e| e.to_string());
+        ended(i, result.clone());
+        let (rows, timing) = result.map_err(|e| format!("Statement {n}: {e}"))?;
         total += timing;
         if let Some(r) = rows {
             *total_rows.get_or_insert(0) += r;
@@ -388,6 +433,11 @@ fn print_help() {
     println!(
         "                up to its cap (--max-query-budget, but at least {DEFAULT_MAX_MATCH_WORK})"
     );
+    println!("  .graph        Show a property graph in the browser and light up what each query");
+    println!("                matches; `.graph NAME` picks one, `.graph off` stops the page,");
+    println!(
+        "                and `--no-open` only prints its address. A graph named off is \"off\""
+    );
     println!("  .quit         Exit the REPL (alias: .exit)");
     println!("  .exit         Exit the REPL (alias: .quit)");
     println!();
@@ -395,8 +445,8 @@ fn print_help() {
     println!(
         "Statements that write need a database file: CREATE TABLE t [AS (query)], INSERT INTO t,"
     );
-    println!("UPDATE t SET a = 1 [WHERE ...], DELETE FROM t [WHERE ...], and CREATE and DROP");
-    println!("PROPERTY GRAPH. UPDATE and DELETE without WHERE change every row.");
+    println!("UPDATE t SET a = 1 [WHERE ...], DELETE FROM t [WHERE ...], DROP TABLE t, and CREATE");
+    println!("and DROP PROPERTY GRAPH. UPDATE and DELETE without WHERE change every row.");
     println!("Several ';'-separated statements in one entry run in order; the first");
     println!("failing statement stops the rest of that entry.");
     println!("Available table functions:");
@@ -433,21 +483,114 @@ fn set_units(
     }
 }
 
+/// What `.graph` and `pqlite graph` ask for.
+struct GraphPage {
+    /// The name as written: bare, or in double quotes.
+    name: Option<String>,
+    open: bool,
+}
+
+/// The name of the property graph that `text` names: a bare one is in lowercase, and one in
+/// double quotes is as written.
+fn graph_name(text: &str) -> Result<String, String> {
+    let quoted = text.strip_prefix('"').and_then(|t| t.strip_suffix('"'));
+    match quoted {
+        Some("") => Err("a property graph's name is not empty".to_string()),
+        Some(name) if !name.replace("\"\"", "").contains('"') => Ok(name.replace("\"\"", "\"")),
+        Some(_) => Err(format!(
+            "{text} is not one name. Write a double quote in a name twice"
+        )),
+        None if text.contains([' ', '\t', '\n', '"']) => Err(format!(
+            "'{text}' is not one name. Put a name with spaces in double quotes"
+        )),
+        None => Ok(text.to_lowercase()),
+    }
+}
+
+/// Starts the graph page, or shows another graph in it, and prints its address.
+fn show_graph(
+    session: &PqliteSession,
+    viewer: &mut Option<Viewer>,
+    page: &GraphPage,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) {
+    let shown = page.name.as_deref().map(graph_name).transpose();
+    let shown = shown.and_then(|name| match viewer {
+        Some(viewer) => viewer.switch(session, name),
+        None => Viewer::start(session, name).map(|started| *viewer = Some(started)),
+    });
+    if let Err(e) = shown {
+        let _ = writeln!(stderr, "Error: .graph: {e}");
+        return;
+    }
+    let Some(viewer) = viewer else {
+        return;
+    };
+    let _ = writeln!(stdout, "graph page: {}", viewer.url());
+    if viewer.name().is_none() {
+        let _ = writeln!(stdout, "It waits for the first CREATE PROPERTY GRAPH.");
+    }
+    if page.open && !viewer.is_open() {
+        if let Err(e) = viewer.open() {
+            let _ = writeln!(stderr, "Warning: {e}. Open the address above.");
+        }
+    }
+}
+
+/// `.graph [NAME] [--no-open]` and `.graph off`. `rest` is what follows `.graph`, where the option
+/// can come first or last.
+fn graph_command(
+    session: &PqliteSession,
+    viewer: &mut Option<Viewer>,
+    rest: &str,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) {
+    const NO_OPEN: &str = "--no-open";
+    let rest = rest.trim();
+    let first = rest.strip_prefix(NO_OPEN);
+    let first = first.filter(|name| name.is_empty() || name.starts_with(char::is_whitespace));
+    let last = rest.strip_suffix(NO_OPEN);
+    let last = last.filter(|name| name.ends_with(char::is_whitespace));
+    let without = first.or(last);
+    let name = without.unwrap_or(rest).trim();
+    if name.eq_ignore_ascii_case("off") {
+        let was = match viewer.take() {
+            Some(_) => "The graph page is off.",
+            None => "The graph page was not on.",
+        };
+        let _ = writeln!(stdout, "{was}");
+        return;
+    }
+    let page = GraphPage {
+        name: (!name.is_empty()).then(|| name.to_string()),
+        open: without.is_none(),
+    };
+    show_graph(session, viewer, &page, stdout, stderr);
+}
+
 fn handle_meta_command(
     session: &mut PqliteSession,
+    viewer: &mut Option<Viewer>,
     input: &str,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> MetaOutcome {
     let mut words = input.split_whitespace();
     let first = words.next().unwrap_or_default();
-    // Only `.budget` and `.match-work` take an argument; the others with one are unrecognized, as
-    // before
+    // Only `.budget`, `.match-work` and `.graph` take an argument; the others with one are
+    // unrecognized, as before
     let bare = words.clone().next().is_none();
     match first {
         ".quit" | ".exit" if bare => MetaOutcome::Quit,
         ".help" if bare => {
             print_help();
+            MetaOutcome::Handled
+        }
+        ".graph" => {
+            let rest = input.strip_prefix(first).unwrap_or_default();
+            graph_command(session, viewer, rest, stdout, stderr);
             MetaOutcome::Handled
         }
         ".budget" => {
@@ -507,15 +650,17 @@ enum EntryOutcome {
 /// Handle one completed REPL entry (a meta-command, or one or more
 /// `;`-separated statements, possibly spanning several lines). Errors are
 /// written to `stderr` and stop the rest of the entry, never the session.
+/// `viewer`, if there is one, then gets the last statement that ran.
 fn handle_entry(
     session: &mut PqliteSession,
+    viewer: &mut Option<Viewer>,
     buffer: &str,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> EntryOutcome {
     let trimmed = buffer.trim();
     if trimmed.starts_with('.') {
-        return match handle_meta_command(session, trimmed, stdout, stderr) {
+        return match handle_meta_command(session, viewer, trimmed, stdout, stderr) {
             MetaOutcome::Handled => EntryOutcome::Continue,
             MetaOutcome::Quit => EntryOutcome::Quit,
         };
@@ -526,17 +671,55 @@ fn handle_entry(
         return EntryOutcome::Continue;
     }
 
-    let result = parse_script(trimmed, session.debug_flags())
-        .map_err(|e| e.to_string())
-        .and_then(|script| run_script(session, &script, OutputFormat::Text, stdout, stderr));
+    let script = match parse_script(trimmed, session.debug_flags()) {
+        Ok(script) => script,
+        Err(e) => {
+            let _ = writeln!(stderr, "{e}");
+            return EntryOutcome::Continue;
+        }
+    };
+    let counts = || session.graph_settings().graph_cache().hits_and_misses();
+    let mut before = counts();
+    let mut last = None;
+    let result = run_script(
+        session,
+        &script,
+        OutputFormat::Text,
+        stdout,
+        stderr,
+        &mut |index, result| {
+            let now = counts();
+            last = Some((index, result, (now.0 - before.0, now.1 - before.1)));
+            before = now;
+        },
+    );
     if let Err(e) = result {
         let _ = writeln!(stderr, "{}", e);
+    }
+    if let (Some(viewer), Some((index, result, graphs))) = (viewer, last) {
+        let result = result.map(|(rows, mut timing)| {
+            timing.parse = script.parse_time;
+            (rows, timing)
+        });
+        let ran = Ran {
+            statement: &script.statements()[index],
+            text: script.text(index),
+            result,
+            graphs,
+        };
+        viewer.after(session, ran);
     }
     EntryOutcome::Continue
 }
 
 /// Per-statement errors are reported but never terminate the session.
-fn run_repl(debug: DebugFlags, graphs: GraphSettings, db_path: &std::path::Path, color: bool) {
+fn run_repl(
+    debug: DebugFlags,
+    graphs: GraphSettings,
+    db_path: &std::path::Path,
+    color: bool,
+    page: Option<GraphPage>,
+) {
     // Hard-fail rather than fall back to in-memory: a silently non-persisting
     // db is worse than refusing to start.
     let mut session = match PqliteSession::open(db_path, debug) {
@@ -552,6 +735,11 @@ fn run_repl(debug: DebugFlags, graphs: GraphSettings, db_path: &std::path::Path,
     };
 
     print_startup_banner(db_path);
+    let mut viewer = None;
+    if let Some(page) = page {
+        let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
+        show_graph(&session, &mut viewer, &page, &mut stdout, &mut stderr);
+    }
 
     let mut line_editor = Reedline::create()
         .with_history(build_history())
@@ -567,7 +755,7 @@ fn run_repl(debug: DebugFlags, graphs: GraphSettings, db_path: &std::path::Path,
             Ok(Signal::Success(buffer)) => {
                 let mut stdout = std::io::stdout();
                 let mut stderr = std::io::stderr();
-                match handle_entry(&mut session, &buffer, &mut stdout, &mut stderr) {
+                match handle_entry(&mut session, &mut viewer, &buffer, &mut stdout, &mut stderr) {
                     EntryOutcome::Continue => {}
                     EntryOutcome::Quit => break,
                 }
@@ -601,7 +789,7 @@ mod tests {
 
     fn entry_in(session: &mut PqliteSession, buffer: &str) -> (String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        handle_entry(session, buffer, &mut out, &mut err);
+        handle_entry(session, &mut None, buffer, &mut out, &mut err);
         (
             String::from_utf8(out).unwrap(),
             String::from_utf8(err).unwrap(),
@@ -614,11 +802,11 @@ mod tests {
         let mut session = PqliteSession::open_without_db(DebugFlags::default());
         for entry in [".quit now", ".exit 1", ".help foo"] {
             let (mut out, mut err) = (Vec::new(), Vec::new());
-            let outcome = handle_entry(&mut session, entry, &mut out, &mut err);
+            let outcome = handle_entry(&mut session, &mut None, entry, &mut out, &mut err);
             assert!(matches!(outcome, EntryOutcome::Continue), "{entry}");
         }
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let outcome = handle_entry(&mut session, ".quit", &mut out, &mut err);
+        let outcome = handle_entry(&mut session, &mut None, ".quit", &mut out, &mut err);
         assert!(matches!(outcome, EntryOutcome::Quit));
     }
 
@@ -701,6 +889,61 @@ mod tests {
         assert_eq!(entry_in(&mut session, ".match-work 500").0, shown(500));
         let (_, err) = entry_in(&mut session, ".match-work 1000001");
         assert!(err.contains("above the cap of 1000000"), "{err}");
+    }
+
+    /// `.graph` starts one page, prints its address and stops with `.graph off`.
+    #[test]
+    fn graph_meta_command_starts_and_stops_a_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("g.pqlite");
+        let mut session = PqliteSession::open(&path, DebugFlags::default()).unwrap();
+        let mut viewer = None;
+        let mut run = |entry: &str| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            handle_entry(&mut session, &mut viewer, entry, &mut out, &mut err);
+            let text = [out, err].map(|t| String::from_utf8(t).unwrap());
+            (text, viewer.as_ref().map(Viewer::url))
+        };
+        assert_eq!(run(".graph OFF").0[0], "The graph page was not on.\n");
+        let ([out, err], url) = run(".graph --no-open");
+        let url = url.unwrap();
+        assert_eq!(
+            out,
+            format!("graph page: {url}\nIt waits for the first CREATE PROPERTY GRAPH.\n")
+        );
+        assert_eq!(err, "");
+        run("CREATE TABLE t; CREATE PROPERTY GRAPH \"My G\" VERTEX TABLES (t KEY (id));");
+        let ([out, _], same) = run(".graph --no-open \"My G\"");
+        assert_eq!(
+            (out, same),
+            (format!("graph page: {url}\n"), Some(url.clone()))
+        );
+        for (entry, expected) in [
+            (
+                ".graph g --no-open",
+                "there is no property graph \"g\". There is \"My G\"",
+            ),
+            (".graph a b --no-open", "'a b' is not one name"),
+            (
+                ".graph a--no-open",
+                "there is no property graph \"a--no-open\"",
+            ),
+        ] {
+            let ([out, err], same) = run(entry);
+            assert_eq!((out.as_str(), same), ("", Some(url.clone())));
+            assert!(
+                err.starts_with("Error: .graph: ") && err.contains(expected),
+                "{err}"
+            );
+        }
+        assert_eq!(
+            run(".graph off"),
+            (["The graph page is off.\n".into(), String::new()], None)
+        );
+        assert_eq!(graph_name("Lineage").unwrap(), "lineage");
+        assert_eq!(graph_name("\"a\"\"b\"").unwrap(), "a\"b");
+        assert!(graph_name("\"a\"b\"").is_err());
+        assert!(graph_name("\"\"").is_err());
     }
 
     fn complete(line: &str) -> bool {

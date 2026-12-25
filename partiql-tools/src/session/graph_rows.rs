@@ -632,6 +632,11 @@ fn build_with(
     let edge_tables: Vec<_> = def.edge_tables.iter().map(plain).collect::<Option<_>>()?;
     let count = |tables: &[Plain<'_>]| tables.iter().map(|table| table.rows.len()).sum();
     let (nodes, edges): (usize, usize) = (count(&vertex_tables), count(&edge_tables));
+    // Each row costs a unit or more. This bounds the memory below, which is taken for all rows at
+    // once, by the budget and not by the tables.
+    if nodes.saturating_add(edges) > left {
+        return None;
+    }
 
     let mut graph = Graph {
         topology: TopologyBuilder::new(),

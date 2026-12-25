@@ -166,7 +166,8 @@ impl VmGraph {
     }
 
     /// About how much heap memory the graph holds, in bytes, without its
-    /// [`Self::index_bytes`]. This reads every payload.
+    /// [`Self::index_bytes`]. This reads every payload. An attribute name that values outside the
+    /// graph share too counts only in part, so the result is lower while there are such values.
     pub fn heap_bytes(&self) -> usize {
         let payloads = self.payloads.iter().flatten().map(ValueOwned::heap_bytes);
         let topology = self.topology.heap_bytes();
@@ -180,6 +181,18 @@ impl VmGraph {
     /// bytes. They are kept with the graph, so this can grow with each query of it.
     pub fn index_bytes(&self) -> usize {
         SeedIndexes::heap_bytes(self)
+    }
+
+    /// Calls `f` with a view of the payload of `elem`, `None` for an element with none, and gives
+    /// what it returns (EXPERIMENTAL).
+    pub fn with_payload<T>(
+        &self,
+        elem: GElemRef,
+        f: impl FnOnce(Option<&mut ValueView<'_>>) -> T,
+    ) -> T {
+        let arena = Arena::default();
+        let payload = self.payload(elem).map(|v| ValueRef::from_owned(v, &arena));
+        f(payload.map(ValueView::from_ref).as_mut())
     }
 
     /// Calls `f` with each element's position (the nodes, then the edges) and a view of its

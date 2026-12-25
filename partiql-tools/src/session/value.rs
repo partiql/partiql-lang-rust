@@ -8,6 +8,8 @@ use partiql_extension_ion::encode::{IonEncoderBuilder, IonEncoderConfig};
 use partiql_extension_ion::Encoding;
 use partiql_value::{Tuple, Value};
 
+use crate::session::json_text::value_text;
+
 /// A `partiql_value::Value` that has no PartiQL-encoded-Ion representation.
 #[derive(Debug)]
 pub(super) struct RowConvertError(pub(super) String);
@@ -328,6 +330,52 @@ fn walk_struct(
     }
     view.step_out().map_err(walk_err("step_out"))?;
     Ok(tuple)
+}
+
+/// A property of a graph element as text: its name, and its value or why it has none here.
+pub(crate) type PropertyText = (String, String);
+
+/// The first `most` properties of an element with the payload `view`, and whether it has more.
+/// A string is its own text and any other value the text a query prints for it. A name or value
+/// longer than `longest` bytes is cut, so the work does not depend on how large the payload is.
+pub(crate) fn property_texts(
+    view: &mut partiql_vm::value::ValueView<'_>,
+    most: usize,
+    longest: usize,
+) -> (Vec<PropertyText>, bool) {
+    let mut texts = Vec::new();
+    if view.get_type() != partiql_vm::value::ValueType::Tuple || view.step_in().is_err() {
+        return (texts, false);
+    }
+    loop {
+        if texts.len() == most {
+            return (texts, true);
+        }
+        let Ok(name) = view.get_field_name() else {
+            return (texts, false);
+        };
+        let name = cut(name, longest);
+        let value = match view.get_str() {
+            Ok(text) => cut(text, longest),
+            // The text of a value is shorter than what converting it counts, but for escapes
+            Err(_) => value_view_to_value(view, &mut Some(longest.saturating_mul(16)))
+                .and_then(|value| value_text(&value))
+                .map_or_else(|_| "(too large to show)".to_string(), |t| cut(&t, longest)),
+        };
+        texts.push((name, value));
+        if !view.advance().unwrap_or(false) {
+            return (texts, false);
+        }
+    }
+}
+
+/// `text`, or its start and an ellipsis if it is longer than `longest` bytes.
+fn cut(text: &str, longest: usize) -> String {
+    if text.len() <= longest {
+        return text.to_string();
+    }
+    let end = (0..=longest).rev().find(|&i| text.is_char_boundary(i));
+    format!("{}…", &text[..end.unwrap_or(0)])
 }
 
 #[cfg(test)]
