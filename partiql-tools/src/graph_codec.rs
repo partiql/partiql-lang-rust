@@ -338,7 +338,7 @@ fn read_claimed(
     // One conversion per stored graph, nested graphs included: they stay `partiql_value`
     // graphs until here. Decoding payloads straight into VM values would skip it, if the
     // stored-graph benchmark shows the need.
-    let graph = VmGraph::try_from_simple(&graph).map_err(|e| corrupt(e.to_string()))?;
+    let graph = VmGraph::try_from_owned(graph).map_err(|e| corrupt(e.to_string()))?;
     if let (Some(key), Some(cache)) = (key, graphs.cache()) {
         let cached = CachedGraph {
             graph: Arc::clone(&graph),

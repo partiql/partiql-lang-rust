@@ -742,7 +742,7 @@ fn read_graph(reader: &mut ion_rs::Reader<'static>, depth: u32) -> Result<Arc<Vm
         }
         e => reader_error(e.to_string()),
     })?;
-    VmGraph::try_from_simple(&graph)
+    VmGraph::try_from_owned(graph)
 }
 
 /// Whether the value the reader is on is annotated `$json`, a value of type JSON (EXPERIMENTAL).
