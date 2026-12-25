@@ -152,32 +152,32 @@ pub fn render_outcome_text(outcome: &StatementOutcome, err: &mut dyn Write) -> i
             table_name, rows, ..
         } => writeln!(
             err,
-            "Created table {} ({} rows)",
+            "Created table {} ({})",
             format_table_name(table_name),
-            rows
+            row_count(*rows)
         )?,
         StatementOutcome::InsertInto {
             table_name, rows, ..
         } => writeln!(
             err,
-            "Inserted {} rows into {}",
-            rows,
+            "Inserted {} into {}",
+            row_count(*rows),
             format_table_name(table_name)
         )?,
         StatementOutcome::Delete {
             table_name, rows, ..
         } => writeln!(
             err,
-            "Deleted {} rows from {}",
-            rows,
+            "Deleted {} from {}",
+            row_count(*rows),
             format_table_name(table_name)
         )?,
         StatementOutcome::Update {
             table_name, rows, ..
         } => writeln!(
             err,
-            "Updated {} rows in {}",
-            rows,
+            "Updated {} in {}",
+            row_count(*rows),
             format_table_name(table_name)
         )?,
         StatementOutcome::CreateTable { table_name, .. } => {
@@ -254,7 +254,13 @@ pub fn render_total_timing(
 }
 
 fn rows_prefix(rows: Option<u64>) -> String {
-    rows.map(|n| format!("{n} rows in ")).unwrap_or_default()
+    rows.map(|n| format!("{} in ", row_count(n)))
+        .unwrap_or_default()
+}
+
+/// `1 row`, `2 rows`
+fn row_count(rows: u64) -> String {
+    format!("{rows} {}", if rows == 1 { "row" } else { "rows" })
 }
 
 fn ms(d: Duration) -> f64 {

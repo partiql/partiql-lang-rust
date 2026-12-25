@@ -52,6 +52,7 @@ main { position: relative; min-height: 0; }
 .node:focus-visible .box { stroke: var(--ink); stroke-width: 2.5; }
 .lights .node:not(.lit) .box, .lights .node:not(.lit) .glyph { opacity: .38; }
 .lights .node:not(.lit):not(.dot) text { opacity: .42; }
+.lights .node.dot:not(.lit) text { fill: var(--soft); }
 .lights .edge:not(.lit) .line { opacity: .4; }
 .node.lit .box { stroke: var(--accent); stroke-width: 2.5; fill: var(--accent-soft); }
 .node.start .box { fill: var(--accent); }
@@ -470,21 +471,29 @@ function ends() {
   return {starts: starts.length > STARTS_MOST ? [] : starts, last};
 }
 
-// Dots get their names while there is room, lit ones first
+// Dots get their names while there is room on some side, lit ones first
 function nameDots() {
   if (pills) return;
-  const all = [...nodes.values()], taken = all.map(n => [n.x - dot, n.y - dot, n.x + dot, n.y + dot]);
-  const {starts, last} = ends(), first = new Set(starts);
+  const all = [...nodes.values()], names = [], around = n => [n.x - dot, n.y - dot, n.x + dot, n.y + dot];
+  const {starts, last} = ends(), first = new Set(starts), isLit = n => n.step !== undefined;
+  const dots = all.map(around), lit = all.filter(isLit).map(around);
   // Starts come first, then the ends of the longest paths, then the rest of what is lit
-  const size = n => (first.has(n) ? 3e6 : n.step === undefined ? 0 : n.step === last ? 2e6 : 1e6) + (n.near || 0);
+  const size = n => (first.has(n) ? 3e6 : !isLit(n) ? 0 : n.step === last ? 2e6 : 1e6) + (n.near || 0);
   for (const n of all.toSorted((a, b) => size(b) - size(a))) {
-    const w = n.w / 2 - 20, box = [n.x - w, n.y + dot + 4, n.x + w, n.y + dot + 20];
-    // A marked start always has its name
-    const free = first.has(n) || !taken.some(t => box[0] < t[2] && t[0] < box[2] && box[1] < t[3] && t[1] < box[3]);
-    n.g.classList.toggle('named', free);
-    if (free) taken.push(box);
+    const w = n.w / 2 - 20, side = dot + 6;
+    // Where the middle of the name is, and where its text starts from
+    const spots = [[0, dot + 12, 0, 'middle'], [0, -dot - 12, 0, 'middle'], [side + w, 0, side, 'start'], [-side - w, 0, -side, 'end']]
+      .map(([x, y, at, anchor]) => ({box: [n.x + x - w, n.y + y - 8, n.x + x + w, n.y + y + 8], x: at, y: y + 5, anchor}));
+    const free = used => spots.find(({box: a}) => ![...used, ...names].some(b => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]));
+    // The name of a lit dot may cover dim dots, and a marked start always has its name
+    const spot = free(dots) || (isLit(n) && free(lit)) || (first.has(n) && spots[0]);
+    n.g.classList.toggle('named', !!spot);
+    if (!spot) continue;
+    names.push(spot.box);
+    const text = n.g.querySelector('text');
+    text.setAttribute('x', spot.x); text.setAttribute('y', spot.y); text.style.textAnchor = spot.anchor;
   }
-  for (const n of starts) $('nodes').append(n.g);   // on top of the others
+  for (const n of [...all.filter(isLit), ...starts]) $('nodes').append(n.g);   // on top of the others
 }
 
 // Draws `nodes` and `edges`. Gives how long the nodes take to reach their places.
