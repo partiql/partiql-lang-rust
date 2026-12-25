@@ -5,7 +5,7 @@
 //! plans on its own, so each engine calls them where it plans those. An engine lowers each
 //! WHERE clause itself, through [`WhereLowering`], and the plan names them by [`FilterId`].
 
-use crate::kernel::{CmpOp, GroupProof, Kernel, Needs, Scalar};
+use crate::kernel::{CmpOp, Comparison, GroupProof, Kernel, Needs, Operand, Scalar};
 use crate::plan::{self as physical, FilterId, ValueFilter};
 use crate::reach::names as names_variable;
 use crate::seed::{SeedKey, SeedRead};
@@ -284,6 +284,20 @@ impl<W: WhereLowering> Lowering<'_, W> {
                         })
                         .collect();
                     let filter = self.value_filter(&series.filter, WhereSite::Other);
+                    // A WHERE that only compares properties also keeps its comparisons, which
+                    // the evaluator can test before the path is whole.
+                    let filter = filter.map(|filter| match (&series.filter, &filter) {
+                        (logical::graph::ValueFilter::Filter(exprs), ValueFilter::Filter(ids)) => {
+                            match (exprs.as_slice(), &**ids) {
+                                ([expr], [id]) => match comparisons(expr) {
+                                    Some(all) => ValueFilter::Compare(*id, all.into_boxed_slice()),
+                                    None => filter,
+                                },
+                                _ => filter,
+                            }
+                        }
+                        _ => filter,
+                    });
                     matches.push(physical::PathPatternMatch::Concat(
                         triples?,
                         filter?,
@@ -1064,29 +1078,75 @@ pub fn node_only_reads(
     }
 }
 
+/// `expr` as a side of a comparison: a property of an element variable, or an integer or string
+/// literal.
+fn operand(expr: &ValueExpr) -> Option<Operand> {
+    match expr {
+        ValueExpr::Path(base, steps) => match (base.as_ref(), steps.as_slice()) {
+            (ValueExpr::VarRef(variable, VarRefType::GraphElement), [PathComponent::Key(key)]) => {
+                Some(Operand::Property {
+                    variable: variable.clone(),
+                    key: key.clone(),
+                })
+            }
+            _ => None,
+        },
+        ValueExpr::Lit(lit) => Some(Operand::Literal(match lit.as_ref() {
+            Lit::Int8(i) => Scalar::Int(i64::from(*i)),
+            Lit::Int16(i) => Scalar::Int(i64::from(*i)),
+            Lit::Int32(i) => Scalar::Int(i64::from(*i)),
+            Lit::Int64(i) => Scalar::Int(*i),
+            Lit::String(s) => Scalar::Str(s.clone()),
+            _ => return None,
+        })),
+        _ => None,
+    }
+}
+
+fn cmp_op(op: &BinaryOp) -> Option<CmpOp> {
+    Some(match op {
+        BinaryOp::Eq => CmpOp::Eq,
+        BinaryOp::Neq => CmpOp::Neq,
+        BinaryOp::Lt => CmpOp::Lt,
+        BinaryOp::Lteq => CmpOp::Lteq,
+        BinaryOp::Gt => CmpOp::Gt,
+        BinaryOp::Gteq => CmpOp::Gteq,
+        _ => return None,
+    })
+}
+
+/// The comparisons that `expr` is the `AND` of, in order, when it is one: each of a property of
+/// an element variable with another, or with an integer or string literal.
+fn comparisons(expr: &ValueExpr) -> Option<Vec<Comparison>> {
+    let comparison = |e: &ValueExpr| match e {
+        ValueExpr::BinaryExpr(op, l, r) => {
+            let (op, left, right) = (cmp_op(op)?, operand(l)?, operand(r)?);
+            let literals = matches!((&left, &right), (Operand::Literal(_), Operand::Literal(_)));
+            (!literals).then_some(Comparison { left, op, right })
+        }
+        _ => None,
+    };
+    let (mut first, mut all) = (expr, vec![]);
+    while let ValueExpr::BinaryExpr(BinaryOp::And, l, r) = first {
+        all.push(comparison(r)?);
+        first = l;
+    }
+    all.push(comparison(first)?);
+    all.reverse();
+    Some(all)
+}
+
 /// The kernel of `expr`, one expression of a node WHERE that reads only its own node
 /// ([`node_only_reads`]): comparisons of a property with an integer or string literal,
 /// `IS LABELED`, boolean literals, and `NOT`, `AND` and `OR` of these. `None` for any other
 /// expression, which is evaluated as written.
 pub fn plan_kernel(expr: &ValueExpr) -> Option<Kernel> {
-    let property = |e: &ValueExpr| match e {
-        ValueExpr::Path(base, steps) => match (base.as_ref(), steps.as_slice()) {
-            (ValueExpr::VarRef(_, VarRefType::GraphElement), [PathComponent::Key(key)]) => {
-                Some(key.clone())
-            }
-            _ => None,
-        },
+    let property = |e: &ValueExpr| match operand(e) {
+        Some(Operand::Property { key, .. }) => Some(key),
         _ => None,
     };
-    let literal = |e: &ValueExpr| match e {
-        ValueExpr::Lit(lit) => match lit.as_ref() {
-            Lit::Int8(i) => Some(Scalar::Int(i64::from(*i))),
-            Lit::Int16(i) => Some(Scalar::Int(i64::from(*i))),
-            Lit::Int32(i) => Some(Scalar::Int(i64::from(*i))),
-            Lit::Int64(i) => Some(Scalar::Int(*i)),
-            Lit::String(s) => Some(Scalar::Str(s.clone())),
-            _ => None,
-        },
+    let literal = |e: &ValueExpr| match operand(e) {
+        Some(Operand::Literal(lit)) => Some(lit),
         _ => None,
     };
     Some(match expr {
@@ -1112,15 +1172,7 @@ pub fn plan_kernel(expr: &ValueExpr) -> Option<Kernel> {
             }
         }
         ValueExpr::BinaryExpr(op, l, r) => {
-            let op = match op {
-                BinaryOp::Eq => CmpOp::Eq,
-                BinaryOp::Neq => CmpOp::Neq,
-                BinaryOp::Lt => CmpOp::Lt,
-                BinaryOp::Lteq => CmpOp::Lteq,
-                BinaryOp::Gt => CmpOp::Gt,
-                BinaryOp::Gteq => CmpOp::Gteq,
-                _ => return None,
-            };
+            let op = cmp_op(op)?;
             if let (Some(key), Some(lit)) = (property(l), literal(r)) {
                 Kernel::Cmp { key, op, lit }
             } else if let (Some(lit), Some(key)) = (literal(l), property(r)) {

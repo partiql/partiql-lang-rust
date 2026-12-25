@@ -14,7 +14,7 @@ pub(crate) mod variant;
 // Public exports
 pub(crate) use datetime::days_in_month;
 pub use datetime::{Date, Offset, Time, Timestamp, MAX_PRECISION};
-pub(crate) use graph::{from_value, GraphRef, NodeField};
+pub(crate) use graph::{from_value, ElemField, GraphRef};
 pub use graph::{GraphHandle, VmGraph};
 pub use payload::PayloadValue;
 pub use register_reader::RegisterReader;
