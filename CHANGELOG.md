@@ -316,6 +316,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
+- *BREAKING* partiql-eval: `IN` compares as `=` does, so `1.0 IN (1)` is true. `=` and `<>` treat NaN as partiql-vm does: equal to nothing at the top level, and to NaN inside a collection ([#1021](https://github.com/partiql/partiql-lang-rust/pull/1021)).
 - partiql-logical-planner: an aggregate in `FROM`, `ON`, `WHERE`, `GROUP BY`, `LIMIT` or another aggregate, such as `WHERE SUM(t.a) = 1`, is now a planning error, the new `AstTransformError::AggregateNotAllowed`. A debug build panicked ([#1016](https://github.com/partiql/partiql-lang-rust/pull/1016)).
 - partiql-logical-planner, pqlite (EXPERIMENTAL): `INSERT INTO t (SELECT a FROM u ORDER BY a)` stores one row per result. The parentheses made it store one array ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
 - pqlite (EXPERIMENTAL): opening a file that is not a database says so, and leaves no lock file next to it ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
