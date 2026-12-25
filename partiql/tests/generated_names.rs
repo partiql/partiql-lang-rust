@@ -95,9 +95,9 @@ fn order_by_a_numbered_item() {
     );
 }
 
-/// The FROM item has no name, and `_1` does not read it.
+/// `_1` does not read the FROM item without a name. Permissive only: an absent name is an error in strict mode.
 #[test]
-fn unnamed_from_item() {
+fn generated_name_of_an_unnamed_from_item() {
     let query = "SELECT _1 AS o FROM << 1, 2 >>";
     let eval = eval_query(query, EvaluationMode::Permissive).expect("a value");
     let expected = eval_query("<< {}, {} >>", EvaluationMode::Strict).expect("a value");
