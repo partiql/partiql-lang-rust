@@ -90,6 +90,7 @@ cargo build --release --bin pqlite
 ```
 pqlite open [--no-color] <db>                 # REPL against <db>
 pqlite open <db> < script.sql                 # run a script of statements and REPL commands
+pqlite graph [--no-open] <db> [<name>]        # REPL, with a property graph in the browser
 pqlite exec [--db <path>] [--format text|ion|none] "<stmt>[; <stmt>...]"
 pqlite exec [--db <path>] --file script.sql   # run the statements in a file
 pqlite --max-db-size 200G open <db>           # let the file grow past 64 GiB
@@ -123,6 +124,7 @@ In the REPL an entry runs once it ends with `;`, so a script can span several li
   keeps the session open.
 - When stdin is not a terminal, `pqlite open` runs it as a script and exits, with 1 at the first
   failure. A REPL command such as `.match-work 5000000` goes on a line of its own, after a `;`.
+  `.graph` works only in the REPL.
 
 **Output formats** (`exec --format`)
 
@@ -151,6 +153,8 @@ A single statement prints only the `Total Timing:` line.
 .help
 .budget [N]       show the graph work budget per statement, or set it up to --max-query-budget
 .match-work [N]   show the graph match limit per statement, or set it up to its cap
+.graph [NAME]     show a property graph in the browser (--no-open: only print the address)
+.graph off        stop the page
 .quit             (alias .exit)
 ```
 
@@ -159,6 +163,43 @@ the word is a query that reads the table of that name. Ctrl-C stops the statemen
 wrote is undone, and the session goes on. It takes effect at the next row the statement reads, so a
 statement that works on one row for long goes on until a second Ctrl-C, which ends pqlite. LMDB
 undoes an unfinished write then too.
+
+**Graph page**
+
+`pqlite graph my.pqlite`, or `.graph` in the REPL, opens a page in the browser that shows a
+property graph. Put it beside the terminal. After each entry the page shows the last statement, its
+rows, its timing and what it matched:
+
+```
+pqlite graph lineage.pqlite
+pqlite> SELECT r.name FROM GRAPH_TABLE (lineage
+     ->   MATCH ANY (a WHERE a.name = 'raw_orders') -[]->+ (b)
+     ->   COLUMNS (b.name AS name)) AS r;
+```
+
+- Name the graph when the database has several. A name in lowercase needs no quotes. If there is no
+  property graph yet, the page waits for the first `CREATE PROPERTY GRAPH`. A graph named `off` is
+  written `"off"`.
+- If the browser finds no file, open the printed address by hand. On Linux, a browser from snap or
+  flatpak may not read the file in `/tmp` that leads it to the page.
+- The page lights up every node and edge on the paths that the query matched, one step at a time.
+  pqlite runs the query a second time in the background to find them, so they are exact: a match that
+  the outer `WHERE` or `LIMIT` drops stays dark. With `GROUP BY`, an aggregate or `DISTINCT`, every
+  match before grouping, `HAVING` and `LIMIT` lights up, and the page says so.
+- The page says why when it lights nothing. A query must have at least one graph pattern on that
+  graph in its main `FROM`, and read nothing else. One that took over 5 seconds is not run again, and
+  the second run stops after 5 seconds.
+- A picture has at most 200 nodes and 400 edges, and says how many the graph has. It starts from the
+  nodes that the last query matched, or from a sample. Click a node to see its properties and add up
+  to 100 of its neighbors, until the page has 400 nodes.
+- After a write the page draws the graph again if its tables have at most 20,000 rows. Otherwise
+  `.graph` does, and so does the next query on the graph if its graph is kept.
+- The terminal never waits for the page. The page keeps the graph in memory until it shows another.
+
+The page only reads, and it is only for this computer. pqlite listens on 127.0.0.1, on a port that
+the system picks, and only while the REPL runs. `exec` never does. The address has a random token,
+new for each run, so other users of the computer cannot read the page without it. Don't share the
+address. The page is one file inside pqlite and loads nothing from the network.
 
 **REPL syntax highlighting**
 
@@ -594,6 +635,7 @@ partiql-tools/
 │   │   ├── planner.rs          # compilation catalog, drain_source_rows
 │   │   ├── property_graph.rs   # CREATE PROPERTY GRAPH storage, and building graphs from tables
 │   │   ├── render.rs           # text / ion output formatting (both query rows and outcomes)
+│   │   ├── matches.rs          # runs a query again for the nodes and edges it matched
 │   │   ├── outcome.rs          # StatementOutcome, StatementTiming, DebugCapture
 │   │   ├── ion_output.rs       # Ion envelope for non-query outcomes + shared escape helper
 │   │   ├── value.rs            # VM register rows -> partiql_value::Value; Ion encoder adapter
@@ -603,6 +645,12 @@ partiql-tools/
 │   │   └── naming.rs           # table-name canonicalization
 │   ├── bootstrap/
 │   │   └── v1.pql              # v1 DDL script, embedded via include_str!
+│   ├── viewer.rs               # the graph page: what it says after each statement
+│   ├── viewer/
+│   │   ├── server.rs           # its HTTP server, on 127.0.0.1 only
+│   │   ├── picture.rs          # which nodes and edges it draws, as JSON
+│   │   ├── browser.rs          # opens the browser
+│   │   └── page.html           # the page, embedded via include_str!
 │   ├── storage.rs              # HeedDB: LMDB env, tables, writers
 │   ├── catalog.rs              # HeedTableSource (chunked reader), metadata
 │   ├── row_codec.rs            # tagged binary row format

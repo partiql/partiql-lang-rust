@@ -25,6 +25,19 @@ impl Script<'_> {
     pub fn statements(&self) -> &[ast::AstNode<ast::Statement>] {
         &self.parsed.statements
     }
+
+    /// The text of statement `index`, without its `;`. It has the comments that follow.
+    pub fn text(&self, index: usize) -> &str {
+        let statement = self.statements().get(index);
+        let place = statement.and_then(|s| self.parsed.locations.get(&s.id));
+        place
+            .and_then(|at| {
+                let (start, end) = (at.start.0.to_usize(), at.end.0.to_usize());
+                self.parsed.text.get(start..end)
+            })
+            .unwrap_or_default()
+            .trim_end()
+    }
 }
 
 /// Parse a `;`-separated script with the PartiQL parser
@@ -97,6 +110,14 @@ mod tests {
     #[test]
     fn multiple_statements() {
         assert_eq!(count("SELECT 1; SELECT 2;\nSELECT 3"), 3);
+    }
+
+    #[test]
+    fn each_statement_has_its_text() {
+        let text = " SELECT 'é;' ;\n\nSELECT 2 -- two\n; SELECT 3";
+        let script = parse_script(text, &DebugFlags::default()).unwrap();
+        let texts: Vec<_> = (0..4).map(|i| script.text(i)).collect();
+        assert_eq!(texts, ["SELECT 'é;'", "SELECT 2 -- two", "SELECT 3", ""]);
     }
 
     #[test]
