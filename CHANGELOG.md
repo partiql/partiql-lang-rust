@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-value (EXPERIMENTAL): a graph finds the edges of a node with one label without a hash lookup, and keeps less memory. Results and `used()` are unchanged ([#994](https://github.com/partiql/partiql-lang-rust/pull/994)).
 - partiql-graph (EXPERIMENTAL): a count of the matches of a path pattern counts its last step as soon as a path reaches it, and no longer keeps those paths. Results and `used()` are unchanged ([#992](https://github.com/partiql/partiql-lang-rust/pull/992)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): a path that starts with a label and an equality, such as `(a:Person WHERE a.id = 4)`, finds its start in the index too ([#987](https://github.com/partiql/partiql-lang-rust/pull/987)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): a path whose first node has a WHERE that cannot raise an error, such as `t.w < 100` over integers, tests it with less work per node ([#991](https://github.com/partiql/partiql-lang-rust/pull/991)).
