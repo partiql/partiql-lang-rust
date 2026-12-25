@@ -275,7 +275,7 @@ fn charge(work: &GraphWork) -> Result<(), DeserializeError> {
 /// Read the graph whose tag was just read, at `depth`, as a VM graph, charging its decode to the
 /// statement's budget (see [`GraphRead`]). With `origin`, the row's place, a graph the statement
 /// has charged is not charged again and is decoded within the units it charged, and with the
-/// snapshot's commit id the decoded graph is found in and kept in the cache.
+/// table's write count the decoded graph is found in and kept in the cache.
 pub(crate) fn read_graph(
     bytes: &[u8],
     cursor: &mut usize,
@@ -338,7 +338,7 @@ fn read_claimed(
     // One conversion per stored graph, nested graphs included: they stay `partiql_value`
     // graphs until here. Decoding payloads straight into VM values would skip it, if the
     // stored-graph benchmark shows the need.
-    let graph = VmGraph::try_from_simple(&graph).map_err(|e| corrupt(e.to_string()))?;
+    let graph = VmGraph::try_from_owned(graph).map_err(|e| corrupt(e.to_string()))?;
     if let (Some(key), Some(cache)) = (key, graphs.cache()) {
         let cached = CachedGraph {
             graph: Arc::clone(&graph),

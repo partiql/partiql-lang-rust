@@ -570,7 +570,8 @@ of an earlier `FROM` item gains from it. The results, the errors and the work bu
 either way. The first node may have a label expression, as in `(a:Person WHERE a.id = 4)`: the path
 tests it on the nodes the index gives. A graph value keeps the indexes of at most 16 reads per
 mode, and frees them when the value is dropped. A read past that, or of a property name longer than
-1,024 bytes, scans.
+1,024 bytes, scans. All of this holds for the `(g MATCH ...)` form too. There a first node whose
+`WHERE` reads another variable or a whole payload also scans.
 
 Here the `GRAPH_TABLE` runs once per row of `t`, and from the second row on, its start comes from
 the index of `name`:
@@ -1229,11 +1230,8 @@ returns `true` for them. To fix it, make the pattern more selective with labels 
 clauses, share variables between path patterns, or raise the budget.
 
 The budget is per query. A `GRAPH_TABLE` in a subquery, or one that reads an earlier `FROM`
-item and runs once per row of it, spends the same budget each time. `partiql-vm` spends less for
-an `EXISTS` or `NOT EXISTS` whose `WHERE` has an equality with the outer row: it runs the subquery
-a few times and keeps the keys, so such a query can finish there and reach the limit in
-`partiql-eval`. With a budget of 40, two
-path patterns of people fit once, giving `<< { 'n': 9 } >>`, but three rows of them do not:
+item and runs once per row of it, spends the same budget each time. With a budget of 40, two path
+patterns of people fit once, giving `<< { 'n': 9 } >>`, but three rows of them do not:
 
 ```sql
 SELECT COUNT(*) AS n FROM << 1, 2, 3 >> AS t, GRAPH_TABLE (g MATCH (a:Person), (b:Person) COLUMNS (1 AS k)) AS r
@@ -1242,6 +1240,10 @@ SELECT COUNT(*) AS n FROM << 1, 2, 3 >> AS t, GRAPH_TABLE (g MATCH (a:Person), (
 ```text
 the query's graph matching passed its limit of 40 units of work (max_graph_bindings) at path pattern 2 of 2
 ```
+
+`partiql-vm` spends less for an `EXISTS` or `NOT EXISTS` whose `WHERE` has an equality with the
+outer row: it runs the subquery a few times and keeps the keys. Such a query can finish on the VM
+where it reaches the limit on `partiql-eval`.
 
 A query whose only aggregates are `COUNT(*)` or `COUNT` of a literal that is not `NULL` or
 `MISSING`, over a single `GRAPH_TABLE` `FROM` item with no `AT`, no outer `WHERE`, no `GROUP BY`

@@ -37,7 +37,7 @@ use partiql_logical::{
     BagOp, BagOperator, BinaryOp, BindingsOp, CallName, DBRef, ExprQuery, GroupBy,
     Join as LogicalJoin, JoinKind, LogicalPlan, OpId, OrderBy, PathComponent, Pattern,
     Project as LogicalProject, Scan, SetQuantifier, SortSpecNullOrder, SortSpecOrder, SubQueryExpr,
-    ValueExpr, VarRefType,
+    ValueExpr, VarRefType, ROW_POSITION,
 };
 use partiql_logical::{GraphGroupExpr, GraphMatchExpr, GraphMatchOutput};
 use partiql_value::BindingsName;
@@ -2266,7 +2266,8 @@ impl<'a> Lowerer<'a> {
         self.scan_metadata
             .insert(scan_id, ScanMetadata { layout, object_id });
         self.scans.insert(scan_id, ScanKind::Bound);
-        if reader_factory.is_ordered() {
+        // A DELETE or an UPDATE names the rows to change by their position in the scan
+        if reader_factory.is_ordered() || scan.at_key.as_deref() == Some(ROW_POSITION) {
             self.ordered_scans.insert(scan_id);
         }
         Ok((scan_id, binding, width))
