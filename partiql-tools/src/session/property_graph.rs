@@ -61,7 +61,12 @@ const MAX_CHAR_BYTES: usize = 1 << 20;
 
 /// The bytes a row may take for each unit the statement has left, before it is copied out of the
 /// engine. A unit covers one value and up to this much text.
-pub(super) const ROW_BYTES_PER_UNIT: usize = 64;
+const ROW_BYTES_PER_UNIT: usize = 64;
+
+/// The units that must be left to copy `bytes` of a row.
+pub(super) fn row_units(bytes: usize) -> usize {
+    bytes.div_ceil(ROW_BYTES_PER_UNIT)
+}
 
 /// The word that a definition needs for its graph to depend on the clock, see [`reads_clock`].
 const CLOCK_WORD: &str = "timestamp";
@@ -583,7 +588,7 @@ pub(super) fn build(
                             Arc::clone(blocks.entry(table).or_insert(Arc::new(block)))
                         }
                     };
-                    copies.push(usize::div_ceil(block.bytes(), ROW_BYTES_PER_UNIT));
+                    copies.push(row_units(block.bytes()));
                     largest_row = largest_row.max(block.largest_row().unwrap_or(0));
                 }
                 State::ToBuild {
@@ -637,9 +642,9 @@ fn copy_table(
 ) -> Result<RowBlock> {
     let mut bytes = 0;
     RowBlock::copy_table(db, rtxn, table, |row| {
-        let before = usize::div_ceil(bytes, ROW_BYTES_PER_UNIT);
+        let before = row_units(bytes);
         bytes += row;
-        charge(usize::div_ceil(bytes, ROW_BYTES_PER_UNIT) - before)
+        charge(row_units(bytes) - before)
     })
 }
 
@@ -730,6 +735,10 @@ fn build_one(
     catalog: &SnapshotCatalog,
     graphs: &GraphRead,
 ) -> Result<(Arc<VmGraph>, usize)> {
+    // What this gives up on, the engine does from the start with the whole budget, so a build that
+    // fails can do up to twice the work of the budget. Which error a statement gets depends on
+    // what comes first in the order of the rows, the end of the budget or a bad row, and threads
+    // that stop early do not know that.
     let built = graph_rows::build(def, catalog, graphs.left(), graphs.build_threads());
     let bug = |Panicked| in_graph(name, "building it failed: this is a bug in pqlite");
     if let Some(built) = built.map_err(bug)? {
@@ -791,7 +800,7 @@ fn build_with_engine(
                 false => cannot_read("one of its values has no PartiQL value"),
             })?;
             let units = graphs.used() - before;
-            needed = needed.max(units + usize::div_ceil(bytes, ROW_BYTES_PER_UNIT));
+            needed = needed.max(units + row_units(bytes));
             materializer.row(row).map_err(failed)?;
         }
         materializer.end_table().map_err(failed)?;
@@ -1905,6 +1914,39 @@ mod tests {
         let by_engine = build_with_engine("g", &def, &catalog, &graphs)
             .map(|(graph, needed)| shown(&graph, graphs.used(), needed));
         (by_rows, by_engine)
+    }
+
+    /// A thread that panics ends the statement, which does not try the engine instead.
+    #[test]
+    fn a_panic_of_a_build_thread_is_an_error() {
+        let (_dir, session) = open_people();
+        graph_rows::PANIC_IN_BUILDS.set(true);
+        let failed = run(&session, MATCH_G);
+        graph_rows::PANIC_IN_BUILDS.set(false);
+        let error = "property graph \"g\": building it failed: this is a bug in pqlite";
+        assert_eq!(failed, Err(error.to_string()));
+        assert_eq!(run(&session, MATCH_G), Ok(1));
+    }
+
+    /// The planner refuses such a definition, so no statement gets here.
+    #[test]
+    fn tables_with_one_alias_are_left_to_the_engine() {
+        let (_dir, session) = open_people();
+        let db = db(&session);
+        let rtxn = db.read_txn().unwrap();
+        let row = db.property_graph_row(&rtxn, "g").unwrap().unwrap();
+        let (mut def, _) = load(row, "g", &Names::read(db, &rtxn).unwrap()).unwrap();
+        let graphs = Arc::new(GraphRead::new(usize::MAX));
+        let empty = |table| (table, Arc::new(RowBlock::default()));
+        let blocks: Vec<_> = tables_of(&def).unwrap().into_iter().map(empty).collect();
+        let catalog = SnapshotCatalog::new(db, &graphs, blocks).unwrap();
+        let build = |def: &_| graph_rows::build(def, &catalog, usize::MAX, 1).unwrap();
+        assert!(build(&def).is_some());
+        let twice = def.vertex_tables[0].clone();
+        def.vertex_tables.push(twice);
+        assert!(build(&def).is_none());
+        let error = build_with_engine("g", &def, &catalog, &graphs).unwrap_err();
+        assert!(error.to_string().contains("two tables with one alias"));
     }
 
     /// The columns that a definition's vertices and edges read, in values of every type.

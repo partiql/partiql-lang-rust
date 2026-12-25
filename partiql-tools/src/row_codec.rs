@@ -214,8 +214,9 @@ impl GraphRead {
         }
     }
 
-    /// The same, building property graphs on at most `threads` threads. It is 1 otherwise.
-    pub fn with_build_threads(mut self, threads: usize) -> Self {
+    /// The same, building property graphs on at most `threads` threads, which
+    /// [`GraphSettings`](crate::session::GraphSettings) has bounded. It is 1 otherwise.
+    pub(crate) fn with_build_threads(mut self, threads: usize) -> Self {
         self.build_threads = threads;
         self
     }

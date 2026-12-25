@@ -73,14 +73,15 @@ pub struct GraphSettings {
     /// Decoded stored graphs and built property graphs, kept between statements
     /// (`--graph-cache-bytes`).
     cache: Arc<GraphCache>,
-    /// The most threads that build one property graph (`--graph-build-threads`).
+    /// The most threads that build one property graph (`--graph-build-threads`). It is 1 unless
+    /// the caller asks for more, so a library starts no threads that its user did not ask for.
     build_threads: usize,
 }
 
 /// The most threads that may build one property graph.
 pub const MAX_GRAPH_BUILD_THREADS: usize = 64;
 
-/// The default of `--graph-build-threads`: one thread for each core, and at most 8.
+/// The default of `--graph-build-threads` in the pqlite command: one thread for each core, and at most 8.
 pub fn default_build_threads() -> usize {
     thread::available_parallelism().map_or(1, |cores| cores.get().min(8))
 }
@@ -99,7 +100,7 @@ impl GraphSettings {
             max_query_budget,
             max_match_work: DEFAULT_MAX_MATCH_WORK,
             cache: Arc::new(GraphCache::new(DEFAULT_GRAPH_CACHE_BYTES)),
-            build_threads: default_build_threads(),
+            build_threads: 1,
         };
         settings.set_max_graph_bindings(max_graph_bindings)?;
         Ok(settings)
@@ -186,7 +187,7 @@ impl Default for GraphSettings {
             max_query_budget: DEFAULT_MAX_QUERY_BUDGET,
             max_match_work: DEFAULT_MAX_MATCH_WORK,
             cache: Arc::new(GraphCache::new(DEFAULT_GRAPH_CACHE_BYTES)),
-            build_threads: default_build_threads(),
+            build_threads: 1,
         }
     }
 }

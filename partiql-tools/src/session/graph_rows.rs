@@ -12,7 +12,6 @@
 //! The threads read the copies that the statement made of its tables in one read transaction, so
 //! all of them see one state of the tables. None of them uses the database.
 
-use std::fmt::Write;
 use std::hash::{BuildHasher, RandomState};
 use std::ops::Range;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -20,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use partiql_graph::materialize::{write_text, MAX_ID_BYTES, TEXT_BYTES_PER_UNIT};
+use partiql_graph::materialize::{has_distinct_aliases, ElementCost, ElementId};
 use partiql_logical::{
     BindingsOp, EdgeEndDef, ElementTableDef, PathComponent, PropertyGraphDef, ValueExpr, VarRefType,
 };
@@ -32,13 +31,13 @@ use partiql_vm::source::field_matches;
 use partiql_vm::value::{PayloadValue, VmGraph};
 use smallvec::SmallVec;
 
-use crate::catalog::{canonical_name, RowBlock, SnapshotCatalog, READ_BYTES_PER_UNIT};
+use crate::catalog::{canonical_name, read_units, RowBlock, SnapshotCatalog};
 use crate::row_codec::{
     decode_scalar, take_array, take_byte, take_str, Scalar, MAX_CONTAINER_ELEMENTS,
     MAX_FIELDS_PER_ROW, MAX_NAME_LEN_BYTES, MAX_RECURSION_DEPTH, TAG_BAG, TAG_GRAPH, TAG_LIST,
     TAG_MISSING, TAG_TUPLE,
 };
-use crate::session::property_graph::ROW_BYTES_PER_UNIT;
+use crate::session::property_graph::row_units;
 use crate::session::value::{date_to_value, time_to_value, timestamp_to_value, VALUE_BYTES};
 
 /// The rows that a thread takes at a time. A table of fewer is read on the caller's thread.
@@ -373,9 +372,27 @@ pub(super) struct Panicked;
 struct Workers {
     threads: usize,
     panicked: AtomicBool,
+    /// Every part panics.
+    #[cfg(test)]
+    panics: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the builds that this thread asks for panic.
+    pub(super) static PANIC_IN_BUILDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Workers {
+    fn new(threads: usize) -> Self {
+        Workers {
+            threads,
+            panicked: AtomicBool::new(false),
+            #[cfg(test)]
+            panics: PANIC_IN_BUILDS.get(),
+        }
+    }
+
     /// What `work` gives for each part of `n` rows, in the order of the rows. `None` once it gives
     /// `None` for a part or panics; the other threads stop after the part they have.
     fn in_parts<T: Send>(
@@ -395,7 +412,12 @@ impl Workers {
                 let start = part * PART_ROWS;
                 let rows = start..n.min(start + PART_ROWS);
                 // What a panic leaves half done is not read again, since the whole build fails
-                match catch_unwind(AssertUnwindSafe(|| work(rows))) {
+                let work = || {
+                    #[cfg(test)]
+                    assert!(!self.panics, "a panic of a test");
+                    work(rows)
+                };
+                match catch_unwind(AssertUnwindSafe(work)) {
                     Ok(Some(result)) => done.push((part, result)),
                     Ok(None) => failed.store(true, Ordering::Relaxed),
                     Err(_) => {
@@ -461,59 +483,48 @@ struct Part {
 struct Vertices<'a> {
     topology: &'a TopologyBuilder,
     ids: &'a IdSet,
-    /// How the ids of the table's source and destination vertex tables start.
-    starts: &'a [String],
+    /// The ids of the table's source and destination vertex tables.
+    ends: &'a [ElementId],
 }
 
-/// The start of every id of the table `alias`.
-fn id_start(alias: &str) -> String {
-    let mut id = String::from("[");
-    write_text(&mut id, alias);
-    id
-}
-
-/// Writes into `id`, after its start, the key that `columns` of a row are. `None` for a key that
-/// is not all INTEGER and STRING values, or is too long. Two such keys are the same key exactly
-/// when they are the same text.
-fn write_key(
-    id: &mut String,
+/// The id whose key is `columns` of a row. `None` for a key that is not all INTEGER and STRING
+/// values, or is too long. Two such keys are the same key exactly when they are the same text.
+fn id_of_key<'a>(
+    id: &'a mut ElementId,
     row: &[u8],
     columns: impl Iterator<Item = Option<usize>>,
-) -> Option<()> {
+) -> Option<&'a str> {
+    id.clear();
     for at in columns {
         let cursor = &mut at?;
-        id.push(',');
         let tag = take_byte(row, cursor).ok()?;
-        match decode_scalar(tag, row, cursor).ok()? {
-            Scalar::I64(i) => write!(id, "{i}").ok()?,
-            Scalar::Str(s) => write_text(id, s),
-            _ => return None,
-        }
-        if id.len() > MAX_ID_BYTES {
-            return None;
-        }
+        let fits = match decode_scalar(tag, row, cursor).ok()? {
+            Scalar::I64(i) => id.integer(i),
+            Scalar::Str(s) => id.string(s),
+            _ => false,
+        };
+        fits.then_some(())?;
     }
-    id.push(']');
-    Some(())
+    Some(id.end())
 }
 
 impl Plain<'_> {
-    /// The elements of the rows `rows`, whose ids start with `start`. For an edge table,
-    /// `vertices` has the graph's vertices. `spend` takes units of the statement's work, and returns whether it has them.
+    /// The elements of the rows `rows`. For an edge table, `vertices` has the graph's vertices.
+    /// `spend` takes units of the statement's work, and returns whether it has them.
     fn part(
         &self,
         rows: Range<usize>,
-        start: &str,
         vertices: Option<&Vertices<'_>>,
         spend: &impl Fn(usize) -> bool,
     ) -> Option<Part> {
         let mut part = Part::default();
         let mut names = Names::default();
         let mut attributes = vec![];
-        let mut id = String::new();
+        let mut id = ElementId::new(&self.def.alias);
+        let mut end_ids = vertices.map_or(vec![], |vertices| vertices.ends.to_vec());
         let mut spent = 0;
         for row in self.rows.rows(rows) {
-            part.units += 1 + row.len() / READ_BYTES_PER_UNIT;
+            part.units += read_units(row);
             let mut copied = read_row(row, &mut attributes)?.copied();
             let attributes = &attributes;
             // The first attribute of the name, as the engine reads one
@@ -528,12 +539,10 @@ impl Plain<'_> {
             let mut text = 0;
             if let (Some(ends), Some(vertices)) = (&self.ends, vertices) {
                 let mut nodes = [GNodeId::new(0); 2];
-                for ((node, (key, _)), start) in nodes.iter_mut().zip(ends).zip(vertices.starts) {
-                    id.clear();
-                    id.push_str(start);
-                    write_key(&mut id, row, key.iter().map(|name| at(column(name))))?;
+                for ((node, (key, _)), id) in nodes.iter_mut().zip(ends).zip(&mut end_ids) {
+                    let id = id_of_key(id, row, key.iter().map(|name| at(column(name))))?;
                     let id_of = |at| vertices.topology.node_id(GNodeId::new(at));
-                    *node = GNodeId::new(vertices.ids.find(&id, id_of)?);
+                    *node = GNodeId::new(vertices.ids.find(id, id_of)?);
                     text += id.len();
                 }
                 let [from, to] = nodes;
@@ -544,16 +553,14 @@ impl Plain<'_> {
                     direction,
                 });
             }
-            id.clear();
-            id.push_str(start);
-            write_key(&mut id, row, self.key.iter().map(|name| at(column(name))))?;
+            let id = id_of_key(&mut id, row, self.key.iter().map(|name| at(column(name))))?;
             text += id.len();
-            part.ids.push(&id);
+            part.ids.push(id);
 
             // Each property: its name, and where its value starts
             let mut kept: SmallVec<[(Arc<str>, usize); 8]> = SmallVec::new();
-            // One for the element, and one for its properties' tuple
-            let mut size = Size { values: 2, text };
+            // The properties' tuple
+            let mut size = Size { values: 1, text: 0 };
             let mut keep = |name: Arc<str>, at, of_value| {
                 size.text += name.len();
                 size.add(of_value);
@@ -576,10 +583,10 @@ impl Plain<'_> {
                     keep(Arc::clone(name), at, of_value);
                 }
             }
-            part.needed = part
-                .needed
-                .max(part.units + copied.div_ceil(ROW_BYTES_PER_UNIT));
-            part.units += size.values + left_out + size.text / TEXT_BYTES_PER_UNIT;
+            part.needed = part.needed.max(part.units + row_units(copied));
+            let mut cost = ElementCost::new(text, left_out);
+            cost.add_values(size.values, size.text);
+            part.units += cost.units();
             // Before the values are made, so what the threads hold at once and have not taken
             // from the budget stays small, however large a row is
             if part.units - spent >= SHARED_UNITS {
@@ -605,10 +612,7 @@ pub(super) fn build(
     left: usize,
     threads: usize,
 ) -> Result<Option<Built>, Panicked> {
-    let workers = Workers {
-        threads,
-        panicked: AtomicBool::new(false),
-    };
+    let workers = Workers::new(threads);
     let built = build_with(def, catalog, left, &workers);
     match workers.panicked.into_inner() {
         true => Err(Panicked),
@@ -622,6 +626,7 @@ fn build_with(
     left: usize,
     workers: &Workers,
 ) -> Option<Built> {
+    has_distinct_aliases(def).then_some(())?;
     let plain = |table| Plain::new(table, catalog);
     let vertex_tables: Vec<_> = def.vertex_tables.iter().map(plain).collect::<Option<_>>()?;
     let edge_tables: Vec<_> = def.edge_tables.iter().map(plain).collect::<Option<_>>()?;
@@ -648,9 +653,12 @@ fn build_with(
     let vertices = workers.distinct_ids(nodes, |at| topology.node_id(GNodeId::new(at)))?;
     for table in &edge_tables {
         let ends = table.ends.as_ref()?;
-        let start = |(_, table): &(_, usize)| Some(id_start(&def.vertex_tables.get(*table)?.alias));
-        let starts: Vec<String> = ends.iter().map(start).collect::<Option<_>>()?;
-        graph.add(table, &starts, Some(&vertices))?;
+        let id = |(_, table): &(_, usize)| {
+            let table = def.vertex_tables.get(*table)?;
+            Some(ElementId::new(&table.alias))
+        };
+        let ends: Vec<ElementId> = ends.iter().map(id).collect::<Option<_>>()?;
+        graph.add(table, &ends, Some(&vertices))?;
     }
     drop(vertices);
     let topology = &graph.topology;
@@ -680,19 +688,23 @@ struct Graph<'a> {
 }
 
 impl Graph<'_> {
-    /// Adds the elements of `table`. For an edge table, `ends` has how the ids of the
-    /// source and of the destination vertex table start, and `vertices` has all vertices.
-    fn add(&mut self, table: &Plain<'_>, ends: &[String], vertices: Option<&IdSet>) -> Option<()> {
-        let start = id_start(&table.def.alias);
+    /// Adds the elements of `table`. For an edge table, `ends` has the ids of the source and of
+    /// the destination vertex table, and `vertices` has all vertices.
+    fn add(
+        &mut self,
+        table: &Plain<'_>,
+        ends: &[ElementId],
+        vertices: Option<&IdSet>,
+    ) -> Option<()> {
         let spend = |units| self.spent.fetch_add(units, Ordering::Relaxed) + units <= self.left;
         let topology = &self.topology;
         let vertices = vertices.map(|ids| Vertices {
             topology,
             ids,
-            starts: ends,
+            ends,
         });
         let parts = self.workers.in_parts(table.rows.len(), |rows| {
-            table.part(rows, &start, vertices.as_ref(), &spend)
+            table.part(rows, vertices.as_ref(), &spend)
         })?;
 
         self.topology.table(&table.def.labels);
@@ -713,18 +725,11 @@ impl Graph<'_> {
 mod tests {
     use super::*;
 
-    fn workers(threads: usize) -> Workers {
-        Workers {
-            threads,
-            panicked: AtomicBool::new(false),
-        }
-    }
-
     #[test]
     fn parts_come_in_order_on_any_number_of_threads() {
         for n in [0, 1, PART_ROWS, PART_ROWS + 1, 9 * PART_ROWS + 5] {
             for threads in [1, 2, 8, 64] {
-                let parts = workers(threads).in_parts(n, Some).unwrap();
+                let parts = Workers::new(threads).in_parts(n, Some).unwrap();
                 let rows: Vec<usize> = parts.into_iter().flatten().collect();
                 assert!(rows == (0..n).collect::<Vec<_>>(), "{n} on {threads}");
             }
@@ -735,7 +740,7 @@ mod tests {
     fn one_thread_is_the_callers() {
         let caller = thread::current().id();
         let same = |_| (thread::current().id() == caller).then_some(());
-        assert!(workers(1).in_parts(9 * PART_ROWS, same).is_some());
+        assert!(Workers::new(1).in_parts(9 * PART_ROWS, same).is_some());
     }
 
     /// The caller gets no result, whichever thread panics, and no thread is left.
@@ -743,7 +748,7 @@ mod tests {
     fn a_panic_of_any_thread_ends_the_work() {
         for threads in [1, 8] {
             for bad in [0, 3 * PART_ROWS, 8 * PART_ROWS] {
-                let workers = workers(threads);
+                let workers = Workers::new(threads);
                 let work = |rows: Range<usize>| {
                     assert_ne!(rows.start, bad, "a panic of this test");
                     Some(())
@@ -758,13 +763,13 @@ mod tests {
     fn an_id_set_finds_what_it_has() {
         let ids: Vec<String> = (0..1000).map(|i| format!("[{i}]")).collect();
         let id_of = |at: u32| ids.get(at as usize).map(String::as_str);
-        let set = workers(1).distinct_ids(ids.len(), id_of).unwrap();
+        let set = Workers::new(1).distinct_ids(ids.len(), id_of).unwrap();
         for (at, id) in ids.iter().enumerate() {
             assert_eq!(set.find(id, id_of), Some(at as u32));
         }
         assert_eq!(set.find("[1000]", id_of), None);
         assert_eq!(IdSet::new(0).find("", id_of), None);
         let twice = |at: u32| id_of(at % 999);
-        assert!(workers(1).distinct_ids(ids.len(), twice).is_none());
+        assert!(Workers::new(1).distinct_ids(ids.len(), twice).is_none());
     }
 }

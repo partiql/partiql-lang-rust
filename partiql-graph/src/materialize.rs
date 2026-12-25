@@ -35,11 +35,11 @@ use thiserror::Error;
 
 /// The longest element id, in bytes. An id holds its row's whole key, so a limit keeps long key
 /// strings from being copied into every id and edge end.
-pub const MAX_ID_BYTES: usize = 4096;
+const MAX_ID_BYTES: usize = 4096;
 
 /// The bytes of text and binary data that cost one unit of graph work. Below this, a value's own
 /// unit covers it.
-pub const TEXT_BYTES_PER_UNIT: usize = 64;
+const TEXT_BYTES_PER_UNIT: usize = 64;
 
 /// "Null value not allowed" (SQL:2023 Part 2 §24.1).
 const NULL_NOT_ALLOWED: &str = "22004";
@@ -225,17 +225,14 @@ impl<'a> Materializer<'a> {
             .flatten()
             .filter_map(|end| self.topology.node_id(*end));
         let ends_text: usize = end_ids.map(str::len).sum();
-        let mut cost = Cost {
-            units: 1 + left_out,
-            text: id.len() + ends_text,
-        };
+        let mut cost = ElementCost::new(id.len() + ends_text, left_out);
         if !cost.add_tuple(&payload) {
             let (row, name) = (self.row, self.table_name(table));
             let message =
                 format!("row {row} of {name} has an Ion value, which a graph cannot hold");
             return Err(self.data_error(DATA_EXCEPTION, message));
         }
-        if !(self.charge)(cost.units + cost.text / TEXT_BYTES_PER_UNIT) {
+        if !(self.charge)(cost.units()) {
             return Err(MaterializeError::LimitExceeded);
         }
 
@@ -291,13 +288,10 @@ impl<'a> Materializer<'a> {
             let (row, table) = (self.row, self.table_name(table));
             Err(self.data_error(sqlstate, format!("row {row} of {table} has a {what}")))
         };
-        let mut id = String::from("[");
-        write_text(&mut id, &table.alias);
+        let mut id = ElementId::new(&table.alias);
         let mut canonical = Vec::with_capacity(key.len());
         for (value, name) in key.into_iter().zip(&table.key) {
-            id.push(',');
-            write_id_part(&mut id, &value);
-            if id.len() > MAX_ID_BYTES {
+            if !id.part(|id| write_id_part(id, &value)) {
                 let what =
                     format!("KEY that makes an element id of more than {MAX_ID_BYTES} bytes");
                 return refuse(DATA_EXCEPTION, what);
@@ -316,8 +310,8 @@ impl<'a> Materializer<'a> {
                 }
             }
         }
-        id.push(']');
-        Ok((List::from(canonical), id))
+        id.end();
+        Ok((List::from(canonical), id.text))
     }
 
     /// The vertex that an edge's `end` references, or how its key fails to match one.
@@ -399,9 +393,7 @@ impl<'a> Materializer<'a> {
         }
         // An id is its table's alias and its key, so with these and `row`'s check of the keys no
         // two elements have one id, which the builder does not check
-        let mut aliases = HashSet::new();
-        let tables = self.def.vertex_tables.iter().chain(&self.def.edge_tables);
-        if !tables.into_iter().all(|t| aliases.insert(&t.alias)) {
+        if !has_distinct_aliases(self.def) {
             return Err(MaterializeError::InvalidRows("two tables with one alias"));
         }
         // What is left is a graph too large for a graph value. The builder's own error is not
@@ -410,6 +402,14 @@ impl<'a> Materializer<'a> {
         SimpleGraph::try_from_parts(topology, self.payloads.into_boxed_slice())
             .map_err(|_| MaterializeError::InvalidRows("a row without an element"))
     }
+}
+
+/// Whether no two element tables of `def` have one alias. Two that do could give two elements one
+/// id, so they make no graph.
+pub fn has_distinct_aliases(def: &PropertyGraphDef) -> bool {
+    let mut aliases = HashSet::new();
+    let mut tables = def.vertex_tables.iter().chain(&def.edge_tables);
+    tables.all(|table| aliases.insert(&table.alias))
 }
 
 /// The error of a graph past a limit of graph values.
@@ -508,17 +508,39 @@ fn payload(
     (payload, left_out)
 }
 
-/// The graph work an element costs.
-struct Cost {
-    units: usize,
+/// The graph work an element costs, as [`Materializer::new`] has it.
+#[derive(Debug, Clone, Copy)]
+pub struct ElementCost {
+    values: usize,
     /// Bytes of text and binary data.
     text: usize,
 }
 
-impl Cost {
+impl ElementCost {
+    /// The cost before the properties: `ids` is the bytes of the element's id and of the ids of an
+    /// edge's ends, and `left_out` the number of attributes that `EXCEPT` leaves out.
+    pub fn new(ids: usize, left_out: usize) -> Self {
+        ElementCost {
+            values: 1 + left_out,
+            text: ids,
+        }
+    }
+
+    /// Adds `values` values, nested ones included, that have `text` bytes of text, binary data and
+    /// attribute names. The tuple of the properties is a value too.
+    pub fn add_values(&mut self, values: usize, text: usize) {
+        self.values += values;
+        self.text += text;
+    }
+
+    /// The units of graph work.
+    pub fn units(&self) -> usize {
+        self.values + self.text / TEXT_BYTES_PER_UNIT
+    }
+
     /// Adds a tuple and what it holds; false if that has an Ion value.
     fn add_tuple(&mut self, tuple: &Tuple) -> bool {
-        self.units += 1;
+        self.values += 1;
         tuple.pairs().all(|(name, value)| {
             self.text += name.len();
             self.add(value)
@@ -530,16 +552,16 @@ impl Cost {
         match value {
             Value::Tuple(tuple) => return self.add_tuple(tuple),
             Value::List(list) => {
-                self.units += 1;
+                self.values += 1;
                 return list.iter().all(|v| self.add(v));
             }
             Value::Bag(bag) => {
-                self.units += 1;
+                self.values += 1;
                 return bag.iter().all(|v| self.add(v));
             }
             Value::Graph(graph) => match &**graph {
                 Graph::Simple(graph) => {
-                    self.units += 1 + graph.payloads().len();
+                    self.values += 1 + graph.payloads().len();
                     return graph.payloads().iter().flatten().all(|v| self.add(v));
                 }
                 _ => return false,
@@ -550,8 +572,55 @@ impl Cost {
             Value::Json(j) => self.text += j.view().as_bytes().len(),
             _ => {}
         }
-        self.units += 1;
+        self.values += 1;
         true
+    }
+}
+
+/// The text of an element's id, `["alias",key,...]`, where each key component is Ion text.
+#[derive(Debug, Clone)]
+pub struct ElementId {
+    text: String,
+    /// The bytes before the key.
+    start: usize,
+}
+
+impl ElementId {
+    /// The start of the ids of the element table `alias`.
+    pub fn new(alias: &str) -> Self {
+        let mut text = String::from("[");
+        write_text(&mut text, alias);
+        let start = text.len();
+        ElementId { text, start }
+    }
+
+    /// Removes the key, for the next row of the table.
+    pub fn clear(&mut self) {
+        self.text.truncate(self.start);
+    }
+
+    /// Adds a key component that is an integer. False if the id is too long, which is an error.
+    #[must_use]
+    pub fn integer(&mut self, value: i64) -> bool {
+        self.part(|id| write_id_part(id, &Value::Integer(value)))
+    }
+
+    /// Adds a key component that is a string. False if the id is too long, which is an error.
+    #[must_use]
+    pub fn string(&mut self, value: &str) -> bool {
+        self.part(|id| write_text(id, value))
+    }
+
+    fn part(&mut self, write: impl FnOnce(&mut String)) -> bool {
+        self.text.push(',');
+        write(&mut self.text);
+        self.text.len() <= MAX_ID_BYTES
+    }
+
+    /// The whole id, after its last key component.
+    pub fn end(&mut self) -> &str {
+        self.text.push(']');
+        &self.text
     }
 }
 
@@ -577,10 +646,9 @@ fn write_id_part(id: &mut String, value: &Value) {
     };
 }
 
-/// Writes `text` into an element id as an Ion string: an id is `["alias",key,...]`, where a key
-/// component that is a string is written as this does. It may stop once the id is longer than
+/// Writes `text` into an element id as an Ion string. It may stop once the id is longer than
 /// [`MAX_ID_BYTES`], since such an id is an error.
-pub fn write_text(id: &mut String, text: &str) {
+fn write_text(id: &mut String, text: &str) {
     id.push('"');
     let plain = |b: u8| matches!(b, b' '..=b'~') && b != b'"' && b != b'\\';
     if text.len() <= MAX_ID_BYTES && text.bytes().all(plain) {
