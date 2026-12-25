@@ -444,8 +444,9 @@ impl ExecutionContext {
     /// then an edge and a node for each step, with the ones that no variable names. A node is its
     /// number among the graph's nodes, and an edge its number among the edges.
     ///
-    /// It is for a tool that shows what a query matched. The matches and the work they charge
-    /// stay the same, but each row takes more memory. A match that only counts has no paths: a row
+    /// It is for a tool that shows what a query matched. The matches stay the same, but each row
+    /// takes more memory, and a query that reads only the two ends of its paths charges the work
+    /// of building them. A match that only counts has no paths: a row
     /// that stands for all the matches of one group has an empty list.
     #[must_use]
     pub fn with_match_elements(mut self) -> Self {

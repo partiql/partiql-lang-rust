@@ -26,6 +26,7 @@ const UNKNOWN_GROUP: &str = "an unknown group";
 /// An evaluator for [`PathPatternMatch`]s over a graph.
 pub struct GraphEvaluator<GT: GraphTypes, G: GraphEngine<GT>> {
     graph: G,
+    whole_paths: bool,
     phantom: PhantomData<GT>,
 }
 
@@ -36,8 +37,17 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     pub fn new(graph: G) -> Self {
         Self {
             graph,
+            whole_paths: false,
             phantom: PhantomData,
         }
+    }
+
+    /// The same evaluator, which gives [`Self::visit_rows`] whole paths. Without it, a path that
+    /// the query reads only through its ends is not built. Building it costs work.
+    #[must_use]
+    pub fn with_whole_paths(mut self) -> Self {
+        self.whole_paths = true;
+        self
     }
 
     /// Matches `matcher` and returns one tuple per match, from each named variable to its
@@ -104,7 +114,8 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// values. It does the same work and stops at the same point. `false` when matching
     /// stopped; the engine has recorded why.
     /// `row` also gets each path pattern's whole path, in pattern order, with the elements that
-    /// no variable names, or `None` when the row has no path for it.
+    /// no variable names, or `None` when the row has no path for it, or when the evaluator is not
+    /// one [`Self::with_whole_paths`].
     pub fn visit_rows<F>(&self, matcher: &PathPatternMatch<StringGraphTypes>, row: F) -> bool
     where
         F: FnMut(
@@ -311,7 +322,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                         continue;
                     };
                     lengths[p] = Some(nodes.tail.len());
-                    whole[p] = Some(nodes);
+                    whole[p] = self.whole_paths.then_some(nodes);
                     singles.clear();
                     groups.clear();
                     // Sorting the path's names into variables reads each one: charged first.
@@ -371,7 +382,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     debug_assert_eq!(keys[p].len(), nodes.len());
                     elements.extend(nodes.iter());
                     lengths[p] = Some(nodes.tail.len());
-                    whole[p] = Some(nodes);
+                    whole[p] = self.whole_paths.then_some(nodes);
                 }
             }
             let named: Vec<(&str, GraphElement<'_, GT>)> = firsts
@@ -626,7 +637,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 let program = PathProgram::compile(&group, &self.graph)
                     .map_err(|what| self.graph.invalid_plan(what))?;
                 self.graph.charge(program.size())?;
-                Search::new(&program, &self.graph, different_edges).run_reach()
+                Search::new(&program, &self.graph, different_edges).run_reach(self.whole_paths)
             }
             PathPatternMatch::Selective(prefix, group) => {
                 self.eval_selective(prefix, group, different_edges, None)
