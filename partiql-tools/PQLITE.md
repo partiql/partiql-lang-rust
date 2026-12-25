@@ -149,7 +149,7 @@ pqlite exec --db shop.pqlite --format csv "SELECT o.id, o.total FROM orders AS o
 ```
 
 On a terminal, a control character in a name, a value or an error is shown as `�`, except a line break
-and a tab. A file or a pipe gets it as it is.
+and a tab. So is a mark that changes the direction of text. A file or a pipe gets it as it is.
 
 In `text` and `none` mode, timing is printed to stderr, one line per statement. The
 input is parsed once up front, so parse time appears only on the total line. Rows are

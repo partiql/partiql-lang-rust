@@ -198,7 +198,7 @@ fn main() {
         } => {
             let query = match file {
                 Some(path) => std::fs::read_to_string(&path).unwrap_or_else(|e| {
-                    eprintln!("Error: could not read {}: {e}", path.display());
+                    let _ = writeln!(outputs().1, "Error: could not read {}: {e}", path.display());
                     std::process::exit(1);
                 }),
                 None => query.unwrap_or_default(),
@@ -225,7 +225,12 @@ fn main() {
                 Some(p) => match PqliteSession::open_sized(p, cli.max_db_size, debug) {
                     Ok(s) => s,
                     Err(e) => {
-                        eprintln!("Error: could not open database at {}: {}", p.display(), e);
+                        let _ = writeln!(
+                            outputs().1,
+                            "Error: could not open database at {}: {}",
+                            p.display(),
+                            e
+                        );
                         std::process::exit(1);
                     }
                 },
@@ -244,7 +249,11 @@ fn main() {
             let mut session = match PqliteSession::open_sized(&db, cli.max_db_size, debug) {
                 Ok(s) => s.with_graph_settings(graphs),
                 Err(e) => {
-                    eprintln!("Error: could not open database at {}: {e}", db.display());
+                    let _ = writeln!(
+                        outputs().1,
+                        "Error: could not open database at {}: {e}",
+                        db.display()
+                    );
                     std::process::exit(1);
                 }
             };
@@ -358,7 +367,8 @@ fn dispatch(
     }
 }
 
-/// Where results or errors go. A terminal gets no control character but a line break or a tab: names
+/// Where results or errors go. A terminal gets no control character but a line break or a tab, and
+/// no mark that turns the direction of text: names
 /// and values come from files, and an escape sequence in one could clear the screen or fake a prompt.
 /// A file or a pipe gets the text as it is.
 struct Output<W> {
@@ -388,7 +398,13 @@ impl<W: Write> Write for Output<W> {
         }
         let safe = |c: char| match c {
             '\n' | '\t' => c,
-            c if c.is_control() => char::REPLACEMENT_CHARACTER,
+            // The last two ranges change the direction of the text after them, unseen
+            c if c.is_control()
+                || ('\u{202a}'..='\u{202e}').contains(&c)
+                || ('\u{2066}'..='\u{2069}').contains(&c) =>
+            {
+                char::REPLACEMENT_CHARACTER
+            }
             c => c,
         };
         let text: String = String::from_utf8_lossy(buf).chars().map(safe).collect();
@@ -652,9 +668,11 @@ fn report(result: Result<(), Box<dyn std::error::Error>>, stderr: &mut dyn Write
 
 /// Written to stderr to keep stdout reserved for query output.
 fn print_startup_banner(db_path: &std::path::Path) {
-    eprintln!("pqlite version {VERSION}");
-    eprintln!("database: {}", db_path.display());
-    eprintln!("For usage information, enter \".help\".");
+    let _ = writeln!(
+        outputs().1,
+        "pqlite version {VERSION}\ndatabase: {}\nFor usage information, enter \".help\".",
+        db_path.display()
+    );
 }
 
 /// What the REPL loop does after an entry.
@@ -936,14 +954,22 @@ mod tests {
                 to: vec![],
                 terminal,
             };
-            write!(out, "{{ '{}': '{}' }},\n", "a\x1b[2J", "\u{e9}\t\r\u{9b}").unwrap();
+            write!(
+                out,
+                "{{ '{}': '{}' }},\n",
+                "a\x1b[2J", "\u{e9}\t\r\u{9b}\u{202e}\u{2066}"
+            )
+            .unwrap();
             String::from_utf8(out.to).unwrap()
         };
         assert_eq!(
             written(true),
-            "{ 'a\u{fffd}[2J': '\u{e9}\t\u{fffd}\u{fffd}' },\n"
+            "{ 'a\u{fffd}[2J': '\u{e9}\t\u{fffd}\u{fffd}\u{fffd}\u{fffd}' },\n"
         );
-        assert_eq!(written(false), "{ 'a\x1b[2J': '\u{e9}\t\r\u{9b}' },\n");
+        assert_eq!(
+            written(false),
+            "{ 'a\x1b[2J': '\u{e9}\t\r\u{9b}\u{202e}\u{2066}' },\n"
+        );
     }
 
     fn complete(line: &str) -> bool {
