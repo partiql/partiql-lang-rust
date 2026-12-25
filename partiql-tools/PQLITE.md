@@ -304,9 +304,9 @@ the least recently used go first. The cap also covers the property graphs that p
 below. A stored graph counts as whichever is larger of 9 bytes per byte in its row and 48 bytes per
 unit, an estimate from the measured decode: a 1M-edge graph of small tuple payloads counts about 490
 MB. A graph larger than the cap is not kept. A kept stored graph is known by its database, table,
-row, place in the row and the commit its read saw, so any commit, by this pqlite or another process,
-makes every kept stored graph unreachable; this pqlite also drops them when it commits rows. If
-commits keep landing while a scan opens, its rows are read without a known commit and are not kept.
+row, place in the row and the number of writes to the table that its read saw, so a write to the
+table, by this pqlite or another process, makes its kept stored graphs unreachable. This pqlite also
+drops all of them when it commits rows.
 A kept graph charges the units its decode charged, so the budget and the point a query fails at are
 the same with or without it.
 
@@ -346,11 +346,9 @@ is read later, so it can have rows that another process added in between.
 
 A session keeps the graphs it builds, so in the REPL the second query of a graph costs only its
 match. Each statement checks a kept graph in its own snapshot. It builds the graph again if the
-definition is another one, or if a table that the definition reads, in a subquery too, has another
-number of rows or another last row id. pqlite only ever appends rows, so this finds every change
-that pqlite makes, in this process or another one. If something else replaces a table with one that
-has as many rows and the same last row id, the kept graph is out of date and pqlite does not notice.
-A write to any other table keeps the graph. These graphs are built for every statement:
+definition is another one, or if a table that the definition reads, in a subquery too, was written
+to since, in this process or another one. The file counts the writes to each table for this. A write
+to any other table keeps the graph. These graphs are built for every statement:
 
 - One that is larger than `--graph-cache-bytes`. A kept property graph counts about the memory it
   takes, and so do the indexes that later queries add to a kept graph of either kind. This is an
