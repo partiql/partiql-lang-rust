@@ -4,9 +4,11 @@ use crate::engine::{
 };
 use crate::error::GraphError;
 use crate::host::GraphHost;
+use crate::kernel::Operable;
 use crate::plan::{
     label_filter_matches, BindSpec, DirectionFilter, EdgeFilter, FilterId, GraphPlanConvert,
-    LabelFilter, NodeFilter, NodeMatch, TripleStepFilter, TripleStepMatch, ValueFilter,
+    LabelFilter, NodeFilter, NodeMatch, TripleFilter, TripleStepFilter, TripleStepMatch,
+    ValueFilter,
 };
 use crate::result::{GraphElement, PathPatternNodes, Triple};
 use crate::stats::{product_exceeds, MatchStats, StopReason};
@@ -19,6 +21,7 @@ use partiql_graph_store::{
     Adjacent, EdgeDirection, EdgeShape, Elem, ElemKey, ElemKind, GraphStore, StoreElem, StoreError,
     StoreKey,
 };
+use partiql_value::BindingsName;
 use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
@@ -277,6 +280,14 @@ fn steps_per_edge(dir: &DirectionFilter, shape: EdgeShape) -> u64 {
     }
 }
 
+/// The label whose edges `step` reads, when its edge has a named one. `None` reads every edge.
+fn edge_label<S: GraphStore>(step: &TripleStepMatch<StoreTypes<S>>) -> Option<S::Label> {
+    match &step.spec.triple.e.label {
+        LabelFilter::Named(label) => Some(*label),
+        _ => None,
+    }
+}
+
 /// Whether [`GraphExpand::expand`] evaluates no WHERE for `step` but its right-hand node's:
 /// none on its edge or the triple.
 fn no_where_but_node<S: GraphStore>(step: &TripleStepMatch<StoreTypes<S>>) -> bool {
@@ -325,30 +336,64 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
         from: &S::Node,
         step: &TripleStepMatch<StoreTypes<S>>,
     ) -> Result<Vec<(S::Edge, S::Node)>, Stop> {
+        let mut steps = vec![];
+        self.expand_into(from, step, &mut steps)?;
+        Ok(steps)
+    }
+
+    fn expand_into(
+        &self,
+        from: &S::Node,
+        step: &TripleStepMatch<StoreTypes<S>>,
+        steps: &mut Vec<(S::Edge, S::Node)>,
+    ) -> Result<(), Stop> {
         let TripleStepMatch {
             binders,
             spec: TripleStepFilter { dir, triple },
             filter,
             ..
         } = step;
+        if matches!(triple.e.label, LabelFilter::Never) {
+            return Ok(());
+        }
         let (in_, undirected, out) = slots(dir);
-        let mut result = vec![];
-        let directions = [
+        let label = edge_label(step);
+        let no_where = step.has_no_where();
+        for (wanted, adjacent) in [
             (undirected, Adjacent::Undirected),
             (out, Adjacent::Out),
             (in_, Adjacent::In),
-        ];
-        for (wanted, adjacent) in directions {
-            if !wanted || matches!(triple.e.label, LabelFilter::Never) {
+        ] {
+            if !wanted {
                 continue;
             }
-            let label = match &triple.e.label {
-                LabelFilter::Named(label) => Some(*label),
-                _ => None,
-            };
+            // A directed self-loop is in both `Out` and `In`; yield it once.
+            let again = |other: S::Node| adjacent == Adjacent::In && out && other == *from;
+            if no_where {
+                let first = steps.len();
+                self.read_steps(*from, adjacent, label, None, steps)?;
+                // The store gives only the edges with `label`.
+                let edge_tested = label.is_some() || matches!(triple.e.label, LabelFilter::Always);
+                let node_tested = matches!(triple.rhs.label, LabelFilter::Always);
+                if edge_tested && node_tested && !(adjacent == Adjacent::In && out) {
+                    continue;
+                }
+                let mut kept = first;
+                for at in first..steps.len() {
+                    let (edge, other) = steps[at];
+                    if !again(other)
+                        && (edge_tested || self.label_matches(&triple.e.label, Elem::Edge(edge)))
+                        && (node_tested || self.label_matches(&triple.rhs.label, Elem::Node(other)))
+                    {
+                        steps[kept] = (edge, other);
+                        kept += 1;
+                    }
+                }
+                steps.truncate(kept);
+                continue;
+            }
             let mut test = |edge: S::Edge, other: S::Node| {
-                // A directed self-loop is in both `Out` and `In`; yield it once.
-                if adjacent == Adjacent::In && out && other == *from {
+                if again(other) {
                     return;
                 }
                 let candidate = Triple {
@@ -361,7 +406,7 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
                     && self.node_matches(&binders.2, &triple.rhs, &other)
                     && self.triple_value_matches(binders, filter, &candidate)
                 {
-                    result.push((edge, other));
+                    steps.push((edge, other));
                 }
             };
             // A test may read the store, which it may do inside the callback only when the
@@ -389,7 +434,83 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
                 test(edge, other);
             }
         }
-        Ok(result)
+        Ok(())
+    }
+
+    fn expand_to(
+        &self,
+        from: &S::Node,
+        step: &TripleStepMatch<StoreTypes<S>>,
+        to: &S::Node,
+        ordered: bool,
+        steps: &mut Vec<(S::Edge, S::Node)>,
+    ) -> Result<(), Stop> {
+        let TripleFilter { e, rhs, .. } = &step.spec.triple;
+        let first = steps.len();
+        // One direction, so `expand` skips no directed self-loop. A step from `from` to `to` is
+        // listed at `to` in the opposite slot, once, with `from` at its other end.
+        let slots = match step.spec.dir {
+            DirectionFilter::R => Some((Adjacent::Out, Adjacent::In)),
+            DirectionFilter::L => Some((Adjacent::In, Adjacent::Out)),
+            DirectionFilter::U => Some((Adjacent::Undirected, Adjacent::Undirected)),
+            _ => None,
+        };
+        let slots = slots.filter(|_| {
+            step.has_no_where() && matches!(e.label, LabelFilter::Always | LabelFilter::Named(_))
+        });
+        let Some((here, there)) = slots else {
+            self.expand_into(from, step, steps)?;
+            let mut found = steps.split_off(first);
+            found.retain(|(_, node)| node == to);
+            steps.append(&mut found);
+            return Ok(());
+        };
+        let label = edge_label(step);
+        // The number of steps at each end, where the store keeps it. A store that fails here
+        // fails again when its edges are read, which reports it.
+        let number = |node, adjacent| match self.store.degree(node, adjacent, label) {
+            Some(Ok(steps)) if !self.store.degree_reads_edges() => usize::try_from(steps).ok(),
+            _ => None,
+        };
+        let back = || {
+            let near = number(*from, here)?;
+            // With at most one step here, the other end cannot cost less.
+            let far = (near > STEP_COUNT_COST).then(|| number(*to, there))??;
+            let cost = far.checked_add(STEP_COUNT_COST)?;
+            (cost < near).then_some((near, cost))
+        };
+        match back() {
+            Some((near, cost)) => {
+                self.charge(STEP_COUNT_COST)?;
+                self.read_steps(*to, there, label, Some(*from), steps)?;
+                if ordered && steps.len() - first > 1 {
+                    // Several edges between the two nodes: the steps at `from` give their order.
+                    // With this charge, the cost is that of reading only those.
+                    self.charge(near - cost)?;
+                    steps.truncate(first);
+                    let read = self
+                        .store
+                        .for_each_neighbor(*from, here, label, |edge, other| {
+                            if other == *to {
+                                steps.push((edge, other));
+                            }
+                            ControlFlow::Continue(())
+                        });
+                    read.map_err(|e| self.store_failed(e))?;
+                }
+            }
+            None => self.read_steps(*from, here, label, Some(*to), steps)?,
+        }
+        for step in &mut steps[first..] {
+            step.1 = *to;
+        }
+        if steps.len() > first
+            && !matches!(rhs.label, LabelFilter::Always)
+            && !self.label_matches(&rhs.label, Elem::Node(*to))
+        {
+            steps.truncate(first);
+        }
+        Ok(())
     }
 
     fn steps_to_read(
@@ -766,6 +887,22 @@ impl<'e, 'o, S: GraphStore, H: GraphHost> GroupCount<'e, 'o, S, H> {
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 
 impl<S: GraphStore, H: GraphHost> GraphFilter<StoreTypes<S>> for StoreEngine<'_, S, H> {
+    #[inline]
+    fn property(
+        &self,
+        element: &GraphElement<'_, StoreTypes<S>>,
+        key: &BindingsName<'_>,
+    ) -> Option<Operable<'_>> {
+        self.host.property(element.into(), key)
+    }
+
+    fn charge_where(&self, paths: usize) -> Result<(), Stop> {
+        match paths {
+            0 => Ok(()),
+            _ => self.charge(paths.saturating_mul(self.where_units())),
+        }
+    }
+
     fn filter_path_nodes(
         &self,
         binders: &[BindSpec<StoreTypes<S>>],
@@ -774,7 +911,8 @@ impl<S: GraphStore, H: GraphHost> GraphFilter<StoreTypes<S>> for StoreEngine<'_,
     ) -> FxIndexSet<PathPatternNodes<StoreTypes<S>>> {
         match spec {
             ValueFilter::Always => (),
-            ValueFilter::Filter(exprs) => {
+            ValueFilter::Compare(..) | ValueFilter::Filter(_) => {
+                let exprs = spec.exprs();
                 let resolver = self.binder.borrow();
                 let names: Vec<&str> = binders.iter().map(|b| resolver.resolve(&b.0)).collect();
                 bindings.retain(|path_nodes| {
@@ -801,9 +939,10 @@ impl<S: GraphStore, H: GraphHost> GraphFilter<StoreTypes<S>> for StoreEngine<'_,
     where
         StoreTypes<S>: 'e,
     {
-        let ValueFilter::Filter(exprs) = spec else {
+        let exprs = spec.exprs();
+        if exprs.is_empty() {
             return true;
-        };
+        }
         // Evaluating a WHERE binds every declared variable, so it costs one unit for each, and
         // each element of a group's list one more.
         let entries = groups
@@ -847,7 +986,8 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
     ) -> bool {
         match spec {
             ValueFilter::Always => true,
-            ValueFilter::Filter(exprs) => {
+            ValueFilter::Compare(..) | ValueFilter::Filter(_) => {
+                let exprs = spec.exprs();
                 let resolver = self.binder.borrow();
                 let (bl, be, br) = binders;
                 let Triple { lhs, e, rhs } = triple;
@@ -861,8 +1001,48 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
         }
     }
 
+    /// Appends to `steps` the steps at `node` in slot `adjacent` whose edge has `label`, only
+    /// those to `to` when given. It charges one unit for each step the store gives, in one
+    /// charge, which stops at the unit where charging each of them would.
+    #[inline]
+    fn read_steps(
+        &self,
+        node: S::Node,
+        adjacent: Adjacent,
+        label: Option<S::Label>,
+        to: Option<S::Node>,
+        steps: &mut Vec<(S::Edge, S::Node)>,
+    ) -> Result<(), Stop> {
+        let room = match self.limit {
+            // A total past `usize::MAX` stays within this limit.
+            usize::MAX => usize::MAX,
+            limit => limit.saturating_sub(self.used()),
+        };
+        let mut count = 0usize;
+        let read = self
+            .store
+            .for_each_neighbor(node, adjacent, label, |edge, other| {
+                count += 1;
+                if to.is_none_or(|to| to == other) {
+                    steps.push((edge, other));
+                }
+                match count > room {
+                    true => ControlFlow::Break(()),
+                    false => ControlFlow::Continue(()),
+                }
+            });
+        if count > 0 {
+            MatchStats::add(&self.stats.steps_read, count);
+            self.charge(count.saturating_mul(STEP_READ_COST))?;
+        }
+        read.map_err(|e| self.store_failed(e))
+    }
+
     #[inline]
     fn label_matches(&self, spec: &LabelFilter<StoreTypes<S>>, elem: StoreElem<S>) -> bool {
+        if let LabelFilter::Named(label) = spec {
+            return self.answer(self.store.has_label(elem, *label));
+        }
         // Only the wildcard asks whether the element has any label.
         let any =
             matches!(spec, LabelFilter::Always) || self.answer(self.store.has_any_label(elem));
@@ -1047,7 +1227,8 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
     ) -> bool {
         match spec {
             ValueFilter::Always => true,
-            ValueFilter::Filter(exprs) => {
+            ValueFilter::Compare(..) | ValueFilter::Filter(_) => {
+                let exprs = spec.exprs();
                 let resolver = self.binder.borrow();
                 let bound = [(resolver.resolve(&binder.0), ElemKey::Node(node.to_u64()))];
                 self.filter_matches(exprs, bound)
@@ -1082,7 +1263,8 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
     ) -> bool {
         match spec {
             ValueFilter::Always => true,
-            ValueFilter::Filter(exprs) => {
+            ValueFilter::Compare(..) | ValueFilter::Filter(_) => {
+                let exprs = spec.exprs();
                 let resolver = self.binder.borrow();
                 let bound = [(resolver.resolve(&binder.0), ElemKey::Edge(edge.to_u64()))];
                 self.filter_matches(exprs, bound)

@@ -1,4 +1,5 @@
-use crate::engine::{kept_path_cost, GraphEngine, Stop};
+use crate::engine::{kept_path_cost, GraphEngine, Steps, Stop};
+use crate::kernel::{CmpOp, Operable, Operand};
 use crate::result::{GraphElement, PathPatternBinding, PathPatternNodes};
 use partiql_logical::graph::bind_name::BindNameExt;
 
@@ -11,7 +12,7 @@ use crate::string_graph::StringGraphTypes;
 use crate::types::GraphTypes;
 use crate::unroll::Unrolled;
 use indexmap::{IndexMap, IndexSet};
-use partiql_value::{Bag, List, Tuple, Value};
+use partiql_value::{Bag, BindingsName, List, Tuple, Value};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smallvec::{smallvec, SmallVec};
 use std::borrow::Cow;
@@ -711,15 +712,13 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// `filters` then apply to each whole path.
     ///
     /// With `count`, the paths of the last level are counted into it, not kept, and the
-    /// binding has no paths. The caller passes it only when every filter is `Always`, so the set
-    /// of paths below would keep each path.
+    /// binding has no paths. The caller passes it only when [`counts_last_level`] holds.
     ///
-    /// The last step may be counted from each path as soon as the step before reaches it, and
-    /// not after that step has extended every path. The rows, the work of a query that succeeds
-    /// and the errors that a WHERE records are the same in both orders. The order of the store
-    /// reads, the charges and the counts of the two steps is not. So a query that has two reasons
-    /// to stop, of a budget that runs out, a store that fails and a count that is too large, may
-    /// stop for either.
+    /// A path is followed to its end before the next one starts, not after every path has the
+    /// same length ([`Self::extend_series`]). The rows and the errors that a WHERE records are
+    /// the same in both orders. The order of the store reads, the charges and the counts is not.
+    /// So a query that has two reasons to stop, of a budget that runs out, a store that fails and
+    /// a count that is too large, may stop for either.
     fn eval_series(
         &self,
         steps: Vec<TripleStepMatch<GT>>,
@@ -764,13 +763,14 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             None => None,
         };
 
-        // A counted series of one or two steps from every node, with no variable repeated and
-        // no path mode to check, is counted from the graph's counts of its edges, or per middle
+        // A counted series of one or two steps from every node, with no variable repeated, no
+        // path mode to check and no WHERE, is counted from the graph's counts of its edges, or per middle
         // node, when the engine can, with no head scanned and no path kept. It charges the work
         // it does, not the work of matching.
         if let Some(count) = count.as_deref_mut() {
             if grouped.is_none()
                 && path_mode == PathMode::Walk
+                && filters.iter().all(|f| matches!(f, ValueFilter::Always))
                 && earlier.iter().all(Option::is_none)
             {
                 let found = match steps.as_slice() {
@@ -789,7 +789,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             }
         }
 
-        let mut paths: Vec<PathPatternNodes<GT>> = self
+        let heads = self
             .graph
             .heads(&head)?
             .into_iter()
@@ -800,109 +800,333 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 firsts: vec![],
             })
             .collect();
-        let last_step = steps.len() - 1;
-        // A counted last step with no variable repeated and no path mode to check needs only the
-        // number of its steps from each path, when the engine can count them. It charges the
-        // count read, not the paths counted.
-        let last_edge = 2 * last_step + 1;
-        let factored = count.is_some()
-            && path_mode == PathMode::Walk
-            && earlier[last_edge].is_none()
-            && earlier[last_edge + 1].is_none()
-            // The last step binds no element that the count is grouped by.
-            && grouped.is_none_or(|p| p < last_edge);
-        for (k, step) in steps.iter().enumerate() {
-            let (edge_pos, node_pos) = (2 * k + 1, 2 * k + 2);
-            let mut extended = vec![];
-            // The last step, counted as soon as a path reaches it, so that the path is not kept.
-            // Only when this step evaluates no WHERE: otherwise a budget error from the last
-            // step's count could come before an error that a later expansion of this step records.
-            let next = steps
-                .get(k + 1)
-                .filter(|_| factored && k + 1 == last_step && step.has_no_where());
-            for path in &paths {
-                let from = path.tail.last().map(|(_, n)| n).unwrap_or(&path.head);
-                if factored && k == last_step {
-                    if let Some(found) = self.graph.count_steps(from, step) {
-                        if let Some(count) = count.as_deref_mut() {
-                            let element = grouped.and_then(|p| path.element(p));
-                            self.add_count(count, element, found?)?;
-                        }
-                        continue;
-                    }
-                }
-                for (e, n) in self.graph.expand(from, step)? {
-                    let elements = || path.iter();
-                    let same = |pos: Option<usize>, elt: GraphElement<'_, GT>| match pos {
-                        Some(p) => elements().nth(p).is_some_and(|x| x == elt),
-                        None => true,
-                    };
-                    if !same(earlier[edge_pos], GraphElement::Edge(&e))
-                        || !same(earlier[node_pos], GraphElement::Node(&n))
-                    {
-                        continue;
-                    }
-                    let allowed = match path_mode {
-                        PathMode::Walk => true,
-                        // No repeated edges.
-                        PathMode::Trail => path.tail.iter().all(|(pe, _)| *pe != e),
-                        // No repeated nodes.
-                        PathMode::Acyclic => !path.nodes().any(|pn| *pn == n),
-                        // No repeated nodes, except that the last may be the first.
-                        PathMode::Simple => {
-                            !path.nodes().any(|pn| *pn == n)
-                                || (k == last_step
-                                    && path.head == n
-                                    && !path.tail.iter().any(|(_, tn)| *tn == n))
-                        }
-                    };
-                    if !allowed {
-                        continue;
-                    }
-                    // A kept path costs its length, as it is copied.
-                    self.graph.charge(kept_path_cost(path.tail.len()))?;
-                    // The paths that this one becomes, when they are counted and not kept.
-                    let found = match next {
-                        Some(last) => self.graph.count_steps(&n, last).transpose()?,
-                        None => (k == last_step).then_some(1),
-                    };
-                    if let (Some(count), Some(found)) = (count.as_deref_mut(), found) {
-                        let element = grouped.and_then(|p| match p {
-                            p if p == edge_pos => Some(GraphElement::Edge(&e)),
-                            p if p == node_pos => Some(GraphElement::Node(&n)),
-                            p => path.element(p),
-                        });
-                        self.add_count(count, element, found)?;
-                        continue;
-                    }
-                    let mut tail = path.tail.clone();
-                    tail.push((e, n));
-                    extended.push(PathPatternNodes {
-                        head: path.head.clone(),
-                        tail,
-                        names: vec![],
-                        firsts: vec![],
-                    });
-                }
-            }
-            paths = extended;
-        }
-
-        let found = paths.len();
-        let mut bindings: FxIndexSet<PathPatternNodes<GT>> = paths.into_iter().collect();
-        // `expand` returns each step once, so a series yields distinct paths, which is what
-        // lets `count` count them without the set. This checks it only for the paths kept: a
-        // counted series keeps none at its last level. Tests compare counted and built rows
-        // over self-loops, parallel edges and edges with two labels.
-        debug_assert_eq!(bindings.len(), found, "a series yielded a path twice");
-        for filter in &filters {
-            bindings = self.graph.filter_path_nodes(&binders, filter, bindings);
-        }
+        let series = Series {
+            graph: &self.graph,
+            steps: &steps,
+            earlier: &earlier,
+            path_mode,
+        };
+        let bindings = self.extend_series(&series, heads, &binders, &filters, grouped, count)?;
         Ok(PathPatternBinding {
             binders,
             bindings,
             slots: None,
         })
+    }
+
+    /// The paths of `series` from `heads` that pass `filters`, or none with `count`, into which
+    /// they are counted. `grouped` is the position of the variable its groups are of.
+    ///
+    /// The steps up to the last one with a WHERE extend every path before the next step starts,
+    /// so that each WHERE records its errors in that order. The rest follows one path at a time
+    /// to its end, and keeps no path on the way. Both give the paths in the same order.
+    ///
+    /// A WHERE that compares properties ([`ValueFilter::Compare`]) is tested as soon as its last
+    /// variable is bound. A path it rejects before its last step charges what keeping it
+    /// charges, and nothing for the paths it would have become. From the first path whose
+    /// comparisons may record an error on, the whole paths are kept, and the WHERE is evaluated
+    /// on them at the end, as any other WHERE is. So it records the same errors in the same
+    /// order, and `used()` never passes what evaluating it at the end charges.
+    fn extend_series(
+        &self,
+        series: &Series<'_, GT, G>,
+        heads: Vec<PathPatternNodes<GT>>,
+        binders: &[BindSpec<GT>],
+        filters: &[ValueFilter],
+        grouped: Option<usize>,
+        mut count: Option<&mut Count<'_, GT>>,
+    ) -> Result<FxIndexSet<PathPatternNodes<GT>>, Stop> {
+        let (steps, last_step) = (series.steps, series.steps.len() - 1);
+        let last_where = steps.iter().rposition(|step| !step.has_no_where());
+        let start = last_where.map_or(0, |k| k + 1).min(last_step);
+
+        let mut paths = heads;
+        for k in 0..start {
+            let mut extended = vec![];
+            for path in &paths {
+                let from = path.nodes().last().unwrap_or(&path.head);
+                for (e, n) in self.graph.expand(from, &steps[k])? {
+                    if !series.extends(path, k, &e, &n) {
+                        continue;
+                    }
+                    self.graph.charge(kept_path_cost(path.tail.len()))?;
+                    let mut path = path.clone();
+                    path.tail.push((e, n));
+                    extended.push(path);
+                }
+            }
+            paths = extended;
+        }
+
+        let wheres = filters.iter().filter(|f| !matches!(f, ValueFilter::Always));
+        let wheres: SmallVec<[&ValueFilter; 1]> = wheres.collect();
+        // The errors that a WHERE of the last step records come before the test of any path.
+        let test = match wheres.as_slice() {
+            [only] if last_where != Some(last_step) => PathTest::new(&self.graph, only, binders),
+            _ => None,
+        };
+        let untested = !wheres.is_empty() && test.is_none();
+        // A counted last step with no variable repeated and no path mode to check needs only the
+        // number of its steps from each path, when the engine can count them. It charges the
+        // count read, not the paths counted. With a WHERE that could be more than the paths
+        // charge, where most have no last step.
+        let last_edge = 2 * last_step + 1;
+        let factored = count.is_some()
+            && wheres.is_empty()
+            && series.path_mode == PathMode::Walk
+            && series.earlier[last_edge].is_none()
+            && series.earlier[last_edge + 1].is_none()
+            // The last step binds no element that the count is grouped by.
+            && grouped.is_none_or(|p| p < last_edge);
+
+        // The paths found, when they are not counted, and the whole paths that wait for a WHERE
+        // that is evaluated: all of them, or those from the first whose test may record an error.
+        let (mut kept, mut waiting) = (vec![], vec![]);
+        // The whole paths tested in place.
+        let mut tested = 0usize;
+        // The steps found at each step of the path being followed, and the next one to take.
+        let mut levels: Vec<(Steps<GT>, usize)> = vec![(vec![], 0); steps.len() - start];
+        for mut path in paths {
+            // The number of steps after which the test could not answer, if it could not.
+            let mut unsure = None;
+            if let Some(test) = test.as_ref().filter(|test| test.steps <= start) {
+                match test.answer(&self.graph, &path) {
+                    Some(true) => {}
+                    Some(false) => continue,
+                    None => unsure = Some(start),
+                }
+            }
+            let mut k = start;
+            let mut arrived = true;
+            loop {
+                let (found, next) = &mut levels[k - start];
+                if arrived {
+                    arrived = false;
+                    (found.clear(), *next = 0);
+                    let from = path.nodes().last().unwrap_or(&path.head);
+                    let counted = match factored && k == last_step {
+                        true => self.graph.count_steps(from, &steps[k]).transpose()?,
+                        false => None,
+                    };
+                    match (counted, count.as_deref_mut(), series.target(&path, k)) {
+                        (Some(steps), Some(count), _) => {
+                            let element = grouped.and_then(|p| path.element(p));
+                            self.add_count(count, element, steps)?;
+                        }
+                        (_, count, Some(to)) => {
+                            // The order of the steps shows in the rows, and in the groups of
+                            // their edges.
+                            let ordered = count.is_none() || grouped == Some(2 * k + 1);
+                            self.graph.expand_to(from, &steps[k], to, ordered, found)?;
+                        }
+                        _ => self.graph.expand_into(from, &steps[k], found)?,
+                    }
+                }
+                let Some((e, n)) = found.get(*next).cloned() else {
+                    if k == start {
+                        break;
+                    }
+                    k -= 1;
+                    path.tail.pop();
+                    unsure = unsure.filter(|at| *at <= k);
+                    continue;
+                };
+                *next += 1;
+                if !series.extends(&path, k, &e, &n) {
+                    continue;
+                }
+                // A kept path costs its length.
+                self.graph.charge(kept_path_cost(k))?;
+                path.tail.push((e, n));
+                let mut pass = true;
+                if let Some(test) = test.as_ref().filter(|test| test.steps == k + 1) {
+                    match test.answer(&self.graph, &path) {
+                        Some(answer) => pass = answer,
+                        None => unsure = Some(k + 1),
+                    }
+                }
+                if pass && k < last_step {
+                    k += 1;
+                    arrived = true;
+                    continue;
+                }
+                if k == last_step {
+                    if untested || unsure.is_some() || !waiting.is_empty() {
+                        waiting.push(path.clone());
+                    } else {
+                        tested += 1;
+                        match (pass, count.as_deref_mut()) {
+                            (false, _) => {}
+                            (true, Some(count)) => {
+                                let element = grouped.and_then(|p| path.element(p));
+                                self.add_count(count, element, 1)?;
+                            }
+                            (true, None) => kept.push(path.clone()),
+                        }
+                    }
+                }
+                path.tail.pop();
+                unsure = unsure.filter(|at| *at <= k);
+            }
+        }
+
+        if test.is_some() {
+            self.graph.charge_where(tested)?;
+        }
+        // `expand` returns each step once, so a series yields distinct paths, which is what lets
+        // `count` count them without a set. This checks it only for the paths kept. Tests
+        // compare counted and built rows over self-loops, parallel edges and edges with two
+        // labels.
+        let distinct = |paths: Vec<PathPatternNodes<GT>>| {
+            let found = paths.len();
+            let set: FxIndexSet<_> = paths.into_iter().collect();
+            debug_assert_eq!(set.len(), found, "a series yielded a path twice");
+            set
+        };
+        let mut waiting = distinct(waiting);
+        for filter in wheres {
+            waiting = self.graph.filter_path_nodes(binders, filter, waiting);
+        }
+        let Some(count) = count else {
+            if kept.is_empty() {
+                return Ok(waiting);
+            }
+            let mut kept = distinct(kept);
+            kept.extend(waiting);
+            return Ok(kept);
+        };
+        for path in &waiting {
+            let element = grouped.and_then(|p| path.element(p));
+            self.add_count(count, element, 1)?;
+        }
+        Ok(Default::default())
+    }
+}
+
+/// What every step of a series of steps is matched by.
+struct Series<'a, GT: GraphTypes, G> {
+    graph: &'a G,
+    steps: &'a [TripleStepMatch<GT>],
+    /// For each position of a path, the first earlier position with the same variable.
+    earlier: &'a [Option<usize>],
+    path_mode: PathMode,
+}
+
+impl<GT: GraphTypes, G> Series<'_, GT, G> {
+    /// Whether `path`, of `k` steps, and the step `(e, n)` that step `k` found are a path: each
+    /// variable binds one element, and the path mode holds.
+    #[inline]
+    fn extends(
+        &self,
+        path: &PathPatternNodes<GT>,
+        k: usize,
+        e: &GT::EdgeId,
+        n: &GT::NodeId,
+    ) -> bool {
+        let same = |position: usize, element: GraphElement<'_, GT>| match self.earlier[position] {
+            Some(p) => path.element(p) == Some(element),
+            None => true,
+        };
+        if !same(2 * k + 1, GraphElement::Edge(e)) || !same(2 * k + 2, GraphElement::Node(n)) {
+            return false;
+        }
+        match self.path_mode {
+            PathMode::Walk => true,
+            // No repeated edges.
+            PathMode::Trail => path.tail.iter().all(|(pe, _)| pe != e),
+            // No repeated nodes.
+            PathMode::Acyclic => !path.nodes().any(|pn| pn == n),
+            // No repeated nodes, except that the last may be the first.
+            PathMode::Simple => {
+                !path.nodes().any(|pn| pn == n)
+                    || (k == self.steps.len() - 1
+                        && path.head == *n
+                        && !path.tail.iter().any(|(_, tn)| tn == n))
+            }
+        }
+    }
+
+    /// The node that step `k` must reach from `path`, of `k` steps, when its variable is bound.
+    fn target<'p>(&self, path: &'p PathPatternNodes<GT>, k: usize) -> Option<&'p GT::NodeId> {
+        match path.element(self.earlier[2 * k + 2]?)? {
+            GraphElement::Node(n) => Some(n),
+            GraphElement::Edge(_) => None,
+        }
+    }
+}
+
+/// The comparisons of a path's WHERE, with each variable found in the path.
+struct PathTest<'f> {
+    /// The number of steps after which every variable is bound.
+    steps: usize,
+    all: Vec<(TestSide<'f>, CmpOp, TestSide<'f>)>,
+}
+
+enum TestSide<'f> {
+    /// A property of the element at a position of the path.
+    At(usize, &'f BindingsName<'static>),
+    Literal(Operable<'f>),
+}
+
+impl<'f> PathTest<'f> {
+    /// The test of `filter`. `None` when `filter` is any other WHERE, or reads a variable that
+    /// is not one of `binders`.
+    fn new<GT: GraphTypes, G: GraphEngine<GT>>(
+        graph: &G,
+        filter: &'f ValueFilter,
+        binders: &[BindSpec<GT>],
+    ) -> Option<Self> {
+        let ValueFilter::Compare(_, all) = filter else {
+            return None;
+        };
+        let names: Vec<String> = binders.iter().map(|b| graph.binder_name(b)).collect();
+        let mut last = 0;
+        let mut side = |operand: &'f Operand| {
+            Some(match operand {
+                Operand::Literal(lit) => TestSide::Literal(lit.into()),
+                Operand::Property { variable, key } => {
+                    let is_named = |name: &String| variable.matcher().matches(name);
+                    let at = names.iter().position(is_named)?;
+                    // Names that differ only in case are two variables, and the WHERE's own
+                    // lookup decides between them.
+                    if names
+                        .iter()
+                        .any(|name| is_named(name) && *name != names[at])
+                    {
+                        return None;
+                    }
+                    last = last.max(at);
+                    TestSide::At(at, key)
+                }
+            })
+        };
+        let all = all
+            .iter()
+            .map(|c| Some((side(&c.left)?, c.op, side(&c.right)?)))
+            .collect::<Option<_>>()?;
+        Some(PathTest {
+            steps: last.div_ceil(2),
+            all,
+        })
+    }
+
+    /// Whether every comparison is true for `path`, or `None` when one of them may record an
+    /// error. All are read, since the WHERE evaluates every operand of an `AND`.
+    #[inline]
+    fn answer<GT: GraphTypes, G: GraphEngine<GT>>(
+        &self,
+        graph: &G,
+        path: &PathPatternNodes<GT>,
+    ) -> Option<bool> {
+        let mut pass = true;
+        for (left, op, right) in &self.all {
+            let read = |side: &TestSide<'f>| match side {
+                TestSide::At(position, key) => graph.property(&path.element(*position)?, key),
+                TestSide::Literal(lit) => Some(*lit),
+            };
+            pass &= op.compare(read(left)?, read(right)?)?;
+        }
+        Some(pass)
     }
 }
 
@@ -988,8 +1212,9 @@ type MatchRow = SmallVec<[u32; 4]>;
 /// The elements a join compares, one per shared variable.
 type JoinKeyValue<'a, GT> = SmallVec<[GraphElement<'a, GT>; 2]>;
 
-/// Whether `matcher` is a series of steps with no filter on the whole path, whose last level
-/// [`GraphEvaluator::count_rows`] counts without keeping it.
+/// Whether `matcher` is a series of steps whose last level [`GraphEvaluator::count_rows`] counts
+/// without keeping it: one with no filter on the whole path, or only a WHERE that compares
+/// properties.
 fn counts_last_level<GT: GraphTypes>(matcher: &PathPatternMatch<GT>) -> bool {
     fn parts<GT: GraphTypes>(all: &[PathPatternMatch<GT>]) -> bool {
         all.iter().all(|p| match p {
@@ -1000,6 +1225,18 @@ fn counts_last_level<GT: GraphTypes>(matcher: &PathPatternMatch<GT>) -> bool {
     }
     match matcher {
         PathPatternMatch::Match(_) => true,
+        // A series with a WHERE that compares properties is counted when it is the whole pattern.
+        PathPatternMatch::Concat(only, ValueFilter::Always, _)
+            if matches!(
+                only.as_slice(),
+                [PathPatternMatch::Concat(_, ValueFilter::Compare(..), _)]
+            ) =>
+        {
+            only.iter().all(|p| match p {
+                PathPatternMatch::Concat(inner, ..) => parts(inner),
+                _ => false,
+            })
+        }
         PathPatternMatch::Concat(inner, ValueFilter::Always, _) => parts(inner),
         _ => false,
     }
@@ -1428,7 +1665,8 @@ pub(crate) mod count_tests {
                 };
                 assert_eq!(counted_stats.work.get(), work, "{matcher:?}");
             } else {
-                assert_eq!(counted_stats.work.get(), stats.work.get(), "{matcher:?}");
+                // A count needs no order of the steps back to a bound node, so it may read less.
+                assert!(counted_stats.work.get() <= stats.work.get(), "{matcher:?}");
             }
         }
     }
