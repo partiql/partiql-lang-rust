@@ -11,6 +11,7 @@ use crate::session::property_graph;
 use crate::session::suggest;
 use crate::session::value::row_to_value;
 use crate::session::{Commands, PqliteSession, RunOutcome};
+use crate::snapshot::Snapshot;
 use crate::storage::is_system_table;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -19,7 +20,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// only place to find them.
 const SCHEMA_ROWS: u64 = 1000;
 
-fn rows(n: u64) -> String {
+/// `0 rows`, `1 row`, `2 rows`
+pub(super) fn rows_text(n: u64) -> String {
     format!("{n} row{}", if n == 1 { "" } else { "s" })
 }
 
@@ -118,7 +120,7 @@ impl PqliteSession {
             .collect();
         let width = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
         for (name, (_, n)) in names.iter().zip(&tables) {
-            writeln!(out, "{name:width$}  {}", rows(*n))?;
+            writeln!(out, "{name:width$}  {}", rows_text(*n))?;
         }
         Ok(())
     }
@@ -132,14 +134,15 @@ impl PqliteSession {
             let key = quoted.map_or_else(|| name.to_lowercase(), |n| n.replace("\"\"", "\""));
             tables.retain(|(table, _)| *table == key);
             if tables.is_empty() {
-                let hint = suggest::table_or_graph(self.db.as_deref(), &key);
+                let snapshot = self.db.as_ref().and_then(|db| Snapshot::new(db).ok());
+                let hint = suggest::table_or_graph(snapshot.as_deref(), &key);
                 return Err(format!("there is no table {name}{hint}").into());
             }
         } else if tables.is_empty() {
             return self.show_tables(out);
         }
         for (table, n) in tables {
-            write!(out, "{} ({})", suggest::as_written(&table), rows(n))?;
+            write!(out, "{} ({})", suggest::as_written(&table), rows_text(n))?;
             match n > SCHEMA_ROWS {
                 true => writeln!(out, ", columns from a sample, its first {SCHEMA_ROWS} rows")?,
                 false => writeln!(out)?,
