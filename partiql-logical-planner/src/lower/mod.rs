@@ -8,6 +8,7 @@
 mod cast;
 mod datetime;
 mod expr;
+mod group_alias;
 mod json;
 mod literal;
 mod property_graph;
@@ -446,8 +447,10 @@ impl<'a> Lowerer<'a> {
         let pre_group = scope.prefix(scope.len());
         self.lower_group_and_having(select, scope, &pre_group, clauses)?;
 
+        let grouped = clauses.group_by.as_ref().map_or(&[][..], |g| &g.items);
+        let cx = Cx::new(scope, Clause::Select).aggregates_over(&pre_group);
         let projection =
-            self.lower_projection(&select.project.node, scope, &pre_group, project_all_mode)?;
+            self.lower_projection(&select.project.node, grouped, cx, project_all_mode)?;
         let projection = clauses.projection.insert(projection);
         if let Some(group_by) = &clauses.group_by {
             group_by.substitute_keys(projection);
@@ -479,7 +482,7 @@ impl<'a> Lowerer<'a> {
         clauses: &mut SelectClauses,
     ) -> Result<()> {
         if let Some(group_by) = &select.group_by {
-            clauses.group_by = Some(self.lower_group_by(&group_by.node, scope)?);
+            clauses.group_by = Some(self.lower_group_by(&group_by.node, select, scope)?);
         }
 
         if let Some(having) = &select.having {
@@ -700,6 +703,7 @@ impl<'a> Lowerer<'a> {
     fn lower_group_by(
         &mut self,
         group_by: &GroupByExpr,
+        select: &Select,
         scope: &mut Scope<'_>,
     ) -> Result<GroupKeys> {
         let strategy = match group_by.strategy {
@@ -709,20 +713,58 @@ impl<'a> Lowerer<'a> {
         };
 
         // Keys see the FROM names but not each other.
-        let mut keys = vec![];
-        for key in &group_by.keys {
-            let key = &key.node;
-            let expr = self.lower_expr(&key.expr, Cx::new(scope, Clause::GroupBy))?;
-            let alias = key.as_alias.clone().or_else(|| infer_alias(&key.expr));
-            keys.push((alias, expr));
+        let group_as = group_by.group_as_alias.as_ref();
+        let keys: Vec<_> = group_by.keys.iter().map(|key| &key.node).collect();
+        let named = group_alias::named_items(select, &keys, group_as, scope, self.catalog);
+        let columns: Vec<_> = keys
+            .iter()
+            .map(|key| self.lower_expr(&key.expr, Cx::new(scope, Clause::GroupBy)))
+            .collect();
+
+        // The items that cannot be read without their alias, except one that is another key as a
+        // whole. If there is one, the query is not valid without its aliases.
+        let item_cx = Cx::new(scope, Clause::GroupBy).coerce(true);
+        let mut needed = vec![None; keys.len()];
+        for (item, needed) in named.iter().zip(&mut needed) {
+            if let Some(item) = item.as_ref().filter(|item| item.needs_alias) {
+                *needed = Some(self.lower_expr(item.expr, item_cx)?);
+            }
+        }
+        let use_aliases = needed
+            .iter()
+            .flatten()
+            .any(|expr| !columns.iter().flatten().any(|column| column == expr));
+
+        let mut keys_and_names = vec![];
+        let mut items: Vec<(usize, SymbolPrimitive)> = vec![];
+        for (i, column) in columns.into_iter().enumerate() {
+            let Some(item) = named[i]
+                .as_ref()
+                .filter(|item| use_aliases || item.same_column)
+            else {
+                let key = keys[i];
+                let alias = key.as_alias.clone().or_else(|| infer_alias(&key.expr));
+                keys_and_names.push((alias, column?));
+                continue;
+            };
+            // `GROUP BY x, x` groups by one key
+            if items.iter().all(|(index, _)| *index != item.index) {
+                let expr = match needed[i].take() {
+                    Some(expr) => expr,
+                    None => self.lower_expr(item.expr, item_cx)?,
+                };
+                keys_and_names.push((Some(item.name.clone()), expr));
+                items.push((item.index, item.name.clone()));
+            }
         }
 
         let mut group_keys = GroupKeys {
             strategy,
             keys: vec![],
+            items,
             group_as_alias: group_by.group_as_alias.as_ref().map(|a| a.value.clone()),
         };
-        for (alias, expr) in keys {
+        for (alias, expr) in keys_and_names {
             let (alias, generated) = match alias {
                 Some(alias) => (alias, false),
                 None => (self.fresh_name(), true),
@@ -739,14 +781,13 @@ impl<'a> Lowerer<'a> {
     fn lower_projection(
         &mut self,
         projection: &Projection,
-        scope: &Scope<'_>,
-        pre_group: &Scope<'_>,
+        grouped: &[(usize, SymbolPrimitive)],
+        cx: Cx<'_>,
         project_all_mode: ProjectAllMode,
     ) -> Result<BindingsOp> {
-        let cx = Cx::new(scope, Clause::Select).aggregates_over(pre_group);
         let op = match &projection.kind {
             ProjectionKind::ProjectStar => BindingsOp::ProjectAll(project_all_mode),
-            ProjectionKind::ProjectList(items) => self.lower_project_list(items, cx)?,
+            ProjectionKind::ProjectList(items) => self.lower_project_list(items, grouped, cx)?,
             ProjectionKind::ProjectPivot(pivot) => BindingsOp::Pivot(logical::Pivot {
                 key: self.lower_expr(&pivot.key, cx)?,
                 value: self.lower_expr(&pivot.value, cx)?,
@@ -759,9 +800,12 @@ impl<'a> Lowerer<'a> {
         Ok(op)
     }
 
+    /// `grouped` has the items that a GROUP BY key names ([`grouped_item`]), each with the name of
+    /// its key: such an item reads the key.
     fn lower_project_list(
         &mut self,
         items: &[ast::AstNode<ProjectItem>],
+        grouped: &[(usize, SymbolPrimitive)],
         cx: Cx<'_>,
     ) -> Result<BindingsOp> {
         let mut exprs = Vec::with_capacity(items.len());
@@ -769,7 +813,10 @@ impl<'a> Lowerer<'a> {
             let ProjectItem::ProjectExpr(item) = &item.node else {
                 return Err(nyi("SELECT <expr>.*"));
             };
-            let expr = self.lower_select_item(&item.expr, cx.coerce(true))?;
+            let expr = match grouped.iter().find(|(grouped, _)| *grouped == i) {
+                Some((_, key)) => key_ref(&key.value),
+                None => self.lower_select_item(&item.expr, cx.coerce(true))?,
+            };
             let alias = item
                 .as_alias
                 .clone()
@@ -900,11 +947,21 @@ struct SelectClauses {
     limit_offset: Option<BindingsOp>,
 }
 
+/// A reference to the GROUP BY key `name`.
+fn key_ref(name: &str) -> ValueExpr {
+    ValueExpr::VarRef(
+        BindingsName::CaseSensitive(Cow::Owned(name.to_string())),
+        VarRefType::Local,
+    )
+}
+
 /// A lowered GROUP BY, waiting for the query's aggregates.
 struct GroupKeys {
     strategy: logical::GroupingStrategy,
     /// `(alias, key expression)`
     keys: Vec<(String, ValueExpr)>,
+    /// The SELECT items that a key names, by index, each with the name of that key.
+    items: Vec<(usize, SymbolPrimitive)>,
     group_as_alias: Option<String>,
 }
 
@@ -919,10 +976,7 @@ impl GroupKeys {
         };
         for (_, expr) in project.exprs.iter_mut() {
             if let Some((alias, _)) = self.keys.iter().find(|(_, key)| key == expr) {
-                *expr = ValueExpr::VarRef(
-                    BindingsName::CaseSensitive(Cow::Owned(alias.clone())),
-                    VarRefType::Local,
-                );
+                *expr = key_ref(alias);
             }
         }
     }

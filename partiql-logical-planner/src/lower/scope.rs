@@ -131,7 +131,7 @@ impl<'p> Scope<'p> {
     }
 
     /// Whether any visible binding is named `name`.
-    fn binds(&self, name: &SymbolPrimitive) -> bool {
+    pub fn binds(&self, name: &SymbolPrimitive) -> bool {
         self.levels()
             .flat_map(|level| &level.bindings)
             .any(|b| names_match(name, &b.name.value))
@@ -229,7 +229,7 @@ impl<'s> Cx<'s> {
 
 /// Whether reference `name` matches `binding`: exactly if the reference is quoted, else
 /// case-insensitively.
-fn names_match(name: &SymbolPrimitive, binding: &str) -> bool {
+pub(super) fn names_match(name: &SymbolPrimitive, binding: &str) -> bool {
     match name.case {
         CaseSensitivity::CaseSensitive => name.value == binding,
         _ => unicase::eq(name.value.as_str(), binding),

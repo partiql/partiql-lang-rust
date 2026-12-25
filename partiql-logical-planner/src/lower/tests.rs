@@ -1,11 +1,14 @@
 use super::*;
 use crate::LogicalPlanner;
 use assert_matches::assert_matches;
+use indexmap::IndexSet;
 use partiql_catalog::catalog::{MutableCatalog, PartiqlCatalog, TypeEnvEntry};
 use partiql_logical::graph::PathElement;
 use partiql_logical::BindingsOp::Project;
 use partiql_logical::ValueExpr;
-use partiql_types::PartiqlShape;
+use partiql_types::{
+    PartiqlShape, PartiqlShapeBuilder, Static, StructConstraint, StructField, StructType,
+};
 
 #[test]
 fn test_plan_non_existent_fns() {
@@ -2291,4 +2294,44 @@ fn node_count_grows_with_the_expression() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The key of `SELECT 1 AS b FROM t GROUP BY b` is the alias only if the catalog says that `t` has
+/// no column `b`.
+#[test]
+fn group_by_alias_when_the_table_has_no_such_column() {
+    let mut shapes = PartiqlShapeBuilder::default();
+    let int = shapes.new_static(Static::Int);
+    let mut table = |fields: &[&str], open| {
+        let fields = fields
+            .iter()
+            .map(|name| StructField::new(name, int.clone()));
+        let row = shapes.new_struct(StructType::new(IndexSet::from([
+            StructConstraint::Open(open),
+            StructConstraint::Fields(fields.collect()),
+        ])));
+        shapes.new_bag_of(row)
+    };
+    let cases = [
+        (table(&["a", "B"], false), false),
+        (table(&["a"], false), true),
+        (table(&["a"], true), false),
+    ];
+    for (table, is_alias) in cases {
+        let mut catalog = PartiqlCatalog::default();
+        let _oid = catalog.add_type_entry(TypeEnvEntry::new("t", &[], table));
+        let catalog = catalog.to_shared_catalog();
+        let parsed = partiql_parser::Parser::default()
+            .parse("SELECT 1 AS b FROM t GROUP BY b")
+            .expect("parses");
+        for resolution in [VarRefResolution::Dynamic, VarRefResolution::Static] {
+            let planner = LogicalPlanner::with_var_resolution(&catalog, resolution);
+            let plan = planner.lower(&parsed).expect("lowers");
+            let key = plan.operators().iter().find_map(|op| match op {
+                BindingsOp::GroupBy(group_by) => group_by.exprs.get("b"),
+                _ => None,
+            });
+            assert_eq!(matches!(key, Some(ValueExpr::Lit(_))), is_alias, "{key:?}");
+        }
+    }
 }
