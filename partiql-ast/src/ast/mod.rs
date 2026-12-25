@@ -66,7 +66,7 @@ impl fmt::Display for Statement {
 pub enum DdlOp {
     /// `CREATE TABLE <symbol>` or `CREATE TABLE <symbol> AS (<query>)`
     CreateTable(CreateTable),
-    /// `DROP TABLE <Ident>`
+    /// `DROP TABLE <name> [RESTRICT | CASCADE]` (SQL:2023 §11.21)
     DropTable(DropTable),
     /// `CREATE INDEX ON <Ident> (<expr> [, <expr>]...)`
     CreateIndex(CreateIndex),
@@ -95,6 +95,9 @@ pub struct CreateTable {
 pub struct DropTable {
     #[visit(skip)]
     pub table_name: SymbolPrimitive,
+    /// `None` when the statement has neither word, which means `RESTRICT`. SQL:2023 requires one.
+    #[visit(skip)]
+    pub behavior: Option<DropBehavior>,
 }
 
 #[derive(Visit, Clone, Debug, PartialEq)]

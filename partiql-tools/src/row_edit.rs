@@ -98,7 +98,11 @@ pub(crate) fn set_value(
         (Found::End(end), step) => {
             let mut added = vec![];
             if let UpdateStep::Key(name) = step {
-                let name = name_text(name);
+                let (BindingsName::CaseSensitive(name) | BindingsName::CaseInsensitive(name)) =
+                    name
+                else {
+                    return Err(EditError::Target(format!("{target} cannot be added")));
+                };
                 if name.len() > MAX_NAME_LEN_BYTES as usize {
                     return Err(EditError::Target(format!(
                         "a name of {} bytes is longer than an attribute's name can be, \
@@ -259,13 +263,6 @@ fn place(target: &UpdateTarget, steps: usize) -> String {
             steps: target.steps[..inner].to_vec(),
         }
         .to_string(),
-    }
-}
-
-fn name_text<'a>(name: &'a BindingsName<'_>) -> &'a str {
-    match name {
-        BindingsName::CaseSensitive(s) | BindingsName::CaseInsensitive(s) => s,
-        _ => "",
     }
 }
 
@@ -491,7 +488,6 @@ mod tests {
         set(&full, &at(end - 1), Some(&int(1))).unwrap();
     }
 
-    /// A value within the depth limit can pass it in its place.
     #[test]
     fn an_added_name_keeps_the_limit_of_a_name() {
         let row = tuple(&[]);
@@ -519,6 +515,7 @@ mod tests {
         assert_eq!(set(&row, &unquoted, None), Ok(tuple(&[("b", int(2))])));
     }
 
+    /// A value within the depth limit can pass it in its place.
     #[test]
     fn a_value_too_deep_in_its_place_is_an_error() {
         let row = tuple(&[("l", nested(100))]);

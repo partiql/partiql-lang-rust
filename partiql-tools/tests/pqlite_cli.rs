@@ -2364,6 +2364,10 @@ fn errors_say_what_to_change() {
             "Error: table not found: persn. Did you mean person?\n",
         ),
         (
+            "DROP TABLE persn",
+            "Error: table not found: persn. Did you mean person?\n",
+        ),
+        (
             "help",
             "Error: 'help' is not a table, property graph or variable here. In the REPL, the \
              command is .help\n",
@@ -2514,6 +2518,10 @@ fn session_text(session: &PqliteSession, sql: &str) -> Result<String, String> {
     Ok(text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
+const CREATE_PEOPLE: &str = "CREATE PROPERTY GRAPH g VERTEX TABLES (person KEY (id)) \
+     EDGE TABLES (knows KEY (src, dst) SOURCE KEY (src) REFERENCES person (id) \
+     DESTINATION KEY (dst) REFERENCES person (id))";
+
 /// A session with a graph in memory sees a row that another process changed or deleted, and a new
 /// row that has the id of a deleted one.
 #[test]
@@ -2527,9 +2535,7 @@ fn another_process_changes_the_tables_of_a_kept_graph() {
     };
     run("CREATE TABLE person AS (SELECT * FROM << {'id': 1}, {'id': 2} >>)");
     run("CREATE TABLE knows AS (SELECT * FROM << {'src': 1, 'dst': 2} >>)");
-    run("CREATE PROPERTY GRAPH g VERTEX TABLES (person KEY (id)) \
-         EDGE TABLES (knows KEY (src, dst) SOURCE KEY (src) REFERENCES person (id) \
-         DESTINATION KEY (dst) REFERENCES person (id))");
+    run(CREATE_PEOPLE);
     let ids =
         "SELECT VALUE v.id FROM GRAPH_TABLE (g MATCH (a) COLUMNS (a.id AS id)) AS v ORDER BY v.id";
     let session = PqliteSession::open(&dbp, DebugFlags::default()).unwrap();
@@ -2545,6 +2551,13 @@ fn another_process_changes_the_tables_of_a_kept_graph() {
     assert!(read().unwrap_err().contains("22G0L"));
     run("DELETE FROM knows WHERE dst = 9");
     assert_eq!(read(), Ok("[ 5, 6 ]".to_string()));
+    // The same tables and graph made again, with as many rows
+    let drops = "DROP PROPERTY GRAPH g RESTRICT; DROP TABLE person; DROP TABLE knows;";
+    run(&format!(
+        "{drops} CREATE TABLE person AS (SELECT * FROM << {{'id': 7}}, {{'id': 8}} >>); \
+         CREATE TABLE knows; {CREATE_PEOPLE}"
+    ));
+    assert_eq!(read(), Ok("[ 7, 8 ]".to_string()));
 }
 
 /// Two processes that change one row at the same time lose no change: each `UPDATE` that says it
@@ -2595,6 +2608,7 @@ fn the_first_changed_row_stamps_the_schema_version() {
     for (none, some) in [
         ("DELETE FROM t WHERE a = 9", "DELETE FROM t WHERE a = 1"),
         ("UPDATE t SET b = 1 WHERE a = 9", "UPDATE t SET b = 1"),
+        ("CREATE TABLE u", "DROP TABLE u"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let dbp = dir.path().join("v.pqlite");
@@ -2614,4 +2628,20 @@ fn the_first_changed_row_stamps_the_schema_version() {
         assert!(ok, "{err}");
         assert_eq!(version(), 6);
     }
+}
+
+/// The most assignments the planner takes are also as many as a row of the query can hold.
+#[test]
+fn the_longest_update_changes_a_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let dbp = dir.path().join("w.pqlite");
+    let assignments: Vec<String> = (0..1023).map(|i| format!("a{i} = {i}")).collect();
+    let script = format!(
+        "CREATE TABLE t AS (SELECT * FROM << {{'id': 1}} >>); UPDATE t SET {}; \
+         SELECT VALUE [x.id, x.a0, x.a1022] FROM t AS x",
+        assignments.join(", ")
+    );
+    let (ok, out, err) = run_exec(&script, Some(&dbp));
+    assert!(ok, "{err}");
+    assert!(out.contains("[1, 0, 1022]"), "{out}");
 }
