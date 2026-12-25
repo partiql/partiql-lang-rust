@@ -43,27 +43,37 @@ type RowKey = heed::types::Bytes;
 
 type RowDb = heed::Database<RowKey, heed::types::Bytes>;
 
-/// Which rows a table has in one snapshot. Two snapshots of one open database that give a table the
-/// same version hold the same rows of it, whichever process wrote them.
+/// The key of a table's write count is this and the table's name, in the unnamed database.
+const WRITES_KEY_PREFIX: &[u8] = b"\0w";
+
+/// LMDB's longest key, and so the longest table name.
+const MAX_KEY_BYTES: usize = 511;
+
+/// Which rows a table has in one snapshot. Two snapshots of one file that give a table the same
+/// version hold the same rows of it, whichever process wrote them.
 ///
-/// This holds because rows are only ever appended, each under the key after the last: a committed
-/// row never changes or goes, and no table is dropped. A write that rolls back frees its row ids
-/// for the next one, but no snapshot ever has its rows. A way to change or remove rows, such as
-/// UPDATE, DELETE or DROP TABLE, breaks this: it must change the version too, for example with a
-/// counter stored for each table. The test `rows_are_only_appended` lists the ways to write. The
-/// test support has more: `inject_row_for_tests` can overwrite a row, and the version then stays
-/// the same, so a test must not match a kept graph after it.
+/// Every write to a table adds one to its `writes` in the same transaction, and the count never
+/// starts again. A write that rolls back takes its count with it, but no snapshot has its rows.
+///
+/// The rest of the version is for the files of a pqlite from before the count, which can also still
+/// open a file that has counts, and does not add to them. All it can do to a table's rows is append
+/// some, so two of its writes with one count between them differ in `rows`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableVersion {
-    rows: u64,
-    last_key: Option<Vec<u8>>,
+    /// See [`HeedDB::table_writes`].
+    pub writes: u64,
+    /// The number of rows.
+    pub rows: u64,
+    /// The key of the last row.
+    pub last_key: Option<Vec<u8>>,
 }
 
-impl TableVersion {
-    /// How many rows the table has.
-    pub fn rows(&self) -> u64 {
-        self.rows
-    }
+/// The key of the write count of the table `name`. Names that differ only past the longest key
+/// share one count, which then changes more often than it has to.
+fn writes_key(name: &str) -> Vec<u8> {
+    let mut key = [WRITES_KEY_PREFIX, name.as_bytes()].concat();
+    key.truncate(MAX_KEY_BYTES);
+    key
 }
 
 /// Drop without `commit` rolls back. `key_buf` is reused across pushes.
@@ -221,9 +231,6 @@ fn normalize_db_path(path: &Path) -> PathBuf {
     }
 }
 
-/// How many times `read_txn_at` opens a txn to learn its snapshot's commit id.
-const READ_TXN_ID_TRIES: usize = 3;
-
 /// The named-database handles are valid only while the env is alive, so they
 /// live together with it.
 #[derive(Debug)]
@@ -320,6 +327,7 @@ impl HeedDB {
             return Err(StorageError::TableExists(name.to_string()));
         }
         tables.put(&mut wtxn, name, tables_value)?;
+        self.count_write(&mut wtxn, name)?;
         Ok(TableWriter {
             wtxn,
             table,
@@ -441,7 +449,7 @@ impl HeedDB {
         if is_system_table(name) {
             return Err(StorageError::SystemTableReadOnly(name.to_string()));
         }
-        let wtxn = self.env.write_txn()?;
+        let mut wtxn = self.env.write_txn()?;
         // Catalog membership defines existence for reads (see `open_table`), so
         // the append path checks it too: a table absent from `_tables` is not
         // appendable, matching what a subsequent SELECT would see. `_tables`
@@ -477,6 +485,7 @@ impl HeedDB {
             }
             None => 0,
         };
+        self.count_write(&mut wtxn, name)?;
         Ok(TableWriter {
             wtxn,
             table,
@@ -495,28 +504,6 @@ impl HeedDB {
         self.id
     }
 
-    /// A read txn and the id of the commit its snapshot holds, or `None` for the id if commits
-    /// kept landing while it opened. The id is the last committed transaction's both before and
-    /// after the txn opens; ids only grow. Cached decoded graphs are keyed by it, so any commit
-    /// makes them unreachable.
-    ///
-    /// Known window: LMDB writes a commit's meta page before it publishes the commit to new
-    /// readers, so for a moment the id read here can be one past the snapshot's. A row read in
-    /// that moment is cached under the newer id. Rows are append-only today (no UPDATE, DELETE or
-    /// DROP TABLE), so the bytes under a row key never change and this cannot give a wrong
-    /// graph. Before rows can change, the key must take the snapshot's own id (`mdb_txn_id`),
-    /// which heed 0.20 does not expose.
-    pub fn read_txn_at(&self) -> Result<(heed::RoTxn<'_>, Option<u64>), StorageError> {
-        for _ in 0..READ_TXN_ID_TRIES {
-            let before = self.env.info().last_txn_id;
-            let txn = self.env.read_txn()?;
-            if self.env.info().last_txn_id == before {
-                return Ok((txn, Some(before as u64)));
-            }
-        }
-        Ok((self.env.read_txn()?, None))
-    }
-
     /// Open the named table for read. Returns `TableMissing` if no named
     /// database called `name` exists in the env (i.e., the table was never
     /// created or was dropped).
@@ -530,6 +517,31 @@ impl HeedDB {
             .ok_or_else(|| StorageError::TableMissing(name.to_string()))
     }
 
+    /// How many times the table `name` was written to, as `txn` sees it: 0 if only by a pqlite from
+    /// before the count, which leaves it as it is. A row never changes while the count stays.
+    pub fn table_writes(&self, txn: &heed::RoTxn<'_>, name: &str) -> Result<u64, StorageError> {
+        let counts = self.default_db.remap_key_type::<heed::types::Bytes>();
+        let Some(count) = counts.get(txn, &writes_key(name))? else {
+            return Ok(0);
+        };
+        let count = <[u8; 8]>::try_from(count).map_err(|_| {
+            StorageError::Codec(format!(
+                "the write count of table {} is {} bytes, expected 8 (u64 LE)",
+                quoted_name(name),
+                count.len()
+            ))
+        })?;
+        Ok(u64::from_le_bytes(count))
+    }
+
+    /// Counts a write to the table `name`, which `wtxn` makes. Everything that adds, changes or
+    /// removes rows, or drops the table, must call this.
+    fn count_write(&self, wtxn: &mut heed::RwTxn<'_>, name: &str) -> Result<(), StorageError> {
+        let count = self.table_writes(wtxn, name)? + 1;
+        let counts = self.default_db.remap_key_type::<heed::types::Bytes>();
+        Ok(counts.put(wtxn, &writes_key(name), &count.to_le_bytes())?)
+    }
+
     /// The version of the table `name` in the snapshot of `txn`, which must be a read transaction:
     /// a write transaction also sees its own rows, and those can still roll back.
     pub fn table_version(
@@ -539,6 +551,7 @@ impl HeedDB {
     ) -> Result<TableVersion, StorageError> {
         let table = self.open_table(txn, name)?;
         Ok(TableVersion {
+            writes: self.table_writes(txn, name)?,
             rows: table.len(txn)?,
             last_key: table.last(txn)?.map(|(key, _)| key.to_vec()),
         })
@@ -614,7 +627,7 @@ impl HeedDB {
 #[doc(hidden)]
 impl HeedDB {
     /// Test-only: write `payload` at `row_id` bypassing the encoder, so tests
-    /// can inject malformed rows. Overwriting a row does not change the table's [`TableVersion`].
+    /// can inject malformed rows.
     pub fn inject_row_for_tests(&self, table: &str, row_id: u64, payload: &[u8]) {
         let mut wtxn = self.env.write_txn().unwrap();
         let tbl: heed::Database<heed::types::Bytes, heed::types::Bytes> = self
@@ -624,6 +637,7 @@ impl HeedDB {
             .expect("row db must exist");
         let key = row_id.to_be_bytes();
         tbl.put(&mut wtxn, &key[..], payload).unwrap();
+        self.count_write(&mut wtxn, table).unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -650,6 +664,7 @@ impl HeedDB {
         for (id, row) in (0u64..).zip(rows) {
             db.put(&mut wtxn, &id.to_be_bytes()[..], row).unwrap();
         }
+        self.count_write(&mut wtxn, table).unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -761,19 +776,11 @@ mod tests {
         assert_eq!(tables.get(&rtxn, "widgets").unwrap().unwrap(), &value[..]);
     }
 
-    /// The snapshot id grows with each commit, and two open databases have different numbers.
     #[test]
-    fn read_txn_at_id_grows_with_each_commit() {
+    fn two_open_databases_have_different_numbers() {
         let dir = tempfile::tempdir().unwrap();
-        let db = open_bootstrapped(&dir.path().join("ids.pqlite"));
-        let (txn, first) = db.read_txn_at().unwrap();
-        drop(txn);
-        let first = first.expect("no commit races here");
-        db.set_schema_version(2).unwrap();
-        let (txn, second) = db.read_txn_at().unwrap();
-        drop(txn);
-        assert!(second.expect("no race") > first);
-        let other = open_bootstrapped(&dir.path().join("other.pqlite"));
+        let db = open_bootstrapped(&dir.path().join("a.pqlite"));
+        let other = open_bootstrapped(&dir.path().join("b.pqlite"));
         assert_ne!(db.id(), other.id());
     }
 
@@ -1205,17 +1212,18 @@ mod tests {
         );
     }
 
-    /// Every write of this file, by the function that has it. Only `create_table` and
-    /// `open_table_for_append` give a writer of a table's rows, and that writer only appends. A new
-    /// one that changes or removes rows must change [`TableVersion`] too.
+    /// Every write of this file, by the function that has it, and whether the function counts it.
+    /// One that adds, changes or removes a table's rows must, or [`TableVersion`] is wrong.
+    /// `push_row` writes for the two functions that make a writer, which count.
     #[test]
-    fn rows_are_only_appended() {
+    fn every_write_of_rows_is_counted() {
         let source = include_str!("storage.rs");
         let (source, _) = source
             .split_once("#[cfg(any(test, feature = \"test-support\"))]")
             .expect("the test support comes after the code");
         let mut function = "";
         let mut writes = vec![];
+        let mut counted = vec![];
         for line in source.lines().map(str::trim) {
             let name = line.strip_prefix("pub ").unwrap_or(line);
             if let Some(name) = name.strip_prefix("fn ") {
@@ -1225,8 +1233,12 @@ mod tests {
             if write.iter().any(|w| line.contains(w)) && !line.starts_with("//") {
                 writes.push(function);
             }
+            if line.contains("self.count_write(") {
+                counted.push(function);
+            }
         }
         writes.dedup();
+        assert_eq!(counted, ["create_table", "open_table_for_append"]);
         assert_eq!(
             writes,
             [
@@ -1236,6 +1248,7 @@ mod tests {
                 "create_property_graph",
                 "drop_property_graph",
                 "open_table_for_append",
+                "count_write",
                 "set_schema_version",
             ]
         );
@@ -1267,5 +1280,75 @@ mod tests {
         assert_ne!(version("t"), one);
         let missing = db.table_version(&db.read_txn().unwrap(), "missing");
         assert!(matches!(missing, Err(StorageError::TableMissing(_))));
+        assert_eq!((version("t").writes, version("u").writes), (3, 1));
+    }
+
+    /// A row that changes in place, and rows that go and come back, change the version, also after
+    /// the file is opened again.
+    #[test]
+    fn a_table_version_changes_with_the_same_rows_and_last_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.pqlite");
+        let db = open_bootstrapped(&path);
+        let mut writer = db.create_table("t", &tables_value("t")).unwrap();
+        writer.push_row(&[1]).unwrap();
+        writer.commit().unwrap();
+        let version = |db: &HeedDB| db.table_version(&db.read_txn().unwrap(), "t").unwrap();
+        let first = version(&db);
+        db.inject_row_for_tests("t", 0, &[2]);
+        let second = version(&db);
+        assert_ne!(second, first);
+        drop(db);
+        let db = HeedDB::open(&path).unwrap();
+        assert_eq!(version(&db), second);
+        db.replace_table_for_tests("t", &[&[1]]);
+        let third = version(&db);
+        assert_eq!((third.rows, &third.last_key), (first.rows, &first.last_key));
+        assert_eq!([first.writes, second.writes, third.writes], [1, 2, 3]);
+    }
+
+    /// A pqlite from before the write count appends without counting. Each of its appends still
+    /// changes the version, before the first counted write to the table and after one.
+    #[test]
+    fn an_append_that_is_not_counted_changes_the_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_bootstrapped(&dir.path().join("t.pqlite"));
+        db.inject_table_for_tests("t");
+        let version = || db.table_version(&db.read_txn().unwrap(), "t").unwrap();
+        assert_eq!(version().writes, 0);
+        let mut versions = vec![version()];
+        for row in 0u64..6 {
+            if row == 3 {
+                let mut writer = db.open_table_for_append("t").unwrap();
+                writer.push_row(&[1]).unwrap();
+                writer.commit().unwrap();
+            } else {
+                let mut wtxn = db.env().write_txn().unwrap();
+                let table: RowDb = db.env().open_database(&wtxn, Some("t")).unwrap().unwrap();
+                table.put(&mut wtxn, &row.to_be_bytes()[..], &[1]).unwrap();
+                wtxn.commit().unwrap();
+            }
+            assert!(!versions.contains(&version()), "{row}");
+            versions.push(version());
+        }
+        assert_eq!(version().writes, 1);
+    }
+
+    /// Every name that a table can have has a write count.
+    #[test]
+    fn the_longest_table_names_have_write_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_bootstrapped(&dir.path().join("t.pqlite"));
+        let name = "x".repeat(MAX_KEY_BYTES);
+        let writer = db.create_table(&name, &tables_value(&name)).unwrap();
+        writer.commit().unwrap();
+        let mut writer = db.open_table_for_append(&name).unwrap();
+        writer.push_row(&[1]).unwrap();
+        writer.commit().unwrap();
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(db.table_writes(&rtxn, &name).unwrap(), 2);
+        drop(rtxn);
+        let longer = format!("{name}x");
+        assert!(db.create_table(&longer, &tables_value(&longer)).is_err());
     }
 }
