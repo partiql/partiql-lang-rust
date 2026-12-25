@@ -27,7 +27,7 @@ use crate::error::{count_u16, EngineError, Result};
 use crate::expr::{
     AggFunc, Expr, GroupSteps, Inst, Program, ProgramBuilder, SubqueryCall, TopRows,
 };
-use crate::graph_match::{GraphSiteCode, GroupSiteCode, Routine, SiteOutput};
+use crate::graph_match::{GraphSiteCode, GroupSiteCode, Routine, SiteOutput, VarReg};
 use crate::hash_join::{BatchSite, JoinSite, Sides};
 use crate::lower_ir::{
     self, Aggregate, Batch, Collect, Cond, Distinct, Filter, GraphSite, GroupAgg, GroupSite, Join,
@@ -1653,7 +1653,7 @@ impl<'q> Emitter<'q> {
             .var_regs
             .iter()
             .zip(site.read.iter())
-            .map(|(&reg, read)| read.get().then_some(reg))
+            .map(|(&reg, read)| VarReg::new(reg, read.get()))
             .collect();
         let index = count_u16(self.asm.b.graph.sites.len(), "graph matches")?;
         self.asm.b.graph.sites.push(GraphSiteCode {
@@ -1691,7 +1691,7 @@ impl<'q> Emitter<'q> {
             depth: group.depth,
             var: group.var,
             name: group.name.clone(),
-            var_reg: group.read[group.var].get().then_some(group.var_reg),
+            var_reg: VarReg::new(group.var_reg, group.read[group.var].get()),
             routine: Routine {
                 entry,
                 result: group.value,
