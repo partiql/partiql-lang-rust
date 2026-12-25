@@ -1,10 +1,9 @@
 //! The topology of a graph: everything but its payloads.
 
-use super::canonical::CanonicalOrder;
+use super::canonical::{CanonicalOrder, LazyOrder};
 use super::tally::LabelTally;
 use super::{EdgeEnds, GEdgeId, GElemRef, GLabelId, GNodeId, GraphBuildError, GraphIndex};
 use std::fmt::{Debug, Formatter};
-use std::sync::OnceLock;
 
 /// A graph's ids, labels, edge ends, adjacency index and canonical order, without its payloads.
 ///
@@ -38,7 +37,7 @@ pub struct GraphTopology {
     /// The ends of each edge, by edge position.
     ends: Box<[EdgeEnds]>,
     index: GraphIndex,
-    order: OnceLock<CanonicalOrder>,
+    order: LazyOrder,
     tally: LabelTally,
 }
 
@@ -191,7 +190,7 @@ impl GraphTopology {
             label_nodes,
             ends: ends.into_boxed_slice(),
             index: GraphIndex::empty(),
-            order: OnceLock::new(),
+            order: LazyOrder::default(),
             tally: LabelTally::default(),
         };
         topology.index = GraphIndex::build(&topology);
@@ -321,11 +320,12 @@ impl GraphTopology {
 
     /// The canonical order, sorted by the first read of it.
     pub(super) fn order(&self) -> &CanonicalOrder {
-        self.order.get_or_init(|| CanonicalOrder::new(self))
+        self.order.get(self)
     }
 
-    /// The heap memory it holds, in bytes, without what the allocator adds (EXPERIMENTAL). The
-    /// canonical order counts before it is sorted too, so this never changes.
+    /// The most heap memory it holds, in bytes, without what the allocator adds (EXPERIMENTAL).
+    /// It has the canonical order, which the first comparison or hash sorts, from the start, so
+    /// it never changes.
     pub fn heap_bytes(&self) -> usize {
         size_of_val(&*self.ids)
             + size_of_val(&*self.id_offsets)
