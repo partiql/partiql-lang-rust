@@ -77,6 +77,18 @@ pub enum StatementOutcome {
         timing: StatementTiming,
         debug: DebugCapture,
     },
+    Delete {
+        table_name: BindingsName<'static>,
+        rows: u64,
+        timing: StatementTiming,
+        debug: DebugCapture,
+    },
+    Update {
+        table_name: BindingsName<'static>,
+        rows: u64,
+        timing: StatementTiming,
+        debug: DebugCapture,
+    },
     CreateTable {
         table_name: BindingsName<'static>,
         canonical_key: String,
@@ -103,17 +115,21 @@ impl StatementOutcome {
         match self {
             StatementOutcome::CreateTableAs { debug, .. }
             | StatementOutcome::InsertInto { debug, .. }
+            | StatementOutcome::Delete { debug, .. }
+            | StatementOutcome::Update { debug, .. }
             | StatementOutcome::CreateTable { debug, .. }
             | StatementOutcome::CreatePropertyGraph { debug, .. }
             | StatementOutcome::DropPropertyGraph { debug, .. } => debug,
         }
     }
 
-    /// Rows written, or `None` for DDL that writes no rows.
+    /// Rows written or removed, or `None` for DDL that writes no rows.
     pub fn rows(&self) -> Option<u64> {
         match self {
             StatementOutcome::CreateTableAs { rows, .. }
-            | StatementOutcome::InsertInto { rows, .. } => Some(*rows),
+            | StatementOutcome::InsertInto { rows, .. }
+            | StatementOutcome::Delete { rows, .. }
+            | StatementOutcome::Update { rows, .. } => Some(*rows),
             StatementOutcome::CreateTable { .. }
             | StatementOutcome::CreatePropertyGraph { .. }
             | StatementOutcome::DropPropertyGraph { .. } => None,
@@ -124,6 +140,8 @@ impl StatementOutcome {
         match self {
             StatementOutcome::CreateTableAs { timing, .. }
             | StatementOutcome::InsertInto { timing, .. }
+            | StatementOutcome::Delete { timing, .. }
+            | StatementOutcome::Update { timing, .. }
             | StatementOutcome::CreateTable { timing, .. }
             | StatementOutcome::CreatePropertyGraph { timing, .. }
             | StatementOutcome::DropPropertyGraph { timing, .. } => timing,

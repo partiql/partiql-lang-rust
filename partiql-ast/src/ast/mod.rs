@@ -131,11 +131,12 @@ pub enum DmlOp {
     Insert(Insert),
     /// `INSERT INTO <expr> VALUE <expr> [AT <expr>]` [ON CONFLICT WHERE <expr> DO NOTHING]`
     InsertValue(InsertValue),
-    /// `SET <assignment>...`
+    /// The `SET <assignment> [, <assignment>]...` of an UPDATE. The table and its alias are the
+    /// statement's `from_clause`.
     Set(Set),
     /// `REMOVE <expr>`
     Remove(Remove),
-    /// DELETE
+    /// DELETE. The table and its alias are the statement's `from_clause`.
     Delete(Delete),
 }
 
@@ -200,7 +201,7 @@ pub struct InsertValue {
 #[derive(Visit, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Set {
-    pub assignment: Assignment,
+    pub assignments: Vec<Assignment>,
 }
 
 /// Represents `<expr> = <expr>` in a DML SET operation.  Note that in this case, `=` is representing

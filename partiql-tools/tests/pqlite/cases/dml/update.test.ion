@@ -1,0 +1,313 @@
+// UPDATE changes the rows for which WHERE is true.
+'''
+  CREATE TABLE t;
+  INSERT INTO t << {'id': 1, 'a': 1, 'b': 'x'}, {'id': 2, 'a': 2, 'b': 'y'}, {'id': 3, 'a': NULL}, {'id': 4} >>;
+  CREATE TABLE deep;
+  INSERT INTO deep << {'id': 1, 'n': {'k': [1, {'z': 3}], 'K': 0, 's': 'text', 'bag': << 1 >>, 'null': NULL}} >>;
+  CREATE TABLE mixed;
+  INSERT INTO mixed << {'a': 1}, 2 >>;
+'''
+
+// Every expression reads the row from before the statement
+{
+  sql: '''
+    UPDATE t SET a = b, b = a WHERE a < 3
+  ''',
+  expect: { affected_rows: 2 }
+}
+
+{
+  sql: '''
+    SELECT VALUE x FROM t AS x
+  ''',
+  expect: $bag::[{ id: 1, a: "x", b: 1 }, { id: 2, a: "y", b: 2 }, { id: 3, a: null }, { id: 4 }]
+}
+
+// So does a subquery
+{
+  sql: '''
+    UPDATE t AS x SET a = (SELECT COUNT(*) AS c FROM t AS y WHERE y.id >= x.id)
+  ''',
+  expect: { affected_rows: 4 }
+}
+
+{
+  sql: '''
+    SELECT VALUE x FROM t AS x
+  ''',
+  expect: $bag::[{ id: 1, a: 4, b: 1 }, { id: 2, a: 3, b: 2 }, { id: 3, a: 2 }, { id: 4, a: 1 }]
+}
+
+// An absent attribute goes to the end, and MISSING removes one
+{
+  sql: '''
+    UPDATE t SET c = [a], b = MISSING, no_such_attribute = MISSING WHERE id < 3
+  ''',
+  expect: { affected_rows: 2 }
+}
+
+{
+  sql: '''
+    UPDATE t SET "C" = 0, "a" = NULL WHERE id = 2
+  ''',
+  expect: { affected_rows: 1 }
+}
+
+{
+  sql: '''
+    SELECT VALUE x FROM t AS x
+  ''',
+  expect: $bag::[{ id: 1, a: 4, c: [4] }, { id: 2, a: null, c: [3], C: 0 }, { id: 3, a: 2 }, { id: 4, a: 1 }]
+}
+
+// An unquoted name is the first attribute that matches in any case. A row that keeps its value
+// counts too.
+{
+  sql: '''
+    UPDATE t SET C = c WHERE id = 2
+  ''',
+  expect: { affected_rows: 1 }
+}
+
+{
+  sql: '''
+    UPDATE t SET a = 5 WHERE id > 100
+  ''',
+  expect: { affected_rows: 0 }
+}
+
+{
+  sql: '''
+    SELECT VALUE x FROM t AS x WHERE x.id = 2
+  ''',
+  expect: $bag::[{ id: 2, a: null, c: [3], C: 0 }]
+}
+
+// Steps into tuples and lists
+{
+  sql: '''
+    UPDATE deep SET n.k[1].z = 'new', n.k[0] = n.k[1].z, n.k[2] = n.k, n['w'] = {'v': id}
+  ''',
+  expect: { affected_rows: 1 }
+}
+
+{
+  sql: '''
+    SELECT VALUE d.n FROM deep AS d
+  ''',
+  expect: $bag::[{ k: [3, { z: "new" }, [1, { z: 3 }]], K: 0, s: "text", bag: $bag::[1], 'null': null, w: { v: 1 } }]
+}
+
+{
+  sql: '''
+    UPDATE deep SET n."K" = MISSING
+  ''',
+  expect: { affected_rows: 1 }
+}
+
+// MISSING stays as an element of a list
+{
+  sql: '''
+    UPDATE deep SET n.k = [1, 2], n.w = MISSING
+  ''',
+  expect: { affected_rows: 1 }
+}
+
+{
+  sql: '''
+    UPDATE deep SET n.k[0] = MISSING
+  ''',
+  expect: { affected_rows: 1 }
+}
+
+{
+  sql: '''
+    SELECT VALUE d.n FROM deep AS d WHERE d.n.k[1] = 2
+  ''',
+  expect: $bag::[{ k: [$missing::null, 2], s: "text", bag: $bag::[1], 'null': null }]
+}
+
+{
+  sql: '''
+    UPDATE deep SET n.s.x = 1
+  ''',
+  expect: { error: "n.s is a scalar, not a tuple" }
+}
+
+{
+  sql: '''
+    UPDATE deep SET n."null".x = 1
+  ''',
+  expect: { error: "is NULL, not a tuple" }
+}
+
+{
+  sql: '''
+    UPDATE deep SET n.bag[0] = 1
+  ''',
+  expect: { error: "is a bag, not a list" }
+}
+
+{
+  sql: '''
+    UPDATE deep SET n.k.x = 1
+  ''',
+  expect: { error: "is a list, not a tuple" }
+}
+
+{
+  sql: '''
+    UPDATE deep SET n[0] = 1
+  ''',
+  expect: { error: "is a tuple, not a list" }
+}
+
+{
+  sql: '''
+    UPDATE deep SET n.k[3] = 1
+  ''',
+  expect: { error: "index 3 is past the end of n.k, a list of 2 elements" }
+}
+
+{
+  sql: '''
+    UPDATE deep SET n.none.x = 1
+  ''',
+  expect: { error: "n.none is absent, so n.none.x cannot be set" }
+}
+
+{
+  sql: '''
+    UPDATE deep SET deep.n = 1
+  ''',
+  expect: { error: "a SET target starts with an attribute, not with the table or its alias" }
+}
+
+{
+  sql: '''
+    UPDATE deep SET n = 1, n.k = 2
+  ''',
+  expect: { error: "the SET targets n and n.k overlap" }
+}
+
+{
+  sql: '''
+    UPDATE deep SET n.k = 1, N."k" = 2
+  ''',
+  expect: { error: "the SET targets n.k and N.\"k\" overlap" }
+}
+
+{
+  sql: '''
+    UPDATE deep SET n = COUNT(id)
+  ''',
+  expect: { error: "the WHERE and SET of an UPDATE cannot have an aggregate function" }
+}
+
+{
+  sql: '''
+    UPDATE deep SET n = INTERVAL '1' DAY
+  ''',
+  expect: { error: "an interval value cannot be stored" }
+}
+
+{
+  sql: '''
+    UPDATE deep AS d SET n."k" = 1, n."K" = 2
+  ''',
+  expect: { affected_rows: 1 }
+}
+
+// All rows or none
+{
+  sql: '''
+    UPDATE mixed SET a = 9
+  ''',
+  expect: { error: "row 2: a row is a scalar, not a tuple" }
+}
+
+{
+  sql: '''
+    UPDATE mixed AS m SET a = 9 WHERE m.a = 1
+  ''',
+  expect: { affected_rows: 1 }
+}
+
+{
+  sql: '''
+    SELECT VALUE m FROM mixed AS m
+  ''',
+  expect: $bag::[{ a: 9 }, 2]
+}
+
+{
+  sql: '''
+    UPDATE ghost SET a = 1
+  ''',
+  expect: { error: "table not found: ghost" }
+}
+
+{
+  sql: '''
+    UPDATE _tables SET name = 'x'
+  ''',
+  expect: { error: "cannot UPDATE system table \"_tables\"" }
+}
+
+{
+  sql: '''
+    UPDATE s.t SET a = 1
+  ''',
+  expect: { error: "Not yet implemented: UPDATE target other than a bare table name" }
+}
+
+{
+  sql: '''
+    UPDATE t SET (a, b) = (1, 2)
+  ''',
+  expect: { error: "unexpected" }
+}
+
+// A computed value that is MISSING removes an attribute, and stays as an element of a list
+{
+  sql: '''
+    CREATE TABLE computed AS (SELECT * FROM << {'id': 1, 'a': 1, 'b': 2, 'l': [1, 2]} >>)
+  ''',
+  expect: { created_table: { name: ["computed"], rows: 1 } }
+}
+
+{
+  sql: '''
+    UPDATE computed AS x SET a = x.none, b = x.none + 1, l[0] = x.none
+  ''',
+  expect: { affected_rows: 1 }
+}
+
+{
+  sql: '''
+    SELECT VALUE x FROM computed AS x
+  ''',
+  expect: $bag::[{ id: 1, l: [$missing::null, 2] }]
+}
+
+// The position that the engine adds to each row is not a name of the statement
+{
+  sql: '''
+    UPDATE computed SET id = "$__row"
+  ''',
+  expect: { affected_rows: 1 }
+}
+
+{
+  sql: '''
+    DELETE FROM computed WHERE "$__row" = 0
+  ''',
+  expect: { affected_rows: 0 }
+}
+
+{
+  sql: '''
+    SELECT VALUE x FROM computed AS x
+  ''',
+  expect: $bag::[{ l: [$missing::null, 2] }]
+}

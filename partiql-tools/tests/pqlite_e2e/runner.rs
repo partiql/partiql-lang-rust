@@ -306,13 +306,15 @@ fn match_statement_outcome(outcome: &StatementOutcome, expect: &Element) -> Resu
         )
     })?;
     match outcome {
-        StatementOutcome::InsertInto { rows, .. } => {
+        StatementOutcome::InsertInto { rows, .. }
+        | StatementOutcome::Delete { rows, .. }
+        | StatementOutcome::Update { rows, .. } => {
             expect_struct_has_only(expect_struct, &["affected_rows"])?;
             let expected_rows = expect_struct
                 .get("affected_rows")
                 .and_then(|el| el.as_i64())
                 .ok_or_else(|| {
-                    format!("expected `affected_rows: <int>` in expect for INSERT; got {expect}")
+                    format!("expected `affected_rows: <int>` in expect for DML; got {expect}")
                 })?;
             if expected_rows as u64 != *rows {
                 return Err(format!(
