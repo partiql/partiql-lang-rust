@@ -34,10 +34,10 @@ use partiql_logical::{
 use partiql_value::BindingsName;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use crate::builtins::{FnSymTab, FN_SYM_TAB};
-use scope::{BindingKind, Clause, Cx, Scope, SelectAlias};
+use scope::{BindingKind, Clause, Cx, Scope};
 
 pub(crate) use property_graph::lower_property_graph;
 
@@ -69,6 +69,12 @@ enum Position {
     ElementProperty,
 }
 
+/// How many expression nodes the ORDER BY keys of one statement may copy from its SELECT lists
+/// ([`Lowerer::copy_select_item`]): each key that names a SELECT alias is a copy of the aliased
+/// expression. The typed planner's `partiql_irgen::MAX_PLAN_SIZE` allows as many copied nodes,
+/// each of which it counts twice.
+pub(crate) const MAX_COPIED_NODES: usize = 1_000_000;
+
 /// Lowers one query into a [`LogicalPlan`].
 pub(crate) struct Lowerer<'a> {
     catalog: &'a dyn SharedCatalog,
@@ -96,6 +102,8 @@ pub(crate) struct Lowerer<'a> {
     position: Position,
     /// The catalog tables that names resolved to.
     tables: RefCell<Vec<BindingsName<'static>>>,
+    /// The expression nodes that ORDER BY keys have copied so far ([`MAX_COPIED_NODES`]).
+    copied: Cell<usize>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -114,6 +122,7 @@ impl<'a> Lowerer<'a> {
             graph_aggregates: FxHashMap::default(),
             position: Position::Query,
             tables: RefCell::default(),
+            copied: Cell::default(),
         }
     }
 
@@ -362,9 +371,12 @@ impl<'a> Lowerer<'a> {
         }
 
         if let Some(order_by) = order_by {
-            let select_aliases = select_aliases(projection);
+            let select_aliases = match &*projection {
+                BindingsOp::Project(project) => project.exprs.as_slice(),
+                _ => &[],
+            };
             let cx = Cx {
-                select_aliases: Some(&select_aliases),
+                select_aliases: Some(select_aliases),
                 ..Cx::new(scope, Clause::OrderBy).aggregates_over(&pre_group)
             };
             clauses.order_by = Some(self.lower_order_by(order_by, cx)?);
@@ -712,7 +724,7 @@ impl<'a> Lowerer<'a> {
         if let Expr::VarRef(var) = key {
             if var.node.qualifier == ScopeQualifier::Unqualified {
                 if let Some(expr) = cx.select_alias(&var.node.name) {
-                    return Ok(expr.clone());
+                    return self.copy_select_item(expr);
                 }
             }
         }
@@ -839,21 +851,6 @@ impl GroupKeys {
             aggregate_exprs,
             group_as_alias: self.group_as_alias,
         })
-    }
-}
-
-/// The aliases of a SELECT list, for ORDER BY.
-fn select_aliases(projection: &BindingsOp) -> Vec<SelectAlias> {
-    match projection {
-        BindingsOp::Project(project) => project
-            .exprs
-            .iter()
-            .map(|(alias, expr)| SelectAlias {
-                alias: alias.clone(),
-                expr: expr.clone(),
-            })
-            .collect(),
-        _ => vec![],
     }
 }
 

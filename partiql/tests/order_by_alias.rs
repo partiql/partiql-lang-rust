@@ -1,6 +1,6 @@
 //! ORDER BY names a SELECT alias: both engines sort by the projected expression.
 
-use crate::common::eval_query;
+use crate::common::{eval_query, TestError};
 use crate::vm_runner::run_vm;
 use partiql_eval::plan::EvaluationMode;
 use partiql_value::Value;
@@ -276,4 +276,22 @@ fn alias_wins_over_an_attribute_inside_a_sort_key() {
         &format!("SELECT -t.a AS a FROM {T} ORDER BY t.a + 0"),
         "[{'a': -1}, {'a': -2}, {'a': -3}]",
     );
+}
+
+/// Keys that together copy too much of the SELECT list are a planning error on both engines.
+#[test]
+fn copies_past_the_limit_are_an_error() {
+    let list = vec!["0"; 2_000].join(", ");
+    let keys = vec!["x"; 1_000].join(", ");
+    let query = format!("SELECT [{list}] AS x FROM << 1 >> AS t ORDER BY {keys}");
+    let expected = "Limit exceeded: the ORDER BY keys repeat";
+    let Err(TestError::Lower(e)) = eval_query(&query, EvaluationMode::Permissive) else {
+        panic!("partiql-eval plans the query");
+    };
+    let eval = e.errors[0].to_string();
+    assert!(eval.starts_with(expected), "partiql-eval: {eval}");
+    let vm = run_vm(&Value::Missing, false, usize::MAX, &query)
+        .result
+        .expect_err("partiql-vm plans the query");
+    assert!(vm.starts_with(expected), "partiql-vm: {vm}");
 }
