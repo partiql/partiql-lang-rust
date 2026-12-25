@@ -74,8 +74,8 @@ pub struct GraphAnalysis {
     /// For a `GRAPH_TABLE`, the name of each `COLUMNS` item, in order.
     pub columns: Vec<SymbolPrimitive>,
     /// Each reference to an element variable, by the id of its `VarRef`. For the
-    /// `(g MATCH ...)` form, only those where the WHERE of a node or edge pattern reads a
-    /// property of the variable that the same pattern declares.
+    /// `(g MATCH ...)` form, only those where a WHERE reads a property of a variable that the
+    /// pattern of the WHERE declares, and that binds one element there.
     pub references: HashMap<NodeId, ElementReference>,
     /// For a `GRAPH_TABLE`, each aggregate over a group variable, by the id of its `CallAgg`.
     pub aggregates: HashMap<NodeId, GraphAggregate>,
@@ -289,12 +289,10 @@ pub fn analyze_graph_match(
                     };
                     expr.visit(&mut outside);
                 }
-                if let (Some(expr), Locals::Only(locals, NonLocal::Element)) =
-                    (site.expr, &site.locals)
-                {
+                if let Some(expr) = site.expr {
                     expr.visit(&mut OwnRefs {
                         vars: &collector.vars,
-                        locals,
+                        site,
                         references: &mut analysis.references,
                         nodes: vec![],
                         property_roots: HashSet::new(),
@@ -624,6 +622,16 @@ struct WhereSite<'a> {
     /// The path pattern the WHERE is inside, from 0; `None` for the graph pattern's WHERE and
     /// for `COLUMNS`.
     path: Option<usize>,
+}
+
+impl WhereSite<'_> {
+    /// Whether `var` binds one element here, or a list of them.
+    fn degree(&self, var: &Declared) -> Degree {
+        match var.quantifier {
+            Some(q) if !self.scopes.contains(&q) => Degree::Group,
+            _ => Degree::Singleton,
+        }
+    }
 }
 
 /// Collects the element variables and the WHERE clauses of a pattern, tracking one scope per
@@ -1104,14 +1112,13 @@ fn property_root(path: &ast::Path) -> Option<NodeId> {
     }
 }
 
-/// Records where the WHERE of a node or edge pattern of the `(g MATCH ...)` form reads a property
-/// of the variable that the pattern declares. In this form a WHERE may also read other variables,
-/// or a whole payload, and those references are not recorded: an engine may test a WHERE that
-/// reads only its own element without evaluating it.
-struct OwnRefs<'s> {
+/// Records where a WHERE of the `(g MATCH ...)` form reads a property of a variable that the
+/// pattern of the WHERE declares, and that binds one element there. In this form a WHERE may also
+/// read other variables, or a whole payload, and those references are not recorded: an engine may
+/// test a WHERE that reads only its own elements without evaluating it.
+struct OwnRefs<'s, 'a> {
     vars: &'s [Declared],
-    /// The variable that the pattern declares, if it has one.
-    locals: &'s [usize],
+    site: &'s WhereSite<'a>,
     references: &'s mut HashMap<NodeId, ElementReference>,
     /// The ids of the AST nodes entered and not yet exited.
     nodes: Vec<NodeId>,
@@ -1122,7 +1129,7 @@ struct OwnRefs<'s> {
     nested: u32,
 }
 
-impl<'ast> Visitor<'ast> for OwnRefs<'_> {
+impl<'ast> Visitor<'ast> for OwnRefs<'_, '_> {
     fn enter_ast_node(&mut self, id: NodeId) -> Traverse {
         self.nodes.push(id);
         Traverse::Continue
@@ -1168,8 +1175,12 @@ impl<'ast> Visitor<'ast> for OwnRefs<'_> {
         let mut named = (0..self.vars.len())
             .filter(|v| refers_to(&var_ref.name, &self.vars[*v].var.name.value));
         if let (Some(variable), None) = (named.next(), named.next()) {
-            if self.locals.contains(&variable) {
-                let degree = Degree::Singleton;
+            let own = match &self.site.locals {
+                Locals::All => true,
+                Locals::Only(locals, _) => locals.contains(&variable),
+            };
+            let degree = self.site.degree(&self.vars[variable]);
+            if own && degree == Degree::Singleton {
                 self.references
                     .insert(id, ElementReference { variable, degree });
             }
@@ -1280,10 +1291,7 @@ impl<'s, 'a> RefCheck<'s, 'a> {
     }
 
     fn degree(&self, var: usize) -> Degree {
-        match self.vars[var].quantifier {
-            Some(q) if !self.site.scopes.contains(&q) => Degree::Group,
-            _ => Degree::Singleton,
-        }
+        self.site.degree(&self.vars[var])
     }
 }
 
@@ -2106,6 +2114,15 @@ mod tests {
         .expect("ok");
         let references: Vec<_> = own.references.values().map(|r| r.variable).collect();
         assert_eq!(references, vec![0]);
+        // The WHERE of a path reads its own variables, and `e` only inside its quantifier.
+        let path = analyze(
+            "(g MATCH (x) (-[e]-> () WHERE e.a = 1 AND x.a = 1){1,2} (y) WHERE y.a = 1 AND e.a = 1 AND x = 1)",
+            GraphForm::Match,
+        )
+        .expect("ok");
+        let mut references: Vec<_> = path.references.values().map(|r| r.variable).collect();
+        references.sort_unstable();
+        assert_eq!(references, vec![1, 2]);
     }
 
     #[test]

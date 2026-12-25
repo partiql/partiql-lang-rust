@@ -9,8 +9,9 @@ use crate::eval::graph::seed::{
     QuietContext, SeedHint, SeedIndexes, SeedMemo, SeedRead, SeedValue,
 };
 use crate::eval::{EvalContext, GraphWork};
+use partiql_graph::kernel::Operable;
 use partiql_graph::{FilterId, GraphHost};
-use partiql_graph_store::{StoreError, StoreKey};
+use partiql_graph_store::{Elem, StoreError, StoreKey};
 use partiql_value::datum::RefTupleView;
 use partiql_value::{BindingsName, ElemKey, GNodeId, SimpleGraph, Value};
 use rustc_hash::FxHashMap;
@@ -326,6 +327,28 @@ impl GraphHost for EvalHost<'_, '_> {
 
     fn failed(&self) -> bool {
         matches!(self.graph, HostGraph::Store(store) if store.failed())
+    }
+
+    fn property(&self, element: ElemKey, key: &BindingsName<'_>) -> Option<Operable<'_>> {
+        let HostGraph::Value(graph) = self.graph else {
+            return None;
+        };
+        // In strict mode an operator gives MISSING once the context holds an error.
+        if self.ctx.has_errors() {
+            return None;
+        }
+        // A step that finds no value is an error in strict mode.
+        let absent = (!self.strict).then_some(Operable::Absent);
+        let Some(Value::Tuple(tuple)) = graph.payload(Elem::from_key(element)?) else {
+            return absent;
+        };
+        match tuple.attr_position(key).and_then(|at| tuple.value_at(at)) {
+            Some(Value::Integer(i)) => Some(Operable::Int(*i)),
+            Some(Value::String(s)) => Some(Operable::Str(s)),
+            Some(Value::Null) => Some(Operable::Absent),
+            Some(_) => None,
+            None => absent,
+        }
     }
 
     fn node_where(&self, variable: &str, filters: &[FilterId], node: u64) -> Option<bool> {
