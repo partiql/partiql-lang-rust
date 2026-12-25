@@ -119,7 +119,7 @@ pqlite --debug ast,plan,program ...           # or --debug all (alias '*')
 pqlite completions <shell>                    # print a shell completion script (see Installation)
 ```
 
-**Multiple statements**
+### Multiple statements
 
 `exec` and the REPL both accept several `;`-separated statements in one input
 (`"CREATE TABLE t; INSERT INTO t SELECT * FROM << {'a': 1} >>; SELECT * FROM t"`).
@@ -145,7 +145,7 @@ In the REPL an entry runs once it ends with `;`, so a script can span several li
 - When stdin is not a terminal, `pqlite open` runs it as a script and exits, with 1 at the first
   failure. A REPL command such as `.match-work 5000000` goes on a line of its own, after a `;`.
 
-**Output formats** (`exec --format`)
+### Output formats (`exec --format`)
 
 ```
 text   (default) rows on stdout; per-statement summary and timing on stderr
@@ -185,7 +185,7 @@ Total Timing: (5 rows in 0.9ms, parse: 0.1ms, lower: 0.4ms, compile: 0.2ms, exec
 
 A single statement prints only the `Total Timing:` line.
 
-**REPL meta commands**
+### REPL meta commands
 
 ```
 .help
@@ -214,14 +214,14 @@ wrote is undone, and the session goes on. It takes effect at the next row the st
 statement that works on one row for long goes on until a second Ctrl-C, which ends pqlite. LMDB
 undoes an unfinished write then too.
 
-**REPL syntax highlighting**
+### REPL syntax highlighting
 
 The REPL colors keywords, literals, Ion literals, comments, and function calls as you
 type, using the parser's own lexer. An unclosed string or comment stays colored to the
 end of the entry. It's off when stdout isn't a terminal, `NO_COLOR` is set, `TERM=dumb`,
 or with `pqlite open --no-color <db>`.
 
-**Table names and variables**
+### Table names and variables
 
 A name resolves as [PartiQL's scoping rules](https://partiql.org/concepts/scopes) have it:
 
@@ -245,7 +245,7 @@ A name resolves as [PartiQL's scoping rules](https://partiql.org/concepts/scopes
 - A bare name is the table of its name in lowercase (`T` is `t`); a quoted one, of its name
   as written (`"T"`).
 
-**Table functions**
+### Table functions
 
 ```
 mem(rows, cols)      generated integer data (cols named 'a', 'b'; use cols<=2)
@@ -263,7 +263,7 @@ where a row should be is an error. Values nest at most 128 levels deep.
 An unquoted name reads a field of any case, so `t.id` reads `Id` or `ID`. A quoted name,
 `t."id"`, reads only `id`. A field that comes twice in a row reads as its first value.
 
-**CSV files**
+### CSV files
 
 ```
 pqlite exec --db shop.pqlite "CREATE TABLE orders AS (SELECT * FROM read('orders.csv'))"
@@ -307,7 +307,7 @@ SELECT * FROM read('export.txt', {'type': 'csv', 'delimiter': ';', 'conversion':
 needs a file, not a pipe. The file must be UTF-8. A row with too few or too many values is an error
 that names the line, and so is a quote that is not closed.
 
-**Graphs and JSON values in a file**
+### Graphs and JSON values in a file
 
 A struct annotated `$graph` in a field is a graph value, in the shape of the Ion `$graph::`
 literal (see `docs/graph-queries.md`). Its payloads are always PartiQL-encoded Ion, so
@@ -426,7 +426,38 @@ the same with or without it.
 prints a graph in its debug form, as `Simple(SimpleGraph { ... })`, so use `--format ion` to
 read one.
 
-**Property graphs over tables.** `CREATE PROPERTY GRAPH` (SQL/PGQ §11.19) names a graph whose
+### Changing data
+
+<!-- One subsection per statement. UPDATE, DELETE and DROP TABLE go after CREATE TABLE. -->
+
+#### INSERT
+
+`INSERT INTO t <source>` stores the rows of a SELECT. If the source is a bag, it stores one row
+per element:
+
+| Source | Rows added |
+|---|---|
+| `SELECT ...` | one per result row |
+| `<< {'a': 1}, {'a': 2} >>`, with or without parentheses | 2 |
+| `<< >>` | 0 |
+| `u`, the name of a table | one per row of `u`. `INSERT INTO t t` doubles `t` |
+| `[ {'a': 1}, {'a': 2} ]`, an array | 1, the array |
+| `{'a': 1}` or `5`, a tuple or a scalar | 1 |
+
+A source that is a bag is in memory as a whole. For a large table `u`,
+`INSERT INTO t SELECT VALUE x FROM u AS x` stores the same rows with less than half the memory of
+`INSERT INTO t u`. Parentheses around a source change nothing.
+
+#### CREATE TABLE
+
+`CREATE TABLE t AS (<< ... >>)` stores the bag as one row. To store its elements, write
+`CREATE TABLE t AS (SELECT VALUE x FROM << ... >> AS x)`.
+
+### Property graphs over tables
+
+<!-- The graph page goes at the end of this section. -->
+
+`CREATE PROPERTY GRAPH` (SQL/PGQ §11.19) names a graph whose
 vertices and edges are the rows of tables:
 
 ```
@@ -578,11 +609,13 @@ statement, `stdin()` for the whole process. They keep up to 64 MiB for this; pas
 if the first read stopped early (`LIMIT`), a second read is an error. Load such a source
 into a table first to read it more than once (`CREATE TABLE t AS SELECT * FROM stdin()`).
 
-**Queries run commands.** `exec()` runs any shell command and `curl()` fetches any URL, as
+### Queries run commands
+
+`exec()` runs any shell command and `curl()` fetches any URL, as
 the user running pqlite, from the text of a query alone. Treat a query you did not write,
 such as one that a script or an agent builds, as you would a shell script.
 
-**Examples**
+### Examples
 
 ```
 pqlite exec "SELECT * FROM mem(5, 2)"
@@ -603,29 +636,10 @@ pqlite exec --db repos.pqlite "INSERT INTO issues SELECT * FROM read('more.json'
 
 pqlite exec --db repos.pqlite "SELECT * FROM _tables"
 
-pqlite open repos.pqlite -> opens the REPL for commands like CREATE TABLE/INSERT directly 
+pqlite open repos.pqlite
 ```
 
-`INSERT INTO t <source>` stores the rows of a SELECT. If the source is a bag, it stores one row
-per element:
-
-| Source | Rows added |
-|---|---|
-| `SELECT ...` | one per result row |
-| `<< {'a': 1}, {'a': 2} >>`, with or without parentheses | 2 |
-| `<< >>` | 0 |
-| `u`, the name of a table | one per row of `u`. `INSERT INTO t t` doubles `t` |
-| `[ {'a': 1}, {'a': 2} ]`, an array | 1, the array |
-| `{'a': 1}` or `5`, a tuple or a scalar | 1 |
-
-A source that is a bag is in memory as a whole. For a large table `u`,
-`INSERT INTO t SELECT VALUE x FROM u AS x` stores the same rows with less than half the memory of
-`INSERT INTO t u`. Parentheses around a source change nothing.
-
-`CREATE TABLE t AS (<< ... >>)` stores the bag as one row. To store its elements, write
-`CREATE TABLE t AS (SELECT VALUE x FROM << ... >> AS x)`.
-
-**Size of a database**
+### Size of a database
 
 A database file grows as it is used, up to `--max-db-size`: 64 GiB by default on 64-bit macOS and
 Linux, and 1 GiB elsewhere. pqlite reserves this much address space, not disk space or memory. A
@@ -634,7 +648,7 @@ stay. The size is not stored in the file, so give the option each time, as in
 `pqlite --max-db-size 200G open big.pqlite`. A file larger than the limit still opens for reading.
 A database holds at most 1,024 tables, its system tables included.
 
-**Files**
+### Files
 
 ```
 <name>.pqlite         LMDB env
