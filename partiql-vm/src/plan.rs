@@ -8,6 +8,7 @@ use crate::builtins::BuiltinFunctions;
 use crate::catalog::ExecutionContext;
 use crate::error::{EngineError, Result};
 use crate::expr::{Coercion, Inst, Program};
+use crate::hash_join::{HashJoin, RowBatch, Use};
 use crate::hash_table::HashTable;
 use crate::json::SiteScratch;
 use crate::source::RegisterWriter;
@@ -20,13 +21,16 @@ use std::rc::Rc;
 #[cfg(test)]
 mod absent_fields;
 mod graph_run;
+mod join_run;
 
 /// Where a run of the dispatch loop stopped.
 pub(super) enum Exit {
     /// At `EmitRow`, with a result row in the output registers.
     Row,
-    /// At the `GraphYield` that ends a graph routine.
+    /// At the `GraphYield` that ends a routine another instruction runs.
     Yield,
+    /// At the `BatchEnd` after the last row of a batch's input.
+    BatchEnd,
 }
 use partiql_json::ops::{ClockDate, OpCx, UNUSED_DATE};
 use partiql_json::path::PathLimits;
@@ -430,6 +434,11 @@ pub struct PartiQLVM {
     sorters: Vec<Option<crate::sorter::Sorter>>,
     /// Hash tables for DISTINCT and the set operators (indexed by table id from bytecode).
     hash_tables: Vec<HashTable>,
+    /// The hash joins, and the batches of outer rows they read (indexed by id from bytecode).
+    joins: Vec<HashJoin>,
+    batches: Vec<RowBatch>,
+    /// The most bytes one join's table or one batch may keep.
+    join_share: usize,
     /// Whether each cursor's data source is open, so closing is idempotent.
     source_open: Vec<bool>,
     /// Each cursor's current row's position, if its rows are ordered.
@@ -464,6 +473,13 @@ fn query_clock(exec_context: &ExecutionContext) -> Result<Option<partiql_value::
         )),
         now => Ok(now.cloned()),
     }
+}
+
+/// The memory limit of a query's hash joins, split evenly between their tables and batches.
+fn join_share(compiled: &CompiledPlan, exec_context: &ExecutionContext) -> usize {
+    let code = &compiled.program.joins;
+    let parts = code.joins.len() + code.batches.len();
+    exec_context.max_join_memory() / parts.max(1)
 }
 
 impl PartiQLVM {
@@ -509,6 +525,7 @@ impl PartiQLVM {
             banks.push(Arena::new(4096));
         }
         let max_graph_bindings = exec_context.max_graph_bindings();
+        let join_share = join_share(&compiled, exec_context);
 
         let mut vm = PartiQLVM {
             compiled,
@@ -522,6 +539,9 @@ impl PartiQLVM {
             table_functions: exec_context.table_functions().clone(),
             sorters,
             hash_tables,
+            joins: Vec::new(),
+            batches: Vec::new(),
+            join_share,
             source_open: Vec::new(),
             positions: Vec::new(),
             scratch_floors: Vec::new(),
@@ -542,6 +562,7 @@ impl PartiQLVM {
             .map(SiteScratch::new)
             .collect();
         vm.reset_cursor_state();
+        vm.reset_joins();
 
         // Pre-create data sources from catalog
         vm.bind_cursors(exec_context)?;
@@ -602,6 +623,17 @@ impl PartiQLVM {
         for table in &mut self.hash_tables {
             table.free();
         }
+        self.reset_joins();
+    }
+
+    /// Give each hash join and batch a new state, which keeps nothing.
+    fn reset_joins(&mut self) {
+        let code = &self.compiled.program.joins;
+        self.joins.clear();
+        self.joins.resize_with(code.joins.len(), HashJoin::default);
+        self.batches.clear();
+        self.batches
+            .resize_with(code.batches.len(), RowBatch::default);
     }
 
     /// Forget which sources are open.
@@ -678,6 +710,7 @@ impl PartiQLVM {
         }
         self.table_functions = exec_context.table_functions().clone();
         self.max_graph_bindings = exec_context.max_graph_bindings();
+        self.join_share = join_share(&self.compiled, exec_context);
         self.json_clock = query_clock(exec_context)?;
         self.json_limits = PathLimits::default().with_max_steps(exec_context.max_json_steps());
         self.bind_cursors(exec_context)?;
@@ -771,8 +804,8 @@ impl<'vm> QueryIterator<'vm> {
                 let slots = &self.vm.registers[..self.vm.slot_count];
                 return Some(Ok(RegisterReader::new(slots)));
             }
-            Ok(Exit::Yield) => {
-                EngineError::IllegalState("GraphYield outside a graph routine".to_string())
+            Ok(Exit::Yield | Exit::BatchEnd) => {
+                EngineError::IllegalState("a routine's end outside the routine".to_string())
             }
             Err(e) => e,
         };
@@ -782,7 +815,7 @@ impl<'vm> QueryIterator<'vm> {
     }
 
     /// Run the bytecode from the current IP until `EmitRow` or `Halt`, or, in a `nested` run
-    /// of a graph routine, until its `GraphYield`. A nested run must not emit a row.
+    /// of a routine, until its `GraphYield` or `BatchEnd`. A nested run must not emit a row.
     pub(super) fn dispatch(
         &mut self,
         registers: &mut [ValueRef<'static>],
@@ -1037,6 +1070,61 @@ impl<'vm> QueryIterator<'vm> {
                 }
 
                 Inst::GraphYield if nested => return Some(Ok(Exit::Yield)),
+
+                // === Hash Join Instructions ===
+                Inst::JoinProbe { join } => self.join_probe(regs, *join),
+
+                Inst::JumpIfJoining { join, target } => {
+                    if self.vm.joins[*join as usize].running != Use::Rows {
+                        self.vm.ip = *target as usize;
+                    }
+                }
+
+                Inst::JoinKey {
+                    join,
+                    reg,
+                    first,
+                    target,
+                } => {
+                    let strict = compiled.mode == EvaluationMode::Strict;
+                    let reg = &mut regs[*reg as usize];
+                    *reg = match join_run::join_key(*reg, strict, &banks[1]) {
+                        Ok(key) => key,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    if *first {
+                        match self.vm.joins[*join as usize].is_settled(*reg, &banks[1]) {
+                            Ok(true) => self.vm.ip = *target as usize,
+                            Ok(false) => {}
+                            Err(e) => return Some(Err(e)),
+                        }
+                    }
+                }
+
+                Inst::JoinRow { join, reg, target } => {
+                    let room = self.vm.join_share;
+                    let join = &mut self.vm.joins[*join as usize];
+                    if join.running == Use::Rows {
+                        continue;
+                    }
+                    if let Err(e) = join.inner_key(regs[*reg as usize], room, &banks[1]) {
+                        return Some(Err(e));
+                    }
+                    if join.full {
+                        return Some(Ok(Exit::Yield));
+                    }
+                    self.vm.ip = *target as usize;
+                }
+
+                Inst::BatchReset { batch } => self.batch_reset(*batch),
+
+                Inst::BatchNext { batch, target } => match self.batch_next(regs, *batch) {
+                    Ok(true) => {}
+                    Ok(false) => self.vm.ip = *target as usize,
+                    Err(e) => return Some(Err(e)),
+                },
+
+                Inst::BatchEnd if nested => return Some(Ok(Exit::BatchEnd)),
 
                 Inst::GraphMatch { site, src, dst } => {
                     if let Err(e) = self.graph_match(as_static(regs), *site, *src, *dst) {
@@ -1708,14 +1796,15 @@ fn lower_key<'a>(
 
 /// A hash table key copied into the table's `bank`.
 fn copy_key(key: &[ValueRef<'_>], bank: &Arena) -> Vec<ValueRef<'static>> {
-    key.iter()
-        .map(|&value| {
-            let copied = copy_value_ref_to_bank(value, bank);
-            // Safety: the table's bank outlives its keys, which are dropped when it is
-            // reset; the same contract as the sorter's records.
-            unsafe { std::mem::transmute::<ValueRef<'_>, ValueRef<'static>>(copied) }
-        })
-        .collect()
+    key.iter().map(|&value| copy_static(value, bank)).collect()
+}
+
+/// `value` copied into `bank`, for what keeps it beside its bank.
+pub(crate) fn copy_static(value: ValueRef<'_>, bank: &Arena) -> ValueRef<'static> {
+    let copied = copy_value_ref_to_bank(value, bank);
+    // Safety: the bank outlives the values its owner keeps, which are dropped when it is
+    // reset; the same contract as the sorter's records.
+    unsafe { std::mem::transmute::<ValueRef<'_>, ValueRef<'static>>(copied) }
 }
 
 /// Copy a ValueRef's data into the given arena bank, returning a new ValueRef

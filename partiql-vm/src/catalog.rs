@@ -328,6 +328,9 @@ impl Default for CompilationContext {
     }
 }
 
+/// The default of [`ExecutionContext::max_join_memory`]: 1 GiB.
+pub const DEFAULT_MAX_JOIN_MEMORY: usize = 1 << 30;
+
 /// Registry that maps CatalogIds to ExecutionCatalog instances.
 ///
 /// Used during query execution to resolve CatalogIds (from ObjectIds in the compiled plan)
@@ -348,6 +351,8 @@ pub struct ExecutionContext {
     catalogs: FxHashMap<CatalogId, Box<dyn ExecutionCatalog>>,
     table_functions: HashMap<String, Arc<dyn TableFunction>>,
     max_graph_bindings: usize,
+    /// [`ExecutionContext::max_join_memory`].
+    max_join_memory: usize,
     /// The query clock, or `None` for the system clock when the query starts.
     now: Option<partiql_value::DateTime>,
     /// [`ExecutionContext::max_json_steps`].
@@ -361,6 +366,7 @@ impl ExecutionContext {
             catalogs: FxHashMap::default(),
             table_functions: HashMap::new(),
             max_graph_bindings: partiql_graph::DEFAULT_MAX_GRAPH_BINDINGS,
+            max_join_memory: DEFAULT_MAX_JOIN_MEMORY,
             now: None,
             max_json_steps: partiql_json::path::DEFAULT_MAX_JSON_STEPS,
         }
@@ -408,6 +414,20 @@ impl ExecutionContext {
     /// The most work the graph matches of one run may do together.
     pub fn max_graph_bindings(&self) -> usize {
         self.max_graph_bindings
+    }
+
+    /// The same context, with `bytes` as the most memory that the hash joins of one query may use to keep rows and
+    /// keys (EXPERIMENTAL). A query past it still gives the same result, but reads the inner side of a join more
+    /// than once. The limit is split evenly between the joins of the query. The default is
+    /// [`DEFAULT_MAX_JOIN_MEMORY`].
+    pub fn with_max_join_memory(mut self, bytes: usize) -> Self {
+        self.max_join_memory = bytes;
+        self
+    }
+
+    /// The most memory, in bytes, that the hash joins of one query may use to keep rows and keys (EXPERIMENTAL).
+    pub fn max_join_memory(&self) -> usize {
+        self.max_join_memory
     }
 
     /// Register a table function by name.

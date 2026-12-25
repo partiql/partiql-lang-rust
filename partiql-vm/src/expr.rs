@@ -3,6 +3,7 @@ use crate::cast;
 use crate::compare;
 use crate::error::{count_u16, EngineError, Result};
 use crate::graph_match::{GraphCallCode, GraphCode, GraphFunc};
+use crate::hash_join::JoinCode;
 use crate::json;
 use crate::overlaps;
 use crate::source::api::matches_any_case;
@@ -790,8 +791,44 @@ pub enum Inst {
         call: u16,
         dst: SlotId,
     },
-    /// End a routine that a graph instruction runs.
+    /// End a routine that another instruction runs in a nested run of the dispatch loop.
     GraphYield,
+    /// Answer the `EXISTS` of hash join `join`: its subquery's register gets an empty bag or a bag
+    /// of one row. Where the join can't answer, call the subquery, as [`Inst::Gosub`] does.
+    JoinProbe {
+        join: u16,
+    },
+    /// Jump if the subquery of `join` runs for its table, not to give its rows.
+    JumpIfJoining {
+        join: u16,
+        target: u32,
+    },
+    /// Make the inner key in `reg` its `eqg` key. If it is `first` in the WHERE and marking it would
+    /// change nothing, jump.
+    JoinKey {
+        join: u16,
+        reg: SlotId,
+        first: bool,
+        target: u32,
+    },
+    /// Give the inner key in `reg` to the table of `join`, then jump. If the subquery runs to give
+    /// its rows, do nothing.
+    JoinRow {
+        join: u16,
+        reg: SlotId,
+        target: u32,
+    },
+    /// Start `batch` again, and the joins that read its rows.
+    BatchReset {
+        batch: u16,
+    },
+    /// The next row of `batch`, or jump after the last.
+    BatchNext {
+        batch: u16,
+        target: u32,
+    },
+    /// The end of a batch's input.
+    BatchEnd,
     /// A JSON operator call: site `site` of `Program::json_sites` on the input in `input` and the `n` `PASSING`
     /// arguments in the registers from `passing` on, into `dst`. Handled in the VM loop, which holds each site's
     /// buffers.
@@ -1013,6 +1050,8 @@ pub struct Program {
     pub slot_count: u16,
     /// The graph matches, group aggregates and graph functions the program runs.
     pub(crate) graph: GraphCode,
+    /// The hash joins the program runs.
+    pub(crate) joins: JoinCode,
     /// The JSON operator calls, by the `site` of `Inst::Json`.
     pub(crate) json_sites: Vec<crate::json::JsonOp>,
     /// Strict mode, in which arithmetic on a value that is not a number fails.
@@ -1039,11 +1078,12 @@ const _: fn(&Program) = |program| {
         reg_count,
         slot_count,
         graph,
+        joins,
         json_sites,
         strict,
     } = program;
     sync(&(insts, consts, const_refs, keys));
-    sync(&(reg_count, slot_count, graph, json_sites, strict));
+    sync(&(reg_count, slot_count, graph, joins, json_sites, strict));
 };
 
 impl Clone for Program {
@@ -1072,6 +1112,7 @@ impl Clone for Program {
             reg_count: self.reg_count,
             slot_count: self.slot_count,
             graph: self.graph.clone(),
+            joins: self.joins.clone(),
             json_sites: self.json_sites.clone(),
             strict: self.strict,
         }
@@ -1090,6 +1131,7 @@ impl Program {
             reg_count: 0,
             slot_count: 0,
             graph: GraphCode::default(),
+            joins: JoinCode::default(),
             json_sites: Vec::new(),
             strict: false,
         }
@@ -2168,7 +2210,14 @@ impl Program {
             | Inst::GraphMatch { .. }
             | Inst::GraphGroup { .. }
             | Inst::GraphCall { .. }
-            | Inst::GraphYield => {
+            | Inst::GraphYield
+            | Inst::JoinProbe { .. }
+            | Inst::JumpIfJoining { .. }
+            | Inst::JoinKey { .. }
+            | Inst::JoinRow { .. }
+            | Inst::BatchReset { .. }
+            | Inst::BatchNext { .. }
+            | Inst::BatchEnd => {
                 return Err(EngineError::IllegalState(
                     "an instruction of the interpreter loop reached eval_inst".to_string(),
                 ));
@@ -2235,6 +2284,8 @@ pub struct ProgramBuilder {
     pub(crate) strict: bool,
     /// The graph matches, group aggregates and graph functions the program runs.
     pub(crate) graph: GraphCode,
+    /// The hash joins the program runs.
+    pub(crate) joins: JoinCode,
     /// The JSON operator calls, by the `site` of `Inst::Json`.
     json_sites: Vec<crate::json::JsonOp>,
 }
@@ -2252,6 +2303,7 @@ impl ProgramBuilder {
             calls: Vec::new(),
             strict: false,
             graph: GraphCode::default(),
+            joins: JoinCode::default(),
             json_sites: Vec::new(),
         }
     }
@@ -2337,6 +2389,7 @@ impl ProgramBuilder {
             reg_count: self.reg_count.max(self.next_reg),
             slot_count: self.slot_count,
             graph: self.graph,
+            joins: self.joins,
             json_sites: self.json_sites,
             strict: self.strict,
         }

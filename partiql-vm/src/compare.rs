@@ -423,15 +423,14 @@ pub(crate) fn distinct<'a>(items: &[ValueRef<'a>], arena: &'a Arena) -> Result<V
 
 /// A hash of keys (`eqg_key`) consistent with `eqg`: `eqg` values hash alike. It is keyed
 /// afresh for each hasher, so a query's data can't be chosen to make its values collide.
+#[derive(Debug, Default)]
 pub(crate) struct EqgHasher {
     keys: RandomState,
 }
 
 impl EqgHasher {
     pub(crate) fn new() -> Self {
-        EqgHasher {
-            keys: RandomState::new(),
-        }
+        EqgHasher::default()
     }
 
     pub(crate) fn hash(&self, key: &ValueRef<'_>) -> u64 {
@@ -1094,6 +1093,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A hash join looks a value up by its key's hash, so it must not miss a value that `=` finds.
+    #[test]
+    fn equal_values_share_a_key() {
+        let arena = Arena::default();
+        let mut v = values(&arena);
+        let offsets = [None, Some(0), Some(60), Some(-90)]
+            .map(|minutes| minutes.map_or(Offset::NONE, |m| Offset::minutes(m).unwrap()));
+        const HOUR: i64 = 3_600_000_000;
+        for offset in offsets {
+            for precision in [0, 6] {
+                for micros in [0, HOUR, 3 * HOUR / 2, 23 * HOUR] {
+                    v.extend(Time::from_parts(micros, offset, precision).map(ValueRef::Time));
+                    let at = Timestamp::from_parts(micros, offset, precision);
+                    v.extend(at.map(ValueRef::Timestamp));
+                }
+            }
+        }
+        v.extend([0, 1].map(|days| ValueRef::Date(Date::from_days(days).unwrap())));
+        let hasher = EqgHasher::new();
+        let mut equal = 0;
+        for a in &v {
+            for b in &v {
+                if let Ok(ValueRef::Bool(true)) = eq(*a, *b, &arena) {
+                    let (x, y) = (eqg_key(*a, &arena).unwrap(), eqg_key(*b, &arena).unwrap());
+                    assert_eq!(hasher.hash(&x), hasher.hash(&y), "{a:?} = {b:?}");
+                    assert!(
+                        matches!(eq(x, y, &arena), Ok(ValueRef::Bool(true))),
+                        "{a:?} = {b:?}"
+                    );
+                    equal += 1;
+                }
+            }
+        }
+        assert!(equal > v.len(), "few values are equal to another");
     }
 
     #[test]
