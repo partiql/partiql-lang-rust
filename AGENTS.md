@@ -101,7 +101,7 @@ Built-in table functions available inside queries: `mem(rows, cols)` (sequential
 
 ```bash
 cargo run --bin pqlite -- --debug program exec "SELECT t.a FROM mem(3, 2) t"
-cargo run --bin pqlite -- --debug ast,plan exec "SELECT 1"
+cargo run --bin pqlite -- --debug ast,plan exec "1 + 1"
 ```
 
 Inside the REPL, pass `--debug` at launch (`pqlite --debug plan open db.pqlite`); every subsequent statement prints its stage dump.
@@ -130,6 +130,7 @@ The VM lives in `partiql-vm/src/`:
 - `compile.rs` — Compiler pass 2: emits bytecode (`Inst` stream) from the IR; `PlanCompiler` is the entry point.
 - `expr.rs` — Defines `Inst` (typed register-machine instructions) and `Expr` (expression tree for fallback).
 - `plan.rs` — `CompiledPlan` struct holding the program, scan metadata, cursor info, constants.
+- `hash_join.rs`, `plan/join_run.rs` — `EXISTS` as a hash join: the kept keys and rows, and how the VM runs it.
 - `arena.rs` — Slot-based register arena for VM execution.
 - `value/` — `ValueRef`, `ValueOwned`, `Shape` (row schema known at compile time).
 - `source/` — Data source abstraction (`DataSourceImpl`, `RegisterWriter`, `ScanLayout`).

@@ -10,9 +10,10 @@ FROM GRAPH_TABLE (g MATCH (a:Person) -[:Knows]-> (b:Person)
                   COLUMNS (a.name AS who, b.name AS knows)) AS r
 ```
 
-Graph queries run on `partiql-eval`. `pqlite` does not run them. This page describes the
-`main` branch: `GRAPH_TABLE` evaluation and the APIs shown here are listed under Unreleased in
-the [CHANGELOG](../CHANGELOG.md), and the 0.15 crates do not have them.
+To try them at a prompt, use [`pqlite`](../partiql-tools/PQLITE.md#two-minute-start), which makes a
+graph from tables. From Rust, they run on `partiql-eval` and on `partiql-vm` (EXPERIMENTAL). This page
+describes the `main` branch: `GRAPH_TABLE` evaluation and the APIs shown here are listed under
+Unreleased in the [CHANGELOG](../CHANGELOG.md), and the 0.15 crates do not have them.
 
 - [Graph values](#graph-values)
 - [Build a graph](#build-a-graph)
@@ -346,7 +347,8 @@ fn run(query: &str, graph: Value) -> Value {
 have. They say so, and give their rows in `Permissive` mode only.
 
 The bytecode engine, `partiql-vm`, runs the same queries with the same matcher, so it gives
-the same rows and spends the same graph work. Register the graph as a catalog object that is
+the same rows and spends the same graph work, except in an `EXISTS` or `NOT EXISTS` that it runs
+as a hash join (see [the budget](#the-work-budget)). Register the graph as a catalog object that is
 a single value, and set the budget with `ExecutionContext::with_max_graph_bindings`. pqlite
 runs graph queries this way. Three gaps of the VM that are not about graphs remain:
 
@@ -1240,6 +1242,10 @@ SELECT COUNT(*) AS n FROM << 1, 2, 3 >> AS t, GRAPH_TABLE (g MATCH (a:Person), (
 the query's graph matching passed its limit of 40 units of work (max_graph_bindings) at path pattern 2 of 2
 ```
 
+`partiql-vm` spends less for an `EXISTS` or `NOT EXISTS` whose `WHERE` has an equality with the
+outer row: it runs the subquery a few times and keeps the keys. Such a query can finish on the VM
+where it reaches the limit on `partiql-eval`.
+
 A query whose only aggregates are `COUNT(*)` or `COUNT` of a literal that is not `NULL` or
 `MISSING`, over a single `GRAPH_TABLE` `FROM` item with no `AT`, no outer `WHERE`, no `GROUP BY`
 keys and no `GROUP AS`, counts the matches without building their rows. That holds when every
@@ -1280,12 +1286,12 @@ as building the rows raises it.
 A `GROUP BY` over a single graph match counts the matches of each element first, and then reads
 each key and each aggregate's input once per element, not once per match. That holds when the
 pattern has no quantified or parenthesized part, when the keys and inputs all read one element
-variable, and when no other column can raise an error. `COUNT` allows any value. `SUM` and `AVG`
-need an integer at every node that the variable's label admits, and `MIN` and `MAX` an integer at
-every one of them or a string at every one. In `Strict` mode a property that a key or a `COUNT`
-reads needs that too. The graph value keeps the result of this check, as described below for a
-`WHERE`. Over any other graph, a graph store or an edge's property, such a query reads each match.
-Either way the results and errors are the same, and only the work differs.
+variable, and when no other column can raise an error. `SUM` and `AVG` need an integer at every node
+that the variable's label admits, and `MIN` and `MAX` an integer at every one of them or a string at
+every one. `COUNT` allows any value in `Permissive` mode. In `Strict` mode, a property that a key or
+a `COUNT` reads needs what `MIN` and `MAX` need. The graph value keeps the result of this check, as
+described below for a `WHERE`. Over any other graph, a graph store or an edge's property, such a
+query reads each match. Either way the results and errors are the same, and only the work differs.
 
 In any match, a node `WHERE` that reads only its own variable and literals is evaluated once
 per node. It may use comparison, arithmetic, logical and string operators, `BETWEEN`,

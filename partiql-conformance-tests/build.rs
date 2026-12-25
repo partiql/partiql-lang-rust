@@ -10,6 +10,9 @@ const GENERATED: &str = "tests/partiql_tests";
 const GENERATED_EXTENDED: &str = "tests/partiql_tests_extended";
 
 /// The part of `partiql-tests-data-extended` that is generated, as a path below it.
+///
+/// `eval/primitives/functions/date_add.ion` cannot load: it expects timestamps with years outside 1
+/// to 9999, which the Ion decoder refuses.
 const EXTENDED_PART: [&str; 3] = ["eval", "primitives", "operators"];
 
 /// The modules the generated tests sit in, below `partiql_tests_extended`. Generating from the

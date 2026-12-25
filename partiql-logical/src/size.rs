@@ -10,7 +10,8 @@ use crate::{
 };
 use partiql_value::BindingsName;
 
-/// How many bytes of text count as one node.
+/// How many bytes of text count as one node. `partiql_irgen` has the same constant: change both
+/// together.
 const TEXT_UNIT_BYTES: usize = 32;
 
 impl ValueExpr {
@@ -79,7 +80,13 @@ impl ValueExpr {
                 args + match &c.func {
                     GraphElementFn::PropertyExists(name) => name_nodes(name),
                     GraphElementFn::IsLabeled(label) => label_nodes(label),
-                    _ => 0,
+                    GraphElementFn::ElementId
+                    | GraphElementFn::Same
+                    | GraphElementFn::AllDifferent
+                    | GraphElementFn::IsDirected
+                    | GraphElementFn::IsSourceOf
+                    | GraphElementFn::IsDestinationOf
+                    | GraphElementFn::PathLength => 0,
                 }
             }
             ValueExpr::GraphGroup(g) => g.element.node_count(),
@@ -113,7 +120,17 @@ fn lit_nodes(lit: &Lit) -> usize {
             .map(|(k, v)| text_nodes(k) + lit_nodes(v))
             .sum(),
         Lit::Bag(items) | Lit::List(items) => items.iter().map(lit_nodes).sum(),
-        _ => 0,
+        Lit::Null
+        | Lit::Missing
+        | Lit::Int8(_)
+        | Lit::Int16(_)
+        | Lit::Int32(_)
+        | Lit::Int64(_)
+        | Lit::Decimal(_)
+        | Lit::Double(_)
+        | Lit::Bool(_)
+        | Lit::DateTime(_)
+        | Lit::Interval(_) => 0,
     }
 }
 

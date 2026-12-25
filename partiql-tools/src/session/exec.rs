@@ -9,12 +9,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use partiql_ast::ast;
-use partiql_ast_passes::error::AstTransformationError;
+use partiql_ast_passes::error::{AstTransformError, AstTransformationError};
 use partiql_common::quote::quoted_name;
 use partiql_logical::{BindingsOp, LogicalPlan, LogicalStatement, PropertyGraphDef, UpdateTarget};
 use partiql_vm::value::{RegisterReader, Shape};
+use partiql_vm::EngineError;
 
 use crate::common;
+use crate::interrupt;
 use crate::row_edit::{read_changes, read_position, set_value, EditError};
 use crate::session::debug::DebugFlags;
 use crate::session::engine_error::engine_error;
@@ -22,10 +24,11 @@ use crate::session::naming::{canonical_table_key, normalize_query};
 use crate::session::outcome::{DebugCapture, StatementOutcome, StatementTiming};
 use crate::session::planner::{self, BagSource};
 use crate::session::property_graph;
+use crate::session::suggest;
 use crate::session::syntax_error::syntax_errors;
 use crate::session::GraphSettings;
 use crate::snapshot::Snapshot;
-use crate::storage::{self, HeedDB, RowChange, StorageError};
+use crate::storage::{self, HeedDB, RowChange, StorageError, TableWriter};
 
 /// Result of dispatching a statement. Queries hand back a `QueryHandle` so the
 /// caller can drain rows on its own terms; non-query statements are already
@@ -120,6 +123,9 @@ impl CountingRows<'_> {
     // Not `Iterator::next`: the row borrows `self`
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<partiql_vm::Result<RegisterReader<'_>>> {
+        if let Err(stop) = interrupt::check() {
+            return Some(Err(stop));
+        }
         let item = self.inner.next()?;
         if item.is_ok() {
             self.count += 1;
@@ -333,7 +339,10 @@ fn exec_ddl(
     match statement {
         LogicalStatement::CreateTable { table_name } => exec_create_table(table_name, ctx),
         LogicalStatement::DropPropertyGraph { name } => exec_drop_property_graph(name, ctx),
-        LogicalStatement::DropTable { table_name } => exec_drop_table(table_name, ctx),
+        LogicalStatement::DropTable {
+            table_name,
+            if_exists,
+        } => exec_drop_table(table_name, if_exists, ctx),
         other => Err(format!("unsupported statement: {other:?}").into()),
     }
 }
@@ -347,11 +356,16 @@ fn compile_query(
 ) -> Result<QueryHandle, Box<dyn std::error::Error>> {
     let compile_start = Instant::now();
     let snapshot = ctx.snapshot.take();
-    let (compiled, catalog_id) =
-        planner::build_compiled(&plan, ctx.debug, snapshot.clone(), ctx.capture)?;
+    let (compiled, catalog_id) = planner::build_compiled(
+        &plan,
+        &ctx.stmt.node,
+        ctx.debug,
+        snapshot.clone(),
+        ctx.capture,
+    )?;
     let exec_context = planner::build_exec_context(snapshot, catalog_id, &compiled, ctx.graphs)?;
     let vm = partiql_vm::PartiQLVM::new(compiled, &exec_context)
-        .map_err(|e| format!("Execution setup error: {:?}", e))?;
+        .map_err(|e| format!("Execution setup error: {}", engine_error(&e)))?;
     let compile_time = compile_start.elapsed();
 
     let shape = vm.shape().clone();
@@ -388,6 +402,7 @@ fn exec_ctas(
     let snapshot = ctx.take_snapshot(db)?;
     let (rows, compile_time, exec_start, schema) = planner::drain_source_rows(
         &query,
+        &ctx.stmt.node,
         BagSource::Value,
         ctx.debug,
         ctx.graphs,
@@ -402,11 +417,7 @@ fn exec_ctas(
         let mut writer = db
             .create_table(&key, &tables_value)
             .map_err(|e| format!("Error: {}", e))?;
-        for encoded in &rows {
-            writer
-                .push_row(encoded)
-                .map_err(|e| format!("Error: {}", e))?;
-        }
+        push_rows(&mut writer, &rows, interrupt::check)?;
         writer.commit().map_err(|e| format!("Error: {}", e))?
     };
     // The write is counted, so the table's decoded stored graphs are already unreachable. This frees
@@ -424,8 +435,40 @@ fn exec_ctas(
 }
 
 fn lower_error(e: &AstTransformationError) -> String {
-    let errors: Vec<_> = e.errors.iter().map(ToString::to_string).collect();
+    let text = |e: &AstTransformError| match e {
+        AstTransformError::NotYetImplemented(what) if what == "QuerySet::Values" => {
+            suggest::VALUES.to_string()
+        }
+        AstTransformError::UnsupportedFunction(name) => format!("{e}{}", suggest::function(name)),
+        _ => e.to_string(),
+    };
+    let errors: Vec<_> = e.errors.iter().map(text).collect();
     format!("Lower error: {}", errors.join("; "))
+}
+
+/// The text of `error` from opening a table to write to, with the closest name for a missing one.
+fn write_error(error: StorageError, db: &HeedDB) -> String {
+    let hint = match &error {
+        StorageError::TableMissing(name) => suggest::table(db, name),
+        _ => String::new(),
+    };
+    format!("Error: {error}{hint}")
+}
+
+/// Writes `rows`, unless `check` fails before one of them. The caller then drops the writer, which
+/// undoes the rows before it.
+fn push_rows(
+    writer: &mut TableWriter<'_>,
+    rows: &[Vec<u8>],
+    mut check: impl FnMut() -> Result<(), EngineError>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for encoded in rows {
+        check().map_err(|e| format!("Error: {}", engine_error(&e)))?;
+        writer
+            .push_row(encoded)
+            .map_err(|e| format!("Error: {e}"))?;
+    }
+    Ok(())
 }
 
 fn exec_insert(
@@ -452,6 +495,7 @@ fn exec_insert(
     let snapshot = ctx.take_snapshot(db)?;
     let (rows, compile_time, exec_start, schema) = planner::drain_source_rows(
         &query,
+        &ctx.stmt.node,
         BagSource::Rows,
         ctx.debug,
         ctx.graphs,
@@ -469,12 +513,8 @@ fn exec_insert(
     {
         let mut writer = db
             .open_table_for_append(&key)
-            .map_err(|e| format!("Error: {}", e))?;
-        for encoded in &rows {
-            writer
-                .push_row(encoded)
-                .map_err(|e| format!("Error: {}", e))?;
-        }
+            .map_err(|e| write_error(e, db))?;
+        push_rows(&mut writer, &rows, interrupt::check)?;
         writer.commit().map_err(|e| format!("Error: {}", e))?;
     }
     // The write is counted, so the table's decoded stored graphs are already unreachable. This frees
@@ -577,10 +617,19 @@ fn change_rows<T>(
 
     for _ in 0..MAX_CHANGE_TRIES {
         let snapshot = ctx.take_snapshot(db)?;
-        let version = db.table_version(&snapshot.txn(), &key).map_err(error)?;
+        let version = db.table_version(&snapshot.txn(), &key);
+        let version = match version {
+            Ok(version) => version,
+            Err(e) => {
+                // The error looks for the closest name in a transaction of its own
+                drop(snapshot);
+                return Err(write_error(e, db).into());
+            }
+        };
         let mut edits: Vec<T> = Vec::new();
         let (compile_time, exec_start, schema) = planner::drain_source(
             query,
+            &ctx.stmt.node,
             BagSource::Value,
             ctx.debug,
             ctx.graphs,
@@ -598,6 +647,7 @@ fn change_rows<T>(
             crate::session::bootstrap::require_schema(db, 0)?;
             let changed = db
                 .change_rows(&key, &version, positions, schema, |i, row, out| {
+                    interrupt::check().map_err(|e| StorageError::CannotChange(engine_error(&e)))?;
                     change(&edits[i], row, out)
                 })
                 .map_err(error)?;
@@ -690,8 +740,11 @@ fn exec_drop_property_graph(
 
 /// Drops a table that no property graph reads. The table's write count stays, so a table made again
 /// under the name is never taken for this one.
+/// A missing table is an error, except with `if_exists`: then nothing changes, and the outcome has
+/// `dropped: false`.
 fn exec_drop_table(
     table_name: partiql_value::BindingsName<'static>,
+    if_exists: bool,
     ctx: &mut StatementCtx<'_>,
 ) -> Result<StatementOutcome, Box<dyn std::error::Error>> {
     let key = canonical_table_key(&table_name);
@@ -702,18 +755,54 @@ fn exec_drop_table(
         .db
         .ok_or("Error: The `--db <PATH>` option is required for DROP TABLE.")?;
     let exec_start = Instant::now();
-    db.drop_table(&key, |graph, row| {
-        property_graph::reads_table(graph, row, &key)
-    })
-    .map_err(|e| format!("Error: {e}"))?;
-    // As after an INSERT
-    ctx.graphs.graph_cache().clear_stored();
+    let reads = |graph: &str, row: &[u8]| property_graph::reads_table(graph, row, &key);
+    let dropped = match db.drop_table(&key, reads) {
+        Ok(false) if !if_exists => Err(StorageError::TableMissing(key.clone())),
+        dropped => dropped,
+    }
+    .map_err(|e| write_error(e, db))?;
+    if dropped {
+        // As after an INSERT
+        ctx.graphs.graph_cache().clear_stored();
+    }
     let exec_time = exec_start.elapsed();
 
     Ok(StatementOutcome::DropTable {
         table_name,
         canonical_key: key,
+        dropped,
         timing: ctx.timing(Duration::ZERO, exec_time),
         debug: std::mem::take(ctx.capture),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ctrl-C while a statement writes undoes the rows it wrote, and the next write can start.
+    #[test]
+    fn a_stop_between_two_rows_undoes_the_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.pqlite");
+        let db = crate::session::bootstrap::open_and_bootstrap(&path, 1 << 30).unwrap();
+        db.inject_table_for_tests("t");
+        let rows = vec![vec![0; 8]; 3];
+        for stop_before in [0, 2] {
+            let mut writer = db.open_table_for_append("t").unwrap();
+            let mut left = stop_before;
+            let stopped = push_rows(&mut writer, &rows, || {
+                if left == 0 {
+                    return Err(EngineError::ReaderError("interrupted".to_string()));
+                }
+                left -= 1;
+                Ok(())
+            });
+            assert_eq!(stopped.unwrap_err().to_string(), "Error: interrupted");
+            drop(writer);
+            let txn = db.read_txn().unwrap();
+            let rows = db.open_table(&txn, "t").unwrap().len(&txn).unwrap();
+            assert_eq!(rows, 0, "after {stop_before} rows");
+        }
+    }
 }

@@ -1,19 +1,22 @@
 use std::borrow::Cow;
-use std::io::Write;
+use std::io::{IsTerminal, Read, Write};
 use std::str::SplitWhitespace;
 
 use partiql_tools::graph_cache::DEFAULT_GRAPH_CACHE_BYTES;
 use partiql_tools::highlight::{color_enabled, PqliteHighlighter};
+use partiql_tools::interrupt;
 use partiql_tools::row_codec::{
     GraphLimits, DEFAULT_MAX_GRAPH_BYTES, DEFAULT_MAX_GRAPH_EDGES, DEFAULT_MAX_GRAPH_NODES,
     DEFAULT_MAX_QUERY_BUDGET, DEFAULT_STORED_GRAPH_BINDINGS,
 };
 use partiql_tools::session::{
-    default_build_threads, flush_debug, normalize_query, parse_script, render_outcome_ion,
-    render_outcome_text, render_query_ion, render_query_text, render_statement_timing,
-    render_total_timing, DebugFlags, GraphSettings, OutputFormat, PqliteSession, RunOutcome,
-    Script, StatementTiming, DEFAULT_MAX_MATCH_WORK, MAX_GRAPH_BUILD_THREADS,
+    closest, default_build_threads, flush_debug, normalize_query, parse_script, render_outcome_ion,
+    render_outcome_text, render_query_csv, render_query_ion, render_query_json, render_query_text,
+    render_statement_timing, render_total_timing, script_entries, DebugFlags, GraphSettings,
+    OutputFormat, PqliteSession, RunOutcome, Script, StatementTiming, DEFAULT_MAX_MATCH_WORK,
+    MAX_GRAPH_BUILD_THREADS,
 };
+use partiql_tools::storage::DEFAULT_MAX_DB_BYTES;
 use partiql_tools::viewer::{Ran, Viewer};
 
 use clap::builder::{PossibleValue, PossibleValuesParser};
@@ -30,9 +33,8 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "@", env!("PQLITE_GIT_S
 
 /// Pqlite: An interactive PartiQL database engine and REPL.
 ///
-/// Use table functions in queries to access data:
-///   SELECT t.a FROM mem(100, 2) t;
-///   SELECT t.name FROM read('data.json') t;
+/// Start with `pqlite open my.pqlite`, which makes the file if it is new, or run one query on a file
+/// of JSON lines: pqlite exec "SELECT t.name FROM read('data.json') AS t"
 ///
 /// Shell completions: `pqlite completions <bash|zsh|fish|powershell|elvish>`.
 /// See PQLITE.md for install instructions.
@@ -83,6 +85,12 @@ struct Cli {
     #[arg(long, global = true, value_name = "BYTES", default_value_t = DEFAULT_GRAPH_CACHE_BYTES)]
     graph_cache_bytes: usize,
 
+    /// The most bytes the database file may grow to, or a number with K, M, G or T. On 64-bit
+    /// Unix, the file only takes the space it uses. Lower it where a process may reserve little memory address space.
+    #[arg(long, global = true, value_name = "SIZE", default_value = DEFAULT_MAX_DB_SIZE,
+          value_parser = parse_size)]
+    max_db_size: usize,
+
     /// The most threads that build a property graph from its tables: 1 to 64, by default one for
     /// each core and at most 8. 1 starts no other thread. It changes no result.
     #[arg(long, global = true, value_name = "N", hide_default_value = true,
@@ -92,6 +100,34 @@ struct Cli {
 
     #[command(subcommand)]
     command: CliCommand,
+}
+
+/// [`DEFAULT_MAX_DB_BYTES`] as a user writes it.
+const DEFAULT_MAX_DB_SIZE: &str = match DEFAULT_MAX_DB_BYTES >> 30 {
+    64 => "64G",
+    _ => "1G",
+};
+
+/// A number of bytes, or of K, M, G or T: 1024 bytes, and 1024 times each before it. `64GB` and
+/// `64GiB` are `64G`.
+fn parse_size(text: &str) -> Result<usize, String> {
+    let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let shift = match text[digits.len()..].to_ascii_uppercase().as_str() {
+        "" | "B" => 0,
+        "K" | "KB" | "KIB" => 10,
+        "M" | "MB" | "MIB" => 20,
+        "G" | "GB" | "GIB" => 30,
+        "T" | "TB" | "TIB" => 40,
+        _ => return Err("write a number of bytes, or a number with K, M, G or T".to_string()),
+    };
+    let size = digits.parse::<usize>().map_err(|e| e.to_string())?;
+    if size == 0 {
+        return Err("the size must be more than 0".to_string());
+    }
+    1usize
+        .checked_shl(shift)
+        .and_then(|unit| size.checked_mul(unit))
+        .ok_or_else(|| "the size is too large".to_string())
 }
 
 impl Cli {
@@ -127,9 +163,10 @@ fn debug_values() -> PossibleValuesParser {
 
 #[derive(Subcommand)]
 enum CliCommand {
-    /// Open a database file and start the interactive REPL.
+    /// Open a database file and start the interactive REPL. If stdin is not a terminal, run what it
+    /// gives instead, and exit with 1 at the first failure.
     Open {
-        /// Path to the database file. The parent directory must already exist.
+        /// Path to the database file, made if it is new. The parent directory must already exist.
         #[arg(value_hint = ValueHint::FilePath)]
         db: std::path::PathBuf,
         /// Disable syntax highlighting. Also off when `NO_COLOR` is set or
@@ -157,13 +194,17 @@ enum CliCommand {
     /// against a database file. Statements run in order; the first failure
     /// stops the run and exits non-zero.
     Exec {
-        /// The PartiQL statement(s) to run, e.g. "SELECT 1; SELECT 2".
-        #[arg(value_hint = ValueHint::Other)]
-        query: String,
+        /// The PartiQL statement(s) to run, e.g. "SELECT * FROM t; SELECT COUNT(*) FROM t".
+        #[arg(value_hint = ValueHint::Other, required_unless_present = "file")]
+        query: Option<String>,
+        /// Run the statements in this file instead. For a script with REPL commands such as
+        /// `.match-work`, use `pqlite open <DB> < FILE`.
+        #[arg(short, long, value_hint = ValueHint::FilePath, conflicts_with = "query")]
+        file: Option<std::path::PathBuf>,
         /// Path to the database file. Omit for db-free queries.
         #[arg(long, value_hint = ValueHint::FilePath)]
         db: Option<std::path::PathBuf>,
-        /// Output format: `text` (default), `ion`, or `none` (run to
+        /// Output format: `text` (default), `ion`, `json` (JSON Lines), `csv`, or `none` (run to
         /// completion, print nothing to stdout).
         #[arg(long, default_value_t = OutputFormat::Text, value_enum)]
         format: OutputFormat,
@@ -187,7 +228,19 @@ fn main() {
     };
 
     match cli.command {
-        CliCommand::Exec { query, db, format } => {
+        CliCommand::Exec {
+            query,
+            file,
+            db,
+            format,
+        } => {
+            let query = match file {
+                Some(path) => std::fs::read_to_string(&path).unwrap_or_else(|e| {
+                    let _ = writeln!(outputs().1, "Error: could not read {}: {e}", path.display());
+                    std::process::exit(1);
+                }),
+                None => query.unwrap_or_default(),
+            };
             // Reject empty or unparseable input before opening the database so
             // a `--db <path>` invocation that cannot run does not create the
             // file on disk.
@@ -207,18 +260,10 @@ fn main() {
                 }
             };
             let session = match db.as_deref() {
-                Some(p) => match PqliteSession::open(p, debug) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("Error: could not open database at {}: {}", p.display(), e);
-                        std::process::exit(1);
-                    }
-                },
-                None => PqliteSession::open_without_db(debug),
-            }
-            .with_graph_settings(graphs);
-            let mut stdout = std::io::stdout();
-            let mut stderr = std::io::stderr();
+                Some(p) => open_or_exit(p, cli.max_db_size, debug, graphs),
+                None => PqliteSession::open_without_db(debug).with_graph_settings(graphs),
+            };
+            let (mut stdout, mut stderr) = outputs();
             if let Err(e) = run_script(
                 &session,
                 &script,
@@ -227,12 +272,17 @@ fn main() {
                 &mut stderr,
                 &mut |_, _| {},
             ) {
-                eprintln!("{}", e);
+                let _ = writeln!(stderr, "{e}");
                 std::process::exit(1);
             }
         }
         CliCommand::Open { db, no_color } => {
-            run_repl(debug, graphs, &db, color_enabled(no_color), None);
+            let mut session = open_or_exit(&db, cli.max_db_size, debug, graphs);
+            if std::io::stdin().is_terminal() {
+                run_repl(&mut session, &db, color_enabled(no_color), None);
+            } else if !run_stdin(&mut session) {
+                std::process::exit(1);
+            }
         }
         CliCommand::Graph {
             db,
@@ -244,7 +294,8 @@ fn main() {
                 name,
                 open: !no_open,
             };
-            run_repl(debug, graphs, &db, color_enabled(no_color), Some(page));
+            let mut session = open_or_exit(&db, cli.max_db_size, debug, graphs);
+            run_repl(&mut session, &db, color_enabled(no_color), Some(page));
         }
         CliCommand::Completions { shell } => {
             let mut command = Cli::command();
@@ -254,12 +305,32 @@ fn main() {
     }
 }
 
+/// Opens the database file, or ends the process: a session that silently keeps nothing would be worse.
+fn open_or_exit(
+    db: &std::path::Path,
+    max_db_bytes: usize,
+    debug: DebugFlags,
+    graphs: GraphSettings,
+) -> PqliteSession {
+    match PqliteSession::open_sized(db, max_db_bytes, debug) {
+        Ok(session) => session.with_graph_settings(graphs),
+        Err(e) => {
+            let _ = writeln!(
+                outputs().1,
+                "Error: could not open database at {}: {e}",
+                db.display()
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
 /// A statement's rows (as [`dispatch`] gives them) and timing, or its error.
 type StatementResult = Result<(Option<u64>, StatementTiming), String>;
 
 /// Run a parsed script's statements in order. Stops at the first failure and
-/// returns its error labeled with the 1-based statement number; output of the
-/// statements before it has already been written.
+/// returns its error, labeled with the 1-based statement number if there are
+/// several; output of the statements before it has already been written.
 ///
 /// Outside Ion mode, timing goes to stderr: with several statements, one
 /// `Statement N:` line after each, then a `Total Timing:` line (which adds the
@@ -276,9 +347,9 @@ fn run_script(
 ) -> Result<(), String> {
     let io_err = |e: std::io::Error| e.to_string();
     flush_debug(&script.debug, stderr).map_err(io_err)?;
-    // Ion mode is silent on stderr for successful statements; the caller
-    // pipes stdout to an Ion parser and expects no interleaved lines.
-    let show_timing = !matches!(format, OutputFormat::Ion);
+    // The formats for programs are silent on stderr for successful statements; the caller
+    // pipes stdout to a parser and expects no interleaved lines.
+    let show_timing = matches!(format, OutputFormat::Text | OutputFormat::None);
     let statements = script.statements();
     let mut total = StatementTiming {
         parse: script.parse_time,
@@ -289,7 +360,10 @@ fn run_script(
         let n = i + 1;
         let result = dispatch(session, stmt, format, stdout, stderr).map_err(|e| e.to_string());
         ended(i, result.clone());
-        let (rows, timing) = result.map_err(|e| format!("Statement {n}: {e}"))?;
+        let (rows, timing) = result.map_err(|e| match statements.len() {
+            1 => e,
+            _ => format!("Statement {n}: {e}"),
+        })?;
         total += timing;
         if let Some(r) = rows {
             *total_rows.get_or_insert(0) += r;
@@ -327,13 +401,18 @@ fn dispatch(
     match outcome {
         RunOutcome::Query(mut handle) => {
             flush_debug(&handle.take_debug(), stderr)?;
-            let ((), footer) = handle.drain(|rows, shape| match format {
-                OutputFormat::Text => render_query_text(rows, shape, stdout),
-                OutputFormat::Ion => render_query_ion(rows, shape, stdout),
-                // `drain` consumes any rows the renderer leaves, so the query
-                // still runs to completion and the timing is real.
-                OutputFormat::None => Ok(()),
-            })?;
+            let ((), footer) = handle
+                .drain(|rows, shape| match format {
+                    OutputFormat::Text => render_query_text(rows, shape, stdout),
+                    OutputFormat::Ion => render_query_ion(rows, shape, stdout),
+                    OutputFormat::Json => render_query_json(rows, shape, stdout),
+                    OutputFormat::Csv => render_query_csv(rows, shape, stdout),
+                    // `drain` consumes any rows the renderer leaves, so the query
+                    // still runs to completion and the timing is real.
+                    OutputFormat::None => Ok(()),
+                    format => Err(format!("no way to write rows as {format}").into()),
+                })
+                .map_err(end_if_nothing_reads)?;
             Ok((Some(footer.row_count), footer.timing))
         }
         RunOutcome::Statement(outcome) => {
@@ -341,10 +420,90 @@ fn dispatch(
             match format {
                 OutputFormat::Ion => render_outcome_ion(&outcome, stdout)?,
                 OutputFormat::Text | OutputFormat::None => render_outcome_text(&outcome, stderr)?,
+                // They hold rows, and there are none
+                _ => {}
             }
             Ok((outcome.rows(), *outcome.timing()))
         }
     }
+}
+
+/// Where results or errors go. A terminal gets no control character but a line break or a tab, and
+/// no mark that turns the direction of text: names
+/// and values come from files, and an escape sequence in one could clear the screen or fake a prompt.
+/// A file or a pipe gets the text as it is.
+struct Output<W> {
+    to: W,
+    terminal: bool,
+    /// The first bytes of a character whose other bytes are not written yet, for a terminal.
+    partial: Vec<u8>,
+}
+
+/// stdout and stderr.
+fn outputs() -> (Output<std::io::Stdout>, Output<std::io::Stderr>) {
+    let (out, err) = (std::io::stdout(), std::io::stderr());
+    (
+        Output {
+            terminal: out.is_terminal(),
+            to: out,
+            partial: vec![],
+        },
+        Output {
+            terminal: err.is_terminal(),
+            to: err,
+            partial: vec![],
+        },
+    )
+}
+
+impl<W: Write> Write for Output<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !self.terminal {
+            return self.to.write(buf);
+        }
+        let safe = |c: char| match c {
+            '\n' | '\t' => c,
+            // The last two ranges change the direction of the text after them, unseen
+            c if c.is_control()
+                || ('\u{202a}'..='\u{202e}').contains(&c)
+                || ('\u{2066}'..='\u{2069}').contains(&c) =>
+            {
+                char::REPLACEMENT_CHARACTER
+            }
+            c => c,
+        };
+        self.partial.extend_from_slice(buf);
+        let end = self
+            .partial
+            .utf8_chunks()
+            .last()
+            .map_or(&[][..], |c| c.invalid());
+        let cut = std::str::from_utf8(end).is_err_and(|e| e.error_len().is_none());
+        let rest = self
+            .partial
+            .split_off(self.partial.len() - if cut { end.len() } else { 0 });
+        let whole = std::mem::replace(&mut self.partial, rest);
+        let text: String = String::from_utf8_lossy(&whole).chars().map(safe).collect();
+        self.to.write_all(text.as_bytes())?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !std::mem::take(&mut self.partial).is_empty() {
+            write!(self.to, "{}", char::REPLACEMENT_CHARACTER)?;
+        }
+        self.to.flush()
+    }
+}
+
+/// Ends pqlite without a message if `e` is that nothing reads its output any more, as in
+/// `pqlite exec "..." | head`, with the status of a process that SIGPIPE ends.
+fn end_if_nothing_reads(e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    let io_error = e.downcast_ref::<std::io::Error>();
+    if io_error.is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) {
+        std::process::exit(128 + 13);
+    }
+    e
 }
 
 struct PqlitePrompt;
@@ -374,14 +533,28 @@ impl Prompt for PqlitePrompt {
     }
 }
 
-/// Marks a REPL entry as complete when it ends with `;` or is a `.`-prefixed
-/// meta-command; anything else keeps reading on the next line.
+/// The meta-command that `entry` is without its dot, as a new user types `help`. With a `;` the word
+/// is a query, which reads the table of that name.
+fn undotted_command(entry: &str) -> Option<&'static str> {
+    let word = entry.trim();
+    [".help", ".exit", ".quit"]
+        .into_iter()
+        .find(|command| command[1..].eq_ignore_ascii_case(word))
+}
+
+/// Whether a whole line of a script is a meta-command, with or without its dot.
+fn is_command_line(line: &str) -> bool {
+    line.trim_start().starts_with('.') || undotted_command(line).is_some()
+}
+
+/// Marks a REPL entry as complete when it ends with `;` or is a meta-command; anything
+/// else keeps reading on the next line.
 struct PqliteValidator;
 
 impl Validator for PqliteValidator {
     fn validate(&self, line: &str) -> ValidationResult {
         let trimmed = line.trim_end();
-        if trimmed.trim_start().starts_with('.') || trimmed.ends_with(';') {
+        if is_command_line(trimmed) || trimmed.ends_with(';') {
             ValidationResult::Complete
         } else {
             ValidationResult::Incomplete
@@ -425,8 +598,11 @@ fn home_dir() -> Option<std::path::PathBuf> {
 }
 
 fn print_help() {
-    println!("PartiQL REPL — available commands:");
+    println!("PartiQL REPL: available commands");
     println!("  .help         Show this help message");
+    println!("  .tables       List the tables");
+    println!("  .schema       Show the columns of every table; `.schema t` shows those of t");
+    println!("  .graphs       Show the definition of every property graph");
     println!("  .budget       Show the graph work budget per statement; `.budget N` sets it,");
     println!("                up to the cap (--max-query-budget)");
     println!("  .match-work   Show the graph match limit per statement; `.match-work N` sets it,");
@@ -440,6 +616,7 @@ fn print_help() {
     );
     println!("  .quit         Exit the REPL (alias: .exit)");
     println!("  .exit         Exit the REPL (alias: .quit)");
+    println!("help, exit and quit work without the dot too, on a line of their own.");
     println!();
     println!("To run a query, type any PartiQL statement ending in ';' and press Enter.");
     println!(
@@ -448,10 +625,12 @@ fn print_help() {
     println!("UPDATE t SET a = 1 [WHERE ...], DELETE FROM t [WHERE ...], DROP TABLE t, and CREATE");
     println!("and DROP PROPERTY GRAPH. UPDATE and DELETE without WHERE change every row.");
     println!("Several ';'-separated statements in one entry run in order; the first");
-    println!("failing statement stops the rest of that entry.");
+    println!("failing statement stops the rest of that entry. Ctrl-C stops the statement that");
+    println!("runs, and what it wrote is undone.");
     println!("Available table functions:");
     println!("  mem(rows, cols)       — sequential integer data");
-    println!("  read(path)            — read Ion or JSON from a file");
+    println!("  read(path)            — read JSON, Ion, CSV or TSV from a file");
+    println!("  read(path, options)   — the same, as in read('a.txt', {{'type': 'csv', 'delimiter': ';'}})");
     println!("  stdin()               — read Ion or JSON from stdin");
     println!("  exec(command)         — run `sh -c <command>`, read its stdout");
     println!("  curl(url)             — HTTP GET, read the response body");
@@ -461,6 +640,8 @@ fn print_help() {
 
 enum MetaOutcome {
     Handled,
+    /// The command did nothing, and its error is written.
+    Failed,
     Quit,
 }
 
@@ -514,7 +695,7 @@ fn show_graph(
     page: &GraphPage,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
-) {
+) -> MetaOutcome {
     let shown = page.name.as_deref().map(graph_name).transpose();
     let shown = shown.and_then(|name| match viewer {
         Some(viewer) => viewer.switch(session, name),
@@ -522,10 +703,10 @@ fn show_graph(
     });
     if let Err(e) = shown {
         let _ = writeln!(stderr, "Error: .graph: {e}");
-        return;
+        return MetaOutcome::Failed;
     }
     let Some(viewer) = viewer else {
-        return;
+        return MetaOutcome::Handled;
     };
     let _ = writeln!(stdout, "graph page: {}", viewer.url());
     if viewer.name().is_none() {
@@ -536,6 +717,7 @@ fn show_graph(
             let _ = writeln!(stderr, "Warning: {e}. Open the address above.");
         }
     }
+    MetaOutcome::Handled
 }
 
 /// `.graph [NAME] [--no-open]` and `.graph off`. `rest` is what follows `.graph`, where the option
@@ -546,7 +728,7 @@ fn graph_command(
     rest: &str,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
-) {
+) -> MetaOutcome {
     const NO_OPEN: &str = "--no-open";
     let rest = rest.trim();
     let first = rest.strip_prefix(NO_OPEN);
@@ -561,13 +743,13 @@ fn graph_command(
             None => "The graph page was not on.",
         };
         let _ = writeln!(stdout, "{was}");
-        return;
+        return MetaOutcome::Handled;
     }
     let page = GraphPage {
         name: (!name.is_empty()).then(|| name.to_string()),
         open: without.is_none(),
     };
-    show_graph(session, viewer, &page, stdout, stderr);
+    show_graph(session, viewer, &page, stdout, stderr)
 }
 
 fn handle_meta_command(
@@ -590,8 +772,14 @@ fn handle_meta_command(
         }
         ".graph" => {
             let rest = input.strip_prefix(first).unwrap_or_default();
-            graph_command(session, viewer, rest, stdout, stderr);
-            MetaOutcome::Handled
+            graph_command(session, viewer, rest, stdout, stderr)
+        }
+        ".tables" if bare => report(session.show_tables(stdout), stderr),
+        ".graphs" if bare => report(session.show_graphs(stdout), stderr),
+        ".schema" => {
+            let name = input[first.len()..].trim();
+            let name = Some(name).filter(|name| !name.is_empty());
+            report(session.show_schema(name, stdout), stderr)
         }
         ".budget" => {
             match set_units(first, words, |n| session.set_max_graph_bindings(n)) {
@@ -606,6 +794,7 @@ fn handle_meta_command(
                 }
                 Err(e) => {
                     let _ = writeln!(stderr, "{e}");
+                    return MetaOutcome::Failed;
                 }
             }
             MetaOutcome::Handled
@@ -623,27 +812,61 @@ fn handle_meta_command(
                 }
                 Err(e) => {
                     let _ = writeln!(stderr, "{e}");
+                    return MetaOutcome::Failed;
                 }
             }
             MetaOutcome::Handled
         }
         _ => {
-            println!("Unrecognized command. Type .help for a list of commands.");
-            MetaOutcome::Handled
+            let hint = match closest(first, META_COMMANDS) {
+                Some(command) if command != first => format!(" Did you mean {command}?"),
+                _ => String::new(),
+            };
+            let _ = writeln!(
+                stderr,
+                "Unrecognized command '{input}'.{hint} Type .help for a list of commands."
+            );
+            MetaOutcome::Failed
+        }
+    }
+}
+
+const META_COMMANDS: [&str; 9] = [
+    ".budget",
+    ".exit",
+    ".graph",
+    ".graphs",
+    ".help",
+    ".match-work",
+    ".quit",
+    ".schema",
+    ".tables",
+];
+
+fn report(result: Result<(), Box<dyn std::error::Error>>, stderr: &mut dyn Write) -> MetaOutcome {
+    match result {
+        Ok(()) => MetaOutcome::Handled,
+        Err(e) => {
+            let _ = writeln!(stderr, "Error: {e}");
+            MetaOutcome::Failed
         }
     }
 }
 
 /// Written to stderr to keep stdout reserved for query output.
 fn print_startup_banner(db_path: &std::path::Path) {
-    eprintln!("pqlite version {VERSION}");
-    eprintln!("database: {}", db_path.display());
-    eprintln!("For usage information, enter \".help\".");
+    let _ = writeln!(
+        outputs().1,
+        "pqlite version {VERSION}\ndatabase: {}\nFor usage information, enter \".help\".",
+        db_path.display()
+    );
 }
 
 /// What the REPL loop does after an entry.
 enum EntryOutcome {
     Continue,
+    /// The entry failed, and its error is written. The REPL goes on; a script stops.
+    Failed,
     Quit,
 }
 
@@ -658,10 +881,25 @@ fn handle_entry(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> EntryOutcome {
+    handle_entry_at(0, session, viewer, buffer, stdout, stderr)
+}
+
+/// [`handle_entry`] for an entry with `lines` lines of a script before it, which a syntax error
+/// counts.
+fn handle_entry_at(
+    lines: usize,
+    session: &mut PqliteSession,
+    viewer: &mut Option<Viewer>,
+    buffer: &str,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> EntryOutcome {
     let trimmed = buffer.trim();
+    let trimmed = undotted_command(trimmed).unwrap_or(trimmed);
     if trimmed.starts_with('.') {
         return match handle_meta_command(session, viewer, trimmed, stdout, stderr) {
             MetaOutcome::Handled => EntryOutcome::Continue,
+            MetaOutcome::Failed => EntryOutcome::Failed,
             MetaOutcome::Quit => EntryOutcome::Quit,
         };
     }
@@ -671,11 +909,17 @@ fn handle_entry(
         return EntryOutcome::Continue;
     }
 
-    let script = match parse_script(trimmed, session.debug_flags()) {
+    // With what comes before it, so that an error counts its line from the start
+    let script = match parse_script(buffer.trim_end(), session.debug_flags()) {
         Ok(script) => script,
         Err(e) => {
+            // Only the entry that fails is parsed at its place, since the script stops there
+            let placed = "\n".repeat(lines) + buffer.trim_end();
+            let e = parse_script(&placed, &DebugFlags::default())
+                .err()
+                .unwrap_or(e);
             let _ = writeln!(stderr, "{e}");
-            return EntryOutcome::Continue;
+            return EntryOutcome::Failed;
         }
     };
     let counts = || session.graph_settings().graph_cache().hits_and_misses();
@@ -693,9 +937,13 @@ fn handle_entry(
             before = now;
         },
     );
-    if let Err(e) = result {
-        let _ = writeln!(stderr, "{}", e);
-    }
+    let outcome = match result {
+        Ok(()) => EntryOutcome::Continue,
+        Err(e) => {
+            let _ = writeln!(stderr, "{e}");
+            EntryOutcome::Failed
+        }
+    };
     if let (Some(viewer), Some((index, result, graphs))) = (viewer, last) {
         let result = result.map(|(rows, mut timing)| {
             timing.parse = script.parse_time;
@@ -707,38 +955,54 @@ fn handle_entry(
             result,
             graphs,
         };
+        // The Ctrl-C that stopped the statement must not stop the page's reads too
+        interrupt::reset();
         viewer.after(session, ran);
     }
-    EntryOutcome::Continue
+    outcome
+}
+
+/// Run stdin as a script: its statements, and its meta-commands, each on a line of its own where a
+/// statement could start. Returns whether all of it ran.
+fn run_stdin(session: &mut PqliteSession) -> bool {
+    let mut script = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut script) {
+        eprintln!("Error: could not read stdin: {e}");
+        return false;
+    }
+    let (mut stdout, mut stderr) = outputs();
+    let mut lines = 0;
+    for entry in script_entries(&script, is_command_line) {
+        if entry.split_whitespace().next() == Some(".graph") {
+            eprintln!("Error: .graph works only in the REPL, not in a script");
+            return false;
+        }
+        let outcome = handle_entry_at(lines, session, &mut None, entry, &mut stdout, &mut stderr);
+        lines += entry.matches('\n').count();
+        match outcome {
+            EntryOutcome::Continue => {}
+            EntryOutcome::Failed => return false,
+            EntryOutcome::Quit => break,
+        }
+    }
+    true
 }
 
 /// Per-statement errors are reported but never terminate the session.
 fn run_repl(
-    debug: DebugFlags,
-    graphs: GraphSettings,
+    session: &mut PqliteSession,
     db_path: &std::path::Path,
     color: bool,
     page: Option<GraphPage>,
 ) {
-    // Hard-fail rather than fall back to in-memory: a silently non-persisting
-    // db is worse than refusing to start.
-    let mut session = match PqliteSession::open(db_path, debug) {
-        Ok(s) => s.with_graph_settings(graphs),
-        Err(e) => {
-            eprintln!(
-                "Error: could not open database at {}: {}",
-                db_path.display(),
-                e
-            );
-            std::process::exit(1);
-        }
-    };
-
+    if let Err(e) = interrupt::listen() {
+        eprintln!("Warning: Ctrl-C will end pqlite, not only the statement: {e}");
+    }
     print_startup_banner(db_path);
     let mut viewer = None;
     if let Some(page) = page {
-        let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
-        show_graph(&session, &mut viewer, &page, &mut stdout, &mut stderr);
+        let (mut stdout, mut stderr) = outputs();
+        show_graph(session, &mut viewer, &page, &mut stdout, &mut stderr);
     }
 
     let mut line_editor = Reedline::create()
@@ -753,10 +1017,13 @@ fn run_repl(
     loop {
         match line_editor.read_line(&prompt) {
             Ok(Signal::Success(buffer)) => {
-                let mut stdout = std::io::stdout();
-                let mut stderr = std::io::stderr();
-                match handle_entry(&mut session, &mut viewer, &buffer, &mut stdout, &mut stderr) {
-                    EntryOutcome::Continue => {}
+                let (mut stdout, mut stderr) = outputs();
+                // Saved now, so that a session that ends in a crash keeps its entries. An entry
+                // that cannot be saved still runs
+                let _ = line_editor.sync_history();
+                interrupt::reset();
+                match handle_entry(session, &mut viewer, &buffer, &mut stdout, &mut stderr) {
+                    EntryOutcome::Continue | EntryOutcome::Failed => {}
                     EntryOutcome::Quit => break,
                 }
             }
@@ -803,7 +1070,8 @@ mod tests {
         for entry in [".quit now", ".exit 1", ".help foo"] {
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let outcome = handle_entry(&mut session, &mut None, entry, &mut out, &mut err);
-            assert!(matches!(outcome, EntryOutcome::Continue), "{entry}");
+            assert!(matches!(outcome, EntryOutcome::Failed), "{entry}");
+            assert!(err.starts_with(b"Unrecognized command"), "{entry}");
         }
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let outcome = handle_entry(&mut session, &mut None, ".quit", &mut out, &mut err);
@@ -889,6 +1157,88 @@ mod tests {
         assert_eq!(entry_in(&mut session, ".match-work 500").0, shown(500));
         let (_, err) = entry_in(&mut session, ".match-work 1000001");
         assert!(err.contains("above the cap of 1000000"), "{err}");
+    }
+
+    #[test]
+    fn help_and_exit_work_without_a_dot() {
+        let mut session = PqliteSession::open_without_db(DebugFlags::default());
+        for word in ["exit", "QUIT", " quit "] {
+            assert!(complete(word), "{word}");
+            let outcome = handle_entry(
+                &mut session,
+                &mut None,
+                word,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+            assert!(matches!(outcome, EntryOutcome::Quit), "{word}");
+        }
+        assert!(complete("help") && !complete("SELECT help") && !complete("SELECT 1 AS\nexit"));
+        // A query that reads a table named exit
+        let mut err = Vec::new();
+        let outcome = handle_entry(&mut session, &mut None, "EXIT;", &mut Vec::new(), &mut err);
+        assert!(matches!(outcome, EntryOutcome::Failed));
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("The command is .exit"), "{err}");
+    }
+
+    #[test]
+    fn sizes_take_a_unit() {
+        for (text, bytes) in [
+            ("5", 5),
+            ("2k", 2048),
+            ("64G", 64 << 30),
+            ("1T", 1 << 40),
+            ("3GB", 3 << 30),
+            ("3GiB", 3 << 30),
+            (DEFAULT_MAX_DB_SIZE, DEFAULT_MAX_DB_BYTES),
+        ] {
+            assert_eq!(parse_size(text), Ok(bytes), "{text}");
+        }
+        for text in ["", "0", "0G", "G", "1X", "1.5G", "-1", "99999999999999T"] {
+            assert!(parse_size(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_terminal_gets_no_control_characters() {
+        let written = |terminal: bool| {
+            let mut out = Output {
+                to: vec![],
+                terminal,
+                partial: vec![],
+            };
+            writeln!(
+                out,
+                "{{ '{}': '{}' }},",
+                "a\x1b[2J", "\u{e9}\t\r\u{9b}\u{202e}\u{2066}"
+            )
+            .unwrap();
+            String::from_utf8(out.to).unwrap()
+        };
+        assert_eq!(
+            written(true),
+            "{ 'a\u{fffd}[2J': '\u{e9}\t\u{fffd}\u{fffd}\u{fffd}\u{fffd}' },\n"
+        );
+        assert_eq!(
+            written(false),
+            "{ 'a\x1b[2J': '\u{e9}\t\r\u{9b}\u{202e}\u{2066}' },\n"
+        );
+        // A character may come in two writes. One that has no end shows on a flush
+        let mut out = Output {
+            to: vec![],
+            terminal: true,
+            partial: vec![],
+        };
+        for part in [&b"\xffa\xe2\x82"[..], b"\xac", b"\xc3"] {
+            out.write_all(part).unwrap();
+        }
+        assert_eq!(String::from_utf8_lossy(&out.to), "\u{fffd}a\u{20ac}");
+        out.flush().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.to),
+            "\u{fffd}a\u{20ac}\u{fffd}"
+        );
     }
 
     /// `.graph` starts one page, prints its address and stops with `.graph off`.

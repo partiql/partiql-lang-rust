@@ -131,6 +131,8 @@ fn category(tok: &Token<'_>) -> Category {
         | Cascade
         | Default
         | Are
+        | If
+        | Exists
         | Delete
         | Update
         | Set

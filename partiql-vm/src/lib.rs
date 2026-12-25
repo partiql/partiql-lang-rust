@@ -12,6 +12,8 @@ mod error;
 mod expr;
 mod field_resolver;
 mod graph_match;
+mod groups;
+mod hash_join;
 mod hash_table;
 mod json;
 mod lower_ir;
@@ -28,7 +30,8 @@ pub mod value;
 
 // Catalog Support
 pub use catalog::{
-    CompilationCatalog, CompilationContext, ExecutionCatalog, ExecutionContext, MATCH_ELEMENTS,
+    CompilationCatalog, CompilationContext, ExecutionCatalog, ExecutionContext,
+    DEFAULT_MAX_JOIN_MEMORY, MATCH_ELEMENTS,
 };
 
 // Compilation & Execution

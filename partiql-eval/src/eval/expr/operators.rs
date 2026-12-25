@@ -25,7 +25,7 @@ use std::fmt::{Debug, Formatter};
 use std::marker::PhantomData;
 
 use partiql_value::datum::{
-    Datum, DatumCategory, DatumCategoryRef, RefTupleView, SequenceDatum, TupleDatum,
+    Datum, DatumCategory, DatumCategoryRef, DatumLower, RefTupleView, SequenceDatum, TupleDatum,
 };
 use std::ops::ControlFlow;
 
@@ -262,6 +262,24 @@ impl<const STRICT: bool, OnMissing: ArgShortCircuit> ArgChecker
     }
 }
 
+/// The `=` of this engine: MISSING if either side is MISSING, else NULL if either is NULL, and deep equality
+/// for collections (spec section 7.1.1, which has no MISSING result). NaN equals nothing, but inside a
+/// collection it equals NaN, as a NULL there equals a NULL or a MISSING.
+///
+/// An Ion value inside a collection is not decoded, so `` [1] = [`1e0`] `` is false here and true on
+/// partiql-vm. `9007199254740993` equals the float `9007199254740992e0` here, as the integer is compared as a
+/// float, and not on partiql-vm.
+fn equal(lhs: &Value, rhs: &Value) -> Value {
+    match (lhs, rhs) {
+        // `OrderedFloat` has NaN equal to NaN
+        (Value::Real(l), Value::Real(r)) if l.is_nan() && r.is_nan() => Boolean(false),
+        _ => {
+            let wrap = EqualityValue::<false, true, Value>;
+            NullableEq::eq(&wrap(lhs), &wrap(rhs))
+        }
+    }
+}
+
 impl BindEvalExpr for EvalOpBinary {
     #[inline]
     fn bind<const STRICT: bool>(
@@ -326,13 +344,10 @@ impl BindEvalExpr for EvalOpBinary {
             EvalOpBinary::And { skip: false } => logical!(AndCheck<false>, BinaryAnd::and),
             EvalOpBinary::Or { skip: true } => logical!(OrCheck<true>, BinaryOr::or),
             EvalOpBinary::Or { skip: false } => logical!(OrCheck<false>, BinaryOr::or),
-            EvalOpBinary::Eq => equality!(|lhs, rhs| {
-                let wrap = EqualityValue::<false, false, Value>;
-                NullableEq::eq(&wrap(lhs), &wrap(rhs))
-            }),
-            EvalOpBinary::Neq => equality!(|lhs, rhs| {
-                let wrap = EqualityValue::<false, false, Value>;
-                NullableEq::neq(&wrap(lhs), &wrap(rhs))
+            EvalOpBinary::Eq => equality!(equal),
+            EvalOpBinary::Neq => equality!(|lhs, rhs| match equal(lhs, rhs) {
+                Missing => Missing,
+                eq => !eq,
             }),
             EvalOpBinary::Gt => comparison!(NullableOrd::gt),
             EvalOpBinary::Gteq => comparison!(NullableOrd::gteq),
@@ -391,21 +406,25 @@ impl BindEvalExpr for EvalOpBinary {
                                 Some(_) => Null,
                             },
                             Some(mut iter) => {
-                                // Each element is compared with `lhs` as `=` compares them: a NULL or MISSING
+                                // Each element, decoded, is compared with `lhs` as `=` compares them: a NULL or MISSING
                                 // element is skipped, and a compared pair that holds a value of type JSON is
                                 // refused, as RFC 0107 doesn't specify how JSON compares.
                                 let lhs_json = lhs.contains_json();
-                                let ret = iter.try_fold(Boolean(false), |accum, elem| match elem {
-                                    // found null/missing; return `Null` if `lhs` is not subsequently found
-                                    Null | Missing => ControlFlow::Continue(Null),
-                                    x if lhs_json || x.contains_json() => {
-                                        refuse_json(ctx, feature::COMPARISON);
-                                        ControlFlow::Break(Missing)
+                                let ret = iter.try_fold(Boolean(false), |accum, elem| {
+                                    match &*lowered(elem) {
+                                        // found null/missing; return `Null` if `lhs` is not subsequently found
+                                        Null | Missing => ControlFlow::Continue(Null),
+                                        x if lhs_json || x.contains_json() => {
+                                            refuse_json(ctx, feature::COMPARISON);
+                                            ControlFlow::Break(Missing)
+                                        }
+                                        // found it, short circuit and immediately return `true`
+                                        x if equal(x, lhs) == Boolean(true) => {
+                                            ControlFlow::Break(Boolean(true))
+                                        }
+                                        // something else; carry forward knowledge of previous null/missing and keep looking
+                                        _ => ControlFlow::Continue(accum),
                                     }
-                                    // found it, short circuit and immediately return `true`
-                                    x if x == lhs => ControlFlow::Break(Boolean(true)),
-                                    // something else; carry forward knowledge of previous null/missing and keep looking
-                                    _ => ControlFlow::Continue(accum),
                                 });
                                 match ret {
                                     ControlFlow::Continue(v) => v,
@@ -614,10 +633,100 @@ impl BindEvalExpr for EvalFnCardinality {
     }
 }
 
+/// `row IN rows`, whose right side is a SQL `SELECT` of several columns or of `*`: true if the
+/// values of a row equal those of the left side one by one, else NULL if that is unknown for some
+/// row, else false (SQL:2023 part 2, 8.4 SR 5 and 8.9 GR 2).
+///
+/// SQL refuses a left side with another number of values from their static types, which PartiQL
+/// may not know. Such a row is not equal, as in PartiQL Kotlin.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct EvalFnInRows {}
+
+impl BindEvalExpr for EvalFnInRows {
+    fn bind<const STRICT: bool>(
+        self,
+        args: Vec<Box<dyn EvalExpr>>,
+    ) -> Result<Box<dyn EvalExpr>, BindError> {
+        EvalExprWrapper::create_checked::<{ STRICT }, 2, InArgChecker<STRICT>>(
+            BinaryValueExpr::default(),
+            [PartiqlShape::Dynamic, PartiqlShape::Dynamic],
+            args,
+            |lhs, rows, ctx| {
+                let Some(rows) = rows.sequence_iter() else {
+                    return Null;
+                };
+                // The operands are decoded already, but not the values in them
+                let one = [with_json(Cow::Borrowed(lhs))];
+                let elements: Vec<_> = match lhs {
+                    Value::List(elements) => elements.iter().map(lowered).map(with_json).collect(),
+                    _ => vec![],
+                };
+                let mut found = Boolean(false);
+                for row in rows {
+                    let row = &*lowered(row);
+                    let columns = match row {
+                        Value::Tuple(tuple) => tuple.len(),
+                        Value::List(list) => list.len(),
+                        _ => continue,
+                    };
+                    let expected = if columns == 1 { &one[..] } else { &elements };
+                    if columns == 0 || columns != expected.len() {
+                        continue;
+                    }
+                    let equal = match row {
+                        Value::Tuple(tuple) => row_equal(expected, tuple.values(), ctx),
+                        _ => row_equal(expected, row.iter(), ctx),
+                    };
+                    match equal {
+                        Boolean(true) | Missing => return equal,
+                        Null => found = Null,
+                        _ => {}
+                    }
+                }
+                found
+            },
+        )
+    }
+}
+
+/// `value`, with a variant decoded as the value it holds.
+fn lowered(value: &Value) -> Cow<'_, Value> {
+    value.lower().unwrap_or(Cow::Borrowed(value))
+}
+
+/// `value`, with whether it holds a value of type JSON.
+fn with_json(value: Cow<'_, Value>) -> (Cow<'_, Value>, bool) {
+    let json = value.contains_json();
+    (value, json)
+}
+
+/// Whether the values of a row equal `expected` one by one: true, false, or NULL if that is
+/// unknown. MISSING if a pair holds a value of type JSON, which no `=` compares. `expected` has
+/// each value with whether it holds one.
+fn row_equal<'a>(
+    expected: &[(Cow<'_, Value>, bool)],
+    row: impl Iterator<Item = &'a Value>,
+    ctx: &dyn EvalContext,
+) -> Value {
+    let mut found = Boolean(true);
+    for ((a, a_json), b) in expected.iter().zip(row.map(lowered)) {
+        if a.is_absent() || b.is_absent() {
+            found = Null;
+        } else if *a_json || b.contains_json() {
+            refuse_json(ctx, feature::COMPARISON);
+            return Missing;
+        } else if equal(a, &b) != Boolean(true) {
+            return Boolean(false);
+        }
+    }
+    found
+}
+
 /// Represents PartiQL's `COLL_TO_SCALAR` coercion (spec §9.1): a collection consisting of a
-/// single tuple with a single attribute coerces to that attribute's value; every other input
-/// (empty, multiple elements, an element that is not a single-attribute tuple, or a non-collection)
-/// produces `MISSING`. It never fails.
+/// single tuple with a single attribute coerces to that attribute's value. An empty collection
+/// coerces to `NULL`, as SQL:2023 part 2, 7.19 GR 3b says; the PartiQL spec says `MISSING`. Every
+/// other input (multiple elements, an element that is not a single-attribute tuple, or a
+/// non-collection) produces `MISSING`. It never fails.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct EvalFnCollToScalar {}
 
@@ -626,13 +735,15 @@ impl BindEvalExpr for EvalFnCollToScalar {
         self,
         args: Vec<Box<dyn EvalExpr>>,
     ) -> Result<Box<dyn EvalExpr>, BindError> {
-        // `NullArgChecker` so NULL/MISSING reach the closure and coerce to MISSING too (spec: every
-        // non-conforming input, including NULL, yields MISSING) rather than propagating NULL.
+        // `NullArgChecker` so NULL/MISSING reach the closure and coerce to MISSING rather than
+        // propagating NULL.
         UnaryValueExpr::create_checked::<{ STRICT }, NullArgChecker, _>(
             [PartiqlShape::Dynamic; 1],
             args,
             |v| {
                 let elem = match v {
+                    Value::List(l) if l.is_empty() => return Null,
+                    Value::Bag(b) if b.is_empty() => return Null,
                     Value::List(l) if l.len() == 1 => l.get(0),
                     Value::Bag(b) if b.len() == 1 => b.iter().next(),
                     _ => None,

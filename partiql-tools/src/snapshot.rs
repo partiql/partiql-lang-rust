@@ -1,12 +1,25 @@
 //! One read of the database for a whole statement.
 
-use std::ops::Bound;
+use std::ops::{Bound, Deref};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::storage::{HeedDB, RowDb, StorageError};
 
-/// A read transaction that owns what it needs, so that no lifetime ties a scan to it.
-type OwnedTxn = heed::RoTxn<'static>;
+/// A read transaction that owns what it needs, so that no lifetime ties a scan to it. It keeps the
+/// database too, so the last [`HeedDB`] of a file always goes after the transactions on it.
+pub(crate) struct OwnedTxn {
+    // Dropped first
+    txn: heed::RoTxn<'static>,
+    _db: Arc<HeedDB>,
+}
+
+impl Deref for OwnedTxn {
+    type Target = heed::RoTxn<'static>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.txn
+    }
+}
 
 /// The database as one commit left it. A statement opens one before it is planned, and its name
 /// lookups, its property graphs and its scans all read from it, so a commit in the middle changes
@@ -41,9 +54,13 @@ fn lock(txn: &Mutex<OwnedTxn>) -> MutexGuard<'_, OwnedTxn> {
 impl Snapshot {
     /// The database `db` as its last commit left it.
     pub(crate) fn new(db: &Arc<HeedDB>) -> Result<Arc<Snapshot>, StorageError> {
+        let txn = OwnedTxn {
+            txn: db.owned_read_txn()?,
+            _db: Arc::clone(db),
+        };
         Ok(Arc::new(Snapshot {
             db: Arc::clone(db),
-            txn: Arc::new(Mutex::new(db.owned_read_txn()?)),
+            txn: Arc::new(Mutex::new(txn)),
         }))
     }
 

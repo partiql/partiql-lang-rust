@@ -1,15 +1,20 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::aggregate;
 use crate::arena::{Arena, ArenaMark};
 use crate::builtins::BuiltinFunctions;
 use crate::catalog::ExecutionContext;
+use crate::compare::{self, eqg_key};
 use crate::error::{EngineError, Result};
 use crate::expr::{Coercion, Inst, Program};
+use crate::groups::Stepping;
+use crate::hash_join::{HashJoin, RowBatch, Use};
 use crate::hash_table::HashTable;
 use crate::json::SiteScratch;
+use crate::sorter::Sorter;
 use crate::source::RegisterWriter;
 use crate::source::{BorrowedSource, DataSourceImpl, InlineDataSource, ScanLayout};
 use crate::value::{value_ref_to_owned, variant, RegisterReader, Shape, ValueOwned, ValueRef};
@@ -20,13 +25,16 @@ use std::rc::Rc;
 #[cfg(test)]
 mod absent_fields;
 mod graph_run;
+mod join_run;
 
 /// Where a run of the dispatch loop stopped.
 pub(super) enum Exit {
     /// At `EmitRow`, with a result row in the output registers.
     Row,
-    /// At the `GraphYield` that ends a graph routine.
+    /// At the `GraphYield` that ends a routine another instruction runs.
     Yield,
+    /// At the `BatchEnd` after the last row of a batch's input.
+    BatchEnd,
 }
 use partiql_json::ops::{ClockDate, OpCx, UNUSED_DATE};
 use partiql_json::path::PathLimits;
@@ -427,9 +435,14 @@ pub struct PartiQLVM {
     /// Registered table functions, keyed by name.
     table_functions: HashMap<String, Arc<dyn crate::source::TableFunction>>,
     /// Sorters for GROUP BY (indexed by sorter_id from bytecode).
-    sorters: Vec<Option<crate::sorter::Sorter>>,
+    sorters: Vec<Option<Sorter>>,
     /// Hash tables for DISTINCT and the set operators (indexed by table id from bytecode).
     hash_tables: Vec<HashTable>,
+    /// The hash joins, and the batches of outer rows they read (indexed by id from bytecode).
+    joins: Vec<HashJoin>,
+    batches: Vec<RowBatch>,
+    /// The most bytes one join's table or one batch may keep.
+    join_share: usize,
     /// Whether each cursor's data source is open, so closing is idempotent.
     source_open: Vec<bool>,
     /// Each cursor's current row's position, if its rows are ordered.
@@ -468,6 +481,13 @@ fn query_clock(exec_context: &ExecutionContext) -> Result<Option<partiql_value::
     }
 }
 
+/// The memory limit of a query's hash joins, split evenly between their tables and batches.
+fn join_share(compiled: &CompiledPlan, exec_context: &ExecutionContext) -> usize {
+    let code = &compiled.program.joins;
+    let parts = code.joins.len() + code.batches.len();
+    exec_context.max_join_memory() / parts.max(1)
+}
+
 impl PartiQLVM {
     /// Create a new VM instance from a compiled plan.
     ///
@@ -494,11 +514,11 @@ impl PartiQLVM {
         for _ in 0..compiled.cursors.len() {
             banks.push(Arena::new(16384));
         }
-        let mut sorters: Vec<Option<crate::sorter::Sorter>> = Vec::new();
+        let mut sorters: Vec<Option<Sorter>> = Vec::new();
         for meta in compiled.sorter_metadata.iter() {
             let bank_id = banks.len();
             banks.push(Arena::new(16384));
-            sorters.push(Some(crate::sorter::Sorter::new(bank_id, meta.keys.clone())));
+            sorters.push(Some(Sorter::new(bank_id, meta.keys.clone())));
         }
         let mut hash_tables = Vec::with_capacity(compiled.hash_tables);
         for _ in 0..compiled.hash_tables {
@@ -511,6 +531,7 @@ impl PartiQLVM {
             banks.push(Arena::new(4096));
         }
         let max_graph_bindings = exec_context.max_graph_bindings();
+        let join_share = join_share(&compiled, exec_context);
 
         let mut vm = PartiQLVM {
             compiled,
@@ -524,6 +545,9 @@ impl PartiQLVM {
             table_functions: exec_context.table_functions().clone(),
             sorters,
             hash_tables,
+            joins: Vec::new(),
+            batches: Vec::new(),
+            join_share,
             source_open: Vec::new(),
             positions: Vec::new(),
             scratch_floors: Vec::new(),
@@ -545,6 +569,7 @@ impl PartiQLVM {
             .map(SiteScratch::new)
             .collect();
         vm.reset_cursor_state();
+        vm.reset_joins();
 
         // Pre-create data sources from catalog
         vm.bind_cursors(exec_context)?;
@@ -605,6 +630,17 @@ impl PartiQLVM {
         for table in &mut self.hash_tables {
             table.free();
         }
+        self.reset_joins();
+    }
+
+    /// Give each hash join and batch a new state, which keeps nothing.
+    fn reset_joins(&mut self) {
+        let code = &self.compiled.program.joins;
+        self.joins.clear();
+        self.joins.resize_with(code.joins.len(), HashJoin::default);
+        self.batches.clear();
+        self.batches
+            .resize_with(code.batches.len(), RowBatch::default);
     }
 
     /// Forget which sources are open.
@@ -681,6 +717,7 @@ impl PartiQLVM {
         }
         self.table_functions = exec_context.table_functions().clone();
         self.max_graph_bindings = exec_context.max_graph_bindings();
+        self.join_share = join_share(&self.compiled, exec_context);
         self.match_elements = exec_context.match_elements();
         self.json_clock = query_clock(exec_context)?;
         self.json_limits = PathLimits::default().with_max_steps(exec_context.max_json_steps());
@@ -775,8 +812,8 @@ impl<'vm> QueryIterator<'vm> {
                 let slots = &self.vm.registers[..self.vm.slot_count];
                 return Some(Ok(RegisterReader::new(slots)));
             }
-            Ok(Exit::Yield) => {
-                EngineError::IllegalState("GraphYield outside a graph routine".to_string())
+            Ok(Exit::Yield | Exit::BatchEnd) => {
+                EngineError::IllegalState("a routine's end outside the routine".to_string())
             }
             Err(e) => e,
         };
@@ -786,7 +823,7 @@ impl<'vm> QueryIterator<'vm> {
     }
 
     /// Run the bytecode from the current IP until `EmitRow` or `Halt`, or, in a `nested` run
-    /// of a graph routine, until its `GraphYield`. A nested run must not emit a row.
+    /// of a routine, until its `GraphYield` or `BatchEnd`. A nested run must not emit a row.
     pub(super) fn dispatch(
         &mut self,
         registers: &mut [ValueRef<'static>],
@@ -1042,6 +1079,60 @@ impl<'vm> QueryIterator<'vm> {
 
                 Inst::GraphYield if nested => return Some(Ok(Exit::Yield)),
 
+                // === Hash Join Instructions ===
+                Inst::JoinProbe { join } => self.join_probe(regs, *join),
+
+                Inst::JumpIfJoining { join, target } => {
+                    if self.vm.joins[*join as usize].running != Use::Rows {
+                        self.vm.ip = *target as usize;
+                    }
+                }
+
+                Inst::JoinKey {
+                    join,
+                    reg,
+                    first,
+                    target,
+                } => {
+                    let reg = &mut regs[*reg as usize];
+                    *reg = match compare::eqg_key(*reg, &banks[1]) {
+                        Ok(key) => key,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    if *first {
+                        match self.vm.joins[*join as usize].is_skipped(*reg, &banks[1]) {
+                            Ok(true) => self.vm.ip = *target as usize,
+                            Ok(false) => {}
+                            Err(e) => return Some(Err(e)),
+                        }
+                    }
+                }
+
+                Inst::JoinRow { join, reg, target } => {
+                    let room = self.vm.join_share;
+                    let join = &mut self.vm.joins[*join as usize];
+                    if join.running == Use::Rows {
+                        continue;
+                    }
+                    if let Err(e) = join.inner_key(regs[*reg as usize], room, &banks[1]) {
+                        return Some(Err(e));
+                    }
+                    if join.full {
+                        return Some(Ok(Exit::Yield));
+                    }
+                    self.vm.ip = *target as usize;
+                }
+
+                Inst::BatchReset { batch } => self.batch_reset(*batch),
+
+                Inst::BatchNext { batch, target } => match self.batch_next(regs, *batch) {
+                    Ok(true) => {}
+                    Ok(false) => self.vm.ip = *target as usize,
+                    Err(e) => return Some(Err(e)),
+                },
+
+                Inst::BatchEnd if nested => return Some(Ok(Exit::BatchEnd)),
+
                 Inst::GraphMatch { site, src, dst } => {
                     if let Err(e) = self.graph_match(as_static(regs), *site, *src, *dst) {
                         self.vm.halted = true;
@@ -1237,6 +1328,9 @@ impl<'vm> QueryIterator<'vm> {
                     sorter_id,
                     src_reg,
                     reg_count,
+                    key_reg,
+                    weight,
+                    group,
                 } => {
                     let sorter = match self.vm.sorters.get_mut(*sorter_id as usize) {
                         Some(Some(s)) => s,
@@ -1262,10 +1356,34 @@ impl<'vm> QueryIterator<'vm> {
                             copy_value_ref_to_bank(value, bank),
                         )
                     };
+                    let weight = match weight.map(|reg| regs[reg as usize]) {
+                        Some(ValueRef::I64(weight)) => weight,
+                        _ => 1,
+                    };
+                    let steps = group.as_ref().filter(|_| sorter.aggregates_next());
+                    let has_keys = steps.is_some();
+                    if let Some(steps) = steps {
+                        let stepping = Stepping {
+                            steps,
+                            strict: self.vm.compiled.mode == EvaluationMode::Strict,
+                            copy,
+                        };
+                        let row = start..start + count;
+                        match aggregate_row(sorter, &stepping, weight, regs, row, *key_reg, banks) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(e) => return Some(Err(e)),
+                        }
+                    }
+                    sorter.set_weight(weight);
                     let row = &regs[start..start + count];
                     // A GROUP BY key is grouped by its `eqg` key (made in scratch, then copied)
-                    for reg in &row[..group_keys] {
-                        match crate::compare::eqg_key(*reg, &banks[1]) {
+                    for (i, reg) in row[..group_keys].iter().enumerate() {
+                        let key = match has_keys {
+                            true => Ok(regs[*key_reg as usize + i]),
+                            false => eqg_key(*reg, &banks[1]),
+                        };
+                        match key {
                             Ok(key) => sorter.push(copy(key)),
                             Err(e) => return Some(Err(e)),
                         }
@@ -1286,12 +1404,20 @@ impl<'vm> QueryIterator<'vm> {
                     sorter.end_record(count);
                 }
 
-                Inst::SorterSetWeight { sorter_id, src } => {
-                    if let (Some(Some(sorter)), ValueRef::I64(weight)) = (
-                        self.vm.sorters.get_mut(*sorter_id as usize),
-                        regs[*src as usize],
-                    ) {
-                        sorter.set_weight(weight);
+                Inst::SorterGroupAccums {
+                    sorter_id,
+                    accums,
+                    target,
+                } => {
+                    let sorter = self.vm.sorters.get_mut(*sorter_id as usize);
+                    let sorter = sorter.and_then(Option::as_mut);
+                    match sorter.and_then(Sorter::group_accums) {
+                        Some(Ok(kept)) => {
+                            regs[*accums as usize..][..kept.len()].copy_from_slice(kept);
+                            self.vm.ip = *target as usize;
+                        }
+                        Some(Err(e)) => return Some(Err(e)),
+                        None => {}
                     }
                 }
 
@@ -1506,12 +1632,11 @@ impl<'vm> QueryIterator<'vm> {
                     let strict = self.vm.compiled.mode == EvaluationMode::Strict;
                     let weight = weight_reg.map(|reg| regs[reg as usize]);
                     let accum = &mut regs[*accum_reg as usize..];
-                    let stepped = match weight {
-                        Some(ValueRef::I64(times)) if times != 1 => {
-                            aggregate::step_repeated(*func, accum, input, times, strict)
-                        }
-                        _ => aggregate::step(*func, accum, input, strict),
+                    let times = match weight {
+                        Some(ValueRef::I64(times)) => times,
+                        _ => 1,
                     };
+                    let stepped = aggregate::step_times(*func, accum, input, times, strict);
                     match (stepped, sorter_id) {
                         (Ok(()), _) => {}
                         (Err(e), None) => return Some(Err(e)),
@@ -1735,14 +1860,41 @@ fn lower_key<'a>(
 
 /// A hash table key copied into the table's `bank`.
 fn copy_key(key: &[ValueRef<'_>], bank: &Arena) -> Vec<ValueRef<'static>> {
-    key.iter()
-        .map(|&value| {
-            let copied = copy_value_ref_to_bank(value, bank);
-            // Safety: the table's bank outlives its keys, which are dropped when it is
-            // reset; the same contract as the sorter's records.
-            unsafe { std::mem::transmute::<ValueRef<'_>, ValueRef<'static>>(copied) }
-        })
-        .collect()
+    key.iter().map(|&value| copy_static(value, bank)).collect()
+}
+
+/// `value` copied into `bank`, for what keeps it beside its bank.
+pub(crate) fn copy_static(value: ValueRef<'_>, bank: &Arena) -> ValueRef<'static> {
+    let copied = copy_value_ref_to_bank(value, bank);
+    // Safety: the bank outlives the values its owner keeps, which are dropped when it is
+    // reset; the same contract as the sorter's records.
+    unsafe { std::mem::transmute::<ValueRef<'_>, ValueRef<'static>>(copied) }
+}
+
+/// GROUP BY: make the `eqg` keys of the row in registers `row` in those from `key_reg`, and aggregate the row into its
+/// group if that has a record. Gives whether it did.
+// Keep this out of line. Inlined, its locals enlarge the frame of the dispatch loop, which slows every query, also one
+// without a GROUP BY.
+#[inline(never)]
+fn aggregate_row<'a, C: Fn(ValueRef<'_>) -> ValueRef<'static>>(
+    sorter: &mut Sorter,
+    stepping: &Stepping<'_, C>,
+    weight: i64,
+    regs: &mut [ValueRef<'a>],
+    row: Range<usize>,
+    key_reg: u16,
+    banks: &'a [Arena],
+) -> Result<bool> {
+    let (keys, scratch) = (sorter.group_key_fields(), &banks[1]);
+    let inputs = row.start + keys..row.end;
+    let key = usize::from(key_reg)..usize::from(key_reg) + keys;
+    for (reg, key) in row.zip(key.clone()) {
+        regs[key] = eqg_key(regs[reg], scratch)?;
+    }
+    for reg in &mut regs[inputs.clone()] {
+        *reg = variant::lower(*reg, scratch)?;
+    }
+    Ok(sorter.aggregate(&regs[key], (&regs[inputs], weight), stepping))
 }
 
 /// Copy a ValueRef's data into the given arena bank, returning a new ValueRef

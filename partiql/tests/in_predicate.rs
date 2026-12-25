@@ -5,7 +5,7 @@
 use crate::common::eval_query;
 use partiql_eval::eval::DEFAULT_MAX_GRAPH_BINDINGS;
 use partiql_eval::plan::EvaluationMode;
-use partiql_value::{bag, Value};
+use partiql_value::{bag, list, Value};
 
 mod common;
 mod vm_runner;
@@ -131,4 +131,381 @@ fn not_in_no_rows_keeps_every_row() {
     assert_eq!(ids("k = 1", "IN"), bag![1].into());
     // The collection depends on the row.
     assert_eq!(ids("k > t.id", "NOT IN"), bag![1, 2].into());
+}
+
+/// `x IN c` compares as `=` does, so `a IN <<b>>` is `a = b`, except that a comparison with MISSING
+/// counts as unknown. `VALUES` leaves out the pairs for which the engines' `=` differ: a NULL against a
+/// MISSING in a collection, an Ion number in a collection, which partiql-eval does not decode, and a number
+/// with a float that is only close to it.
+#[test]
+fn in_compares_as_the_equality_operator_does() {
+    const VALUES: &[&str] = &[
+        "1",
+        "1.0",
+        "1.00",
+        "`1e0`",
+        "2",
+        "0.1",
+        "`nan`",
+        "true",
+        "'1'",
+        "NULL",
+        "`null`",
+        "MISSING",
+        "[]",
+        "[1]",
+        "[1.0]",
+        "[`nan`]",
+        "[NULL]",
+        "[[1], {'a': 1}]",
+        "[[1.0], {'a': 1.0}]",
+        "<<1, 2>>",
+        "<<2.0, 1.0>>",
+        "<<NULL>>",
+        "{'a': 1}",
+        "{'a': 1.0}",
+        "{'a': NULL}",
+        "{'a': [NULL]}",
+    ];
+    for a in VALUES {
+        let row = |op: &str| -> Vec<Value> {
+            let q = VALUES.iter().map(|b| match op {
+                "=" => format!("CASE WHEN ({a} = {b}) IS NULL THEN NULL ELSE {a} = {b} END"),
+                _ => format!("{a} IN <<{b}>>"),
+            });
+            match of_row(&format!("[{}]", q.collect::<Vec<_>>().join(", "))) {
+                Value::List(l) => l.iter().cloned().collect(),
+                other => panic!("{a}: {other:?}"),
+            }
+        };
+        for ((b, equal), found) in VALUES.iter().zip(row("=")).zip(row("IN")) {
+            assert_eq!(found, equal, "{a} IN <<{b}>>");
+        }
+    }
+    // NaN equals nothing, except inside a collection
+    assert_eq!(of_row("`nan` = `nan`"), Value::from(false));
+    assert_eq!(of_row("`nan` <> `nan`"), Value::from(true));
+    assert_eq!(of_row("[`nan`] = [`nan`]"), Value::from(true));
+    assert_eq!(of_row("1.0 = `nan`"), Value::from(false));
+    // A match after a value that is not equal, and one after an unknown.
+    assert_eq!(of_row("1.0 IN (2, 1)"), Value::from(true));
+    assert_eq!(of_row("1.0 IN (NULL, 1)"), Value::from(true));
+    assert_eq!(of_row("1.0 NOT IN (NULL, 1)"), Value::from(false));
+    assert_eq!(of_row("1.0 IN (NULL, 2)"), Value::Null);
+    // The columns of a row
+    let nans = "(SELECT t.a, t.b FROM <<{'a': 1, 'b': `nan`}>> AS t)";
+    assert_eq!(of_row(&format!("(1, `nan`) IN {nans}")), Value::from(false));
+}
+
+/// Pairs that partiql-eval's `=` has as equal and partiql-vm's does not. `IN` follows the `=` of partiql-eval.
+#[test]
+fn in_follows_the_equality_of_partiql_eval() {
+    for (a, b) in [
+        ("[NULL]", "[MISSING]"),
+        ("<<[NULL]>>", "<<[MISSING]>>"),
+        ("{'a': [NULL]}", "{'a': [MISSING]}"),
+        ("9007199254740993", "`9007199254740992e0`"),
+    ] {
+        for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
+            let q = format!("[{a} = {b}, {a} IN <<{b}>>, {b} IN <<{a}>>]");
+            let found = eval_query(&q, mode).expect("evaluate").result;
+            assert_eq!(found, list![true, true, true].into(), "{q}");
+        }
+    }
+}
+
+/// The value of `expr` in permissive mode, on both engines.
+#[track_caller]
+fn permissive(expr: &str) -> Value {
+    let q = format!("SELECT VALUE {expr} FROM <<0>> AS o");
+    match rows(&q) {
+        Value::Bag(b) => b.iter().next().cloned().unwrap_or_else(|| panic!("{q}")),
+        other => panic!("{q}: {other:?}"),
+    }
+}
+
+/// The result of the query `q` in permissive mode, on both engines.
+#[track_caller]
+fn rows(q: &str) -> Value {
+    let eval = eval_query(q, EvaluationMode::Permissive)
+        .unwrap_or_else(|e| panic!("{q}: {e:?}"))
+        .result;
+    let vm = vm_runner::run_vm(&Value::Null, false, DEFAULT_MAX_GRAPH_BINDINGS, q)
+        .result
+        .unwrap_or_else(|e| panic!("partiql-vm: {q}: {e:?}"));
+    assert_eq!(vm, eval, "{q}");
+    eval
+}
+
+/// `IN` and `NOT IN` of each pair of a left side and a right side. `None` is unknown.
+#[track_caller]
+fn check(cases: &[(&str, &str, Option<bool>)], eval: fn(&str) -> Value) {
+    for &(x, rows, expected) in cases {
+        let value = |b: Option<bool>| b.map_or(Value::Null, Value::from);
+        assert_eq!(
+            eval(&format!("{x} IN {rows}")),
+            value(expected),
+            "{x} {rows}"
+        );
+        let negated = value(expected.map(|b| !b));
+        assert_eq!(
+            eval(&format!("{x} NOT IN {rows}")),
+            negated,
+            "{x} NOT {rows}"
+        );
+    }
+}
+
+/// A SQL `SELECT` of one column gives `IN` the values of the column, not structs of them.
+#[test]
+fn a_select_of_one_column_is_its_values() {
+    let a = "(SELECT t.a FROM <<{'a': 1}, {'a': 2}>> AS t)";
+    let null = "(SELECT t.a FROM <<{'a': NULL}, {'a': 2}>> AS t)";
+    let none = "(SELECT t.a FROM <<>> AS t)";
+    let nested = "(SELECT t.a FROM <<{'a': [1]}, {'a': {'a': 1}}>> AS t)";
+    check(
+        &[
+            ("1", a, Some(true)),
+            ("3", a, Some(false)),
+            ("NULL", a, None),
+            ("MISSING", a, None),
+            ("{'a': 1}", a, Some(false)),
+            ("[1]", a, Some(false)),
+            ("2", null, Some(true)),
+            ("1", null, None),
+            ("1", none, Some(false)),
+            ("NULL", none, Some(false)),
+            ("[1]", nested, Some(true)),
+            ("{'a': 1}", nested, Some(true)),
+            ("1", nested, Some(false)),
+        ],
+        of_row,
+    );
+}
+
+/// The clauses of the subquery see the column by its name, and `IN` its value.
+#[test]
+fn a_select_of_one_column_keeps_its_clauses() {
+    let t = "<<{'a': 1, 'b': 9}, {'a': 2, 'b': 8}, {'a': 2, 'b': 7}>> AS t";
+    let rows = |select: &str, rest: &str| format!("({select} FROM {t} {rest})");
+    for (rows, one, two) in [
+        (rows("SELECT DISTINCT t.a", ""), true, true),
+        (rows("SELECT t.a AS x", "WHERE t.b > 8"), true, false),
+        (rows("SELECT t.a", "ORDER BY t.a LIMIT 1"), true, false),
+        (rows("SELECT t.a", "ORDER BY t.b LIMIT 1"), false, true),
+        (
+            rows("SELECT t.a", "GROUP BY t.a HAVING COUNT(*) > 1"),
+            false,
+            true,
+        ),
+        (rows("SELECT COUNT(*) - 1", ""), false, true),
+        (
+            format!("(({}))", rows("SELECT t.a", "WHERE t.a = 1")),
+            true,
+            false,
+        ),
+        (
+            "(SELECT q.a FROM (SELECT u.a FROM <<{'a': 1}>> AS u) AS q)".to_string(),
+            true,
+            false,
+        ),
+    ] {
+        assert_eq!(
+            of_row(&format!("1 IN {rows}")),
+            Value::from(one),
+            "1 IN {rows}"
+        );
+        assert_eq!(
+            of_row(&format!("2 IN {rows}")),
+            Value::from(two),
+            "2 IN {rows}"
+        );
+    }
+    // It reads the row around it
+    assert_eq!(
+        eval("SELECT VALUE x.i FROM <<{'i': 1, 'a': 5}, {'i': 2, 'a': 6}>> AS x \
+              WHERE x.a NOT IN (SELECT y.a FROM <<{'i': 1, 'a': 5}, {'i': 1, 'a': 6}>> AS y WHERE y.i = x.i)"),
+        bag![2].into()
+    );
+}
+
+/// A `SELECT` of several columns, or of `*`, is compared with a row value by value. A row with
+/// another number of values is not equal, as in PartiQL Kotlin: SQL refuses it by its types.
+#[test]
+fn a_select_of_several_columns_is_compared_by_value() {
+    let ab = "(SELECT t.a, t.b FROM <<{'a': 1, 'b': 2}>> AS t)";
+    let star = "(SELECT * FROM <<{'a': 1, 'b': 2}>> AS t)";
+    let null = "(SELECT t.a, t.b FROM <<{'a': 1, 'b': NULL}>> AS t)";
+    let nested = "(SELECT t.a, t.b FROM <<{'a': 1, 'b': [NULL]}>> AS t)";
+    let two = "(SELECT * FROM <<{'a': 1, 'b': NULL}, {'a': 1, 'b': 2}>> AS t)";
+    check(
+        &[
+            ("(1, 2)", ab, Some(true)),
+            ("[1, 2]", ab, Some(true)),
+            ("(1.0, 2e0)", ab, Some(true)),
+            ("(1, 3)", ab, Some(false)),
+            ("(1, NULL)", ab, None),
+            ("(NULL, 3)", ab, Some(false)),
+            ("(1, 2)", null, None),
+            ("(1, NULL)", null, None),
+            ("(5, 2)", null, Some(false)),
+            ("(1, [NULL])", nested, Some(true)),
+            ("(1, 2)", star, Some(true)),
+            ("(1, 2)", two, Some(true)),
+            ("(1, 3)", two, None),
+            ("(1, 2, 3)", ab, Some(false)),
+            ("1", ab, Some(false)),
+            ("NULL", ab, Some(false)),
+            ("MISSING", ab, Some(false)),
+            ("(1, MISSING)", ab, None),
+            ("{'a': 1, 'b': 2}", ab, Some(false)),
+            ("{'a': 1, 'b': 2}", star, Some(false)),
+            ("(1, 2)", "(SELECT t.a, t.b FROM <<>> AS t)", Some(false)),
+            // Columns of one name are two columns
+            (
+                "(1, 2)",
+                "(SELECT t.a AS x, t.b AS x FROM <<{'a': 1, 'b': 2}>> AS t)",
+                Some(true),
+            ),
+            (
+                "1",
+                "(SELECT t.a AS x, t.b AS x FROM <<{'a': 1, 'b': 2}>> AS t)",
+                Some(false),
+            ),
+        ],
+        of_row,
+    );
+}
+
+/// `SELECT *` whose rows have one value gives that value.
+#[test]
+fn a_select_star_of_one_column_is_its_values() {
+    check(
+        &[
+            ("1", "(SELECT * FROM <<{'a': 1}>> AS t)", Some(true)),
+            ("1", "(SELECT * FROM <<1, 2>> AS t)", Some(true)),
+            ("3", "(SELECT * FROM <<1, 2>> AS t)", Some(false)),
+            ("3", "(SELECT * FROM <<1, NULL>> AS t)", None),
+            ("NULL", "(SELECT * FROM <<{'a': 1}>> AS t)", None),
+            ("1", "(SELECT * FROM <<{}>> AS t)", Some(false)),
+        ],
+        of_row,
+    );
+}
+
+/// A row without the column makes the comparison unknown, as one with a NULL does (SQL:2023 part 2,
+/// 8.9 GR 2, which compares every row). PartiQL Kotlin skips such a row.
+#[test]
+fn a_row_without_the_column_is_unknown() {
+    let a = "(SELECT t.a FROM <<{'b': 1}, {'a': 2}>> AS t)";
+    let ab = "(SELECT t.a, t.b FROM <<{'a': 1}>> AS t)";
+    check(
+        &[
+            ("1", a, None),
+            ("2", a, Some(true)),
+            ("(1, 2)", ab, None),
+            ("(3, 2)", ab, Some(false)),
+            (
+                "(1, 2)",
+                "(SELECT t.a, t.b FROM <<{'a': 1}, {'a': 3, 'b': 4}>> AS t)",
+                None,
+            ),
+            (
+                "(3, 2)",
+                "(SELECT t.b, t.a FROM <<{'a': 1}>> AS t)",
+                Some(false),
+            ),
+            ("(1, 1)", "(SELECT t.b, t.a FROM <<{'a': 1}>> AS t)", None),
+            // The columns of `*` are those each row has
+            ("(1, 2)", "(SELECT * FROM <<{'a': 1}>> AS t)", Some(false)),
+        ],
+        permissive,
+    );
+    let q = "SELECT VALUE x FROM <<1>> AS x WHERE x NOT IN (SELECT t.a FROM <<{'b': 1}, {'a': 2}>> AS t)";
+    assert_eq!(rows(q), bag![].into());
+    // In strict mode the path `t.a` fails on such a row, as it does outside `IN`
+    for rows in [a, ab] {
+        let q = format!("(1, 2) IN {rows}");
+        assert!(eval_query(&q, EvaluationMode::Strict).is_err(), "{q}");
+        let vm = vm_runner::run_vm(&Value::Null, true, DEFAULT_MAX_GRAPH_BINDINGS, &q);
+        assert!(vm.result.is_err(), "partiql-vm: {q}");
+    }
+}
+
+/// A row of several columns is compared by position, so a bag, which has no order, equals none. The
+/// values of `SELECT *` are in the order that the row stores them.
+#[test]
+fn rows_compare_by_position() {
+    let ab = "(SELECT t.a, t.b FROM <<{'a': 1, 'b': 2}>> AS t)";
+    let star = "(SELECT * FROM <<{'b': 2, 'a': 1}>> AS t)";
+    check(
+        &[
+            ("(1, 2)", ab, Some(true)),
+            ("[1, 2]", ab, Some(true)),
+            ("`[1, 2]`", ab, Some(true)),
+            ("<<1, 2>>", ab, Some(false)),
+            ("<<1, 2>>", star, Some(false)),
+            ("(2, 1)", star, Some(true)),
+            (
+                "(1, 2)",
+                "(SELECT * FROM `[{a: 1, b: 2}]` AS t)",
+                Some(true),
+            ),
+            ("(1, 2)", star, Some(false)),
+        ],
+        of_row,
+    );
+}
+
+/// JSON does not compare, so a row that holds it is an error, unless the value beside it is unknown.
+#[test]
+fn a_row_with_json_is_refused() {
+    let ab = "(SELECT t.a, t.b FROM <<{'a': 1, 'b': JSON('2')}>> AS t)";
+    check(
+        &[("(1, NULL)", ab, None), ("(3, 2)", ab, Some(false))],
+        of_row,
+    );
+    let q = format!("(1, 2) IN {ab}");
+    for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
+        assert!(eval_query(&q, mode).is_err(), "{q}");
+    }
+    for strict in [false, true] {
+        let vm = vm_runner::run_vm(&Value::Null, strict, DEFAULT_MAX_GRAPH_BINDINGS, &q);
+        assert!(vm.result.is_err(), "partiql-vm, strict {strict}: {q}");
+    }
+}
+
+/// `OUTER UNION` and the like combine whole rows, so their rows stay structs, as in PartiQL Kotlin.
+#[test]
+fn an_outer_set_operation_gives_whole_rows() {
+    let union = "(SELECT t.a FROM <<{'a': 1}>> AS t OUTER UNION SELECT u.a FROM <<{'a': 2}>> AS u)";
+    check(
+        &[("{'a': 1}", union, Some(true)), ("1", union, Some(false))],
+        of_row,
+    );
+}
+
+/// `SELECT VALUE` gives whole rows, as before.
+#[test]
+fn a_select_value_is_not_changed() {
+    let rows = "(SELECT VALUE t FROM <<{'a': 1}>> AS t)";
+    check(
+        &[("{'a': 1}", rows, Some(true)), ("1", rows, Some(false))],
+        of_row,
+    );
+}
+
+/// A SQL `SELECT` on the left is its single value.
+#[test]
+fn a_select_on_the_left_is_its_value() {
+    let x = "(SELECT t.a FROM <<{'a': 1}>> AS t)";
+    let a = "(SELECT t.a FROM <<{'a': 1}, {'a': 2}>> AS t)";
+    check(
+        &[
+            (x, "<<1>>", Some(true)),
+            (x, "<<2>>", Some(false)),
+            (x, a, Some(true)),
+        ],
+        of_row,
+    );
 }

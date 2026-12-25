@@ -11,6 +11,7 @@ mod graph_codec;
 mod error;
 pub mod highlight;
 mod ingest;
+pub mod interrupt;
 // `LexResult` keeps the raw lex error here, so the parser's `Into` is a no-op.
 #[allow(dead_code, clippy::useless_conversion)]
 mod lexer;
