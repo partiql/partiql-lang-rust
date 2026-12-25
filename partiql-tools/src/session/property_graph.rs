@@ -1115,6 +1115,7 @@ mod tests {
         let mut graphs = GraphSettings::default();
         graphs.set_max_graph_bindings(budget).unwrap();
         PqliteSession {
+            _one_thread: std::marker::PhantomData,
             db: session.db.clone(),
             debug: DebugFlags::default(),
             graphs,
@@ -1763,6 +1764,7 @@ mod tests {
         assert!(bytes > 0);
         for (limit, hits) in [(0, 0), (bytes - 1, 0), (bytes, 1)] {
             let session = PqliteSession {
+                _one_thread: std::marker::PhantomData,
                 db: session.db.clone(),
                 debug: DebugFlags::default(),
                 graphs: GraphSettings::default().with_graph_cache_bytes(limit),
@@ -2330,6 +2332,7 @@ mod tests {
 
         for (limit, kept) in [(with_index, 1), (with_index - 1, 0)] {
             let session = PqliteSession {
+                _one_thread: std::marker::PhantomData,
                 db: session.db.clone(),
                 debug: DebugFlags::default(),
                 graphs: GraphSettings::default().with_graph_cache_bytes(limit),
@@ -2577,6 +2580,7 @@ mod tests {
     fn updates_and_deletes_change_the_graph_on_any_number_of_threads() {
         let (_dir, session) = open();
         let on = |threads| PqliteSession {
+            _one_thread: std::marker::PhantomData,
             db: session.db.clone(),
             debug: DebugFlags::default(),
             graphs: GraphSettings::default().with_build_threads(threads),
@@ -2727,11 +2731,9 @@ mod tests {
 
     /// A session of the same open database that has built nothing.
     fn another(session: &PqliteSession, threads: usize) -> PqliteSession {
-        PqliteSession {
-            db: session.db.clone(),
-            debug: DebugFlags::default(),
-            graphs: GraphSettings::default().with_build_threads(threads),
-        }
+        let path = db(session).path().to_path_buf();
+        let session = PqliteSession::open(&path, DebugFlags::default()).unwrap();
+        session.with_graph_settings(GraphSettings::default().with_build_threads(threads))
     }
 
     /// Runs a query of `g` in the session and in a new one, which must agree on the result or the

@@ -20,6 +20,7 @@ use super::value_owned::{TupleFieldOwned, TupleOwned, ValueOwned};
 use super::value_view::ValueView;
 use crate::arena::Arena;
 use crate::error::{EngineError, Result};
+use crate::source::field_matches;
 use ordered_float::OrderedFloat;
 use partiql_graph::kernel::{NodePayloads, NodeProperty};
 use partiql_graph::seed::SeedIndexes;
@@ -325,14 +326,7 @@ impl VmGraph {
 
 /// The position of the first field that `key` matches, as [`VmGraph::field`] says.
 fn field_position(fields: &[TupleFieldOwned], key: &BindingsName<'_>) -> Option<usize> {
-    match key {
-        BindingsName::CaseSensitive(n) => fields.iter().position(|f| *f.name == **n),
-        BindingsName::CaseInsensitive(n) => fields
-            .iter()
-            .position(|f| UniCase::new(&*f.name) == UniCase::new(&**n)),
-        // A kind of name this code does not know: a step that finds nothing
-        _ => None,
-    }
+    fields.iter().position(|f| field_matches(key, &f.name))
 }
 
 impl NodePayloads for VmGraph {

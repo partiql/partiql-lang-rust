@@ -801,6 +801,9 @@ and does not wait for it. While a statement is open, the file cannot reuse the s
 free, so a query that runs long, or waits in the pager, can make the file grow. Quit the pager to
 close it. A file can have at most 126 statements open at once, in all processes together.
 
+A program that uses pqlite as a library uses a database file from the thread that opened it. To use
+it from several threads, keep the session on one and send that one the work.
+
 ### Files
 
 ```
