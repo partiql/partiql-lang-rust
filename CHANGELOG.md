@@ -177,6 +177,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-eval: an `EvalContext` that wraps another must pass on the new `EvalContext::session_binding` ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
 
 ### Added
+- pqlite (EXPERIMENTAL): the REPL says once when a property graph is too large for the graph cache, with a `--graph-cache-bytes` that keeps it ([#PRNEW](https://github.com/partiql/partiql-lang-rust/pull/PRNEW)).
 - partiql-value, partiql-vm (EXPERIMENTAL): `TopologyBuilder::nodes_of` and `edges_of` copy elements of another graph, and `GraphPayloads` makes a graph from the payloads of another ([#PRNEW](https://github.com/partiql/partiql-lang-rust/pull/PRNEW)).
 - partiql-graph (EXPERIMENTAL): `GraphHost::property` gives a host's property to the new `ValueFilter::Compare`, a comparison in a path `WHERE`. By default it gives none ([#1030](https://github.com/partiql/partiql-lang-rust/pull/1030)).
 - pqlite (EXPERIMENTAL): `read()` reads CSV and TSV files. Each column gets one type from all of its values, and a second argument has the options ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022)).

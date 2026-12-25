@@ -208,9 +208,20 @@ struct Inner {
     bytes: usize,
     hits: u64,
     misses: u64,
+    /// The property graphs that were too large for the cap, by database and name, with the size
+    /// that is still to be told.
+    too_large: HashMap<(u64, Arc<str>), Option<usize>>,
 }
 
 impl Inner {
+    /// Notes that the graph at `key` takes `size`, which is over the cap.
+    fn note_too_large(&mut self, key: &Key, size: usize) {
+        if let Key::Built { db, name } = key {
+            let place = (*db, Arc::clone(name));
+            self.too_large.entry(place).or_insert(Some(size));
+        }
+    }
+
     /// Drops every stored graph of `key`'s table if `key` was read after a later write than they
     /// were. Returns whether `key`'s graph may be kept: not if it is older than they are.
     fn at_writes(&mut self, key: &GraphKey) -> bool {
@@ -429,13 +440,14 @@ impl GraphCache {
     /// used entries to fit the cap. A graph larger than the cap is not kept.
     pub fn insert_built(&self, db: u64, name: &str, built: Arc<BuiltGraph>) {
         let size = built.bytes;
+        let name = Arc::from(name);
+        let key = Key::Built { db, name };
+        let mut inner = self.lock();
         if size > self.cap {
+            inner.note_too_large(&key, size);
             return;
         }
-        let name = Arc::from(name);
-        let kept = Kept::Built(built);
-        self.lock()
-            .keep(self.cap, Key::Built { db, name }, kept, size);
+        inner.keep(self.cap, key, Kept::Built(built), size);
     }
 
     /// Drops the property graph `name` of database `db`, as after its DROP.
@@ -454,6 +466,7 @@ impl GraphCache {
     pub fn drop_db(&self, db: u64) {
         let mut inner = self.lock();
         inner.writes.retain(|(of, _), _| *of != db);
+        inner.too_large.retain(|(of, _), _| *of != db);
         inner.drop_where(|key| match key {
             Key::Stored(k) => k.place.db == db,
             Key::Built { db: of, .. } => *of == db,
@@ -480,14 +493,26 @@ impl GraphCache {
                 inner.bytes = inner.bytes - e.size + size;
                 e.size = size;
                 if size > self.cap {
-                    too_large.push(key.clone());
+                    too_large.push((key.clone(), size));
                 }
             }
         }
-        for key in too_large {
+        for (key, size) in too_large {
             inner.remove(&key);
+            inner.note_too_large(&key, size);
         }
         inner.drop_oldest(self.cap);
+    }
+
+    /// The property graphs that this could not keep because one alone is larger than the cap, with
+    /// the memory it takes. It gives each graph once, however often a statement builds it.
+    pub fn take_too_large(&self) -> Vec<(Arc<str>, usize)> {
+        let mut inner = self.lock();
+        let graphs = inner.too_large.iter_mut();
+        let new = graphs.filter_map(|((_, name), size)| Some((Arc::clone(name), size.take()?)));
+        let mut new: Vec<_> = new.collect();
+        new.sort_unstable();
+        new
     }
 
     /// How many graphs are cached.

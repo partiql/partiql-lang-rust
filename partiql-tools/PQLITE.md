@@ -569,7 +569,7 @@ These graphs are built for every statement:
   statement ends, so a statement can go past the limit while it runs. Then a graph that does not fit
   with its own indexes goes, and the least recently used graphs go until the others fit. If a graph
   fits only without its indexes, the queries that add them build it again and again. Raise
-  `--graph-cache-bytes` to avoid that.
+  `--graph-cache-bytes` to avoid that. The REPL names such a graph once, with a value that keeps it.
 - One whose definition has the word `TIMESTAMP` anywhere: as a type, in `CAST(... AS TIMESTAMP)`,
   in a literal such as `TIMESTAMP '2024-01-31 10:00:00'`, or in a name or a string. Only
   `JSON_VALUE(... RETURNING TIMESTAMP)` reads the clock, for the date it gives a TIME, but pqlite
