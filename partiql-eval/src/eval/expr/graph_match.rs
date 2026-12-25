@@ -380,7 +380,15 @@ impl<const STRICT: bool> MatchRun for Rows<'_, '_, STRICT> {
             }
             GraphOutput::Columns(columns) => columns,
         };
-        if let Some(group) = &of.group {
+        let grouped = of
+            .group
+            .as_ref()
+            .filter(|group| match (&group.proof, graph) {
+                (None, _) => true,
+                (Some(proof), MatchGraph::Value(graph)) => proof.holds(graph),
+                (Some(_), MatchGraph::Store(_)) => false,
+            });
+        if let Some(group) = grouped {
             let mut rows = vec![];
             let matched =
                 evaluator.visit_groups(&of.pattern, &group.variable, |element, matches| {
@@ -415,7 +423,13 @@ impl<const STRICT: bool> MatchRun for Rows<'_, '_, STRICT> {
                     match_bindings.bind_path(*variable, *edges);
                 }
             }
-            Value::from(column_row(columns, &match_bindings, self.ctx))
+            let mut row = column_row(columns, &match_bindings, self.ctx);
+            // A row with no number of matches counts as one too, but reading the number is an error
+            // in strict mode.
+            if let (Some(group), true) = (&of.group, STRICT) {
+                row.insert(&group.matches, Value::from(1));
+            }
+            Value::from(row)
         })
     }
 }

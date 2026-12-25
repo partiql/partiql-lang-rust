@@ -1286,6 +1286,21 @@ impl<'vm> QueryIterator<'vm> {
                     sorter.end_record(count);
                 }
 
+                Inst::SorterSetWeight { sorter_id, src } => {
+                    if let (Some(Some(sorter)), ValueRef::I64(weight)) = (
+                        self.vm.sorters.get_mut(*sorter_id as usize),
+                        regs[*src as usize],
+                    ) {
+                        sorter.set_weight(weight);
+                    }
+                }
+
+                Inst::SorterWeight { sorter_id, dst } => {
+                    let sorter = self.vm.sorters.get(*sorter_id as usize);
+                    let weight = sorter.and_then(Option::as_ref).map_or(1, |s| s.weight());
+                    regs[*dst as usize] = ValueRef::I64(weight);
+                }
+
                 Inst::SorterReset { sorter_id } => {
                     match self.vm.sorters.get_mut(*sorter_id as usize) {
                         Some(Some(s)) => {
@@ -1476,6 +1491,7 @@ impl<'vm> QueryIterator<'vm> {
                     func,
                     accum_reg,
                     input_reg,
+                    weight_reg,
                     sorter_id,
                 } => {
                     let mut input = regs[*input_reg as usize];
@@ -1488,8 +1504,15 @@ impl<'vm> QueryIterator<'vm> {
                         regs[*input_reg as usize] = input;
                     }
                     let strict = self.vm.compiled.mode == EvaluationMode::Strict;
+                    let weight = weight_reg.map(|reg| regs[reg as usize]);
                     let accum = &mut regs[*accum_reg as usize..];
-                    match (aggregate::step(*func, accum, input, strict), sorter_id) {
+                    let stepped = match weight {
+                        Some(ValueRef::I64(times)) if times != 1 => {
+                            aggregate::step_repeated(*func, accum, input, times, strict)
+                        }
+                        _ => aggregate::step(*func, accum, input, strict),
+                    };
+                    match (stepped, sorter_id) {
                         (Ok(()), _) => {}
                         (Err(e), None) => return Some(Err(e)),
                         (Err(e), Some(sorter_id)) => {

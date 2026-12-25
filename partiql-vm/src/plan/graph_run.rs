@@ -254,7 +254,19 @@ impl QueryIterator<'_> {
                         Err(e) => host.fail(e),
                     }
                 };
-                match &code.group {
+                let grouped = code
+                    .group
+                    .as_ref()
+                    .filter(|group| match (&group.proof, graph) {
+                        (None, _) => true,
+                        (Some(proof), FrameGraph::Value(g)) => proof.holds(&**g),
+                        (Some(_), FrameGraph::Store(_)) => false,
+                    });
+                // One match, where the match may give a row for many. A row with no number of
+                // matches counts as one too, but reading the number is an error in strict mode
+                let one = code.group.as_ref().filter(|_| strict);
+                let one = one.map(|group| (group.matches.as_str(), 1));
+                match grouped {
                     Some(group) => {
                         evaluator.visit_groups(&code.plan, &group.variable, |element, matches| {
                             let named = [(group.variable.as_str(), element)];
@@ -268,7 +280,7 @@ impl QueryIterator<'_> {
                         })
                     }
                     None => evaluator.visit_rows(&code.plan, |named, groups, lengths, paths| {
-                        add(named, groups, lengths, paths, None);
+                        add(named, groups, lengths, paths, one);
                     }),
                 }
             }
@@ -1232,6 +1244,7 @@ mod tests {
                      ON r.c = s.d";
         assert_eq!(run(query), ["a", "b", "c"]);
     }
+
     /// With `with_match_elements`, a row has every element of its paths, by number and in path
     /// order: unnamed ones, the inside of a quantifier, and one list for each path pattern.
     #[test]
