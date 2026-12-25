@@ -32,8 +32,30 @@ const OUT_OF_RANGE: ValueRef<'static> = ValueRef::List(&[]);
 pub(crate) const SUM_REGS: usize = 2;
 const CARRY: usize = 1;
 
-/// Fold `input` into the accumulator at the start of `accum`, `times` times.
-pub(crate) fn step_repeated<'a>(
+/// How many accumulators a step of `func` folds into.
+pub(crate) fn accums(func: AggFunc) -> usize {
+    match func {
+        AggFunc::Sum | AggFunc::Avg => SUM_REGS,
+        _ => 1,
+    }
+}
+
+/// Fold `input` into the accumulator at the start of `accum`, `times` times, at least one. The work is one step.
+#[inline]
+pub(crate) fn step_times<'a>(
+    func: AggFunc,
+    accum: &mut [ValueRef<'a>],
+    input: ValueRef<'a>,
+    times: i64,
+    strict: bool,
+) -> Result<()> {
+    match times {
+        1 => step(func, accum, input, strict),
+        _ => step_repeated(func, accum, input, times, strict),
+    }
+}
+
+fn step_repeated<'a>(
     func: AggFunc,
     accum: &mut [ValueRef<'a>],
     input: ValueRef<'a>,
@@ -41,14 +63,14 @@ pub(crate) fn step_repeated<'a>(
     strict: bool,
 ) -> Result<()> {
     match (func, accum[0], input) {
-        (_, _, ValueRef::Null | ValueRef::Missing) => return Ok(()),
+        (_, _, ValueRef::Null | ValueRef::Missing) => Ok(()),
         (AggFunc::Count, count, _) => {
             let count = match count {
                 ValueRef::I64(n) => n,
                 _ => 0,
             };
-            accum[0] = ValueRef::I64(count.checked_add(times).ok_or_else(too_many)?);
-            return Ok(());
+            accum[0] = ValueRef::I64(count.checked_add(times).ok_or_else(out_of_range)?);
+            Ok(())
         }
         // The total of integers is exact, so the order of the inputs doesn't change it
         (AggFunc::Sum | AggFunc::Avg, ValueRef::Missing | ValueRef::I64(_), ValueRef::I64(i)) => {
@@ -64,19 +86,17 @@ pub(crate) fn step_repeated<'a>(
             if carry != i128::from(carried(accum)) {
                 accum[CARRY] = ValueRef::I64(carry as i64);
             }
-            return Ok(());
+            Ok(())
         }
-        _ => {}
-    }
-    let times = match func {
         // The same input again changes nothing
-        AggFunc::Min | AggFunc::Max | AggFunc::Any | AggFunc::Every => times.min(1),
-        _ => times,
-    };
-    for _ in 0..times {
-        step(func, accum, input, strict)?;
+        (AggFunc::Min | AggFunc::Max | AggFunc::Any | AggFunc::Every, ..) => {
+            step(func, accum, input, strict)
+        }
+        // A grouped graph match adds up nothing but integers. A step for each time could take hours
+        _ => Err(EngineError::IllegalState(format!(
+            "{func:?} takes {input:?} {times} times"
+        ))),
     }
-    Ok(())
 }
 
 /// Fold `input` into the accumulator at the start of `accum`.
@@ -91,7 +111,7 @@ pub(crate) fn step<'a>(
     }
     if let AggFunc::Count = func {
         accum[0] = match accum[0] {
-            ValueRef::I64(n) => ValueRef::I64(n.checked_add(1).ok_or_else(too_many)?),
+            ValueRef::I64(n) => ValueRef::I64(n.checked_add(1).ok_or_else(out_of_range)?),
             _ => ValueRef::I64(1),
         };
         return Ok(());
@@ -312,11 +332,6 @@ fn decimal(total: i128) -> Result<Decimal> {
 }
 
 #[cold]
-fn too_many() -> EngineError {
-    EngineError::Arithmetic("the count is out of range".to_string())
-}
-
-#[cold]
 fn out_of_range() -> EngineError {
     EngineError::Arithmetic("the total is out of range".to_string())
 }
@@ -366,21 +381,12 @@ mod tests {
 
     #[test]
     fn an_input_taken_many_times_gives_what_it_gives_one_at_a_time() {
-        let (i, d) = (ValueRef::I64, |s: &str| {
-            ValueRef::Decimal(s.parse().unwrap())
-        });
+        let i = ValueRef::I64;
         let rows = [
             vec![(i(3), 2), (i(-7), 5), (i(0), 1)],
             vec![(i(i64::MAX), 3), (i(i64::MIN), 7), (i(1), 4)],
             vec![(i(i64::MIN), 5), (i(i64::MAX), 5)],
-            vec![(d("0.00"), 2), (i(5), 3), (d("1.25"), 2)],
-            vec![(ValueRef::F64(0.1), 7), (i(i64::MAX), 2)],
-            vec![(ValueRef::Str("a"), 2), (i(1), 2)],
-            vec![
-                (ValueRef::Null, 3),
-                (ValueRef::Missing, 2),
-                (ValueRef::Str("b"), 2),
-            ],
+            vec![(ValueRef::Null, 3), (i(4), 2), (ValueRef::Missing, 2)],
         ];
         let funcs = [AggFunc::Sum, AggFunc::Avg, AggFunc::Min, AggFunc::Max];
         for (func, rows) in funcs.iter().flat_map(|f| rows.iter().map(move |r| (*f, r))) {
@@ -396,6 +402,32 @@ mod tests {
             }
             let result = |accum| format!("{:?}", finish(func, accum));
             assert_eq!(result(&many), result(&once), "{func:?} of {rows:?}");
+        }
+    }
+
+    /// With a step for each time, this test would not end.
+    #[test]
+    fn an_input_taken_very_many_times_is_one_step_or_an_error() {
+        let (f, s) = (ValueRef::F64(0.1), ValueRef::Str("a"));
+        for (func, first, input, taken) in [
+            (AggFunc::Sum, EMPTY, ValueRef::I64(2), true),
+            (AggFunc::Avg, EMPTY, ValueRef::I64(2), true),
+            (AggFunc::Count, EMPTY, f, true),
+            (AggFunc::Min, EMPTY, f, true),
+            (AggFunc::Max, EMPTY, s, true),
+            (AggFunc::Any, EMPTY, ValueRef::Bool(true), true),
+            (AggFunc::Every, EMPTY, ValueRef::Bool(true), true),
+            (AggFunc::Sum, EMPTY, f, false),
+            (AggFunc::Avg, EMPTY, f, false),
+            (AggFunc::Sum, f, ValueRef::I64(2), false),
+        ] {
+            let mut accum = [first, EMPTY];
+            let result = step_repeated(func, &mut accum, input, i64::MAX, false);
+            assert_eq!(
+                result.is_ok(),
+                taken,
+                "{func:?} of {input:?} after {first:?}"
+            );
         }
     }
 
