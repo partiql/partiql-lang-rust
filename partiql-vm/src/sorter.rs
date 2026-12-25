@@ -10,6 +10,8 @@ use std::cmp::Ordering;
 const BLOCK: usize = 1024;
 /// How many records to look at for sort keys that repeat.
 const SAMPLE: usize = 256;
+/// The fewest of those that repeat the sort keys before the last, for records to be dropped.
+const FEWEST_TIES: usize = 16;
 
 /// The records of a GROUP BY's sorter by insertion, while its groups change.
 pub(crate) struct Records<'s> {
@@ -222,7 +224,7 @@ impl Sorter {
             let tie =
                 |pair: &[usize]| compare_keys(earlier, record(pair[0]), record(pair[1])).is_eq();
             let ties = sample.windows(2).filter(|pair| tie(pair)).count();
-            if top.has_noted_most() || ties < SAMPLE / 16 {
+            if top.has_noted_most() || ties < FEWEST_TIES {
                 top.stop();
                 self.top = Some(top);
                 return;
@@ -576,6 +578,29 @@ mod tests {
         }
         sorter.end_record(3);
         assert!(sorter.sort().is_err());
+    }
+
+    /// With a limit, a sorter holds few records however many it is given, and drops a row that sorts after them.
+    #[test]
+    fn holds_few_records_with_a_limit() {
+        let ascending = SortOrder {
+            desc: false,
+            nulls_first: false,
+        };
+        let mut sorter = Sorter::new(0, SortKeys::Order(vec![ascending]));
+        sorter.keep_top(10);
+        for i in 0..100_000 {
+            sorter.push(ValueRef::I64(i * 7 % 1_000));
+            sorter.end_record(1);
+            assert!(sorter.len <= 8_192);
+        }
+        assert!(sorter.drops_rows());
+        let copy = |_: ValueRef<'_>| ValueRef::Null;
+        assert!(sorter.drop_row(&[ValueRef::I64(0)], copy), "a tie");
+        assert!(!sorter.drop_row(&[ValueRef::I64(-1)], copy));
+        assert!(sorter.sort().unwrap());
+        let mut first = sorter.records().take(10);
+        assert!(first.all(|fields| matches!(fields, [ValueRef::I64(0)])));
     }
 
     /// A record with no fields still counts.

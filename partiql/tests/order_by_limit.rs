@@ -20,13 +20,24 @@ fn run(table: &Value, strict: bool, query: &str) -> (Vec<String>, Result<(), Str
 /// Checks `ORDER BY` with several counts of LIMIT and OFFSET. Gives whether the whole sort is an error.
 #[track_caller]
 fn assert_same(table: &Value, strict: bool, order_by: &str) -> bool {
+    let limits = [(1, 0), (2, 1), (10, 0), (7, 30), (2_000, 3)];
+    assert_same_limits(table, strict, order_by, &limits)
+}
+
+#[track_caller]
+fn assert_same_limits(
+    table: &Value,
+    strict: bool,
+    order_by: &str,
+    limits: &[(usize, usize)],
+) -> bool {
     let query = format!("SELECT VALUE t FROM g AS t ORDER BY {order_by}");
     let (all, ended) = run(table, strict, &query);
-    for (limit, offset) in [(1, 0), (2, 1), (10, 0), (7, 30), (2_000, 3)] {
+    for (limit, offset) in limits {
         let limited = format!("{query} LIMIT {limit} OFFSET {offset}");
         let (rows, limited_ended) = run(table, strict, &limited);
         assert_eq!(limited_ended, ended, "{limited}, strict {strict}");
-        let expected: Vec<_> = all.iter().skip(offset).take(limit).collect();
+        let expected: Vec<_> = all.iter().skip(*offset).take(*limit).collect();
         assert!(
             rows.iter().eq(expected.iter().copied()),
             "{limited}, strict {strict}: {rows:?}, not {expected:?}"
@@ -93,6 +104,35 @@ fn rows_in_order_and_ties() {
     for key in [&(|n| n) as &dyn Fn(i64) -> i64, &|n| -n, &|_| 1, &|n| n % 7] {
         for order_by in ["t.a", "t.a DESC", "t.a, t.n DESC", "t.n % 3, t.a"] {
             assert_same(&table(key), false, order_by);
+        }
+    }
+}
+
+/// The sorter drops rows two and three times, and keeps as many as fill a block of 1,024 records, or one and a part.
+#[test]
+fn rows_are_dropped_many_times() {
+    let table = |rows: i64, key: &dyn Fn(i64) -> i64| {
+        let row = |n: i64| Value::from(Tuple::from([("n", n), ("a", key(n))]));
+        Value::from(Bag::from((0..rows).map(row).collect::<Vec<_>>()))
+    };
+    // In order, in reverse order, in turns, and in reverse order until rows are dropped, so that those kept are the first
+    let keys: [&dyn Fn(i64) -> i64; 4] = [&|n| n / 3, &|n| -n / 3, &|n| n % 7, &|n| {
+        if n < 8_192 {
+            -n / 3
+        } else {
+            n
+        }
+    }];
+    for key in keys {
+        let (few, many) = (table(26_000, key), table(52_000, key));
+        for order_by in ["t.a", "t.a DESC", "t.n % 5, t.a"] {
+            assert_same_limits(&few, false, order_by, &[(1, 0), (10, 5)]);
+            assert_same_limits(
+                &many,
+                false,
+                order_by,
+                &[(1_024, 0), (1_023, 1), (1_500, 0)],
+            );
         }
     }
 }

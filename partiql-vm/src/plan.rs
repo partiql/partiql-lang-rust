@@ -881,6 +881,7 @@ impl<'vm> QueryIterator<'vm> {
         let has_keys = steps.is_some();
         if sorter.drops_rows() {
             let keys = &mut regs[start..start + order_keys];
+            // The keys of a row that is kept are decoded again below, which does nothing to a decoded value
             for key in &mut *keys {
                 *key = variant::lower_deep(*key, &banks[1])?;
             }

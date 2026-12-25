@@ -19,6 +19,9 @@ const TIMES_KEPT: usize = 16;
 /// A sort of every record refuses to compare a sort key of type JSON. A later record may have one and tie with a
 /// dropped record on the keys before it, so the keys of the dropped records are noted. When the keys before the last
 /// are mostly unique, those are too many, and every record is kept.
+///
+/// This limits the records, not the strings and collections in them: those stay in the sorter's bank until it is reset,
+/// also when their record is dropped. A row that is dropped before it is inserted copies nothing there.
 pub(crate) struct TopN {
     /// How many records LIMIT and OFFSET take.
     pub keep: usize,
