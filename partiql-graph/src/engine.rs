@@ -1,8 +1,10 @@
+use crate::kernel::Operable;
 use crate::plan::{BindSpec, GraphPlanConvert, NodeMatch, TripleStepMatch, ValueFilter};
 use crate::result::{GraphElement, PathPatternNodes};
 use crate::string_graph::StringGraphTypes;
 use crate::types::GraphTypes;
 use indexmap::IndexSet;
+use partiql_value::BindingsName;
 use rustc_hash::FxBuildHasher;
 
 /// A graph 'engine'; exposes expansion and plan conversion to a target graph.
@@ -86,6 +88,39 @@ pub trait GraphExpand<GT: GraphTypes> {
     /// [`GraphEvaluator::count_rows`](crate::evaluator::GraphEvaluator::count_rows) count paths
     /// without keeping them in a set.
     fn expand(&self, from: &GT::NodeId, step: &TripleStepMatch<GT>) -> Result<Steps<GT>, Stop>;
+
+    /// Appends to `steps` what [`Self::expand`] returns, in the same order. It charges the same
+    /// units, and stops at the same unit with the same error. An engine can do it without a
+    /// list of its own.
+    fn expand_into(
+        &self,
+        from: &GT::NodeId,
+        step: &TripleStepMatch<GT>,
+        steps: &mut Steps<GT>,
+    ) -> Result<(), Stop> {
+        steps.append(&mut self.expand(from, step)?);
+        Ok(())
+    }
+
+    /// Appends to `steps` the steps [`Self::expand`] returns whose node is `to`: in the same
+    /// order when `ordered`, and in any order otherwise. An engine may read the steps at `to`
+    /// instead of those at `from`. It then charges one unit for their number, which it reads
+    /// first, and one for each. It does so only when that is less than what `expand` charges,
+    /// and never charges more than that.
+    fn expand_to(
+        &self,
+        from: &GT::NodeId,
+        step: &TripleStepMatch<GT>,
+        to: &GT::NodeId,
+        ordered: bool,
+        steps: &mut Steps<GT>,
+    ) -> Result<(), Stop> {
+        let _ = ordered;
+        let mut all = self.expand(from, step)?;
+        all.retain(|(_, node)| node == to);
+        steps.append(&mut all);
+        Ok(())
+    }
 
     /// The number of steps [`Self::expand`] reads from the graph for `from` and `step`, before
     /// any test, for one unit of work per slot of the index read, or per step where the store
@@ -233,6 +268,23 @@ pub trait GraphExpand<GT: GraphTypes> {
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 
 pub trait GraphFilter<GT: GraphTypes> {
+    /// Property `key` of `element`, as [`GraphHost::property`](crate::GraphHost::property)
+    /// gives it. The default knows nothing, so each WHERE of a path is evaluated.
+    fn property(
+        &self,
+        _element: &GraphElement<'_, GT>,
+        _key: &BindingsName<'_>,
+    ) -> Option<Operable<'_>> {
+        None
+    }
+
+    /// Charges what evaluating a WHERE over `paths` whole paths costs in
+    /// [`Self::filter_path_nodes`]. An engine that gives [`Self::property`] and has a budget
+    /// must charge here. The default charges nothing.
+    fn charge_where(&self, _paths: usize) -> Result<(), Stop> {
+        Ok(())
+    }
+
     fn filter_path_nodes(
         &self,
         binders: &[BindSpec<GT>],
