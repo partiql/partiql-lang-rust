@@ -144,8 +144,9 @@ was deleted.
   only in FROM, the single-binding implicit attribute, and `AmbiguousReference`.
 - INNER, LEFT, CROSS and comma joins are lateral; RIGHT and FULL joins are not.
 - Behaviour changes, each a fix:
-  - A SELECT item equal to a GROUP BY key reads that key's alias. It used to read its
-    own alias, which gave `unresolved var k`.
+  - After GROUP BY, an expression equal to a key, or a part of one, reads that key's alias
+    in SELECT, HAVING and ORDER BY, and in subqueries there, also if it writes a column otherwise
+    (`a` or `T.A` for `t.a`). See `lower/group_keys.rs`.
   - A GROUP BY key that is a SELECT alias stands for the aliased expression, but only in a query
     that is not valid without the alias. In SQL:2023 part 2, 7.13 SR 1, a key is a column of the
     FROM, never an alias, so `SELECT 1 AS b ... GROUP BY b` groups by the column `b`. The PartiQL

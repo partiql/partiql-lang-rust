@@ -353,7 +353,9 @@ fn column_that_no_row_has() {
     // In strict mode, partiql-vm has an error for the absent column, and partiql-eval does not yet.
     let query = format!("SELECT 1 AS b, COUNT(*) AS n FROM {N} GROUP BY b");
     check_mode(&query, false, "<< {'b': 1, 'n': 3} >>");
-    assert_eq!(run(&query, true)[1], None);
+    let [eval, vm] = run(&query, true);
+    assert_eq!(eval, run("<< {'b': 1, 'n': 3} >>", true)[0]);
+    assert_eq!(vm, None);
 }
 
 /// An aggregate cannot be a key, and a variable or a key with `AS` is not the alias.
@@ -371,4 +373,253 @@ fn names_that_are_not_the_alias() {
         &format!("SELECT 1 AS b, COUNT(*) AS n FROM {R} GROUP BY b AS k"),
         "<< {'b': 1, 'n': 2}, {'b': 1, 'n': 1} >>",
     );
+}
+
+/// After GROUP BY, an expression that is a key reads that key, also inside a larger expression and
+/// in HAVING and ORDER BY (spec section 11.2.1, "Direct Use of Grouping Expressions").
+#[test]
+fn key_in_a_clause_after_group_by() {
+    for (query, expected) in [
+        (
+            "SELECT (t.a + 1) * 2 AS x FROM R GROUP BY t.a + 1",
+            "<< {'x': 4}, {'x': 6} >>",
+        ),
+        // One chain of operators, `(t.a + 1) + 2`
+        (
+            "SELECT t.a + 1 + 2 AS x FROM R GROUP BY t.a + 1 AS k",
+            "<< {'x': 4}, {'x': 5} >>",
+        ),
+        (
+            "SELECT VALUE [t.a, t.a * 2] FROM R GROUP BY t.a AS k",
+            "<< [1, 2], [2, 4] >>",
+        ),
+        (
+            "SELECT SUM(t.b) + t.a AS x FROM R GROUP BY t.a",
+            "<< {'x': 31}, {'x': 12} >>",
+        ),
+        (
+            "SELECT t.a AS x FROM R GROUP BY t.a HAVING t.a > 1",
+            "<< {'x': 2} >>",
+        ),
+        (
+            "SELECT t.a AS x FROM R GROUP BY t.a AS k ORDER BY t.a DESC",
+            "[ {'x': 2}, {'x': 1} ]",
+        ),
+        // partiql-lang-kotlin 1.9.0 finds only a key that is a column in HAVING and ORDER BY
+        (
+            "SELECT t.a + 1 AS x FROM R GROUP BY t.a + 1 HAVING t.a + 1 > 2",
+            "<< {'x': 3} >>",
+        ),
+        (
+            "SELECT t.a + 1 AS x FROM R GROUP BY t.a + 1 ORDER BY t.a + 1 DESC",
+            "[ {'x': 3}, {'x': 2} ]",
+        ),
+        (
+            "SELECT t.a + 1 AS b FROM R GROUP BY b HAVING t.a + 1 > 2",
+            "<< {'b': 3} >>",
+        ),
+        (
+            "SELECT t.a + 1 AS b FROM R GROUP BY b ORDER BY -(t.a + 1)",
+            "[ {'b': 3}, {'b': 2} ]",
+        ),
+    ] {
+        check(&query.replace("FROM R", &format!("FROM {R}")), expected);
+    }
+}
+
+/// `a`, `t.a` and `T.A` are one column if `t` is the only FROM item.
+#[test]
+fn key_that_writes_its_column_otherwise() {
+    for item in ["a", "t.a", "T.A", "A", "@t.a"] {
+        for key in ["a", "t.a", "T.A", "a AS k", "t.a AS k"] {
+            let grouped = format!("FROM {R} GROUP BY {key}");
+            check(
+                &format!("SELECT {item} AS x {grouped}"),
+                "<< {'x': 1}, {'x': 2} >>",
+            );
+            check(
+                &format!("SELECT {item} * 2 AS x {grouped} HAVING {item} > 1"),
+                "<< {'x': 4} >>",
+            );
+            check(
+                &format!("SELECT {item} AS x {grouped} ORDER BY {item} DESC"),
+                "[ {'x': 2}, {'x': 1} ]",
+            );
+        }
+        check(
+            &format!("SELECT {item} + 1 AS x FROM {R} GROUP BY t.a + 1"),
+            "<< {'x': 2}, {'x': 3} >>",
+        );
+    }
+    let nested = "FROM << {'s': {'a': 5}} >> AS t GROUP BY";
+    for item in ["t.s.a", "T.S.a", "s.a"] {
+        for key in [
+            "t.s",
+            "s",
+            "t.s.a",
+            "s.a",
+            "t.s AS k",
+            "s AS k",
+            "t.s.a AS k",
+            "s.a AS k",
+        ] {
+            check(
+                &format!("SELECT {item} AS x {nested} {key}"),
+                "<< {'x': 5} >>",
+            );
+        }
+    }
+}
+
+/// A name that is another column, or a key or a SELECT alias before it is a column.
+#[test]
+fn name_that_is_not_the_column_of_the_key() {
+    check(
+        &format!("SELECT a AS x FROM {R} GROUP BY t.a AS k, t.b AS a"),
+        "<< {'x': 10}, {'x': 20}, {'x': 10} >>",
+    );
+    check(
+        &format!("SELECT -t.a AS a FROM {R} GROUP BY t.a AS k ORDER BY a + 0"),
+        "[ {'a': -2}, {'a': -1} ]",
+    );
+    // The attribute `a` of the FROM variable `a`
+    check(
+        "SELECT A.a AS x FROM << {'a': 1} >> AS a GROUP BY a.a AS k",
+        "<< {'x': 1} >>",
+    );
+    // `"A"` is not the attribute `a`, and partiql-vm finds no `t` after GROUP BY
+    let quoted = format!("SELECT t.\"A\" AS x FROM {R} GROUP BY t.a AS k");
+    assert_eq!(run(&quoted, true), [None, None]);
+}
+
+/// A SELECT item that reads only keys needs no alias, so `b` is the column.
+#[test]
+fn column_beside_an_item_that_has_a_key_inside() {
+    let rows = "<< {'b': 4, 'n': 1}, {'b': 4, 'n': 1}, {'b': 6, 'n': 1} >>";
+    for item in ["(t.a + 1) * 2", "2 * (T.A + 1)", "(a + 1) + (t.a + 1)"] {
+        check(
+            &format!("SELECT {item} AS b, COUNT(*) AS n FROM {R} GROUP BY t.a + 1, b"),
+            rows,
+        );
+    }
+    // `t.a` is not a key by itself
+    check(
+        &format!("SELECT (t.a + 1) * t.a AS b, COUNT(*) AS n FROM {R} GROUP BY t.a + 1, b"),
+        "<< {'b': 2, 'n': 2}, {'b': 6, 'n': 1} >>",
+    );
+}
+
+/// A subquery after GROUP BY reads the keys of the query around it, by their expressions too.
+#[test]
+fn key_in_a_subquery() {
+    let u = "<< {'v': 1}, {'v': 2}, {'v': 3} >> AS u";
+    for key in ["t.a", "a", "T.A", "t.a AS k"] {
+        for column in ["t.a", "T.A"] {
+            check(
+                &format!("SELECT (SELECT u.v * 10 FROM {u} WHERE u.v = {column}) AS x FROM {R} GROUP BY {key}"),
+                "<< {'x': 10}, {'x': 20} >>",
+            );
+            check(
+                &format!("SELECT COUNT(*) AS n FROM {R} GROUP BY {key} HAVING EXISTS (SELECT u.v FROM {u} WHERE u.v = {column} + 2)"),
+                "<< {'n': 2} >>",
+            );
+            check(
+                &format!("SELECT COUNT(*) AS n FROM {R} GROUP BY {key} ORDER BY (SELECT -u.v FROM {u} WHERE u.v = {column})"),
+                "[ {'n': 1}, {'n': 2} ]",
+            );
+        }
+    }
+    check(
+        &format!("SELECT (SELECT u.v FROM {u} WHERE u.v = t.a + 1) AS x FROM {R} GROUP BY t.a + 1"),
+        "<< {'x': 2}, {'x': 3} >>",
+    );
+    // Two levels down, and in a FROM, a GROUP BY and an aggregate
+    check(
+        &format!("SELECT (SELECT u.v + (SELECT w FROM << 5 >> AS w WHERE t.a > 0) FROM {u} WHERE u.v = t.a) AS x FROM {R} GROUP BY t.a"),
+        "<< {'x': 6}, {'x': 7} >>",
+    );
+    check(
+        "SELECT (SELECT SUM(l) FROM t.l AS l) AS x FROM << {'l': [1, 2]}, {'l': [1, 2]} >> AS t GROUP BY t.l AS k",
+        "<< {'x': 3} >>",
+    );
+    check(
+        &format!("SELECT (SELECT SUM(u.v * t.a) FROM {u} GROUP BY t.a) AS x FROM {R} GROUP BY t.a"),
+        "<< {'x': 6}, {'x': 12} >>",
+    );
+    check(
+        "SELECT (SELECT w FROM << 1 >> AS w WHERE t.s.a = 5) AS x FROM << {'s': {'a': 5}} >> AS t GROUP BY t.s",
+        "<< {'x': 1} >>",
+    );
+}
+
+/// In a subquery, a variable of its own is not that of the key, and can have the name of the key.
+#[test]
+fn subquery_that_binds_a_name_of_the_key() {
+    // `t` is the subquery's
+    check(
+        &format!("SELECT (SELECT t.a FROM << {{'a': 7}} >> AS t) AS x FROM {R} GROUP BY t.a"),
+        "<< {'x': 7}, {'x': 7} >>",
+    );
+    check(
+        &format!(
+            "SELECT (SELECT t.a + 1 FROM << {{'a': 7}} >> AS t) AS x FROM {R} GROUP BY t.a + 1"
+        ),
+        "<< {'x': 8}, {'x': 8} >>",
+    );
+    // The key is named `a`, and so is the variable of the subquery
+    for key in ["t.a", "t.a AS a"] {
+        check(
+            &format!("SELECT (SELECT a.v FROM << {{'v': 1}}, {{'v': 2}} >> AS a WHERE a.v = t.a) AS x, a AS y FROM {R} GROUP BY {key}"),
+            "<< {'x': 1, 'y': 1}, {'x': 2, 'y': 2} >>",
+        );
+    }
+    let query = format!(
+        "SELECT * FROM {R} GROUP BY t.a HAVING EXISTS (SELECT a FROM << 1 >> AS a WHERE a = t.a)"
+    );
+    assert_eq!(run(&query, false), [None, None]);
+}
+
+/// Whether a SELECT item reads the columns of its query, by what the item and its subqueries bind.
+#[test]
+fn what_an_item_with_a_subquery_reads() {
+    let by_column = "<< {'b': 1, 'n': 2}, {'b': 1, 'n': 1} >>";
+    let by_alias = "<< {'b': 1, 'n': 2}, {'b': 2, 'n': 1} >>";
+    for (subquery, key, expected) in [
+        // The subquery reads the key
+        ("SELECT v FROM << 1 >> AS v WHERE t.a > 0", "t.a, b", None),
+        ("SELECT v FROM << 1 >> AS v WHERE a > 0", "a, b", None),
+        (
+            "SELECT v FROM << 1 >> AS v WHERE k > 0",
+            "t.a AS k, b",
+            None,
+        ),
+        // It reads a column that is no key
+        (
+            "SELECT v FROM << 1, 2 >> AS v WHERE v = t.a",
+            "b",
+            Some(by_alias),
+        ),
+        (
+            "SELECT u.v FROM << {'v': t.a} >> AS u GROUP BY u.v",
+            "b",
+            Some(by_alias),
+        ),
+        ("SELECT SUM(t.a) FROM << 1 >> AS u", "b", Some(by_alias)),
+        // It binds `t`, or reads no variable of the query
+        ("SELECT t FROM << 1 >> AS t", "b", Some(by_column)),
+        ("SELECT t.a FROM << {'a': 1} >> AS t", "b", Some(by_column)),
+        ("SELECT a FROM << {'a': 1} >> AS u", "b", Some(by_column)),
+        (
+            "SELECT u.a AS t FROM << {'a': 1} >> AS u ORDER BY t",
+            "b",
+            Some(by_column),
+        ),
+    ] {
+        let expected =
+            expected.unwrap_or("<< {'b': 1, 'n': 1}, {'b': 1, 'n': 1}, {'b': 1, 'n': 1} >>");
+        check(
+            &format!("SELECT ({subquery}) AS b, COUNT(*) AS n FROM {R} GROUP BY {key}"),
+            expected,
+        );
+    }
 }
