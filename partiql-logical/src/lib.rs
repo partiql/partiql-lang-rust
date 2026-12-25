@@ -18,6 +18,7 @@ mod util;
 pub mod graph;
 mod json;
 mod property_graph;
+mod size;
 
 use ordered_float::OrderedFloat;
 use partiql_common::catalog::ObjectId;
