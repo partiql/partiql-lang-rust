@@ -34,8 +34,8 @@ const CLAUSES: [&str; 9] = [
     "JOIN",
 ];
 
-/// The words that make the word before them a clause too, as in `ORDER BY` and `LEFT JOIN`. Alone,
-/// `order` and `left` are common names.
+/// The words that make the word before them a clause too, as in `ORDER BY` and `LEFT JOIN`, if it
+/// follows a comma. Elsewhere it may be a name, as in `t AS left JOIN u`.
 const CLAUSE_ENDS: [&str; 3] = ["BY", "JOIN", "OUTER"];
 
 /// The text of the first [`MAX_ERRORS`] errors in `error`, each starting with `Parse error:`.
@@ -127,7 +127,8 @@ fn quote_hint(text: &str, error: &ParseError<'_>) -> Option<String> {
     let rest = &text[span.end..];
     let next_word = rest.split_whitespace().next().unwrap_or_default();
     let is_in = |words: &[&str], word: &str| words.iter().any(|w| word.eq_ignore_ascii_case(w));
-    if is_in(&CLAUSES, word) || is_in(&CLAUSE_ENDS, next_word) {
+    let after_comma = text[..span.start].trim_end().ends_with(',');
+    if is_in(&CLAUSES, word) || (after_comma && is_in(&CLAUSE_ENDS, next_word)) {
         return None;
     }
     // The quoted name must fit, and so must what comes right after it: in `SELECT 1 SELECT 2` a
@@ -209,6 +210,11 @@ mod tests {
         assert!(errors("SELECT 1 AS order FROM t").contains("quotes: \"order\""));
         for name in ["left", "right", "full", "inner", "group"] {
             let error = errors(&format!("SELECT 1 AS {name} FROM t"));
+            assert!(error.contains(&format!("quotes: \"{name}\"")), "{error}");
+        }
+        // An alias before a join
+        for (name, join) in [("left", "JOIN"), ("order", "JOIN"), ("full", "OUTER JOIN")] {
+            let error = errors(&format!("SELECT * FROM t AS {name} {join} u ON TRUE"));
             assert!(error.contains(&format!("quotes: \"{name}\"")), "{error}");
         }
         // A later error is another mistake

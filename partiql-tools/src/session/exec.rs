@@ -19,7 +19,7 @@ use crate::session::debug::DebugFlags;
 use crate::session::engine_error::engine_error;
 use crate::session::naming::{canonical_table_key, normalize_query};
 use crate::session::outcome::{DebugCapture, StatementOutcome, StatementTiming};
-use crate::session::planner;
+use crate::session::planner::{self, BagSource};
 use crate::session::property_graph;
 use crate::session::syntax_error::syntax_errors;
 use crate::session::GraphSettings;
@@ -334,8 +334,14 @@ fn exec_ctas(
     crate::row_codec::serialize_name_row(&[&key], &mut tables_value)
         .map_err(|e| format!("Error: {}", e))?;
 
-    let (rows, compile_time, exec_start, schema) =
-        planner::drain_source_rows(&query, ctx.debug, ctx.graphs, db, ctx.capture)?;
+    let (rows, compile_time, exec_start, schema) = planner::drain_source_rows(
+        &query,
+        BagSource::Value,
+        ctx.debug,
+        ctx.graphs,
+        db,
+        ctx.capture,
+    )?;
     if schema > 0 {
         crate::session::bootstrap::require_schema(db, schema)?;
     }
@@ -391,8 +397,14 @@ fn exec_insert(
         .db
         .ok_or("Error: The `--db <PATH>` option is required for INSERT.")?;
 
-    let (rows, compile_time, exec_start, schema) =
-        planner::drain_source_rows(&query, ctx.debug, ctx.graphs, db, ctx.capture)?;
+    let (rows, compile_time, exec_start, schema) = planner::drain_source_rows(
+        &query,
+        BagSource::Rows,
+        ctx.debug,
+        ctx.graphs,
+        db,
+        ctx.capture,
+    )?;
     if schema > 0 {
         crate::session::bootstrap::require_schema(db, schema)?;
     }
