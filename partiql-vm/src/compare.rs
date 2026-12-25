@@ -422,8 +422,8 @@ pub(crate) fn number_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Option<Option<Or
 /// order.
 ///
 /// The PartiQL specification (7.1.1) says that NULL is `eqg` to NULL and MISSING to MISSING, and
-/// nothing about NULL and MISSING. This follows PartiQL Kotlin and the conformance test
-/// `equalListDifferentTypesWithNullMissingEquivalenceTrue`: they are one value for `=` between
+/// nothing about NULL and MISSING. This follows PartiQL Kotlin 1.9.0, whose `Datum.comparator` has
+/// them as equivalent (`distinguishNullMissing` is false): they are one value for `=` between
 /// collections, `IN`, GROUP BY, DISTINCT and the set operations. GROUP BY, DISTINCT and UNION keep
 /// the first of them, and INTERSECT the right side's. An attribute that is MISSING is absent, so
 /// `{'a': NULL}` does not equal `{}`.
