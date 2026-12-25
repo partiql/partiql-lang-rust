@@ -698,9 +698,10 @@ fn row_equal<'a>(
 }
 
 /// Represents PartiQL's `COLL_TO_SCALAR` coercion (spec §9.1): a collection consisting of a
-/// single tuple with a single attribute coerces to that attribute's value; every other input
-/// (empty, multiple elements, an element that is not a single-attribute tuple, or a non-collection)
-/// produces `MISSING`. It never fails.
+/// single tuple with a single attribute coerces to that attribute's value. An empty collection
+/// coerces to `NULL`, as SQL:2023 part 2, 7.19 GR 3b says; the PartiQL spec says `MISSING`. Every
+/// other input (multiple elements, an element that is not a single-attribute tuple, or a
+/// non-collection) produces `MISSING`. It never fails.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct EvalFnCollToScalar {}
 
@@ -709,13 +710,15 @@ impl BindEvalExpr for EvalFnCollToScalar {
         self,
         args: Vec<Box<dyn EvalExpr>>,
     ) -> Result<Box<dyn EvalExpr>, BindError> {
-        // `NullArgChecker` so NULL/MISSING reach the closure and coerce to MISSING too (spec: every
-        // non-conforming input, including NULL, yields MISSING) rather than propagating NULL.
+        // `NullArgChecker` so NULL/MISSING reach the closure and coerce to MISSING rather than
+        // propagating NULL.
         UnaryValueExpr::create_checked::<{ STRICT }, NullArgChecker, _>(
             [PartiqlShape::Dynamic; 1],
             args,
             |v| {
                 let elem = match v {
+                    Value::List(l) if l.is_empty() => return Null,
+                    Value::Bag(b) if b.is_empty() => return Null,
                     Value::List(l) if l.len() == 1 => l.get(0),
                     Value::Bag(b) if b.len() == 1 => b.iter().next(),
                     _ => None,

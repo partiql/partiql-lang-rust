@@ -89,7 +89,8 @@ pub enum Expr {
         id: u32,
         dst: SlotId,
     },
-    /// COLL_TO_SCALAR: the one attribute of the one tuple in a collection, else MISSING.
+    /// COLL_TO_SCALAR: the one attribute of the one tuple in a collection, NULL for an empty
+    /// collection, else MISSING.
     CollToScalar(Box<Expr>),
     /// NULLIF(a, b): NULL when `a = b` is true, else `a`.
     NullIf(Box<Expr>, Box<Expr>),
@@ -395,7 +396,8 @@ pub enum Inst {
         rows: u16,
     },
     /// COLL_TO_SCALAR (spec 9.1): a collection of one tuple with one attribute becomes that
-    /// attribute's value; anything else becomes MISSING.
+    /// attribute's value, an empty collection becomes NULL (SQL:2023 part 2, 7.19 GR 3b), and
+    /// anything else becomes MISSING.
     CollToScalar {
         dst: u16,
         src: u16,
@@ -1808,6 +1810,7 @@ impl Program {
                             _ => ValueRef::Missing,
                         }
                     }
+                    ValueRef::Bag([]) | ValueRef::List([]) => ValueRef::Null,
                     _ => ValueRef::Missing,
                 };
             }
