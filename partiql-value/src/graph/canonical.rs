@@ -5,9 +5,9 @@
 //! the crate's nested value order, [`crate::canonical::value_cmp`] and
 //! [`crate::canonical::value_hash`], so that `Eq`, `Hash` and `Ord` agree by construction.
 //!
-//! [`super::GraphBuilder`] sorts the elements by id once and keeps the result in the topology as
-//! a [`CanonicalOrder`]. A graph never changes after it is built, so comparisons and hashes
-//! read that order and never sort elements again. The label table is sorted by name, so an
+//! The first comparison or hash of a graph sorts its elements by id and keeps the result in the
+//! topology as a [`CanonicalOrder`]. A graph never changes after it is built, so later ones read
+//! that order and never sort elements again. The label table is sorted by name, so an
 //! element's labels, kept sorted by id, are already sorted by name.
 
 use super::{EdgeDirection, GEdgeId, GElemRef, GNodeId, Graph, GraphTopology};
@@ -47,8 +47,8 @@ pub trait GraphPayload {
     fn has_field(&self, name: &BindingsName<'_>) -> bool;
 }
 
-/// The elements of a graph sorted by id. Built once by [`super::GraphBuilder`].
-#[derive(Debug, Default)]
+/// The elements of a graph sorted by id. [`GraphTopology::order`] builds it once.
+#[derive(Debug)]
 pub(super) struct CanonicalOrder {
     /// Node positions, sorted by node id.
     nodes: Box<[u32]>,
@@ -71,8 +71,9 @@ impl CanonicalOrder {
         }
     }
 
-    pub(super) fn heap_bytes(&self) -> usize {
-        size_of_val(&*self.nodes) + size_of_val(&*self.edges)
+    /// The heap memory that the order of `t` holds, once it is built.
+    pub(super) fn heap_bytes(t: &GraphTopology) -> usize {
+        (t.node_count() + t.edge_count()) * size_of::<u32>()
     }
 }
 
