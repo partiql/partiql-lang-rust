@@ -94,7 +94,10 @@ impl<'c> LogicalPlanner<'c> {
             }
             ast::Statement::Ddl(ast::DdlOp::DropTable(drop)) => {
                 let table_name = lower_drop_table(drop)?;
-                Ok(logical::LogicalStatement::DropTable { table_name })
+                Ok(logical::LogicalStatement::DropTable {
+                    table_name,
+                    if_exists: drop.if_exists,
+                })
             }
             ast::Statement::Ddl(_) => Err(ddl_not_yet_implemented()),
             ast::Statement::Dml(dml) => match &dml.op {

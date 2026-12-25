@@ -531,9 +531,13 @@ pub enum LogicalStatement {
     CreatePropertyGraph(Box<PropertyGraphDef>),
     /// `DROP PROPERTY GRAPH <name> RESTRICT` (SQL/PGQ §11.27).
     DropPropertyGraph { name: BindingsName<'static> },
-    /// `DROP TABLE <name> [RESTRICT]`. A consumer refuses it while something reads the table, such as
-    /// a property graph.
-    DropTable { table_name: BindingsName<'static> },
+    /// `DROP TABLE [IF EXISTS] <name> [RESTRICT]`. A consumer refuses it while something reads the
+    /// table, such as a property graph.
+    DropTable {
+        table_name: BindingsName<'static>,
+        /// Whether a table that does not exist is no error.
+        if_exists: bool,
+    },
 }
 
 /// What one assignment of an `UPDATE` changes: an attribute of the row, or a value inside it.

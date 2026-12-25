@@ -99,7 +99,8 @@ where
 /// - `RESTRICT` and `CASCADE` join after the graph name of a `DROP`.
 ///
 /// `DROP` joins as the first word of a statement before `TABLE` too, and `RESTRICT` and `CASCADE`
-/// after the table's name. `DELETE` joins as the first word of a statement before `FROM`, and
+/// after the table's name. `IF` joins there after `TABLE` and before `EXISTS`, which then joins too, so
+/// `DROP TABLE if` names a table. `DELETE` joins as the first word of a statement before `FROM`, and
 /// `UPDATE` before a name. The first `SET` of an `UPDATE` that is not where the table's name or an
 /// alias after `AS` goes joins.
 ///
@@ -335,8 +336,10 @@ enum DdlPrev {
     Source,
     Destination,
     Graph,
-    /// `TABLE`, before the name of a table to drop.
+    /// `TABLE` or `IF EXISTS`, before the name of a table to drop.
     Table,
+    /// The `IF` of `IF EXISTS`.
+    If,
     Properties,
     /// `UPDATE`, before the table's name.
     Update,
@@ -354,7 +357,8 @@ impl DdlPrev {
             Token::Source => DdlPrev::Source,
             Token::Destination(_) => DdlPrev::Destination,
             Token::Graph => DdlPrev::Graph,
-            Token::Table => DdlPrev::Table,
+            Token::Table | Token::Exists => DdlPrev::Table,
+            Token::If => DdlPrev::If,
             Token::Properties(_) => DdlPrev::Properties,
             Token::Update => DdlPrev::Update,
             _ => DdlPrev::Other,
@@ -531,6 +535,11 @@ where
             },
             (DdlMode::Drop, 0) => match prev {
                 None => is("drop").then_some(Token::Drop),
+                Some(DdlPrev::Table) if is("if") => self
+                    .peek_word(1)
+                    .is_some_and(|w| w.eq_ignore_ascii_case("exists"))
+                    .then_some(Token::If),
+                Some(DdlPrev::If) => Some(Token::Exists),
                 // The name of what is dropped
                 Some(DdlPrev::Graph | DdlPrev::Table) => None,
                 Some(_) if is("restrict") => Some(Token::Restrict),

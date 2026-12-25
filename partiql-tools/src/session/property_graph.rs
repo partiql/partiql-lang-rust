@@ -1827,7 +1827,6 @@ mod tests {
     fn no_other_statement_changes_or_removes_rows() {
         let (_dir, session) = open_people();
         for statement in [
-            "DROP TABLE IF EXISTS person",
             "UPSERT INTO person SELECT * FROM << {'id': 1} >>",
             "REPLACE INTO person SELECT * FROM << {'id': 1} >>",
             "TRUNCATE TABLE person",
@@ -1891,14 +1890,22 @@ mod tests {
         );
         run(&session, "SELECT * FROM person").unwrap_err();
         run(&session, "DROP TABLE person").unwrap_err();
+        run(&session, "DROP TABLE IF EXISTS person").unwrap();
         // `h` still reads its table
-        run(&session, "DROP TABLE names").unwrap_err();
+        for statement in [
+            "DROP TABLE names",
+            "DROP TABLE IF EXISTS names",
+            "DROP TABLE IF EXISTS h",
+        ] {
+            run(&session, statement).unwrap_err();
+        }
 
         // A definition that cannot be read may read any table
         db(&session).inject_property_graph_for_tests("bad", &[0xEE]);
         run(&session, "CREATE TABLE unread").unwrap();
         let error = run(&session, "DROP TABLE unread").unwrap_err();
         assert!(error.contains("\"bad\" may read \"unread\""), "{error}");
+        run(&session, "DROP TABLE IF EXISTS nothing").unwrap();
         run_each(
             &session,
             &["DROP PROPERTY GRAPH bad RESTRICT", "DROP TABLE unread"],

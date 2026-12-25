@@ -596,25 +596,33 @@ impl HeedDB {
     }
 
     /// Drops the table `name` and its rows, unless `reads` is true for a property graph, by its name
-    /// and its definition's row. The write count goes up and stays.
+    /// and its definition's row. The write count goes up and stays. Without such a table it returns
+    /// false, and the file does not change.
     pub fn drop_table(
         &self,
         name: &str,
         reads: impl Fn(&str, &[u8]) -> Result<bool, StorageError>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         Self::guard_name(name)?;
         if is_system_table(name) {
             return Err(StorageError::SystemTableReadOnly(name.to_string()));
         }
         let mut wtxn = self.env.write_txn()?;
         self.refuse_newer_schema(&wtxn)?;
-        if let Some(graphs) = self.property_graphs_ro(&wtxn)? {
+        let graphs = self.property_graphs_ro(&wtxn)?;
+        if let Some(graphs) = graphs {
             if graphs.get(&wtxn, name)?.is_some() {
                 return Err(StorageError::CannotChange(format!(
                     "{} is a property graph, not a table",
                     quoted_name(name)
                 )));
             }
+        }
+        let table = match self.open_table(&wtxn, name) {
+            Err(StorageError::TableMissing(_)) => return Ok(false),
+            table => table?,
+        };
+        if let Some(graphs) = graphs {
             for graph in graphs.iter(&wtxn)? {
                 let (graph, row) = graph?;
                 if reads(graph, row)? {
@@ -626,7 +634,6 @@ impl HeedDB {
                 }
             }
         }
-        let table = self.open_table(&wtxn, name)?;
         // The empty LMDB database stays in the file, and a table of the same name uses it again
         table.clear(&mut wtxn)?;
         if let Some(tables) = self.tables_ro(&wtxn)? {
@@ -634,7 +641,8 @@ impl HeedDB {
         }
         self.count_write(&mut wtxn, name)?;
         self.stamp(&mut wtxn, ROW_CHANGES_SCHEMA_VERSION)?;
-        Ok(wtxn.commit()?)
+        wtxn.commit()?;
+        Ok(true)
     }
 
     /// Drop the returned txn to release the read snapshot.
@@ -1633,7 +1641,12 @@ mod tests {
         let db = open_bootstrapped(&dir.path().join("t.pqlite"));
         table_of(&db, &[10, 11]);
         let first = version_of(&db);
-        db.drop_table("t", |_, _| Ok(false)).unwrap();
+        let commits = || db.env().info().last_txn_id;
+        let before = commits();
+        assert!(!db.drop_table("missing", |_, _| Ok(true)).unwrap());
+        assert_eq!(commits(), before, "a drop of nothing writes nothing");
+        assert_eq!(db.read_schema_version().unwrap(), 0);
+        assert!(db.drop_table("t", |_, _| Ok(false)).unwrap());
         assert_eq!(
             db.read_schema_version().unwrap(),
             ROW_CHANGES_SCHEMA_VERSION
@@ -1645,9 +1658,8 @@ mod tests {
         ));
         assert_eq!(db.table_writes(&rtxn, "t").unwrap(), first.writes + 1);
         drop(rtxn);
-        for name in ["t", TABLES_DB] {
-            db.drop_table(name, |_, _| Ok(false)).unwrap_err();
-        }
+        assert!(!db.drop_table("t", |_, _| Ok(false)).unwrap());
+        db.drop_table(TABLES_DB, |_, _| Ok(false)).unwrap_err();
         table_of(&db, &[12, 13]);
         assert_eq!(rows_of(&db), [(0, 12), (1, 13)]);
         let again = version_of(&db);
