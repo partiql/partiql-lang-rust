@@ -418,6 +418,11 @@ fn a_property_is_what_a_path_step_reads() {
             "a.\"n\" AS x",
             "<<{'x': 1}, {'x': 3}, {'x': NULL}, {}, {'x': [1, 2]}>>",
         ),
+        ("a['N'] AS x", "<<{}, {'x': 2}, {}, {}, {}>>"),
+        (
+            "a['n'] AS x",
+            "<<{'x': 1}, {'x': 3}, {'x': NULL}, {}, {'x': [1, 2]}>>",
+        ),
     ] {
         let query = nodes("P", columns);
         let (rows, _) = both_over(&graph, false, DEFAULT_MAX_GRAPH_BINDINGS, &query);
