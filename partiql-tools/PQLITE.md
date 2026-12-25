@@ -189,8 +189,8 @@ fractional digits (`node 0's payload has a time with 9 fractional digits; the VM
 graph cannot be a top-level value of `read()` and friends.
 
 Graph queries (`GRAPH_TABLE` and `(g MATCH ...)`) run on the bytecode engine. The matching of one
-statement may do 1,000,000 units of work, about one per node or edge it reads and per match it
-keeps. Past that, the query fails with `the query's graph matching reached its work limit of N
+statement may do 1,000,000 units of work, about one per node or edge it reads or keeps in a match.
+Past that, the query fails with `the query's graph matching reached its work limit of N
 units`. This limit is apart from `--max-graph-bindings` below. To raise it, pass
 `--max-match-work N`, or enter `.match-work N` in the REPL for the statements that follow.
 `.match-work` shows it. It may be raised to `--max-query-budget`, 536,870,912 by default:

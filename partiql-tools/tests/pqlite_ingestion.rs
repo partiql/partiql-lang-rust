@@ -852,8 +852,7 @@ fn graph_match_limit_is_set_up_to_its_cap() {
     );
     assert!(ok, "{err}");
 
-    // Six path patterns over ten nodes have 1,000,000 matches, and the joins before the last add
-    // to that
+    // Six path patterns over ten nodes have 1,000,000 matches, of six nodes each
     let matches = "SELECT COUNT(*) AS n FROM t AS s, \
                    GRAPH_TABLE (s.g MATCH (a), (b), (c), (d), (e), (f) COLUMNS (1 AS k)) AS r";
     let into_table = format!("CREATE TABLE u AS ({matches})");
@@ -869,16 +868,17 @@ fn graph_match_limit_is_set_up_to_its_cap() {
     }
     let (ok, _, err) = run(&["--max-match-work", "5"], matches, b"");
     assert!(!ok && err.contains(&reached("5")), "{err}");
-    let (ok, out, err) = run(&["--max-match-work", "5000000"], matches, b"");
+    let (ok, out, err) = run(&["--max-match-work", "10000000"], matches, b"");
     assert!(ok && out.contains("1000000"), "{out}{err}");
 
     // The cap bounds raising the limit. A cap below the default leaves the default as it is
-    let one = "SELECT ELEMENT_ID(r.a) AS a FROM t AS s, (s.g MATCH (a)) AS r LIMIT 1";
+    let pairs =
+        "SELECT COUNT(*) AS n FROM t AS s, GRAPH_TABLE (s.g MATCH (a), (b) COLUMNS (1 AS k)) AS r";
     let budget = &["--max-query-budget", "100", "--max-graph-bindings", "100"];
-    let (ok, _, err) = run(budget, one, b"");
+    let (ok, _, err) = run(budget, pairs, b"");
     assert!(ok, "{err}");
     let raised = [&budget[..], &["--max-match-work", "1000001"]].concat();
-    let (ok, _, err) = run(&raised, one, b"");
+    let (ok, _, err) = run(&raised, pairs, b"");
     assert!(
         !ok && err.contains(
             "Error: --max-match-work: a graph match limit of 1000001 units is above the cap of \
