@@ -6,6 +6,7 @@ use partiql_ast::ast;
 use partiql_parser::Parsed;
 
 use crate::common::parse_statements;
+use crate::highlight::{classify, Category};
 use crate::session::debug::DebugFlags;
 use crate::session::outcome::DebugCapture;
 use crate::session::syntax_error::syntax_errors;
@@ -63,6 +64,37 @@ pub fn parse_script<'a>(
     })
 }
 
+/// Splits `script` before and after each line that `is_command` accepts where a statement could start:
+/// after a `;`, comments, or nothing. A `;` or a line inside a string, a comment or a statement does
+/// not count. After a command with an unclosed quote the split is wrong, but no command takes one, so
+/// a script stops there.
+pub fn script_entries(script: &str, is_command: impl Fn(&str) -> bool) -> Vec<&str> {
+    let (mut entries, mut start, mut between) = (vec![], 0, true);
+    let (mut line_start, mut seen) = (0, 0);
+    for token in classify(script) {
+        // The rest of a command's line
+        if token.span.start < start || token.category == Category::Comment {
+            continue;
+        }
+        // Each byte is searched once, so that a script on one long line splits fast
+        if let Some(i) = script[seen..token.span.start].rfind('\n') {
+            line_start = seen + i + 1;
+        }
+        seen = token.span.start;
+        let first = between && script[line_start..seen].trim().is_empty();
+        let line = first.then(|| script[line_start..].split_inclusive('\n').next());
+        match line.flatten().filter(|line| is_command(line)) {
+            Some(line) => {
+                entries.extend([&script[start..line_start], line]);
+                start = line_start + line.len();
+            }
+            None => between = &script[token.span] == ";",
+        }
+    }
+    entries.push(&script[start..]);
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,6 +138,44 @@ mod tests {
         assert_eq!(count(""), 0);
         assert_eq!(count("  \n "), 0);
         assert_eq!(count("-- nothing here\n"), 0);
+    }
+
+    #[test]
+    fn a_script_splits_only_at_command_lines_between_statements() {
+        let is_command = |line: &str| line.starts_with('.') || line.trim() == "exit";
+        for (script, entries) in [
+            (
+                "SELECT 1\n;\n.budget 5\nSELECT '\n.x\n';SELECT 2",
+                vec!["SELECT 1\n;\n", ".budget 5\n", "SELECT '\n.x\n';SELECT 2"],
+            ),
+            ("SELECT 1;\nexit\n", vec!["SELECT 1;\n", "exit\n", ""]),
+            // Comments may come between, on the line of the `;` too
+            (
+                "SELECT 1; -- one\n/* two;\n */\n.budget 5\nexit",
+                vec![
+                    "SELECT 1; -- one\n/* two;\n */\n",
+                    ".budget 5\n",
+                    "",
+                    "exit",
+                    "",
+                ],
+            ),
+            // Inside a string, a comment or a statement
+            ("SELECT 'a;\n.b';", vec!["SELECT 'a;\n.b';"]),
+            ("/* a;\n.b */", vec!["/* a;\n.b */"]),
+            ("SELECT * FROM\nexit\n;", vec!["SELECT * FROM\nexit\n;"]),
+            (".help", vec!["", ".help", ""]),
+        ] {
+            assert_eq!(script_entries(script, is_command), entries, "{script}");
+        }
+    }
+
+    /// This takes minutes if each statement looks at its whole line.
+    #[test]
+    fn a_long_line_splits_fast() {
+        let script = "SELECT 1; ".repeat(200_000) + "\n.budget";
+        let entries = script_entries(&script, |line| line.starts_with('.'));
+        assert_eq!(entries[1..], [".budget", ""]);
     }
 
     #[test]

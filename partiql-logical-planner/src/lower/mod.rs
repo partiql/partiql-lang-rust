@@ -89,6 +89,9 @@ pub(crate) struct Lowerer<'a> {
     agg_ids: u32,
     /// The aggregate calls of the SELECT query being lowered.
     aggs: Vec<AggregateExpression>,
+    /// Whether the subquery being lowered is in a SELECT, HAVING or ORDER BY that can hold an
+    /// aggregate of an enclosing query.
+    in_aggregate_clause: bool,
     /// Errors that do not stop lowering, so several can be reported together.
     errors: Vec<AstTransformError>,
     /// For each `VarRef` that references an element variable of a `GRAPH_TABLE`, the variable's
@@ -118,6 +121,7 @@ impl<'a> Lowerer<'a> {
             fresh_ids: 0,
             agg_ids: 0,
             aggs: vec![],
+            in_aggregate_clause: false,
             errors: vec![],
             graph_element_vars: FxHashMap::default(),
             graph_path_vars: FxHashMap::default(),
@@ -208,11 +212,8 @@ impl<'a> Lowerer<'a> {
         let mut scope = Scope::new(None);
         scope.bind(as_key, false, BindingKind::FromAs);
 
-        // An aggregate resolves its argument in a scope, and is refused below
         if let Some(condition) = condition {
-            let cx = Cx::new(&scope, Clause::Where)
-                .coerce(true)
-                .aggregates_over(&scope);
+            let cx = Cx::new(&scope, Clause::Where).coerce(true);
             ops.push(self.lower_filter(condition, cx)?);
         }
         let position = ValueExpr::VarRef(
@@ -223,9 +224,7 @@ impl<'a> Lowerer<'a> {
             None => BindingsOp::ProjectValue(logical::ProjectValue { expr: position }),
             Some(assignments) => {
                 let mut exprs = vec![("0".to_string(), position)];
-                let cx = Cx::new(&scope, Clause::Select)
-                    .coerce(true)
-                    .aggregates_over(&scope);
+                let cx = Cx::new(&scope, Clause::Set).coerce(true);
                 for (i, assignment) in assignments.iter().enumerate() {
                     let value = self.lower_expr(&assignment.value, cx)?;
                     exprs.push(((i + 1).to_string(), value));
@@ -233,15 +232,6 @@ impl<'a> Lowerer<'a> {
                 BindingsOp::Project(logical::Project { exprs })
             }
         };
-        if !self.aggs.is_empty() {
-            let clauses = match assignments {
-                None => "the WHERE of a DELETE",
-                Some(_) => "the WHERE and SET of an UPDATE",
-            };
-            return Err(AstTransformError::InvalidDml(format!(
-                "{clauses} cannot have an aggregate function outside a subquery"
-            )));
-        }
         ops.push(self.plan.add_operator(projection));
         ops.push(self.plan.add_operator(BindingsOp::Sink));
         for pair in ops.windows(2) {

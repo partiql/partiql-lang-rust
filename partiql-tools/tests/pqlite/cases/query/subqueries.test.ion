@@ -383,7 +383,7 @@
     FROM dept d
     RIGHT JOIN (SELECT VALUE UPPER(t) FROM d.tags t) s ON true
   ''',
-  expect: { error: "unresolved var" }
+  expect: { error: "'d' is not a table, property graph or variable here" }
 }
 
 {
@@ -392,7 +392,7 @@
     FROM dept d
     FULL JOIN (SELECT VALUE UPPER(t) FROM d.tags t) s ON s = 'Z'
   ''',
-  expect: { error: "unresolved var" }
+  expect: { error: "'d' is not a table, property graph or variable here" }
 }
 
 // ... and so cannot a path over the left side (this used to read the left row after its
@@ -403,7 +403,7 @@
     FROM dept d
     FULL JOIN d.tags t ON t = 'z'
   ''',
-  expect: { error: "unresolved var" }
+  expect: { error: "'d' is not a table, property graph or variable here" }
 }
 
 // A FROM subquery on the right of a LEFT JOIN
