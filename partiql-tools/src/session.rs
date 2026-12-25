@@ -172,11 +172,13 @@ pub struct PqliteSession {
     graphs: GraphSettings,
 }
 
-/// No other session can use the graphs kept from this one's open database, so they go with it.
+/// The graphs kept from the database go with the last session that has it open.
 impl Drop for PqliteSession {
     fn drop(&mut self) {
         if let Some(db) = &self.db {
-            self.graphs.graph_cache().drop_db(db.id());
+            if Arc::strong_count(db) == 1 {
+                self.graphs.graph_cache().drop_db(db.id());
+            }
         }
     }
 }

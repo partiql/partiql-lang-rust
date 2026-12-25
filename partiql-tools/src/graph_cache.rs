@@ -419,7 +419,9 @@ impl GraphCache {
 
     /// Drops every graph of database `db`, as when it closes.
     pub fn drop_db(&self, db: u64) {
-        self.lock().drop_where(|key| match key {
+        let mut inner = self.lock();
+        inner.txns.remove(&db);
+        inner.drop_where(|key| match key {
             Key::Stored(k) => k.place.db == db,
             Key::Built { db: of, .. } => *of == db,
         });
@@ -430,19 +432,27 @@ impl GraphCache {
         self.lock().tick
     }
 
-    /// Counts again each graph used since `start`, with the indexes that queries have added to it,
-    /// and drops the least recently used graphs until the others fit the cap. A graph that does
-    /// not fit with its indexes goes too. A statement calls this when it ends, so its indexes can
-    /// take the cache past the cap only while it runs.
+    /// Counts again each graph used since `start`, with the indexes that queries have added to it.
+    /// Drops the graphs that do not fit the cap with their own indexes, and then the least
+    /// recently used until the others fit. A statement calls this when it ends, so its indexes can
+    /// take the cache past the cap only while it runs. A graph that fits only without its indexes
+    /// is built and dropped again and again by queries that add them; a larger cap avoids that.
     pub fn count_indexes(&self, start: u64) {
         let mut inner = self.lock();
         let inner = &mut *inner;
+        let mut too_large = Vec::new();
         for (_, key) in inner.by_use.range(start.saturating_add(1)..) {
             if let Some(e) = inner.entries.get_mut(key) {
                 let size = e.graph_size.saturating_add(e.kept.graph().index_bytes());
                 inner.bytes = inner.bytes - e.size + size;
                 e.size = size;
+                if size > self.cap {
+                    too_large.push(key.clone());
+                }
             }
+        }
+        for key in too_large {
+            inner.remove(&key);
         }
         inner.drop_oldest(self.cap);
     }
@@ -704,25 +714,36 @@ mod tests {
     #[test]
     fn added_indexes_count_and_the_cap_holds() {
         let one = estimated_bytes(STORED.len(), 3);
-        let cache = GraphCache::new(2 * one);
-        let index = |graph: &VmGraph| {
-            for _ in 0..2 {
-                SeedIndexes::answer(graph, &SeedRead::ElementId, false, |_| {
-                    SeedValue::Key(SeedKey::Str("x".repeat(64)))
-                });
-            }
-        };
         let (old, new) = (cached(3, STORED.len()), cached(3, STORED.len()));
-        cache.insert(key(0, 5), STORED, old.clone());
-        let start = cache.now();
+        for _ in 0..2 {
+            SeedIndexes::answer(&*new.graph, &SeedRead::ElementId, false, |_| {
+                SeedValue::Key(SeedKey::Str("x".repeat(64)))
+            });
+        }
+        let with_index = one + new.graph.index_bytes();
+        // The cap, and which of the two graphs stay: the older one goes first, but a graph that
+        // does not fit with its own index goes before it
+        for (cap, old_stays, new_stays) in [
+            (one + with_index, true, true),
+            (one + with_index - 1, false, true),
+            (with_index - 1, true, false),
+        ] {
+            let cache = GraphCache::new(cap);
+            cache.insert(key(0, 5), STORED, old.clone());
+            let start = cache.now();
+            cache.insert(key(1, 5), STORED, new.clone());
+            assert_eq!(cache.len(), 2);
+            cache.count_indexes(start);
+            assert!(cache.bytes() <= cap, "{}", cache.bytes());
+            let stays = |g| cache.get(&key(g, 5), STORED, |_| true).is_some();
+            assert_eq!((stays(0), stays(1)), (old_stays, new_stays), "{cap}");
+        }
+
+        // only the graphs used since `start`
+        let cache = GraphCache::new(usize::MAX);
         cache.insert(key(1, 5), STORED, new.clone());
-        index(&old.graph);
-        cache.count_indexes(start);
-        assert_eq!((cache.len(), cache.bytes()), (2, 2 * one), "used before");
-        index(&new.graph);
-        cache.count_indexes(start);
-        assert!(cache.bytes() <= 2 * one, "{}", cache.bytes());
-        assert!(cache.get(&key(0, 5), STORED, |_| true).is_none(), "evicted");
+        cache.count_indexes(cache.now());
+        assert_eq!(cache.bytes(), one);
 
         // counted again, not twice
         let cache = GraphCache::new(usize::MAX);

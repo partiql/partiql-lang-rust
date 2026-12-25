@@ -1714,6 +1714,10 @@ mod tests {
             );
             assert!(run(&session, statement).is_err(), "{statement} runs now");
         }
+        assert_eq!(
+            rows(&session, "SELECT VALUE p.id FROM person AS p"),
+            "<< 1, 2 >>"
+        );
     }
 
     /// The places that can read a clock, by file: a statement that reaches a new one may give
@@ -1723,7 +1727,7 @@ mod tests {
     #[test]
     fn the_engine_reads_the_clock_in_known_places() {
         // Every crate that a query runs through
-        const CRATES: [&str; 13] = [
+        const CRATES: [&str; 15] = [
             "partiql-parser",
             "partiql-ast",
             "partiql-ast-passes",
@@ -1734,6 +1738,8 @@ mod tests {
             "partiql-value",
             "partiql-vm",
             "partiql-graph",
+            "partiql-graph-store",
+            "partiql-tools",
             "partiql-json",
             "partiql-json-item",
             "partiql-types",
@@ -1757,7 +1763,7 @@ mod tests {
                 if path.is_dir() {
                     dirs.push(path);
                 } else if path.extension().is_some_and(|e| e == "rs") {
-                    let text = fs::read_to_string(&path).unwrap();
+                    let text = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
                     let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
                     let lines = code.lines().filter(|l| !l.trim_start().starts_with("//"));
                     let count = lines

@@ -1,6 +1,7 @@
 use super::datetime::{Date, Time, Timestamp};
 use super::graph::GraphHandle;
 use ordered_float::OrderedFloat;
+use partiql_graph::seed::allocated_bytes;
 use rust_decimal::Decimal as RustDecimal;
 use std::fmt;
 
@@ -47,14 +48,6 @@ pub(crate) enum ValueOwned {
     Json(Box<[u8]>),
 }
 
-/// The memory of an allocation of `bytes`, with room for what an allocator adds.
-fn allocated(bytes: usize) -> usize {
-    match bytes {
-        0 => 0,
-        _ => bytes + bytes / 8 + 16,
-    }
-}
-
 impl ValueOwned {
     /// About how much heap memory it holds, in bytes. A graph is shared, so it counts nothing.
     pub(crate) fn heap_bytes(&self) -> usize {
@@ -70,18 +63,20 @@ impl ValueOwned {
             | ValueOwned::Timestamp(_)
             | ValueOwned::Interval(_)
             | ValueOwned::Graph(_) => 0,
-            ValueOwned::String(s) => allocated(s.capacity()),
-            ValueOwned::Bytes(b) => allocated(b.capacity()),
-            ValueOwned::Variant(b, name) => allocated(b.capacity()) + allocated(name.capacity()),
-            ValueOwned::Json(b) => allocated(b.len()),
+            ValueOwned::String(s) => allocated_bytes(s.capacity()),
+            ValueOwned::Bytes(b) => allocated_bytes(b.capacity()),
+            ValueOwned::Variant(b, name) => {
+                allocated_bytes(b.capacity()) + allocated_bytes(name.capacity())
+            }
+            ValueOwned::Json(b) => allocated_bytes(b.len()),
             ValueOwned::List(items) | ValueOwned::Bag(items) => {
-                let own = allocated(items.capacity() * size_of::<ValueOwned>());
+                let own = allocated_bytes(items.capacity() * size_of::<ValueOwned>());
                 own + items.iter().map(ValueOwned::heap_bytes).sum::<usize>()
             }
             ValueOwned::Tuple(t) => {
-                let own = allocated(t.fields.capacity() * size_of::<TupleFieldOwned>());
+                let own = allocated_bytes(t.fields.capacity() * size_of::<TupleFieldOwned>());
                 let field =
-                    |f: &TupleFieldOwned| allocated(f.name.capacity()) + f.value.heap_bytes();
+                    |f: &TupleFieldOwned| allocated_bytes(f.name.capacity()) + f.value.heap_bytes();
                 own + t.fields.iter().map(field).sum::<usize>()
             }
         }

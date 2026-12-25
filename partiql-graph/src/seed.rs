@@ -160,11 +160,16 @@ pub struct SeedIndex {
     bytes: usize,
 }
 
-/// The memory of an allocation of `bytes`, with room for what an allocator adds.
-fn allocated(bytes: usize) -> usize {
+/// What an allocator adds to an allocation, in bytes, and as one part in so many of its size: it
+/// rounds sizes up. No graph we measured on macOS took more. Another allocator can differ.
+const ALLOCATION_OVERHEAD: usize = 16;
+const ALLOCATION_ROUNDING: usize = 8;
+
+/// About how much memory an allocation of `bytes` takes, with what the allocator adds.
+pub fn allocated_bytes(bytes: usize) -> usize {
     match bytes {
         0 => 0,
-        _ => bytes + bytes / 8 + 16,
+        _ => bytes + bytes / ALLOCATION_ROUNDING + ALLOCATION_OVERHEAD,
     }
 }
 
@@ -175,9 +180,9 @@ impl SeedIndex {
         let entries = self.nodes.iter().map(|(key, nodes)| {
             let key = match key {
                 SeedKey::Int(_) => 0,
-                SeedKey::Str(s) => allocated(s.capacity()),
+                SeedKey::Str(s) => allocated_bytes(s.capacity()),
             };
-            key + allocated(nodes.capacity() * size_of::<GNodeId>())
+            key + allocated_bytes(nodes.capacity() * size_of::<GNodeId>())
         });
         slots * (size_of::<(SeedKey, Vec<GNodeId>)>() + 1) + entries.sum::<usize>()
     }

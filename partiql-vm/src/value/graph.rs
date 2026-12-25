@@ -37,6 +37,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 use unicase::UniCase;
 
+/// The room that [`VmGraph::heap_bytes`] leaves for the allocator, as one part in so many of the
+/// topology's size. The topology's large arrays grow and then shrink, and an allocator can keep
+/// one in a larger block. On macOS that took up to a third more over all of them, so half is
+/// enough there. Another allocator can differ.
+const TOPOLOGY_ROUNDING: usize = 2;
+
 /// A graph value in the VM: a shared topology and one optional payload per element.
 ///
 /// Make one from a `partiql_value` graph with [`VmGraph::try_from_simple`], and go back with
@@ -122,10 +128,11 @@ impl VmGraph {
     /// [`Self::index_bytes`]. This reads every payload.
     pub fn heap_bytes(&self) -> usize {
         let payloads = self.payloads.iter().flatten().map(ValueOwned::heap_bytes);
-        // The topology's large arrays grow and then shrink, and an allocator can keep one in a
-        // block of up to twice its size. That was measured at a third more over all of them.
         let topology = self.topology.heap_bytes();
-        topology + topology / 2 + size_of_val(&*self.payloads) + payloads.sum::<usize>()
+        topology
+            + topology / TOPOLOGY_ROUNDING
+            + size_of_val(&*self.payloads)
+            + payloads.sum::<usize>()
     }
 
     /// About how much heap memory the indexes that queries have built over this graph hold, in
