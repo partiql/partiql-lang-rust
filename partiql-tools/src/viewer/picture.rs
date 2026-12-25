@@ -15,7 +15,7 @@ use partiql_value::{
 use partiql_vm::value::VmGraph;
 
 use super::server::Elements;
-use crate::session::value::property_texts;
+use crate::session::value::{cut, property_texts};
 use crate::session::Matches;
 
 /// The most nodes that a picture has.
@@ -304,7 +304,7 @@ fn caption(graph: &VmGraph, node: GNodeId) -> String {
                 .topology()
                 .id(GElemRef::Node(node))
                 .unwrap_or_default();
-            id.chars().take(MAX_CAPTION).collect()
+            cut(id, MAX_CAPTION)
         }
     }
 }

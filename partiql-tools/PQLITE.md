@@ -90,7 +90,7 @@ cargo build --release --bin pqlite
 ```
 pqlite open [--no-color] <db>                 # REPL against <db>
 pqlite open <db> < script.sql                 # run a script of statements and REPL commands
-pqlite graph [--no-open] <db> [<name>]        # REPL, with a property graph in the browser
+pqlite graph [--no-open] [--no-color] <db> [<name>]  # REPL, with a property graph in the browser
 pqlite exec [--db <path>] [--format text|ion|json|csv|none] "<stmt>[; <stmt>...]"
 pqlite exec [--db <path>] --file script.sql   # run the statements in a file, no REPL commands
 pqlite --max-db-size 200G open <db>           # let the file grow past 64 GiB
@@ -220,15 +220,25 @@ pqlite> SELECT r.name FROM GRAPH_TABLE (lineage
   flatpak may not read the file in `/tmp` that leads it to the page.
 - The page lights up every node and edge on the paths that the query matched, one step at a time.
   pqlite runs the query a second time in the background to find them, so they are exact: a match that
-  the outer `WHERE` or `LIMIT` drops stays dark. With `GROUP BY`, an aggregate or `DISTINCT`, every
-  match before grouping, `HAVING` and `LIMIT` lights up, and the page says so.
-- The page says why when it lights nothing. A query must have at least one graph pattern on that
-  graph in its main `FROM`, and read nothing else. One that took over 5 seconds is not run again, and
-  the second run stops after 5 seconds.
+  the outer `WHERE` or `LIMIT` drops stays dark. So does one in a subquery in `FROM` that the outer
+  query drops.
+- With `GROUP BY`, an aggregate or `DISTINCT`, every match before grouping, `HAVING` and `LIMIT`
+  lights up, and the page says so. The same goes for:
+  - the arms of a set operation, other than `OUTER UNION ALL` with no `LIMIT` and a pattern in each arm,
+  - `ORDER BY r LIMIT 1`, where `r` is the whole match and not one of its columns,
+  - a subquery that is the first item in `FROM`, and groups, has no list in its `SELECT`, or is used as
+    a whole.
+- The page says why when it lights nothing, or not all. A query must have at least one graph pattern
+  on that graph in its `FROM` or in a subquery there, and read nothing else. Patterns in a subquery in
+  `WHERE` or `SELECT` do not light up. A query that took over 5 seconds is not run again, and the
+  second run stops after 5 seconds.
+- A query lights nothing when it uses a whole match in `FROM`, `LET` or `WHERE`, as in `WHERE r = s`,
+  when a subquery anywhere in it returns, groups or sorts by one, or when it uses a match outside a
+  `FROM`. The columns of the query itself may show one, as in `SELECT r`.
 - A picture has at most 200 nodes and 400 edges, and says how many the graph has. It starts from the
   nodes that the last query matched, or from a sample. Click a node to see its properties and add up
   to 100 of its neighbors, until the page has 400 nodes.
-- After a write the page draws the graph again if its tables have at most 20,000 rows. Otherwise
+- After a write the page draws the graph again if its tables have at most 250,000 rows. Otherwise
   `.graph` does, and so does the next query on the graph if its graph is kept.
 - The terminal never waits for the page. The page keeps the graph in memory until it shows another.
 

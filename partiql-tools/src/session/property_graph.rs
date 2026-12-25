@@ -650,6 +650,7 @@ pub struct HeldGraph {
 }
 
 /// A property graph as a page beside the shell can have it.
+#[non_exhaustive]
 pub enum GraphNow {
     Ready(HeldGraph),
     /// The session keeps no graph for what the tables hold now, and they have more rows than the
