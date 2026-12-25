@@ -90,6 +90,9 @@ pub(crate) struct JoinSite {
     pub(crate) batch: u16,
     /// The inner side is the same each time the outer query starts.
     pub(crate) lasting: bool,
+    /// The first outer row fills the table. The subquery reads all its rows for that row too: it has no key, or
+    /// reads a graph match.
+    pub(crate) at_once: bool,
 }
 
 /// The outer rows of some joins.
@@ -107,7 +110,8 @@ pub(crate) struct BatchSite {
 /// Where a join is, since its outer query last started, or since the first start if it is `lasting`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum State {
-    /// No outer row has asked. The first one runs the subquery itself: it is often the only one.
+    /// No outer row has asked. The first one runs the subquery itself, as it is often the only one, unless the
+    /// table is filled [at once](JoinSite::at_once).
     #[default]
     First,
     /// The next outer row fills the table with the inner keys.
