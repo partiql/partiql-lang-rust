@@ -650,7 +650,12 @@ impl<'c> EvaluatorPlanner<'c> {
             ValueExpr::Lit(lit) => self.plan_literal::<{ STRICT }>(lit),
             ValueExpr::Path(expr, components) => self.plan_path::<{ STRICT }>(expr, components),
             ValueExpr::VarRef(name, scope) => self.plan_var_ref::<{ STRICT }>(name, scope),
-            ValueExpr::DBRef(db_ref) => self.plan_db_ref::<{ STRICT }>(db_ref),
+            // TODO: Convert DBReg to VarRef for legacy evaluator.
+            // DBRef should be resolved at compile time by PlanCompiler, not during evaluation
+            ValueExpr::DBRef(_) => self.err(PlanningError::IllegalState(
+                "DBRef expressions must be resolved by PlanCompiler before evaluation planning"
+                    .to_string(),
+            )),
             ValueExpr::TupleExpr(expr) => {
                 let attrs = self.plan_values::<{ STRICT }, _>(expr.attrs.iter());
                 let vals = self.plan_values::<{ STRICT }, _>(expr.values.iter());
@@ -784,17 +789,6 @@ impl<'c> EvaluatorPlanner<'c> {
             _ => return self.err_nyi("variable reference type"),
         };
         self.unwrap_bind("var ref", var.bind::<{ STRICT }>(vec![]))
-    }
-
-    /// An object of the catalog is a binding of the session, whatever an enclosing query binds.
-    fn plan_db_ref<const STRICT: bool>(&mut self, db_ref: &logical::DBRef) -> Box<dyn EvalExpr> {
-        match db_ref.path.as_slice() {
-            [name] => {
-                let var = EvalVarRef::Session(name.clone());
-                self.unwrap_bind("catalog object", var.bind::<{ STRICT }>(vec![]))
-            }
-            _ => self.err_nyi("a catalog object whose path is not one name"),
-        }
     }
 
     fn plan_between<const STRICT: bool>(
@@ -1042,8 +1036,26 @@ impl<'c> EvaluatorPlanner<'c> {
         // has a value the lookup is MISSING, with no error: it cannot tell a name that
         // nothing binds from a variable bound to MISSING, as `v` in
         // `SELECT VALUE v FROM << MISSING >> AS v`.
-        let lookups = self.plan_values::<false, _>(candidates.iter());
+        let lookups = candidates
+            .iter()
+            .map(|candidate| match candidate {
+                ValueExpr::DBRef(db_ref) => self.plan_table_candidate(db_ref),
+                candidate => self.plan_value::<false>(candidate),
+            })
+            .collect();
         Box::new(EvalDynamicLookup { lookups })
+    }
+
+    /// The table that a `FROM` in a subquery reads before a variable of an enclosing query. This
+    /// evaluator's tables are the bindings of its session, so the reference's catalog is not used.
+    fn plan_table_candidate(&mut self, table: &logical::DBRef) -> Box<dyn EvalExpr> {
+        match table.path.as_slice() {
+            [name] => {
+                let var = EvalVarRef::Session(name.clone());
+                self.unwrap_bind("table", var.bind::<false>(vec![]))
+            }
+            _ => self.err_nyi("a table whose path is not one name"),
+        }
     }
 
     fn plan_call_args<const STRICT: bool>(

@@ -305,10 +305,10 @@ fn a_match_reads_the_table_that_an_outer_variable_is_named_as() {
         "GRAPH_TABLE (g MATCH (x:Account WHERE x.n = g.k) COLUMNS (x.n AS n)) AS r",
         "GRAPH_TABLE (g MATCH (x:Account) COLUMNS (x.n AS n)) AS r WHERE r.n = g.k",
     ] {
-        rows(
-            false,
-            &format!("SELECT (SELECT r.n FROM {source}) AS m FROM <<{{'k': 1}}, {{'k': 3}}>> AS g"),
-            "<<{'m': 1}, {'m': 3}>>",
-        );
+        let query =
+            format!("SELECT (SELECT r.n FROM {source}) AS m FROM <<{{'k': 1}}, {{'k': 3}}>> AS g");
+        for strict in [false, true] {
+            rows(strict, &query, "<<{'m': 1}, {'m': 3}>>");
+        }
     }
 }

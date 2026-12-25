@@ -451,10 +451,21 @@ impl EvalExpr for EvalGlobalVarRef {
     }
 }
 
-/// A binding of the session, as `t` in the `FROM t` of a query inside another `FROM t`.
-#[derive(Debug, Clone)]
+/// A binding of the session, which no enclosing query's variable hides. It is the first candidate
+/// of a `FROM t` when an enclosing query also binds `t`.
+#[derive(Clone)]
 pub(crate) struct EvalSessionVarRef {
     name: BindingsName<'static>,
+}
+
+impl Debug for EvalSessionVarRef {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match &self.name {
+            BindingsName::CaseSensitive(s) => write!(f, "^^\"{s}\""),
+            BindingsName::CaseInsensitive(s) => write!(f, "^^{s}"),
+            name => write!(f, "^^{name:?}"),
+        }
+    }
 }
 
 impl EvalExpr for EvalSessionVarRef {

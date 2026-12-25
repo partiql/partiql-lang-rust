@@ -58,7 +58,8 @@ pub(super) struct Binding {
     pub kind: BindingKind,
 }
 
-/// The names bound by one query level (or graph pattern), plus the enclosing scope.
+/// The names bound by one query level (or graph pattern), plus the enclosing scope. A query level has
+/// one scope that is not a graph pattern's, also while its FROM is lowered.
 #[derive(Debug, Default)]
 pub(super) struct Scope<'p> {
     parent: Option<&'p Scope<'p>>,
