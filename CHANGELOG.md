@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- *BREAKING* partiql-logical-planner: `_1`, `_2`, ... name the SELECT items that have no name, and items with a name no longer count: `SELECT a, COUNT(*)` gives `a` and `_1`, where it gave `a` and `_2` ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
+- *BREAKING* partiql-logical-planner: `_1`, `_2`, ... name the SELECT items that have no name, and items with a name no longer count: `SELECT a, COUNT(*)` gives `a` and `_1`, where it gave `a` and `_2` ([#1020](https://github.com/partiql/partiql-lang-rust/pull/1020)).
 - partiql-vm (EXPERIMENTAL): `EXISTS` and `NOT EXISTS` with an equality to the outer row use a hash join, so the subquery runs a few times, not once per row. `PartiQLVM::graph_work_used` drops when it matches a graph ([#1003](https://github.com/partiql/partiql-lang-rust/pull/1003)).
 - pqlite (EXPERIMENTAL): the first query of a property graph is faster when the graph's keys are INTEGER or STRING columns. `--graph-build-threads`, or `GraphSettings::with_build_threads` in a library, sets how many threads build it. Results and `used()` are unchanged ([#1013](https://github.com/partiql/partiql-lang-rust/pull/1013)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): `(g MATCH ...)` finds the start of a path in an index and tests an element's `WHERE` in place, as `GRAPH_TABLE` does. `used()` is unchanged ([#1009](https://github.com/partiql/partiql-lang-rust/pull/1009)).
