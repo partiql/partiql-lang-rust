@@ -134,7 +134,7 @@ fn not_in_no_rows_keeps_every_row() {
 }
 
 /// `x IN c` compares as `=` does, so `a IN <<b>>` is `a = b`, except that a comparison with MISSING
-/// counts as unknown. Left out are the pairs for which the engines' `=` differ: NaN, a NULL against a
+/// counts as unknown. Left out are the pairs for which the engines' `=` differ: a NULL against a
 /// MISSING in a collection, and a number with a float that is only close to it.
 #[test]
 fn in_compares_as_the_equality_operator_does() {
@@ -145,6 +145,7 @@ fn in_compares_as_the_equality_operator_does() {
         "`1e0`",
         "2",
         "0.1",
+        "`nan`",
         "true",
         "'1'",
         "NULL",
@@ -153,6 +154,7 @@ fn in_compares_as_the_equality_operator_does() {
         "[1]",
         "[1.0]",
         "[`1e0`]",
+        "[`nan`]",
         "[NULL]",
         "[[1], {'a': 1}]",
         "[[1.0], {'a': 1.0}]",
@@ -179,6 +181,11 @@ fn in_compares_as_the_equality_operator_does() {
             assert_eq!(found, equal, "{a} IN <<{b}>>");
         }
     }
+    // NaN equals nothing, except inside a collection
+    assert_eq!(of_row("`nan` = `nan`"), Value::from(false));
+    assert_eq!(of_row("`nan` <> `nan`"), Value::from(true));
+    assert_eq!(of_row("[`nan`] = [`nan`]"), Value::from(true));
+    assert_eq!(of_row("1.0 = `nan`"), Value::from(false));
     // A match after a value that is not equal, and one after an unknown.
     assert_eq!(of_row("1.0 IN (2, 1)"), Value::from(true));
     assert_eq!(of_row("1.0 IN (NULL, 1)"), Value::from(true));

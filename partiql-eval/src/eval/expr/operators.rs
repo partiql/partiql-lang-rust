@@ -262,6 +262,19 @@ impl<const STRICT: bool, OnMissing: ArgShortCircuit> ArgChecker
     }
 }
 
+/// PartiQL's `=` (spec section 7.1): MISSING if either side is MISSING, else NULL if either is NULL.
+/// NaN equals nothing, but inside a collection it equals NaN, as a NULL there equals a NULL.
+fn equal(lhs: &Value, rhs: &Value) -> Value {
+    match (lhs, rhs) {
+        // `OrderedFloat` has NaN equal to NaN
+        (Value::Real(l), Value::Real(r)) if l.is_nan() && r.is_nan() => Boolean(false),
+        _ => {
+            let wrap = EqualityValue::<false, true, Value>;
+            NullableEq::eq(&wrap(lhs), &wrap(rhs))
+        }
+    }
+}
+
 impl BindEvalExpr for EvalOpBinary {
     #[inline]
     fn bind<const STRICT: bool>(
@@ -326,13 +339,10 @@ impl BindEvalExpr for EvalOpBinary {
             EvalOpBinary::And { skip: false } => logical!(AndCheck<false>, BinaryAnd::and),
             EvalOpBinary::Or { skip: true } => logical!(OrCheck<true>, BinaryOr::or),
             EvalOpBinary::Or { skip: false } => logical!(OrCheck<false>, BinaryOr::or),
-            EvalOpBinary::Eq => equality!(|lhs, rhs| {
-                let wrap = EqualityValue::<false, false, Value>;
-                NullableEq::eq(&wrap(lhs), &wrap(rhs))
-            }),
-            EvalOpBinary::Neq => equality!(|lhs, rhs| {
-                let wrap = EqualityValue::<false, false, Value>;
-                NullableEq::neq(&wrap(lhs), &wrap(rhs))
+            EvalOpBinary::Eq => equality!(equal),
+            EvalOpBinary::Neq => equality!(|lhs, rhs| match equal(lhs, rhs) {
+                Missing => Missing,
+                equal => !equal,
             }),
             EvalOpBinary::Gt => comparison!(NullableOrd::gt),
             EvalOpBinary::Gteq => comparison!(NullableOrd::gteq),
@@ -395,7 +405,6 @@ impl BindEvalExpr for EvalOpBinary {
                                 // element is skipped, and a compared pair that holds a value of type JSON is
                                 // refused, as RFC 0107 doesn't specify how JSON compares.
                                 let lhs_json = lhs.contains_json();
-                                let wrap = EqualityValue::<false, false, Value>;
                                 let ret = iter.try_fold(Boolean(false), |accum, elem| match elem {
                                     // found null/missing; return `Null` if `lhs` is not subsequently found
                                     Null | Missing => ControlFlow::Continue(Null),
@@ -404,7 +413,7 @@ impl BindEvalExpr for EvalOpBinary {
                                         ControlFlow::Break(Missing)
                                     }
                                     // found it, short circuit and immediately return `true`
-                                    x if NullableEq::eq(&wrap(x), &wrap(lhs)) == Boolean(true) => {
+                                    x if equal(x, lhs) == Boolean(true) => {
                                         ControlFlow::Break(Boolean(true))
                                     }
                                     // something else; carry forward knowledge of previous null/missing and keep looking
