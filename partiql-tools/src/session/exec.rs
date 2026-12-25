@@ -357,8 +357,8 @@ fn exec_ctas(
         }
         writer.commit().map_err(|e| format!("Error: {}", e))?
     };
-    // The commit's new id already makes the decoded stored graphs unreachable; clearing frees
-    // their memory now rather than at the next read
+    // The write is counted, so the table's decoded stored graphs are already unreachable; clearing
+    // frees their memory now rather than at the next read
     ctx.graphs.graph_cache().clear_stored();
     let exec_time = exec_start.elapsed();
 
@@ -424,8 +424,8 @@ fn exec_insert(
         }
         writer.commit().map_err(|e| format!("Error: {}", e))?;
     }
-    // The commit's new id already makes the decoded stored graphs unreachable; clearing frees
-    // their memory now rather than at the next read
+    // The write is counted, so the table's decoded stored graphs are already unreachable; clearing
+    // frees their memory now rather than at the next read
     ctx.graphs.graph_cache().clear_stored();
     let exec_time = exec_start.elapsed();
 
