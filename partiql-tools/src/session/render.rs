@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use partiql_vm::value::Shape;
 
+use crate::session::engine_error::engine_error;
 use crate::session::exec::CountingRows;
 use crate::session::ion_output::{escape_control_chars_in_strings, write_outcome_ion};
 use crate::session::json_text::value_text;
@@ -48,7 +49,7 @@ pub fn render_query_text(
 
     let mut is_first = true;
     while let Some(row_result) = rows.next() {
-        let row = row_result.map_err(|e| format!("Execution error: {:?}", e))?;
+        let row = row_result.map_err(|e| format!("Execution error: {}", engine_error(&e)))?;
         let v = row_to_value(&row, shape).map_err(|e| format!("Execution error: {e}"))?;
         if is_first {
             is_first = false;
@@ -83,7 +84,7 @@ pub fn render_query_ion(
     let mut count: u64 = 0;
     let mut opened = false;
     while let Some(row_result) = rows.next() {
-        let row = row_result.map_err(|e| format!("Execution error: {:?}", e))?;
+        let row = row_result.map_err(|e| format!("Execution error: {}", engine_error(&e)))?;
         let value = row_to_value(&row, shape).map_err(|e| format!("Execution error: {e}"))?;
         let element = value_to_element(&value).map_err(|e: RowConvertError| {
             io::Error::new(io::ErrorKind::InvalidData, e.to_string())

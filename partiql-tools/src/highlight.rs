@@ -16,7 +16,7 @@ use crate::error::LexError;
 use crate::lexer::{PartiqlLexer, Token};
 
 /// REPL meta-commands; anything else starting with `.` is highlighted as invalid.
-pub const META_COMMANDS: &[&str] = &[".help", ".quit", ".exit"];
+pub const META_COMMANDS: &[&str] = &[".help", ".budget", ".match-work", ".quit", ".exit"];
 
 /// Coarse lexical category of a span of PartiQL text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

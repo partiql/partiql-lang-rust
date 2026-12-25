@@ -827,6 +827,66 @@ fn graph_budget_is_raised_up_to_its_cap() {
     assert!(!ok && err.contains("above the cap of 536870912"), "{err}");
 }
 
+/// `--max-match-work` raises or lowers the most work graph matching may do, up to the cap. The
+/// error of a match that reaches it says how to raise it, in a query and in a write.
+#[test]
+fn graph_match_limit_is_set_up_to_its_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("match.pqlite");
+    let db = db.to_str().unwrap();
+    let run = |args: &[&str], query: &str, input: &[u8]| {
+        let mut all = vec!["--db", db];
+        all.extend_from_slice(args);
+        run_ion_with_stdin(&all, query, input)
+    };
+    let nodes: Vec<String> = (0..10).map(|i| format!("{{id: n{i}}}")).collect();
+    let input = format!(
+        "{{g: $graph::{{nodes: [{}], edges: []}}}}",
+        nodes.join(", ")
+    );
+    let (ok, _, err) = run(
+        &[],
+        "CREATE TABLE t; INSERT INTO t SELECT t.g FROM stdin() t",
+        input.as_bytes(),
+    );
+    assert!(ok, "{err}");
+
+    // Six path patterns over ten nodes have 1,000,000 matches, and the joins before the last add
+    // to that
+    let matches = "SELECT COUNT(*) AS n FROM t AS s, \
+                   GRAPH_TABLE (s.g MATCH (a), (b), (c), (d), (e), (f) COLUMNS (1 AS k)) AS r";
+    let into_table = format!("CREATE TABLE u AS ({matches})");
+    let reached = |limit: &str| {
+        format!(
+            "the query's graph matching reached its work limit of {limit} units. Raise it with \
+             --max-match-work N, or with .match-work N in the REPL"
+        )
+    };
+    for statement in [matches, &into_table] {
+        let (ok, _, err) = run(&[], statement, b"");
+        assert!(!ok && err.contains(&reached("1000000")), "{err}");
+    }
+    let (ok, _, err) = run(&["--max-match-work", "5"], matches, b"");
+    assert!(!ok && err.contains(&reached("5")), "{err}");
+    let (ok, out, err) = run(&["--max-match-work", "2000000"], matches, b"");
+    assert!(ok && out.contains("1000000"), "{out}{err}");
+
+    // The cap bounds raising the limit. A cap below the default leaves the default as it is
+    let one = "SELECT ELEMENT_ID(r.a) AS a FROM t AS s, (s.g MATCH (a)) AS r LIMIT 1";
+    let budget = &["--max-query-budget", "100", "--max-graph-bindings", "100"];
+    let (ok, _, err) = run(budget, one, b"");
+    assert!(ok, "{err}");
+    let raised = [&budget[..], &["--max-match-work", "1000001"]].concat();
+    let (ok, _, err) = run(&raised, one, b"");
+    assert!(
+        !ok && err.contains(
+            "Error: --max-match-work: a graph match limit of 1000001 units is above the cap of \
+             100 (--max-query-budget)"
+        ),
+        "{err}"
+    );
+}
+
 /// Runs `query` in `session` and returns how many rows it gave.
 fn rows_in(session: &PqliteSession, query: &str) -> usize {
     let cmd = Commands::Exec {
