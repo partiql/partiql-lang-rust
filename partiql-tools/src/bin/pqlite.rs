@@ -187,7 +187,8 @@ enum CliCommand {
         /// The PartiQL statement(s) to run, e.g. "SELECT * FROM t; SELECT COUNT(*) FROM t".
         #[arg(value_hint = ValueHint::Other, required_unless_present = "file")]
         query: Option<String>,
-        /// Run the statements in this file instead.
+        /// Run the statements in this file instead. For a script with REPL commands such as
+        /// `.match-work`, use `pqlite open <DB> < FILE`.
         #[arg(short, long, value_hint = ValueHint::FilePath, conflicts_with = "query")]
         file: Option<std::path::PathBuf>,
         /// Path to the database file. Omit for db-free queries.
@@ -1017,10 +1018,10 @@ mod tests {
         assert!(complete("help") && !complete("SELECT help") && !complete("SELECT 1 AS\nexit"));
         // A query that reads a table named exit
         let mut err = Vec::new();
-        let outcome = handle_entry(&mut session, &mut None, "exit;", &mut Vec::new(), &mut err);
+        let outcome = handle_entry(&mut session, &mut None, "EXIT;", &mut Vec::new(), &mut err);
         assert!(matches!(outcome, EntryOutcome::Failed));
         let err = String::from_utf8(err).unwrap();
-        assert!(err.contains("the command is .exit"), "{err}");
+        assert!(err.contains("The command is .exit"), "{err}");
     }
 
     #[test]

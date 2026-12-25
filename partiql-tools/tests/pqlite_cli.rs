@@ -2369,8 +2369,8 @@ fn errors_say_what_to_change() {
         ),
         (
             "help",
-            "Error: 'help' is not a table, property graph or variable here. In the REPL, the \
-             command is .help\n",
+            "Error: 'help' is not a table, property graph or variable here. The command \
+             is .help\n",
         ),
         (
             "SELECT * FROM read('nope.json')",
@@ -2484,7 +2484,10 @@ fn scripts_run_from_a_file_and_from_stdin() {
     let script = "SELECT VALUE a FROM t; -- both\n-- a limit\n.match-work 7\nexit\nnot a query";
     let (code, out, err) = run_in(dir.path(), &open, script);
     assert_eq!(code, Some(0), "{err}");
-    assert!(out.contains("graph match limit: 7 "), "{out}");
+    assert!(
+        out.starts_with("<<") && out.contains("graph match limit: 7 "),
+        "{out}"
+    );
     let (code, out, err) = run_in(dir.path(), &open, "SELECT * FROM ghost;\n.budget\n");
     assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
     assert!(err.contains("Table 'ghost' not found"), "{err}");

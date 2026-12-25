@@ -70,15 +70,20 @@ pub fn parse_script<'a>(
 /// a script stops there.
 pub fn script_entries(script: &str, is_command: impl Fn(&str) -> bool) -> Vec<&str> {
     let (mut entries, mut start, mut between) = (vec![], 0, true);
+    let (mut line_start, mut seen) = (0, 0);
     for token in classify(script) {
         // The rest of a command's line
         if token.span.start < start || token.category == Category::Comment {
             continue;
         }
-        let line_start = script[..token.span.start].rfind('\n').map_or(0, |i| i + 1);
-        let line = script[line_start..].split_inclusive('\n').next();
-        let first = script[line_start..token.span.start].trim().is_empty();
-        match line.filter(|line| between && first && is_command(line)) {
+        // Each byte is searched once, so that a script on one long line splits fast
+        if let Some(i) = script[seen..token.span.start].rfind('\n') {
+            line_start = seen + i + 1;
+        }
+        seen = token.span.start;
+        let first = between && script[line_start..seen].trim().is_empty();
+        let line = first.then(|| script[line_start..].split_inclusive('\n').next());
+        match line.flatten().filter(|line| is_command(line)) {
             Some(line) => {
                 entries.extend([&script[start..line_start], line]);
                 start = line_start + line.len();
@@ -163,6 +168,14 @@ mod tests {
         ] {
             assert_eq!(script_entries(script, is_command), entries, "{script}");
         }
+    }
+
+    /// This takes minutes if each statement looks at its whole line.
+    #[test]
+    fn a_long_line_splits_fast() {
+        let script = "SELECT 1; ".repeat(200_000) + "\n.budget";
+        let entries = script_entries(&script, |line| line.starts_with('.'));
+        assert_eq!(entries[1..], [".budget", ""]);
     }
 
     #[test]

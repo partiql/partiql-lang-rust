@@ -92,7 +92,7 @@ pqlite open [--no-color] <db>                 # REPL against <db>
 pqlite open <db> < script.sql                 # run a script of statements and REPL commands
 pqlite graph [--no-open] <db> [<name>]        # REPL, with a property graph in the browser
 pqlite exec [--db <path>] [--format text|ion|none] "<stmt>[; <stmt>...]"
-pqlite exec [--db <path>] --file script.sql   # run the statements in a file
+pqlite exec [--db <path>] --file script.sql   # run the statements in a file, no REPL commands
 pqlite --max-db-size 200G open <db>           # let the file grow past 64 GiB
 pqlite --version
 pqlite --debug ast,plan,program ...           # or --debug all (alias '*')
