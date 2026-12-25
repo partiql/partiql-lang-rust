@@ -11,6 +11,7 @@ mod expr;
 mod group_alias;
 mod json;
 mod literal;
+mod names;
 mod property_graph;
 mod scope;
 #[cfg(test)]
@@ -22,6 +23,7 @@ use partiql_ast::ast::{
     OrderByExpr, OrderingSpec, PathStep, ProjectItem, Projection, ProjectionKind, Query, QuerySet,
     ScopeQualifier, Select, SetQuantifier, SymbolPrimitive,
 };
+use partiql_ast::visit::Visit;
 use partiql_ast_passes::error::{AstTransformError, AstTransformationError};
 use partiql_ast_passes::graph::GraphForm;
 use partiql_catalog::catalog::SharedCatalog;
@@ -39,6 +41,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 
 use crate::builtins::{FnSymTab, FN_SYM_TAB};
+use names::NumberedNames;
 use scope::{BindingKind, Clause, Cx, Scope};
 
 pub(crate) use property_graph::lower_property_graph;
@@ -87,6 +90,8 @@ pub(crate) struct Lowerer<'a> {
     /// Counters for generated binding names (`_1`, ...) and aggregate names (`$__agg_1`, ...).
     fresh_ids: u32,
     agg_ids: u32,
+    /// The names of the statement that look like generated binding names.
+    numbered_names: NumberedNames,
     /// The aggregate calls of the SELECT query being lowered.
     aggs: Vec<AggregateExpression>,
     /// Whether the subquery being lowered is in a SELECT, HAVING or ORDER BY that can hold an
@@ -120,6 +125,7 @@ impl<'a> Lowerer<'a> {
             plan: LogicalPlan::default(),
             fresh_ids: 0,
             agg_ids: 0,
+            numbered_names: NumberedNames::default(),
             aggs: vec![],
             in_aggregate_clause: false,
             errors: vec![],
@@ -149,6 +155,7 @@ impl<'a> Lowerer<'a> {
         mut self,
         query: &ast::TopLevelQuery,
     ) -> std::result::Result<LogicalPlan<BindingsOp>, AstTransformationError> {
+        query.visit(&mut self.numbered_names);
         if let Err(err) = self.lower_top_level_query(query) {
             self.errors.push(err);
         }
@@ -180,6 +187,11 @@ impl<'a> Lowerer<'a> {
         assignments: Option<&[ast::Assignment]>,
         condition: Option<&Expr>,
     ) -> std::result::Result<LogicalPlan<BindingsOp>, AstTransformationError> {
+        target.visit(&mut self.numbered_names);
+        for assignment in assignments.into_iter().flatten() {
+            assignment.visit(&mut self.numbered_names);
+        }
+        condition.visit(&mut self.numbered_names);
         if let Err(err) = self.add_row_changes(target, assignments, condition) {
             self.errors.push(err);
         }
@@ -201,7 +213,7 @@ impl<'a> Lowerer<'a> {
         let source = self.lower_from_expr(target, &Scope::new(None))?;
         let as_key = match target.as_alias.clone().or_else(|| infer_id(&source)) {
             Some(name) => name,
-            None => self.fresh_name(),
+            None => self.fresh_name(BindingKind::FromAs),
         };
         let mut ops = vec![self.plan.add_operator(BindingsOp::Scan(logical::Scan {
             expr: source,
@@ -596,7 +608,7 @@ impl<'a> Lowerer<'a> {
     ) -> Result<(OpId, ProjectAllMode)> {
         let (as_key, generated) = match from_let.as_alias.clone().or_else(|| infer_id(&expr)) {
             Some(name) => (name, false),
-            None => (self.fresh_name(), true),
+            None => (self.fresh_name(BindingKind::FromAs), true),
         };
         let scan = |expr| logical::Scan {
             expr,
@@ -758,7 +770,7 @@ impl<'a> Lowerer<'a> {
         for (alias, expr) in keys_and_names {
             let (alias, generated) = match alias {
                 Some(alias) => (alias, false),
-                None => (self.fresh_name(), true),
+                None => (self.fresh_name(BindingKind::GroupKey), true),
             };
             group_keys.keys.push((alias.value.clone(), expr));
             scope.bind(alias, generated, BindingKind::GroupKey);
@@ -928,10 +940,18 @@ impl<'a> Lowerer<'a> {
         Ok(ValueExpr::SubQueryExpr(logical::SubQueryExpr { plan }))
     }
 
-    /// A fresh name for a binding the query does not name.
-    fn fresh_name(&mut self) -> SymbolPrimitive {
-        // TODO assure non-collision with provided identifiers, e.g. `AS _1`
-        self.fresh_ids += 1;
+    /// A name `_1`, `_2`, ... for a binding the query does not name, other than the names that the
+    /// statement binds. For a FROM item, it is not a name that the statement reads either, so `_1` is
+    /// still a column. A GROUP BY key can be read by its generated name, as in partiql-lang-kotlin.
+    fn fresh_name(&mut self, kind: BindingKind) -> SymbolPrimitive {
+        let NumberedNames { bound, read } = &self.numbered_names;
+        loop {
+            self.fresh_ids += 1;
+            let id = &self.fresh_ids;
+            if !bound.contains(id) && (kind == BindingKind::GroupKey || !read.contains(id)) {
+                break;
+            }
+        }
         SymbolPrimitive {
             value: format!("_{}", self.fresh_ids),
             case: CaseSensitivity::CaseInsensitive,

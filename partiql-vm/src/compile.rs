@@ -1494,6 +1494,7 @@ impl<'q> Emitter<'q> {
             member,
             batch: self.query_batch(join.id)?,
             lasting: subquery.lasting,
+            at_once: join.at_once,
         });
         Ok(())
     }

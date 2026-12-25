@@ -721,6 +721,19 @@ fn test_update_reads_the_positions_and_the_values() {
     assert_eq!(project_exprs(&query)[1].1, attr("t", "b"));
 }
 
+/// A FROM item without a name gets none that the statement has, here `_1`.
+#[test]
+fn generated_names_in_an_update_and_a_delete() {
+    for sql in [
+        "DELETE FROM t WHERE a = (SELECT _1 FROM << {'_1': 1} >>)",
+        "UPDATE t SET a = (SELECT _1 FROM << {'_1': 1} >>)",
+        "UPDATE t AS _1 SET a = (SELECT VALUE COUNT(*) FROM << 1 >>)",
+    ] {
+        let statement = format!("{:?}", lower_dml(sql).expect("lower"));
+        assert!(statement.contains(r#"as_key: "_2""#), "{sql}: {statement}");
+    }
+}
+
 #[test]
 fn test_update_targets_may_not_overlap() {
     for (targets, overlap) in [

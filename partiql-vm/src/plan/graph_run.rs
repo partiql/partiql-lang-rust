@@ -219,6 +219,7 @@ impl QueryIterator<'_> {
     ) -> Result<ValueRef<'static>> {
         let work = Rc::clone(&self.vm.graph_work);
         let strict = self.vm.compiled.mode == EvaluationMode::Strict;
+        let whole_paths = self.vm.match_elements;
         let cx = RefCell::new(Cx {
             it: &mut *self,
             regs: &mut *regs,
@@ -239,7 +240,10 @@ impl QueryIterator<'_> {
             },
             strict,
         };
-        let evaluator = GraphEvaluator::new(StoreEngine::new(store, &host));
+        let mut evaluator = GraphEvaluator::new(StoreEngine::new(store, &host));
+        if !whole_paths {
+            evaluator = evaluator.with_ends_only();
+        }
         let mut rows: Vec<ValueRef<'static>> = vec![];
         let mut count = None;
         let matched = match code.output {
@@ -1028,7 +1032,9 @@ impl GraphHost for VmHost<'_, '_, '_> {
             ElemField::Value(ValueOwned::String(s)) => Some(Operable::Str(s)),
             ElemField::Value(ValueOwned::Null) => Some(Operable::Absent),
             // A step that finds no value is an error in strict mode
-            ElemField::NoPayload | ElemField::NotStruct | ElemField::Absent if !self.strict => {
+            ElemField::NoPayload | ElemField::Null | ElemField::NotStruct | ElemField::Absent
+                if !self.strict =>
+            {
                 Some(Operable::Absent)
             }
             _ => None,
@@ -1330,6 +1336,16 @@ mod tests {
         ] {
             assert_eq!(elements(from), expected, "{from}");
         }
+        // A query that reads only the two ends still gives the path between them
+        let query = format!(
+            "SELECT DISTINCT r['{MATCH_ELEMENTS}'] AS c FROM GRAPH_TABLE (g MATCH TRAIL (x) ->+ (y) \
+             COLUMNS (ELEMENT_ID(y) AS d)) AS r"
+        );
+        let on = ExecutionContext::new().with_match_elements();
+        assert_eq!(
+            run_on(&query, false, on),
+            ["[[0 0 1 1 2]]", "[[0 0 1]]", "[[1 1 2]]"]
+        );
         // Without it a row has only its variables, and with it they are the same
         let query = "SELECT r.c FROM GRAPH_TABLE (g MATCH (x) -> (y) \
                      COLUMNS (ELEMENT_ID(y) AS c)) AS r";
