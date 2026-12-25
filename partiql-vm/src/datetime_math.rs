@@ -3,7 +3,7 @@
 //! `partiql-eval`'s, over the VM's values:
 //!
 //! - Two intervals of one kind, and a datetime and an interval, have a sum. An interval can be
-//!   subtracted from an interval or a datetime.
+//!   subtracted from an interval or a datetime. Two datetimes have a difference, an interval.
 //! - An operation that is not defined, such as a time plus a month, is MISSING, or an error in
 //!   strict mode. So is one with a datetime field overflow (22008 in SQL): the month of the result
 //!   does not have the day (`DATE '2023-01-31'` plus one month), or its year is not 1 to 9999
@@ -13,7 +13,7 @@
 use crate::compare::type_name;
 use crate::error::{EngineError, Result};
 use crate::expr::arithmetic_mismatch;
-use crate::value::{Date, Time, Timestamp, ValueRef, MAX_PRECISION};
+use crate::value::{Date, DatetimeKey, Time, Timestamp, ValueRef, MAX_PRECISION};
 use partiql_value::{Interval, IntervalKind};
 
 const NANOS_PER_DAY: i128 = 86_400_000_000_000;
@@ -41,12 +41,30 @@ pub(crate) fn subtract<'a>(a: ValueRef<'a>, b: ValueRef<'a>, strict: bool) -> Re
             .and_then(|r| l.checked_add(&r))
             .map(ValueRef::Interval),
         (datetime, ValueRef::Interval(i)) => i.checked_neg().and_then(|i| plus(datetime, i)),
-        (ValueRef::Interval(_), _) => None,
-        // TODO: the difference of two datetimes is an interval (6.44 GR 7). Until then it is an error
-        // in both modes, as MISSING would be wrong.
+        _ if is_datetime(a) && is_datetime(b) => between(b, a).map(ValueRef::Interval),
+        _ if is_datetime(a) || is_datetime(b) || matches!(a, ValueRef::Interval(_)) => None,
         _ => return arithmetic_mismatch(&[a, b], strict),
     };
     result(difference, [a, b], '-', strict)
+}
+
+/// `end - start`, as partiql-value's `DateTime::since`, which lists the choices made; `None` for a
+/// time and a value with a date.
+fn between(start: ValueRef<'_>, end: ValueRef<'_>) -> Option<Interval> {
+    let micros = match (DatetimeKey::of(&start)?, DatetimeKey::of(&end)?) {
+        (DatetimeKey::Instant(start), DatetimeKey::Instant(end)) => end.checked_sub(start)?,
+        _ => (utc_time_micros(end)? - utc_time_micros(start)?) % MICROS_PER_DAY,
+    };
+    Interval::from_nanos(i128::from(micros) * 1_000)
+}
+
+/// The microseconds from midnight UTC to a time, which may be on the day before or after; `None` for
+/// a value with a date.
+fn utc_time_micros(v: ValueRef<'_>) -> Option<i64> {
+    match v {
+        ValueRef::Time(t) => Some(t.micros() - t.offset().micros()),
+        _ => None,
+    }
 }
 
 fn is_datetime(v: ValueRef<'_>) -> bool {

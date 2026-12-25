@@ -99,6 +99,49 @@ fn operands_of_other_types() {
 }
 
 #[test]
+fn the_difference_of_datetimes() {
+    is("DATE '2025-03-01' - DATE '2025-02-01'", "INTERVAL '28' DAY");
+    is(
+        "DATE '9999-12-31' - DATE '0001-01-01'",
+        "INTERVAL '3652058' DAY(7)",
+    );
+    is(
+        "TIMESTAMP '2025-01-01 00:00:00' - TIMESTAMP '2024-12-31 23:59:59.75'",
+        "INTERVAL '0.25' SECOND",
+    );
+    // Values of different kinds that are equal have a difference of zero
+    is(
+        "TIMESTAMP '2025-01-02 00:00:00' - DATE '2025-01-02'",
+        "INTERVAL '0' SECOND",
+    );
+    is(
+        "DATE '2025-01-02' - TIMESTAMP WITH TIME ZONE '2025-01-02 00:00:00+01:00'",
+        "INTERVAL '1' HOUR",
+    );
+    is(
+        "TIME WITH TIME ZONE '23:30:00-02:00' - TIME '01:30:00'",
+        "INTERVAL '0' SECOND",
+    );
+    // A time loses its offset without a wrap around midnight, up to 24 hours (6.44 GR 7 d)
+    is(
+        "TIME WITH TIME ZONE '01:00:00+05:00' - TIME '01:00:00'",
+        "INTERVAL '-5' HOUR",
+    );
+    is(
+        "TIME WITH TIME ZONE '23:00:00-12:00' - TIME WITH TIME ZONE '01:00:00+12:00'",
+        "INTERVAL '22' HOUR",
+    );
+    is(
+        "TIME WITH TIME ZONE '01:00:00+12:00' - TIME WITH TIME ZONE '23:00:00-12:00'",
+        "INTERVAL '-22' HOUR",
+    );
+    has_no_value("DATE '2025-01-01' - TIME '01:00:00'");
+    has_no_value("TIME '01:00:00' - TIMESTAMP '2025-01-01 01:00:00'");
+    has_no_value("DATE '2025-01-01' - 1");
+    is("DATE '2025-01-01' - NULL", "NULL");
+}
+
+#[test]
 fn hours_and_fractions() {
     // A date takes the whole days of an interval, toward zero
     is(

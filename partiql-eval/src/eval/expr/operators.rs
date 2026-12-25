@@ -180,15 +180,15 @@ fn add(lhs: &Value, rhs: &Value) -> Result<Value, String> {
     sum.ok_or_else(|| no_result(lhs, "+", rhs))
 }
 
-/// `lhs - rhs`: of two numbers, two intervals, or a datetime and an interval; or why it has no
-/// value.
+/// `lhs - rhs`: of two numbers, two intervals, two datetimes, or a datetime and an interval; or why
+/// it has no value.
 fn subtract(lhs: &Value, rhs: &Value) -> Result<Value, String> {
     use Value::{DateTime, Interval};
     let difference = match (lhs, rhs) {
         (DateTime(_) | Interval(_), Interval(i)) => i
             .checked_neg()
             .and_then(|negative| add(lhs, &Value::from(negative)).ok()),
-        // TODO: the difference of two datetimes is an interval (SQL:2023 part 2, 6.44 GR 7)
+        (DateTime(end), DateTime(start)) => end.since(start).map(Value::from),
         (DateTime(_) | Interval(_), _) | (_, DateTime(_) | Interval(_)) => None,
         _ => return Ok(lhs - rhs),
     };

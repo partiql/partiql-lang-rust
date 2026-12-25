@@ -73,7 +73,7 @@ impl Offset {
         }
     }
 
-    fn micros(self) -> i64 {
+    pub(crate) fn micros(self) -> i64 {
         self.get()
             .map_or(0, |m| i64::from(m) * 60 * MICROS_PER_SECOND)
     }

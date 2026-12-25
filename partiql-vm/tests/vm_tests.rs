@@ -1104,7 +1104,6 @@ fn arithmetic_on_a_value_that_is_not_a_number() {
             "INTERVAL '2' DAY / 0",
             "INTERVAL '2' DAY * 2",
             "-(INTERVAL '2' DAY)",
-            "DATE '2024-01-02' - DATE '2024-01-01'",
         ] {
             assert!(run(expr, mode).is_err(), "{expr} ({mode:?})");
         }

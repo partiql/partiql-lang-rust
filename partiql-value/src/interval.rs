@@ -8,6 +8,7 @@
 //! [`DateTime`]'s precision is: so `INTERVAL '1' YEAR` and `INTERVAL '12' MONTH` are the same
 //! value, as SQL compares them equal.
 
+use crate::datetime::DateTimeKey;
 use crate::DateTime;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -265,6 +266,39 @@ impl Interval {
         };
         (1..=9999).contains(&year).then_some(sum)
     }
+}
+
+impl DateTime {
+    /// `self - start`, a day-time interval (SQL:2023 part 2, 6.44 GR 7); `None` for a time and a value
+    /// with a date, which do not compare (SR 4). These are choices made here:
+    /// - A date and a timestamp are the instants of [`DateTime::key`], and a value without a time zone is in
+    ///   UTC, so two values that are equal have a difference of zero.
+    /// - The difference of two times is that of their local times less that of their offsets. SQL
+    ///   has it between -24 and 24 hours and leaves which of the two values it is to the
+    ///   implementation (IA026), so a longer one loses a day.
+    #[must_use]
+    pub fn since(&self, start: &DateTime) -> Option<Interval> {
+        let nanos = match (self.key(), start.key()) {
+            (DateTimeKey::Instant(end, end_nanos), DateTimeKey::Instant(start, start_nanos)) => {
+                i128::from(end - start) * NANOS_PER_SECOND + i128::from(end_nanos)
+                    - i128::from(start_nanos)
+            }
+            _ => (utc_time_nanos(self)? - utc_time_nanos(start)?) % NANOS_PER_DAY,
+        };
+        Interval::from_nanos(nanos)
+    }
+}
+
+/// The nanoseconds from midnight UTC to a time, which may be on the day before or after; `None` for
+/// a value with a date.
+fn utc_time_nanos(datetime: &DateTime) -> Option<i128> {
+    let (time, offset) = match datetime {
+        DateTime::Time(t) => (t, time::UtcOffset::UTC),
+        DateTime::TimeWithTz(t, offset) => (t, *offset),
+        _ => return None,
+    };
+    let local = (*time - time::Time::MIDNIGHT).whole_nanoseconds();
+    Some(local - i128::from(offset.whole_seconds()) * NANOS_PER_SECOND)
 }
 
 /// `seconds` and `nanos` more as a duration.
