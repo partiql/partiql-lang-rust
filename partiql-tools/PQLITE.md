@@ -90,7 +90,7 @@ INSERT INTO person << {'id': 4, 'name': 'Di', 'city': 'Rome'} >>;
 From a shell script, run statements with `exec`:
 
 ```
-pqlite exec --db friends.pqlite --format csv "SELECT p.id, p.name FROM person AS p"
+pqlite exec --db friends.pqlite --format csv "SELECT p.id, p.name FROM person AS p ORDER BY p.id"
 echo 'SELECT COUNT(*) AS people FROM person;' > report.sql
 pqlite exec --db friends.pqlite --file report.sql
 ```
@@ -671,9 +671,10 @@ pqlite> SELECT r.name FROM GRAPH_TABLE (lineage
   when a subquery returns, groups or sorts by one, or when it uses a match outside a `FROM`. The
   columns of the query itself may show one, as in `SELECT r`. A subquery that is the first item in
   `FROM` may group by one or return it as `SELECT VALUE r`, if no other pattern is beside it.
-- A picture has at most 200 nodes and 400 edges, and says how many the graph has. It starts from the
-  nodes that the last query matched, or from a sample. Click a node to see its properties and add up
-  to 100 of its neighbors, until the page has 400 nodes.
+- A picture has at most 200 nodes and 400 edges, and says how many the graph has. When nodes are close
+  together only some show their names. Hover over a node or zoom in to see the others. It starts from
+  the nodes that the last query matched, or from a sample. Click a node to see its properties and add
+  up to 100 of its neighbors, until the page has 400 nodes.
 - After a write the page draws the graph again if its tables have at most 250,000 rows. Otherwise
   `.graph` does, and so does the next query on the graph if its graph is kept.
 - The terminal never waits for the page. The page keeps the graph in memory until it shows another.
@@ -727,11 +728,18 @@ picks others. If none are found (a container without a CA bundle), HTTPS fails w
 certificates found in the OS's store`: install one (`ca-certificates`) or set
 `SSL_CERT_FILE`. They are loaded once per process.
 
-A join reads its inner side once per outer row. `stdin()`, `exec()` and `curl()` read their
-source only once, and replay its bytes for a later read: `exec()` and `curl()` within the
-statement, `stdin()` for the whole process. They keep up to 64 MiB for this; past that, or
-if the first read stopped early (`LIMIT`), a second read is an error. Load such a source
-into a table first to read it more than once (`CREATE TABLE t AS (SELECT * FROM stdin())`).
+A `LEFT`, `INNER` or `RIGHT JOIN` whose `ON` has an equality between its two sides is a hash
+join, and reads each side a few times. The right side must not refer to the left one, and a
+condition before the equality must not read both sides or have a subquery. Every other join is
+a nested loop, which reads its inner side once per outer row and can take very long on large
+tables. That includes `FULL JOIN` and a join written as `FROM t, s WHERE t.a = s.a`, so write
+that one as `FROM t JOIN s ON t.a = s.a`.
+
+`stdin()`, `exec()` and `curl()` read their source only once, and replay its bytes for a later
+read: `exec()` and `curl()` within the statement, `stdin()` for the whole process. They keep up
+to 64 MiB for this; past that, or if the first read stopped early (`LIMIT`), a second read is
+an error. Load such a source into a table first to read it more than once (`CREATE TABLE t AS
+(SELECT * FROM stdin())`).
 
 ### Queries run commands
 

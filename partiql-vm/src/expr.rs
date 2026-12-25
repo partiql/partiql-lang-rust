@@ -828,8 +828,8 @@ pub enum Inst {
     },
     /// End a routine that another instruction runs in a nested run of the dispatch loop.
     GraphYield,
-    /// Answer the `EXISTS` of hash join `join`: its subquery's register gets an empty bag or a bag
-    /// of one row. Where the join can't answer, call the subquery, as [`Inst::Gosub`] does.
+    /// Answer the `EXISTS` or `IN` of hash join `join`: its subquery's register gets a bag that gives the
+    /// same answer as the subquery's rows. Where the join can't answer, call the subquery, as [`Inst::Gosub`] does.
     JoinProbe {
         join: u16,
     },
@@ -846,12 +846,31 @@ pub enum Inst {
         first: bool,
         target: u32,
     },
-    /// Give the inner key in `reg` to the table of `join`, then jump. If the subquery runs to give
-    /// its rows, do nothing.
+    /// Give the inner row to the table of `join`, then jump. If the subquery runs to give its rows, do
+    /// nothing.
     JoinRow {
         join: u16,
-        reg: SlotId,
         target: u32,
+    },
+    /// Find the candidates for the kept side's row in the FROM clause's join `join`. If they are not known, jump
+    /// to the nested loop.
+    RowJoinStart {
+        join: u16,
+        target: u32,
+    },
+    /// Put the next candidate in its registers, or jump after the last.
+    RowJoinNext {
+        join: u16,
+        target: u32,
+    },
+    /// Jump if the loop over the other side of `join` runs to keep its rows, not to join them.
+    RowJoinPass {
+        join: u16,
+        target: u32,
+    },
+    /// Keep the other side's row for `join`.
+    RowJoinKeep {
+        join: u16,
     },
     /// Start `batch` again, and the joins that read its rows.
     BatchReset {
@@ -862,8 +881,14 @@ pub enum Inst {
         batch: u16,
         target: u32,
     },
-    /// The end of a batch's input.
-    BatchEnd,
+    /// A row of the input of `batch`.
+    BatchYield {
+        batch: u16,
+    },
+    /// The end of the input of `batch`.
+    BatchEnd {
+        batch: u16,
+    },
     /// A JSON operator call: site `site` of `Program::json_sites` on the input in `input` and the `n` `PASSING`
     /// arguments in the registers from `passing` on, into `dst`. Handled in the VM loop, which holds each site's
     /// buffers.
@@ -2266,9 +2291,14 @@ impl Program {
             | Inst::JumpIfJoining { .. }
             | Inst::JoinKey { .. }
             | Inst::JoinRow { .. }
+            | Inst::RowJoinStart { .. }
+            | Inst::RowJoinNext { .. }
+            | Inst::RowJoinPass { .. }
+            | Inst::RowJoinKeep { .. }
             | Inst::BatchReset { .. }
             | Inst::BatchNext { .. }
-            | Inst::BatchEnd => {
+            | Inst::BatchYield { .. }
+            | Inst::BatchEnd { .. } => {
                 return Err(EngineError::IllegalState(
                     "an instruction of the interpreter loop reached eval_inst".to_string(),
                 ));
