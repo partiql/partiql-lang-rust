@@ -679,6 +679,17 @@ mod tests {
             panic!("the query kept its graph");
         };
         assert_eq!(graph.topology().node_count(), 5);
+        // Three edges and two nodes go, one of them with no edge left
+        run(
+            &session,
+            "DELETE FROM e AS x WHERE x.id > 1; DELETE FROM n AS x WHERE x.id > 'c'",
+        );
+        assert!(matches!(now(3), GraphNow::Changed));
+        let GraphNow::Ready(HeldGraph { graph, .. }) = now(4) else {
+            panic!("three nodes and one edge are left");
+        };
+        let topology = graph.topology();
+        assert_eq!((topology.node_count(), topology.edge_count()), (3, 1));
         run(&session, "DROP PROPERTY GRAPH g RESTRICT");
         assert!(matches!(now(u64::MAX), GraphNow::Gone));
         assert_eq!(session.property_graph_names().unwrap(), ["h"]);

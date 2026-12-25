@@ -486,6 +486,7 @@ struct GraphPage {
 fn graph_name(text: &str) -> Result<String, String> {
     let quoted = text.strip_prefix('"').and_then(|t| t.strip_suffix('"'));
     match quoted {
+        Some("") => Err("a property graph's name is not empty".to_string()),
         Some(name) if !name.replace("\"\"", "").contains('"') => Ok(name.replace("\"\"", "\"")),
         Some(_) => Err(format!(
             "{text} is not one name. Write a double quote in a name twice"
@@ -933,6 +934,7 @@ mod tests {
         assert_eq!(graph_name("Lineage").unwrap(), "lineage");
         assert_eq!(graph_name("\"a\"\"b\"").unwrap(), "a\"b");
         assert!(graph_name("\"a\"b\"").is_err());
+        assert!(graph_name("\"\"").is_err());
     }
 
     fn complete(line: &str) -> bool {

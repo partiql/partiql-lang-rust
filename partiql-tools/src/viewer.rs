@@ -649,6 +649,14 @@ mod tests {
         let grown = "INSERT INTO n SELECT * FROM << {'id': 4} >> AS x";
         let grown = after(&session, &mut viewer, &mut board, grown);
         assert_eq!(list(&grown, "nodes").len(), 4);
+        let fewer = "DELETE FROM n AS x WHERE x.id > 2";
+        let fewer = after(&session, &mut viewer, &mut board, fewer);
+        assert_eq!(list(&fewer, "nodes").len(), 2);
+        assert_eq!(list(&fewer, "edges").len(), 1);
+        let changed = "UPDATE n AS x SET name = 'Cy' WHERE x.id = 2";
+        let changed = after(&session, &mut viewer, &mut board, changed);
+        assert_eq!(int(&changed, &["statement", "rows"]), 1, "{changed}");
+        assert_eq!(string(list(&changed, "nodes")[1], &["caption"]), "Cy");
         let dropped = "DROP PROPERTY GRAPH g RESTRICT";
         let dropped = after(&session, &mut viewer, &mut board, dropped);
         assert!(at(&dropped, &["graph"]).is_null());

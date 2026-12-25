@@ -473,9 +473,9 @@ mod tests {
     /// Sends `request` and gives all of the answer.
     fn send(server: &Server, request: &str) -> String {
         let mut stream = connect(server);
-        stream.write_all(request.as_bytes()).unwrap();
+        // A server that refuses a request before its end may reset the connection
+        let _ = stream.write_all(request.as_bytes());
         let mut answer = Vec::new();
-        // A server that did not read the whole request may reset the connection after its answer
         let _ = stream.read_to_end(&mut answer);
         String::from_utf8(answer).unwrap()
     }
