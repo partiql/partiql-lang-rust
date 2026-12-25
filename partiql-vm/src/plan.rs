@@ -12,7 +12,7 @@ use crate::error::{EngineError, Result};
 use crate::expr::{Coercion, Inst, Program, TopRows};
 use crate::groups::Stepping;
 use crate::hash_join::{HashJoin, RowBatch};
-use crate::hash_table::HashTable;
+use crate::hash_table::{HashTable, KeyForm};
 use crate::json::SiteScratch;
 use crate::row_join::RowJoin;
 use crate::sorter::Sorter;
@@ -155,9 +155,9 @@ pub struct CompiledPlan {
     /// Sorter metadata for GROUP BY and ORDER BY. Index = sorter_id. Each entry describes
     /// how the key fields order the records.
     pub(crate) sorter_metadata: Vec<SorterMetadata>,
-    /// How many hash tables the program uses, for DISTINCT and the set operators. Index =
+    /// The keys of each hash table the program uses, for DISTINCT and the set operators. Index =
     /// the `table` of the hash table instructions.
-    pub(crate) hash_tables: usize,
+    pub(crate) hash_tables: Vec<KeyForm>,
     /// Strict mode: a value an operation can't take is an error, rather than MISSING.
     pub(crate) mode: EvaluationMode,
 }
@@ -201,7 +201,7 @@ impl Clone for CompiledPlan {
             expr_scan_ids: self.expr_scan_ids.clone(),
             table_fn_scans: self.table_fn_scans.clone(),
             sorter_metadata: self.sorter_metadata.clone(),
-            hash_tables: self.hash_tables,
+            hash_tables: self.hash_tables.clone(),
             mode: self.mode,
         }
     }
@@ -351,7 +351,7 @@ impl Default for CompiledPlan {
             expr_scan_ids: Vec::new(),
             table_fn_scans: HashMap::new(),
             sorter_metadata: Vec::new(),
-            hash_tables: 0,
+            hash_tables: vec![],
             mode: EvaluationMode::Permissive,
         }
     }
@@ -528,9 +528,9 @@ impl PartiQLVM {
             banks.push(Arena::new(16384));
             sorters.push(Some(Sorter::new(bank_id, meta.keys.clone())));
         }
-        let mut hash_tables = Vec::with_capacity(compiled.hash_tables);
-        for _ in 0..compiled.hash_tables {
-            hash_tables.push(HashTable::new(banks.len()));
+        let mut hash_tables = Vec::with_capacity(compiled.hash_tables.len());
+        for &form in &compiled.hash_tables {
+            hash_tables.push(HashTable::new(banks.len(), form));
             banks.push(Arena::new(16384));
         }
         let graph_banks = banks.len();

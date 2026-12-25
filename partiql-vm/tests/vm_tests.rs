@@ -1270,6 +1270,13 @@ fn null_and_missing_in_a_collection_are_one_value() {
             format!("SELECT DISTINCT VALUE u.k FROM {u}"),
             "<<<<1, NULL>>>>",
         ),
+        // A column that is MISSING is an absent attribute
+        (
+            "SELECT DISTINCT v[0] AS a, v[1] AS b FROM [[NULL, MISSING], [MISSING, NULL], \
+             [MISSING, MISSING], [NULL, NULL], [NULL, MISSING], [MISSING, MISSING]] AS v"
+                .to_string(),
+            "<<{ 'a': NULL }, { 'b': NULL }, {}, { 'a': NULL, 'b': NULL }>>",
+        ),
         (
             format!("SELECT VALUE COUNT(DISTINCT t.k) FROM {t}"),
             "<<1>>",

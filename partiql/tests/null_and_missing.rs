@@ -64,6 +64,11 @@ fn distinct_keeps_the_first_of_null_and_missing() {
     assert_values(
         &BOTH,
         &[
+            // A column that is MISSING is an absent attribute
+            (
+                "SELECT DISTINCT v[0] AS a, v[1] AS b FROM [[NULL, MISSING], [MISSING, NULL], [NULL, MISSING]] AS v",
+                "<<{ 'a': NULL }, { 'b': NULL }>>",
+            ),
             (
                 "SELECT DISTINCT VALUE [v] FROM <<NULL, MISSING>> AS v",
                 "<<[NULL]>>",

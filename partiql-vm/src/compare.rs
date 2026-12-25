@@ -488,6 +488,16 @@ pub(crate) fn eqg_rows_cmp(a: &[ValueRef<'_>], b: &[ValueRef<'_>]) -> Ordering {
         .unwrap_or(Ordering::Equal)
 }
 
+/// Whether two rows of keys, the attributes of tuples with the same names, make tuples that are `eqg`. A MISSING
+/// attribute is absent, so it is not `eqg` to one that is NULL.
+pub(crate) fn eqg_attributes(a: &[ValueRef<'_>], b: &[ValueRef<'_>]) -> bool {
+    a.iter().map(is_absent).eq(b.iter().map(is_absent)) && eqg_rows(a, b)
+}
+
+fn is_absent(attribute: &ValueRef<'_>) -> bool {
+    matches!(attribute, ValueRef::Missing)
+}
+
 /// Whether two rows of keys are `eqg`, key by key.
 pub(crate) fn eqg_rows(a: &[ValueRef<'_>], b: &[ValueRef<'_>]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| eqg_cmp(x, y).is_eq())
@@ -536,6 +546,16 @@ impl EqgHasher {
     pub(crate) fn hash_row(&self, row: &[ValueRef<'_>]) -> u64 {
         let mut state = self.keys.build_hasher();
         for key in row {
+            write_key(key, &mut state);
+        }
+        state.finish()
+    }
+
+    /// The hash of a row of keys that [`eqg_attributes`] compares.
+    pub(crate) fn hash_attributes(&self, row: &[ValueRef<'_>]) -> u64 {
+        let mut state = self.keys.build_hasher();
+        for key in row {
+            is_absent(key).hash(&mut state);
             write_key(key, &mut state);
         }
         state.finish()

@@ -1897,7 +1897,7 @@ mod tests {
             table_fn_scans: HashMap::new(),
             sorters: vec![],
             subqueries: vec![subquery(None), subquery(Some(0))],
-            hash_tables: 0,
+            hash_tables: vec![],
             joins: 0,
             row_joins: 0,
             batches: 0,
