@@ -92,6 +92,7 @@ pqlite open people.pqlite   # interactive shell
 ```
 
 The guide starts with a two-minute tour that loads files and asks a graph question.
+`pqlite --help` lists every command.
 
 ### Rust libraries
 
