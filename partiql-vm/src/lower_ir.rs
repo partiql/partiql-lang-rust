@@ -252,6 +252,8 @@ pub(crate) struct Aggregate {
     /// Set when a record starts a group.
     pub(crate) new_group: SlotId,
     pub(crate) aggs: Vec<GroupAgg>,
+    /// How many rows each row of `input` stands for, when it is not one, and the register that holds it.
+    pub(crate) weight: Option<(SlotId, Expr)>,
     /// GROUP AS: the group's input rows, made into a bag for each group.
     pub(crate) group_as: Option<GroupAs>,
     /// Every aggregate's accumulator registers, reset for each group.
@@ -762,19 +764,21 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        let grouped = self.group_graph_match(graph, id, op)?;
-        let op = grouped.as_deref().unwrap_or(op);
+        let weight = self.group_graph_match(graph, id, op)?;
 
         // What the operators above read, before this operator adds its own reads
         let read_above = matches!(op, BindingsOp::OrderBy(_)).then(|| ctx.clone());
         extract_fields(op, ctx);
+        if let Some(weight) = &weight {
+            ExprFieldExtractor::new(ctx).extract(weight);
+        }
         let input = self.lower_op(graph, graph.single_input(id)?, ctx)?;
         if self.group_next.take().is_some() {
             return Err(EngineError::InvalidPlan(
                 "a grouped graph match that no scan ran".to_string(),
             ));
         }
-        self.lower_op_over(op, input, read_above)
+        self.lower_op_over(op, input, read_above, weight.as_deref())
     }
 
     fn lower_scan(
@@ -789,13 +793,15 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Lower `op`, whose input is lowered. `read_above` is what the operators above an
-    /// `ORDER BY` read. This is apart from [`Self::lower_op`], which recurses once per operator,
-    /// so that what one operator needs is on the stack once.
+    /// `ORDER BY` read, and `weight` how many rows each row that a `GROUP BY` reads stands for.
+    /// This is apart from [`Self::lower_op`], which recurses once per operator, so that what one
+    /// operator needs is on the stack once.
     fn lower_op_over(
         &mut self,
         op: &BindingsOp,
         input: Lowered,
         read_above: Option<CompileContext>,
+        weight: Option<&ValueExpr>,
     ) -> Result<Lowered> {
         let Lowered {
             op: input,
@@ -864,7 +870,8 @@ impl<'a> Lowerer<'a> {
                 Lowered::new(Op::Limit(Box::new(limit)), resolver, shape)
             }
             BindingsOp::GroupBy(group_by) => {
-                let (aggregate, grouped) = self.lower_group_by(group_by, input, &resolver)?;
+                let (aggregate, grouped) =
+                    self.lower_group_by(group_by, input, &resolver, weight)?;
                 Lowered::new(Op::Aggregate(Box::new(aggregate)), grouped, shape)
             }
             BindingsOp::Distinct => {
@@ -1396,8 +1403,8 @@ impl<'a> Lowerer<'a> {
         Ok((filters, columns))
     }
 
-    /// The operator to lower instead of `op`, operator `id`, when it is a `GROUP BY` that
-    /// counts the rows of a graph match by one element of each, as in `partiql-eval`
+    /// How many rows each row that `op`, operator `id`, reads stands for, when it is a `GROUP BY`
+    /// that reads one element of each row of a graph match, as in `partiql-eval`
     /// ([`graph_lower::grouped_graph_match`]). The graph match below it is then lowered next, as
     /// one that gives a row per element.
     fn group_graph_match(
@@ -1405,7 +1412,7 @@ impl<'a> Lowerer<'a> {
         graph: &PlanGraph<'_>,
         id: OpId,
         op: &BindingsOp,
-    ) -> Result<Option<Box<BindingsOp>>> {
+    ) -> Result<Option<Box<ValueExpr>>> {
         if !matches!(op, BindingsOp::GroupBy(_)) {
             return Ok(None);
         }
@@ -1422,7 +1429,7 @@ impl<'a> Lowerer<'a> {
             return Ok(None);
         };
         self.group_next = Some((table.as_ref().clone(), grouped.match_group));
-        Ok(Some(Box::new(grouped.group)))
+        Ok(Some(Box::new(grouped.weight)))
     }
 
     /// GROUP BY `group` (operator `id`) over a scan of a `GRAPH_TABLE` whose rows it only
@@ -1754,6 +1761,7 @@ impl<'a> Lowerer<'a> {
         group_by: &GroupBy,
         input: Op,
         resolver: &ResolverKind,
+        weight: Option<&ValueExpr>,
     ) -> Result<(Aggregate, ResolverKind)> {
         let keys: Vec<(&String, &ValueExpr)> = group_by.exprs.iter().collect();
         // Every index into the record fits a register number once the record is allocated
@@ -1776,6 +1784,10 @@ impl<'a> Lowerer<'a> {
             keys: SortKeys::Group(key_count as usize),
         });
         let insert = self.alloc(record_len)?.start;
+        let weight = match weight {
+            Some(weight) => Some((self.alloc_reg()?, self.lower_expr(weight, resolver)?)),
+            None => None,
+        };
 
         let record = self.alloc(record_len)?.start;
         let group_keys = self.alloc(keys.len())?.start;
@@ -1858,6 +1870,7 @@ impl<'a> Lowerer<'a> {
             keys: group_keys,
             new_group: self.alloc_reg()?,
             aggs,
+            weight,
             group_as,
             accums,
             has_data: self.alloc_reg()?,

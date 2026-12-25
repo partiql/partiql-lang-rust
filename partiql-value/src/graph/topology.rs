@@ -1,14 +1,13 @@
 //! The topology of a graph: everything but its payloads.
 
-use super::canonical::CanonicalOrder;
+use super::canonical::{CanonicalOrder, LazyOrder};
 use super::tally::LabelTally;
 use super::{EdgeEnds, GEdgeId, GElemRef, GLabelId, GNodeId, GraphBuildError, GraphIndex};
 use std::fmt::{Debug, Formatter};
-use std::sync::OnceLock;
 
 /// A graph's ids, labels, edge ends, adjacency index and canonical order, without its payloads.
 ///
-/// [`super::GraphBuilder`] builds it once per graph value, and it never changes, so the index
+/// [`super::GraphBuilder`] or [`super::TopologyBuilder`] builds it once per graph value, and it never changes, so the index
 /// and the order are never built again. The index is built with the value by design, not on
 /// first use: every size check then fails when the graph is built, and a read of the index is a
 /// plain field. The order has no size of its own to check, and only comparisons and hashes of
@@ -38,7 +37,7 @@ pub struct GraphTopology {
     /// The ends of each edge, by edge position.
     ends: Box<[EdgeEnds]>,
     index: GraphIndex,
-    order: OnceLock<CanonicalOrder>,
+    order: LazyOrder,
     tally: LabelTally,
 }
 
@@ -79,6 +78,15 @@ fn nodes_by_label(
     (starts.into_boxed_slice(), nodes.into_boxed_slice())
 }
 
+/// The arrays of a [`GraphTopology`] that hold its elements, as its fields of the same names say.
+pub(super) struct Elements {
+    pub(super) ids: String,
+    pub(super) id_offsets: Vec<u32>,
+    pub(super) elem_label_offsets: Vec<u32>,
+    pub(super) elem_labels: Vec<GLabelId>,
+    pub(super) ends: Vec<EdgeEnds>,
+}
+
 impl GraphTopology {
     /// Builds the topology of elements given as `(id, labels)`, the nodes and then the edges,
     /// where the last `ends.len()` are the edges. The caller has checked ids, endpoints and
@@ -88,30 +96,12 @@ impl GraphTopology {
         ends: Vec<EdgeEnds>,
         limit: u64,
     ) -> Result<GraphTopology, GraphBuildError> {
-        let nodes = offset(elems.len() - ends.len());
-
         let mut names: Vec<&str> = elems
             .iter()
             .flat_map(|(_, labels)| labels.iter().map(String::as_str))
             .collect();
         names.sort_unstable();
         names.dedup();
-        let name_bytes = names
-            .iter()
-            .fold(0usize, |sum, n| sum.saturating_add(n.len()));
-        if u64::try_from(name_bytes).map_or(true, |n| n > limit) {
-            return Err(GraphBuildError::TooLarge {
-                what: "bytes of label names",
-                limit,
-            });
-        }
-        let mut label_names = String::with_capacity(name_bytes);
-        let mut label_offsets = Vec::with_capacity(names.len() + 1);
-        label_offsets.push(0);
-        for name in &names {
-            label_names.push_str(name);
-            label_offsets.push(offset(label_names.len()));
-        }
 
         let mut elem_label_offsets = Vec::with_capacity(elems.len() + 1);
         let mut elem_labels = Vec::with_capacity(elems.iter().map(|(_, l)| l.len()).sum());
@@ -140,16 +130,56 @@ impl GraphTopology {
             elem_labels.truncate(kept);
             elem_label_offsets.push(offset(elem_labels.len()));
         }
-        let (label_node_offsets, label_nodes) = nodes_by_label(
-            names.len(),
-            &elem_label_offsets[..=nodes as usize],
-            &elem_labels,
-        );
-        drop(names);
+        let names: Vec<String> = names.into_iter().map(String::from).collect();
+        // Freed before the index is built, which takes more memory
         drop(elems);
+        let elements = Elements {
+            ids,
+            id_offsets,
+            elem_label_offsets,
+            elem_labels,
+            ends,
+        };
+        Self::assemble(&names, elements, limit)
+    }
+
+    /// The topology of `elements`, whose labels are positions in `names`, which is sorted and
+    /// distinct. The caller has checked the ends and every count but the bytes of `names`
+    /// against `limit`, which is at most `u32::MAX`.
+    pub(super) fn assemble(
+        names: &[String],
+        elements: Elements,
+        limit: u64,
+    ) -> Result<GraphTopology, GraphBuildError> {
+        let Elements {
+            ids,
+            id_offsets,
+            elem_label_offsets,
+            elem_labels,
+            ends,
+        } = elements;
+        let nodes = id_offsets.len() - 1 - ends.len();
+        let name_bytes = names
+            .iter()
+            .fold(0usize, |sum, n| sum.saturating_add(n.len()));
+        if u64::try_from(name_bytes).map_or(true, |n| n > limit) {
+            return Err(GraphBuildError::TooLarge {
+                what: "bytes of label names",
+                limit,
+            });
+        }
+        let mut label_names = String::with_capacity(name_bytes);
+        let mut label_offsets = Vec::with_capacity(names.len() + 1);
+        label_offsets.push(0);
+        for name in names {
+            label_names.push_str(name);
+            label_offsets.push(offset(label_names.len()));
+        }
+        let (label_node_offsets, label_nodes) =
+            nodes_by_label(names.len(), &elem_label_offsets[..=nodes], &elem_labels);
 
         let mut topology = GraphTopology {
-            nodes,
+            nodes: offset(nodes),
             ids: ids.into_boxed_str(),
             id_offsets: id_offsets.into_boxed_slice(),
             label_names: label_names.into_boxed_str(),
@@ -160,7 +190,7 @@ impl GraphTopology {
             label_nodes,
             ends: ends.into_boxed_slice(),
             index: GraphIndex::empty(),
-            order: OnceLock::new(),
+            order: LazyOrder::default(),
             tally: LabelTally::default(),
         };
         topology.index = GraphIndex::build(&topology);
@@ -290,11 +320,12 @@ impl GraphTopology {
 
     /// The canonical order, sorted by the first read of it.
     pub(super) fn order(&self) -> &CanonicalOrder {
-        self.order.get_or_init(|| CanonicalOrder::new(self))
+        self.order.get(self)
     }
 
-    /// The heap memory it holds, in bytes, without what the allocator adds (EXPERIMENTAL). The
-    /// canonical order counts before it is sorted too, so this never changes.
+    /// The most heap memory it holds, in bytes, without what the allocator adds (EXPERIMENTAL).
+    /// It has the canonical order, which the first comparison or hash sorts, from the start, so
+    /// it never changes.
     pub fn heap_bytes(&self) -> usize {
         size_of_val(&*self.ids)
             + size_of_val(&*self.id_offsets)
