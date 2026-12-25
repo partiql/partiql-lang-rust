@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- *BREAKING* partiql-vm (EXPERIMENTAL): a NULL and a MISSING inside a list, bag or struct are one value: `[NULL] = [MISSING]` is true, and `DISTINCT` over `[NULL]` and `[MISSING]` gives one row ([#1031](https://github.com/partiql/partiql-lang-rust/pull/1031)).
+- *BREAKING* partiql-vm (EXPERIMENTAL): a NULL and a MISSING are one value for `DISTINCT`, `GROUP BY` and set operations, and inside a list or bag for `=`, `<=` and the like: `[NULL] = [MISSING]` is true ([#1031](https://github.com/partiql/partiql-lang-rust/pull/1031)).
 - partiql-value, partiql-vm (EXPERIMENTAL): loading a graph with `GraphBuilder` takes less time and memory. So does reading a stored graph in pqlite ([#1032](https://github.com/partiql/partiql-lang-rust/pull/1032)).
 - partiql-vm (EXPERIMENTAL): `ORDER BY` with a `LIMIT` drops rows that cannot be in the result as it reads them, when it can, so it keeps fewer rows. Results are unchanged ([#1028](https://github.com/partiql/partiql-lang-rust/pull/1028)).
 - partiql-vm (EXPERIMENTAL): `LEFT`, `INNER` and `RIGHT JOIN` with an equality in the `ON`, and `IN` over a subquery, use a hash join, so one side is read a few times, not once per row ([#1024](https://github.com/partiql/partiql-lang-rust/pull/1024)).

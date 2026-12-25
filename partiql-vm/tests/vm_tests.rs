@@ -1299,8 +1299,12 @@ fn null_and_missing_in_a_collection_are_one_value() {
             "<<NULL, MISSING>>",
         ),
     ] {
-        let value = eval_vm(&query, &[]);
-        assert_eq!(format!("{value:?}"), expected, "{query}");
+        for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
+            let value = eval_vm_mode(&query, &[], &[None], mode)
+                .pop()
+                .expect("one run");
+            assert_eq!(format!("{value:?}"), expected, "{query}");
+        }
     }
 }
 
