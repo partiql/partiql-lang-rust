@@ -230,9 +230,11 @@ pqlite> SELECT r.name FROM GRAPH_TABLE (lineage
     a whole.
 - The page says why when it lights nothing, or not all. A query must have at least one graph pattern
   on that graph in its `FROM` or in a subquery there, and read nothing else. Patterns in a subquery in
-  `WHERE` or `SELECT` do not light up. A query whose `FROM` or `WHERE` uses a whole match, as in
-  `WHERE r = s`, lights nothing. A query that took over 5 seconds is not run again, and the second run
-  stops after 5 seconds.
+  `WHERE` or `SELECT` do not light up. A query that took over 5 seconds is not run again, and the
+  second run stops after 5 seconds.
+- A query lights nothing when it uses a whole match in `FROM`, `LET` or `WHERE`, as in `WHERE r = s`,
+  when a subquery anywhere in it returns, groups or sorts by one, or when it uses a match outside a
+  `FROM`. The columns of the query itself may show one, as in `SELECT r`.
 - A picture has at most 200 nodes and 400 edges, and says how many the graph has. It starts from the
   nodes that the last query matched, or from a sample. Click a node to see its properties and add up
   to 100 of its neighbors, until the page has 400 nodes.

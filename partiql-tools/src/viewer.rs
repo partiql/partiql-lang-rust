@@ -262,8 +262,9 @@ impl Viewer {
             _ => Err(None),
         };
         let built = match ran.graphs {
-            (_, 1..) => Some(true),
-            (1.., _) => Some(false),
+            (0, 1..) => Some(true),
+            (1.., 0) => Some(false),
+            // With some of each, this cannot tell which graph was built
             _ => None,
         };
         self.mailbox.put(Report {
@@ -905,6 +906,11 @@ mod tests {
             "SELECT 1 AS x FROM << 1 >> AS o WHERE EXISTS (SELECT 1 AS y FROM (g MATCH (a)) AS r)";
         let within = after(&session, &mut viewer, &mut board, within);
         assert!(has(at(&within, &["statement"]), "built"), "it read g");
+        // The page built `g` again after the write, so only `h` is left to build
+        after(&session, &mut viewer, &mut board, "INSERT INTO n {'id': 9}");
+        let both = "SELECT 1 AS x FROM (g MATCH (a)) AS r, (h MATCH (b)) AS s";
+        let both = after(&session, &mut viewer, &mut board, both);
+        assert!(!has(at(&both, &["statement"]), "built"), "{both}");
         assert_eq!(viewer.name(), Some("g"), "it stays on its graph");
         assert_eq!(error(None), "name one of the property graphs: \"g\", \"h\"");
         assert_eq!(
