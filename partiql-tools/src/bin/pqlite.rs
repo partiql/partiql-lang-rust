@@ -1312,8 +1312,8 @@ mod tests {
         let (out, err) = entry("SELECT VALUE 'a;b' FROM << 1 >>;\nSELECT VALUE 2\n  FROM << 1 >>;");
         assert!(out.contains("'a;b'") && out.contains('2'), "stdout: {out}");
         assert!(
-            err.contains("Statement 1: (1 rows in")
-                && err.contains("Statement 2: (1 rows in")
+            err.contains("Statement 1: (1 row in")
+                && err.contains("Statement 2: (1 row in")
                 && err.contains("Total Timing: (2 rows in"),
             "stderr: {err}"
         );
