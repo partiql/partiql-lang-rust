@@ -53,6 +53,9 @@ impl Bindings<Value> for WorkContext<'_> {
 }
 
 impl EvalContext for WorkContext<'_> {
+    fn session_binding<'a>(&'a self, name: &BindingsName<'_>) -> Option<Cow<'a, Value>> {
+        self.inner.session_binding(name)
+    }
     fn add_error(&self, error: EvaluationError) {
         self.inner.add_error(error);
     }
