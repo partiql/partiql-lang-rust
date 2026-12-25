@@ -208,8 +208,8 @@ impl<'ast> Visitor<'ast> for FindWhole {
 }
 
 impl FindWhole {
-    /// Looks at what can change which rows `query` gives. `nested` says that its columns can too,
-    /// since another query reads them.
+    /// Looks at what can change which rows `query` gives, other than the `ORDER BY` of one that
+    /// is not `nested`. The columns of a nested one count too, since another query reads them.
     fn of(query: &ast::Query, nested: bool) -> FindWhole {
         let mut whole = FindWhole::default();
         let ast::QuerySet::Select(select) = &query.set.node else {
@@ -219,13 +219,18 @@ impl FindWhole {
         let _ = select.from.visit(&mut whole);
         let _ = select.from_let.visit(&mut whole);
         let _ = select.where_clause.visit(&mut whole);
-        // The second run has no groups and so no order of them
-        if !groups(select) {
+        if nested && !groups(select) {
             let _ = query.order_by.visit(&mut whole);
-            if nested || query.order_by.is_some() {
-                let _ = select.project.visit(&mut whole);
-            }
+            let _ = select.project.visit(&mut whole);
         }
+        whole
+    }
+
+    /// Looks at what the order of the rows depends on: `ORDER BY`, and the columns it can name.
+    fn of_order(order_by: &ast::OrderByExpr, project: &ast::Projection) -> FindWhole {
+        let mut whole = FindWhole::default();
+        let _ = order_by.visit(&mut whole);
+        let _ = project.visit(&mut whole);
         whole
     }
 
@@ -236,6 +241,19 @@ impl FindWhole {
                 // The second run gives it another name
                 None => self.numbered,
             }
+    }
+}
+
+/// The variable that [`Rewrite::path`] made `path` of, if the user named it.
+fn variable_of(path: &ast::Expr) -> Option<&ast::SymbolPrimitive> {
+    let ast::Expr::Path(path) = path else {
+        return None;
+    };
+    match &*path.node.root {
+        ast::Expr::VarRef(root) if !root.node.name.value.starts_with(HIDDEN) => {
+            Some(&root.node.name)
+        }
+        _ => None,
     }
 }
 
@@ -393,17 +411,20 @@ impl Rewrite<'_> {
     /// Adds the runs for `query`, which reads no variable from outside it.
     fn query(&mut self, mut query: ast::Query) {
         let whole = FindWhole::of(&query, false);
-        let select = match &mut query.set.node {
-            ast::QuerySet::Select(select) => &mut select.node,
+        let select = match query.set.node {
+            ast::QuerySet::Select(ref mut select) => &mut select.node,
             ast::QuerySet::BagOp(op) => {
-                let op = &op.node;
+                let op = op.node;
                 let all = op.bag_op == ast::BagOperator::OuterUnion
                     && op.setq == Some(ast::SetQuantifier::All)
                     && query.limit_offset.is_none();
-                let runs = self.runs.len();
-                self.query(op.lhs.node.clone());
-                self.query(op.rhs.node.clone());
-                self.behind |= !all && self.runs.len() > runs;
+                let before = self.runs.len();
+                self.query(op.lhs.node);
+                let between = self.runs.len();
+                self.query(op.rhs.node);
+                // The rows of an arm with no run are not counted
+                let both = between > before && self.runs.len() > between;
+                self.behind |= !(all && both) && self.runs.len() > before;
                 return;
             }
             _ => return,
@@ -412,9 +433,19 @@ impl Rewrite<'_> {
         if found.is_empty() {
             return;
         }
-        let behind = groups(select);
-        if behind {
-            // The rows are groups, so their order and limit say nothing about one match
+        let grouped = groups(select);
+        // The hidden attributes can change which rows come first
+        let reordered = match (&query.order_by, &query.limit_offset) {
+            (Some(order_by), Some(_)) => {
+                let whole = FindWhole::of_order(&order_by.node, &select.project.node);
+                found
+                    .iter()
+                    .any(|elements| whole.has(variable_of(elements)))
+            }
+            _ => false,
+        };
+        if grouped || reordered {
+            // The order and limit of groups say nothing about one match
             self.behind = true;
             select.group_by = None;
             select.having = None;
@@ -424,7 +455,7 @@ impl Rewrite<'_> {
         let project = &mut select.project.node;
         match &mut project.kind {
             // The user's columns stay, since ORDER BY can name them
-            ast::ProjectionKind::ProjectList(items) if !behind => self.add_columns(items, found),
+            ast::ProjectionKind::ProjectList(items) if !grouped => self.add_columns(items, found),
             kind => {
                 let list = self.ids.node(ast::List {
                     values: found.into_iter().map(Box::new).collect(),
@@ -468,8 +499,13 @@ impl QueryAgain {
             });
         }
         let run = |query| {
-            let mut top = top.clone();
-            top.query.node = query;
+            let top = ast::TopLevelQuery {
+                with: top.with.clone(),
+                query: ast::AstNode {
+                    id: top.query.id,
+                    node: query,
+                },
+            };
             ast::AstNode {
                 id: statement.id,
                 node: ast::Statement::Query(top),
@@ -848,6 +884,11 @@ mod tests {
                  SELECT r.a.id FROM (g MATCH (a WHERE a.id = 'c')) AS r",
                 "a0 c0",
             ),
+            // The order of the rows does not matter without a LIMIT
+            (
+                "SELECT r.b.id FROM (g MATCH (a WHERE a.id = 'a')-[]->(b)) AS r ORDER BY r",
+                "11 41 a0 b1 d1",
+            ),
         ] {
             assert_eq!(shown(&session, query), expected, "{query}");
             let rows = run(&session, query);
@@ -876,6 +917,12 @@ mod tests {
             "SELECT t.id FROM (SELECT r.b.id FROM (g MATCH (a WHERE a.id = 'a')-[]->(b WHERE b.id = \
              'b')) AS r OUTER UNION ALL SELECT r.b.id FROM (g MATCH (a WHERE a.id = 'a')-[]->(b WHERE b.id \
              = 'd')) AS r) AS t",
+            // One arm has no pattern, so its rows are not in the second run
+            "SELECT r.b.id FROM (g MATCH (a WHERE a.id = 'a')-[]->(b)) AS r OUTER UNION ALL \
+             SELECT VALUE [[[2]]] FROM << 1 >> AS o",
+            // The elements would be part of what this sorts by
+            "SELECT r.b.id FROM (g MATCH (a WHERE a.id = 'a')-[]->(b)) AS r ORDER BY r LIMIT 1",
+            "SELECT r AS x FROM (g MATCH (a WHERE a.id = 'a')-[]->(b)) AS r ORDER BY x LIMIT 1",
         ] {
             assert_eq!(shown(&session, query), "11 41 a0 b1 d1", "{query}");
             assert!(matches(&session, query).unwrap().behind, "{query}");
@@ -946,7 +993,7 @@ mod tests {
         let session = open(dir.path());
         for query in [
             "SELECT t.id FROM other AS t WHERE EXISTS (SELECT 1 FROM (g MATCH (a)) AS r)",
-            "SELECT r.a.id FROM (g MATCH (a)) AS r ORDER BY r LIMIT 1",
+            "SELECT r.a.id FROM (g MATCH (a)) AS r WHERE r <> {'a': 1}",
         ] {
             assert_eq!(
                 matches(&session, query),
@@ -958,6 +1005,45 @@ mod tests {
                       (SELECT COUNT(*) AS n FROM (g MATCH (b)-[]->(c)) AS s) AS t";
         assert_eq!(shown(&session, beside), "a0");
         assert!(matches(&session, beside).unwrap().missed);
+    }
+
+    /// Where each match of a query is in memory.
+    #[derive(Default)]
+    struct Places(Vec<*const ast::GraphMatch>);
+
+    impl<'ast> Visitor<'ast> for Places {
+        fn enter_graph_match(&mut self, matched: &'ast ast::GraphMatch) -> Traverse {
+            self.0.push(matched);
+            Traverse::Continue
+        }
+    }
+
+    /// The arms of a set operation move into their runs. The prompt waits for this, and a copy of
+    /// what is left at each arm would take time in the square of their number.
+    #[test]
+    fn arms_are_not_copied() {
+        let arms = ["SELECT r.a.id FROM (g MATCH (a)) AS r"; 10].join(" OUTER UNION ALL ");
+        let script = parse_script(&arms, &DebugFlags::default()).unwrap();
+        let ast::Statement::Query(top) = script.statements()[0].node.clone() else {
+            panic!("not a query");
+        };
+        let query = top.query.node;
+        let mut before = Places::default();
+        let _ = query.visit(&mut before);
+        let mut rewrite = Rewrite {
+            graph: "g",
+            ids: NewIds(u32::MAX),
+            runs: Vec::new(),
+            behind: false,
+            matches: 0,
+        };
+        rewrite.query(query);
+        let mut after = Places::default();
+        for run in &rewrite.runs {
+            let _ = run.visit(&mut after);
+        }
+        assert_eq!((after.0.len(), rewrite.behind), (10, false));
+        assert_eq!(before.0, after.0);
     }
 
     /// Hidden columns never change which rows a query gives: a subquery whose rows are used as a

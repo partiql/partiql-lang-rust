@@ -175,13 +175,16 @@ pqlite> SELECT r.name FROM GRAPH_TABLE (lineage
   the outer `WHERE` or `LIMIT` drops stays dark. So does one in a subquery in `FROM` that the outer
   query drops.
 - With `GROUP BY`, an aggregate or `DISTINCT`, every match before grouping, `HAVING` and `LIMIT`
-  lights up, and the page says so. The same goes for the arms of a set operation, other than
-  `OUTER UNION ALL` with no `LIMIT`. It also goes for a subquery in `FROM` that groups, has no list in
-  its `SELECT`, or is used as a whole, as in `ORDER BY t`. Such a subquery must be the first item.
+  lights up, and the page says so. The same goes for:
+  - the arms of a set operation, other than `OUTER UNION ALL` with no `LIMIT` and a pattern in each arm,
+  - `ORDER BY r LIMIT 1`, where `r` is the whole match and not one of its columns,
+  - a subquery that is the first item in `FROM`, and groups, has no list in its `SELECT`, or is used as
+    a whole.
 - The page says why when it lights nothing, or not all. A query must have at least one graph pattern
   on that graph in its `FROM` or in a subquery there, and read nothing else. Patterns in a subquery in
-  `WHERE` or `SELECT` do not light up. One that took over 5 seconds is not run again, and the second
-  run stops after 5 seconds.
+  `WHERE` or `SELECT` do not light up, and neither does one whose whole match `FROM` or `WHERE` reads,
+  as in `WHERE r = s`. A query that took over 5 seconds is not run again, and the second run stops
+  after 5 seconds.
 - A picture has at most 200 nodes and 400 edges, and says how many the graph has. It starts from the
   nodes that the last query matched, or from a sample. Click a node to see its properties and add up
   to 100 of its neighbors, until the page has 400 nodes.

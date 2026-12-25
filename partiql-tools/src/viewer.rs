@@ -35,7 +35,7 @@ use crate::session::{
 /// The rows that the tables of the graph may have together for the shell to build it again after a
 /// write, which the prompt waits for. Building one of that many small rows took about 0.07 s on a
 /// busy laptop, and about 0.5 s when a property is an expression.
-const REBUILD_ROWS: u64 = 250_000;
+const REBUILD_ROWS: u64 = if cfg!(test) { 10_000 } else { 250_000 };
 /// A query that ran for longer is not run again to find its matches, and the second run ends at
 /// the first row after this long.
 const MAX_AGAIN: Duration = Duration::from_secs(5);
@@ -45,7 +45,7 @@ const VIEW_STACK: usize = 8 << 20;
 const MAX_SHOWN_TEXT: usize = 4096;
 
 const BEHIND_TABLES: &str = "Enter .graph to draw the graph as its tables are now.";
-const MISSED: &str = "A pattern in a subquery here is not shown.";
+const MISSED: &str = "A pattern in this query is not shown.";
 const TOO_MUCH: &str = "This query does too much to run again for its matches.";
 
 /// How a statement ended.
@@ -829,6 +829,33 @@ mod tests {
         assert_eq!(version(&grown), 2);
     }
 
+    /// A second run that gives other rows than the user got lights nothing.
+    #[test]
+    fn other_rows_than_the_user_got_light_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = open(dir.path());
+        let mut viewer = quiet(&session, None).unwrap();
+        let mut board = Board::default();
+        after(&session, &mut viewer, &mut board, PATH);
+        let query = "SELECT 1 AS x FROM (g MATCH (a WHERE a.id < 2)) AS r";
+        let script = parse_script(query, &DebugFlags::default()).unwrap();
+        let mut say = |rows| {
+            let ran = Ran {
+                statement: &script.statements()[0],
+                text: query,
+                result: Ok((Some(rows), StatementTiming::default())),
+                graphs: (1, 0),
+            };
+            viewer.after(&session, ran);
+            event(&viewer, &mut board)
+        };
+        let right = say(1);
+        assert!(has(&right, "matched") && !has(&right, "note"), "{right}");
+        let wrong = say(2);
+        assert!(!has(&wrong, "matched"), "{wrong}");
+        assert_eq!(string(&wrong, &["note"]), note_of(NoMatches::Failed));
+    }
+
     /// Only `.graph` builds a large graph that the cache does not keep. Until the next write, a
     /// query on it lights up.
     #[test]
@@ -837,7 +864,7 @@ mod tests {
         let session = open_uncached(dir.path());
         let mut viewer = quiet(&session, None).unwrap();
         let mut board = Board::default();
-        // With the edges, one and a half times as many rows
+        // The three tables have one and a half times REBUILD_ROWS together
         let rows = REBUILD_ROWS as usize / 2;
         let none = after(&session, &mut viewer, &mut board, &ring(rows));
         assert!(at(&none, &["graph"]).is_null());
