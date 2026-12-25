@@ -252,7 +252,19 @@ impl QueryIterator<'_> {
                         Err(e) => host.fail(e),
                     }
                 };
-                match &code.group {
+                let grouped = code
+                    .group
+                    .as_ref()
+                    .filter(|group| match (&group.proof, graph) {
+                        (None, _) => true,
+                        (Some(proof), FrameGraph::Value(g)) => proof.holds(&**g),
+                        (Some(_), FrameGraph::Store(_)) => false,
+                    });
+                // One match, where the match may give a row for many. A row with no number of
+                // matches counts as one too, but reading the number is an error in strict mode
+                let one = code.group.as_ref().filter(|_| strict);
+                let one = one.map(|group| (group.matches.as_str(), 1));
+                match grouped {
                     Some(group) => {
                         evaluator.visit_groups(&code.plan, &group.variable, |element, matches| {
                             let named = [(group.variable.as_str(), element)];
@@ -260,7 +272,7 @@ impl QueryIterator<'_> {
                         })
                     }
                     None => evaluator.visit_rows(&code.plan, |named, groups, lengths| {
-                        add(named, groups, lengths, None);
+                        add(named, groups, lengths, one);
                     }),
                 }
             }

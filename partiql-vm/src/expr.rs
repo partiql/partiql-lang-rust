@@ -648,6 +648,19 @@ pub enum Inst {
         reg_count: u16,
     },
 
+    /// The record that `SorterInsert` adds next stands for as many rows as register `src` holds, or
+    /// for one when that is no integer.
+    SorterSetWeight {
+        sorter_id: u16,
+        src: u16,
+    },
+
+    /// Write how many rows the current record stands for into `dst`.
+    SorterWeight {
+        sorter_id: u16,
+        dst: u16,
+    },
+
     /// Sort all records in the sorter by their key fields (see `SortKeys`).
     /// If the sorter is empty, jump to `eof_target`.
     SorterSort {
@@ -736,10 +749,14 @@ pub enum Inst {
     ///
     /// `sorter_id` is the sorter that this aggregation passes by, when the input comes straight from a scan's row: an Ion
     /// variant is decoded first, and an error of the aggregate waits in the sorter for `AggCheck`.
+    ///
+    /// `weight_reg` holds how many times to take the input, when one row may stand for many. It is
+    /// once when that is no integer.
     AggStep {
         func: AggFunc,
         accum_reg: u16,
         input_reg: u16,
+        weight_reg: Option<u16>,
         sorter_id: Option<u16>,
     },
 
@@ -2185,6 +2202,8 @@ impl Program {
             | Inst::AssertCollection { .. }
             | Inst::SorterReset { .. }
             | Inst::SorterInsert { .. }
+            | Inst::SorterSetWeight { .. }
+            | Inst::SorterWeight { .. }
             | Inst::SorterSort { .. }
             | Inst::SorterData { .. }
             | Inst::SorterNext { .. }
