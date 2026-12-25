@@ -12,7 +12,9 @@
 //! No extra dev-dependencies: just `std::process::Command` and `tempfile`
 //! (already a dev-dependency).
 
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+use partiql_tools::session::{render_query_text, Commands, DebugFlags, PqliteSession, RunOutcome};
 
 /// Path to the freshly built `pqlite` binary, provided by Cargo for integration
 /// tests of a binary target in the same package.
@@ -2041,12 +2043,12 @@ fn newer_schema_version_is_rejected() {
     let db_path = dir.path().join("newer.pqlite");
     {
         let db = partiql_tools::storage::HeedDB::open(&db_path).unwrap();
-        // One past this binary's version (5, the first with property graphs)
-        db.set_schema_version(6).unwrap();
+        // One past this binary's version (6, the first with changed rows)
+        db.set_schema_version(7).unwrap();
     }
     let (ok, _, err) = run_exec("SELECT t.a FROM mem(1,1) t", Some(&db_path));
     assert!(
-        !ok && err.contains("newer than this binary supports (5)"),
+        !ok && err.contains("newer than this binary supports (6)"),
         "got: {err}"
     );
 }
@@ -2291,4 +2293,147 @@ fn ion_multi_statement_emits_one_envelope_per_statement() {
     let actual = Element::read_all(stdout.as_bytes()).expect("stdout must parse as Ion");
     let expected = Element::read_all(b"{rows: $bag::[1]} {rows: $bag::[2]}").unwrap();
     assert_eq!(actual, expected, "stdout: {stdout}");
+}
+
+/// The text output of the query `sql` in an open session, on one line.
+fn session_text(session: &PqliteSession, sql: &str) -> Result<String, String> {
+    let query = sql.to_string();
+    let outcome = session.run(&Commands::Exec { query }).0;
+    let RunOutcome::Query(handle) = outcome.map_err(|e| e.to_string())? else {
+        return Err(format!("{sql} is not a query"));
+    };
+    let mut out = Vec::new();
+    handle
+        .drain(|rows, shape| render_query_text(rows, shape, &mut out))
+        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8(out).unwrap();
+    Ok(text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+const CREATE_PEOPLE: &str = "CREATE PROPERTY GRAPH g VERTEX TABLES (person KEY (id)) \
+     EDGE TABLES (knows KEY (src, dst) SOURCE KEY (src) REFERENCES person (id) \
+     DESTINATION KEY (dst) REFERENCES person (id))";
+
+/// A session with a graph in memory sees a row that another process changed or deleted, and a new
+/// row that has the id of a deleted one.
+#[test]
+fn another_process_changes_the_tables_of_a_kept_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let dbp = dir.path().join("g.pqlite");
+    let run = |sql: &str| {
+        let (ok, out, err) = run_exec(sql, Some(&dbp));
+        assert!(ok, "{sql}: {err}");
+        out
+    };
+    run("CREATE TABLE person AS (SELECT * FROM << {'id': 1}, {'id': 2} >>)");
+    run("CREATE TABLE knows AS (SELECT * FROM << {'src': 1, 'dst': 2} >>)");
+    run(CREATE_PEOPLE);
+    let ids =
+        "SELECT VALUE v.id FROM GRAPH_TABLE (g MATCH (a) COLUMNS (a.id AS id)) AS v ORDER BY v.id";
+    let session = PqliteSession::open(&dbp, DebugFlags::default()).unwrap();
+    let read = || session_text(&session, ids);
+    assert_eq!(read(), Ok("[ 1, 2 ]".to_string()));
+    run("DELETE FROM knows; UPDATE person SET id = 5 WHERE id = 1");
+    assert_eq!(read(), Ok("[ 2, 5 ]".to_string()));
+    run("DELETE FROM person WHERE id = 2");
+    assert_eq!(read(), Ok("[ 5 ]".to_string()));
+    run("INSERT INTO person << {'id': 6} >>");
+    assert_eq!(read(), Ok("[ 5, 6 ]".to_string()));
+    run("INSERT INTO knows << {'src': 5, 'dst': 9} >>");
+    assert!(read().unwrap_err().contains("22G0L"));
+    run("DELETE FROM knows WHERE dst = 9");
+    assert_eq!(read(), Ok("[ 5, 6 ]".to_string()));
+    // The same tables and graph made again, with as many rows
+    let drops = "DROP PROPERTY GRAPH g RESTRICT; DROP TABLE person; DROP TABLE knows;";
+    run(&format!(
+        "{drops} CREATE TABLE person AS (SELECT * FROM << {{'id': 7}}, {{'id': 8}} >>); \
+         CREATE TABLE knows; {CREATE_PEOPLE}"
+    ));
+    assert_eq!(read(), Ok("[ 7, 8 ]".to_string()));
+}
+
+/// Two processes that change one row at the same time lose no change: each `UPDATE` that says it
+/// succeeded is in the result.
+#[test]
+fn updates_of_two_processes_are_not_lost() {
+    const UPDATES: usize = 60;
+    let dir = tempfile::tempdir().unwrap();
+    let dbp = dir.path().join("n.pqlite");
+    let (ok, _, err) = run_exec(
+        "CREATE TABLE t AS (SELECT * FROM << {'n': 0}, {'n': 0} >>)",
+        Some(&dbp),
+    );
+    assert!(ok, "{err}");
+    let script = "UPDATE t SET n = n + 1;".repeat(UPDATES);
+    let children = [(); 2].map(|()| {
+        Command::new(PQLITE)
+            .args(["exec", "--db"])
+            .arg(&dbp)
+            .arg(&script)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    });
+    let mut done = 0;
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        let text = String::from_utf8(text).unwrap();
+        done += text.matches("Updated 2 rows in t").count();
+        // An update that lost each of its tries to the other process stops the script
+        assert!(
+            out.status.success() || text.contains("other connections kept writing to"),
+            "{text}"
+        );
+    }
+    assert!(done >= UPDATES, "{done}");
+    let (_, out, _) = run_exec("SELECT VALUE t.n FROM t", Some(&dbp));
+    let values = out.split_whitespace().collect::<String>();
+    assert_eq!(values, format!("<<{done},{done}>>"));
+}
+
+/// The first `UPDATE` or `DELETE` that changes a row stamps the file, so that an older pqlite, which
+/// takes a table for append-only, refuses it. One that changes none leaves the stamp.
+#[test]
+fn the_first_changed_row_stamps_the_schema_version() {
+    for (none, some) in [
+        ("DELETE FROM t WHERE a = 9", "DELETE FROM t WHERE a = 1"),
+        ("UPDATE t SET b = 1 WHERE a = 9", "UPDATE t SET b = 1"),
+        ("CREATE TABLE u", "DROP TABLE u"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let dbp = dir.path().join("v.pqlite");
+        run_exec(
+            "CREATE TABLE t AS (SELECT * FROM << {'a': 1} >>)",
+            Some(&dbp),
+        );
+        let version = || {
+            let db = partiql_tools::storage::HeedDB::open(&dbp).unwrap();
+            db.read_schema_version().unwrap()
+        };
+        let first = version();
+        let (ok, _, err) = run_exec(none, Some(&dbp));
+        assert!(ok, "{err}");
+        assert_eq!(version(), first);
+        let (ok, _, err) = run_exec(some, Some(&dbp));
+        assert!(ok, "{err}");
+        assert_eq!(version(), 6);
+    }
+}
+
+/// The most assignments the planner takes are also as many as a row of the query can hold.
+#[test]
+fn the_longest_update_changes_a_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let dbp = dir.path().join("w.pqlite");
+    let assignments: Vec<String> = (0..1023).map(|i| format!("a{i} = {i}")).collect();
+    let script = format!(
+        "CREATE TABLE t AS (SELECT * FROM << {{'id': 1}} >>); UPDATE t SET {}; \
+         SELECT VALUE [x.id, x.a0, x.a1022] FROM t AS x",
+        assignments.join(", ")
+    );
+    let (ok, out, err) = run_exec(&script, Some(&dbp));
+    assert!(ok, "{err}");
+    assert!(out.contains("[1, 0, 1022]"), "{out}");
 }

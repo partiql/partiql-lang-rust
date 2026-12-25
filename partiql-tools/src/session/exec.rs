@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 use partiql_ast::ast;
 use partiql_ast_passes::error::AstTransformationError;
 use partiql_common::quote::quoted_name;
-use partiql_logical::{BindingsOp, LogicalPlan, LogicalStatement, PropertyGraphDef};
+use partiql_logical::{BindingsOp, LogicalPlan, LogicalStatement, PropertyGraphDef, UpdateTarget};
 use partiql_vm::value::{RegisterReader, Shape};
 
 use crate::common;
+use crate::row_edit::{read_changes, read_position, set_value, EditError};
 use crate::session::debug::DebugFlags;
 use crate::session::engine_error::engine_error;
 use crate::session::naming::{canonical_table_key, normalize_query};
@@ -23,7 +24,7 @@ use crate::session::planner::{self, BagSource};
 use crate::session::property_graph;
 use crate::session::syntax_error::syntax_errors;
 use crate::session::GraphSettings;
-use crate::storage::{self, HeedDB};
+use crate::storage::{self, HeedDB, RowChange, StorageError};
 
 /// Result of dispatching a statement. Queries hand back a `QueryHandle` so the
 /// caller can drain rows on its own terms; non-query statements are already
@@ -280,9 +281,16 @@ fn dispatch_write(
         LogicalStatement::Query(_) => Err("dispatch_write called with a Query statement".into()),
         LogicalStatement::CreateTableAs { table_name, query } => exec_ctas(table_name, query, ctx),
         LogicalStatement::InsertInto { table_name, query } => exec_insert(table_name, query, ctx),
+        LogicalStatement::Delete { table_name, query } => exec_delete(table_name, &query, ctx),
+        LogicalStatement::Update {
+            table_name,
+            targets,
+            query,
+        } => exec_update(table_name, &targets, &query, ctx),
         LogicalStatement::CreateTable { table_name } => exec_create_table(table_name, ctx),
         LogicalStatement::CreatePropertyGraph(def) => exec_create_property_graph(&def, ctx),
         LogicalStatement::DropPropertyGraph { name } => exec_drop_property_graph(name, ctx),
+        LogicalStatement::DropTable { table_name } => exec_drop_table(table_name, ctx),
         other => Err(format!("unsupported statement: {other:?}").into()),
     }
 }
@@ -357,8 +365,8 @@ fn exec_ctas(
         }
         writer.commit().map_err(|e| format!("Error: {}", e))?
     };
-    // The write is counted, so the table's decoded stored graphs are already unreachable; clearing
-    // frees their memory now rather than at the next read
+    // The write is counted, so the table's decoded stored graphs are already unreachable. This frees
+    // them now, and drops those of the other tables too
     ctx.graphs.graph_cache().clear_stored();
     let exec_time = exec_start.elapsed();
 
@@ -424,8 +432,8 @@ fn exec_insert(
         }
         writer.commit().map_err(|e| format!("Error: {}", e))?;
     }
-    // The write is counted, so the table's decoded stored graphs are already unreachable; clearing
-    // frees their memory now rather than at the next read
+    // The write is counted, so the table's decoded stored graphs are already unreachable. This frees
+    // them now, and drops those of the other tables too
     ctx.graphs.graph_cache().clear_stored();
     let exec_time = exec_start.elapsed();
 
@@ -435,6 +443,136 @@ fn exec_insert(
         timing: ctx.timing(compile_time, exec_time),
         debug: std::mem::take(ctx.capture),
     })
+}
+
+/// How many times a `DELETE` or an `UPDATE` runs its query when other connections keep writing to
+/// its table.
+const MAX_CHANGE_TRIES: usize = 3;
+
+/// A row that a `DELETE` or an `UPDATE` changes: its position, and for an `UPDATE` the row of the
+/// statement's query, encoded.
+type RowEdit = (u64, Box<[u8]>);
+
+fn exec_delete(
+    table_name: partiql_value::BindingsName<'static>,
+    query: &LogicalPlan<BindingsOp>,
+    ctx: &mut StatementCtx<'_>,
+) -> Result<StatementOutcome, Box<dyn std::error::Error>> {
+    let read = |encoded: &[u8]| Ok(read_position(encoded)?);
+    let delete = |_: &u64, _: &[u8], _: &mut Vec<u8>| Ok(RowChange::Delete);
+    let (rows, timing) = change_rows("DELETE", &table_name, query, ctx, read, |p| *p, delete)?;
+    Ok(StatementOutcome::Delete {
+        table_name,
+        rows,
+        timing,
+        debug: std::mem::take(ctx.capture),
+    })
+}
+
+fn exec_update(
+    table_name: partiql_value::BindingsName<'static>,
+    targets: &[UpdateTarget],
+    query: &LogicalPlan<BindingsOp>,
+    ctx: &mut StatementCtx<'_>,
+) -> Result<StatementOutcome, Box<dyn std::error::Error>> {
+    let read = |encoded: &[u8]| -> Result<RowEdit, Box<dyn std::error::Error>> {
+        let (position, _) = read_changes(encoded, targets.len())?;
+        Ok((position, encoded.into()))
+    };
+    let update = |(position, encoded): &RowEdit, row: &[u8], changed: &mut Vec<u8>| {
+        // Counts from 1, as the errors of a property graph do
+        let codec_error =
+            |e: EditError| StorageError::CannotChange(format!("row {}: {e}", position + 1));
+        let (_, values) =
+            read_changes(encoded, targets.len()).map_err(|e| codec_error(e.into()))?;
+        changed.extend_from_slice(row);
+        for (target, value) in targets.iter().zip(values) {
+            set_value(changed, target, value).map_err(codec_error)?;
+        }
+        Ok(RowChange::Replace)
+    };
+    let (rows, timing) = change_rows("UPDATE", &table_name, query, ctx, read, |e| e.0, update)?;
+    Ok(StatementOutcome::Update {
+        table_name,
+        rows,
+        timing,
+        debug: std::mem::take(ctx.capture),
+    })
+}
+
+/// Runs `query` to its end, then makes its changes in one transaction. Every expression so reads the
+/// rows from before the statement, and no read transaction is open while it writes.
+///
+/// `read` makes an edit from a row of the query, `position` gives the position of an edit's row, and
+/// `change` changes the row. The edits of all changed rows are in memory at once.
+///
+/// The positions are of the rows the query read. If another connection wrote to the table since, the
+/// query runs again, so no write is lost.
+fn change_rows<T>(
+    statement: &str,
+    table_name: &partiql_value::BindingsName<'static>,
+    query: &LogicalPlan<BindingsOp>,
+    ctx: &mut StatementCtx<'_>,
+    read: impl Fn(&[u8]) -> Result<T, Box<dyn std::error::Error>>,
+    position: impl Fn(&T) -> u64,
+    change: impl Fn(&T, &[u8], &mut Vec<u8>) -> Result<RowChange, StorageError>,
+) -> Result<(u64, StatementTiming), Box<dyn std::error::Error>> {
+    let key = canonical_table_key(table_name);
+    if storage::is_system_table(&key) {
+        return Err(format!(
+            "Error: cannot {statement} system table {}",
+            quoted_name(&key)
+        )
+        .into());
+    }
+    let db = ctx
+        .db
+        .ok_or_else(|| format!("Error: The `--db <PATH>` option is required for {statement}."))?;
+    let error = |e: StorageError| format!("Error: {e}");
+
+    for _ in 0..MAX_CHANGE_TRIES {
+        // A block, since no read transaction may be open when the write opens the table
+        let version = {
+            let rtxn = db.read_txn().map_err(error)?;
+            db.table_version(&rtxn, &key).map_err(error)?
+        };
+        let mut edits: Vec<T> = Vec::new();
+        let (compile_time, exec_start, schema) = planner::drain_source(
+            query,
+            BagSource::Value,
+            ctx.debug,
+            ctx.graphs,
+            db,
+            ctx.capture,
+            |encoded| {
+                edits.push(read(encoded)?);
+                Ok(())
+            },
+        )?;
+        if !edits.is_empty() {
+            edits.sort_unstable_by_key(&position);
+            let positions = edits.iter().map(&position).collect();
+            // Refuses the file of a newer pqlite; the transaction stamps this one's version
+            crate::session::bootstrap::require_schema(db, 0)?;
+            let changed = db
+                .change_rows(&key, &version, positions, schema, |i, row, out| {
+                    change(&edits[i], row, out)
+                })
+                .map_err(error)?;
+            if !changed {
+                continue;
+            }
+            // As after an INSERT
+            ctx.graphs.graph_cache().clear_stored();
+        }
+        let timing = ctx.timing(compile_time, exec_start.elapsed());
+        return Ok((edits.len() as u64, timing));
+    }
+    Err(format!(
+        "Error: other connections kept writing to {} while the {statement} ran; run it again",
+        quoted_name(&key)
+    )
+    .into())
 }
 
 fn exec_create_table(
@@ -501,6 +639,36 @@ fn exec_drop_property_graph(
 
     Ok(StatementOutcome::DropPropertyGraph {
         name,
+        canonical_key: key,
+        timing: ctx.timing(Duration::ZERO, exec_time),
+        debug: std::mem::take(ctx.capture),
+    })
+}
+
+/// Drops a table that no property graph reads. The table's write count stays, so a table made again
+/// under the name is never taken for this one.
+fn exec_drop_table(
+    table_name: partiql_value::BindingsName<'static>,
+    ctx: &mut StatementCtx<'_>,
+) -> Result<StatementOutcome, Box<dyn std::error::Error>> {
+    let key = canonical_table_key(&table_name);
+    if storage::is_system_table(&key) {
+        return Err(format!("Error: cannot DROP system table {}", quoted_name(&key)).into());
+    }
+    let db = ctx
+        .db
+        .ok_or("Error: The `--db <PATH>` option is required for DROP TABLE.")?;
+    let exec_start = Instant::now();
+    db.drop_table(&key, |graph, row| {
+        property_graph::reads_table(graph, row, &key)
+    })
+    .map_err(|e| format!("Error: {e}"))?;
+    // As after an INSERT
+    ctx.graphs.graph_cache().clear_stored();
+    let exec_time = exec_start.elapsed();
+
+    Ok(StatementOutcome::DropTable {
+        table_name,
         canonical_key: key,
         timing: ctx.timing(Duration::ZERO, exec_time),
         debug: std::mem::take(ctx.capture),

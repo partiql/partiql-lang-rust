@@ -41,7 +41,7 @@ impl Lowerer<'_> {
         // arm needs is then on the stack only while that arm runs.
         match expr {
             Expr::Lit(lit) => self.lower_lit(&lit.node),
-            // A reference to an element variable of a GRAPH_TABLE reads the current match.
+            // A reference to an element variable of a graph match reads the current match.
             Expr::VarRef(var) if self.graph_element_vars.contains_key(&var.id) => {
                 symprim_to_binding(&var.node.name)
                     .map(|name| ValueExpr::VarRef(name, VarRefType::GraphElement))
@@ -637,12 +637,12 @@ impl Lowerer<'_> {
         }
         // Path variables follow the element variables in `GraphMatchExpr::variables`.
         let elements = analysis.variables.len();
+        for (id, reference) in &analysis.references {
+            let name = analysis.variables[reference.variable].name.value.clone();
+            self.graph_element_vars
+                .insert(*id, (name, reference.variable));
+        }
         if form == GraphForm::GraphTable {
-            for (id, reference) in &analysis.references {
-                let name = analysis.variables[reference.variable].name.value.clone();
-                self.graph_element_vars
-                    .insert(*id, (name, reference.variable));
-            }
             for (id, path) in &analysis.path_references {
                 let name = analysis.paths[*path].name.value.clone();
                 self.graph_path_vars.insert(*id, (name, elements + path));
