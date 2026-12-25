@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798167241156,
+  "lastUpdate": 1798167659453,
   "repoUrl": "https://github.com/partiql/partiql-lang-rust",
   "entries": {
     "PartiQL (rust) Benchmark": [
@@ -109363,6 +109363,606 @@ window.BENCHMARK_DATA = {
             "name": "scan/join/strict",
             "value": 3928271,
             "range": "± 2871",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "122423248+XuechunHHH@users.noreply.github.com",
+            "name": "Xuechun Hua",
+            "username": "XuechunHHH"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9e2bc693fc7e76f93db866ae762e85494efe71f1",
+          "message": "perf(vm): keep the sorter's rows in blocks (#990)\n\n* perf(vm): keep a sorter's records in one buffer\n\n* test(vm): a sorter's records keep every field\n\n* perf(vm): keep a sorter's records in blocks, so that growing copies none\n\n* test(vm): check which error an absent field gives\n\n* docs: changelog, and a comment\n\n* docs: link the changelog entry\n\n* test(vm): order records over several blocks",
+          "timestamp": "2026-12-24T18:23:46-08:00",
+          "tree_id": "dbbe3c115f58b059e3af377377498d8630521f09",
+          "url": "https://github.com/partiql/partiql-lang-rust/commit/9e2bc693fc7e76f93db866ae762e85494efe71f1"
+        },
+        "date": 1798167656193,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "arith_agg-avg",
+            "value": 541342,
+            "range": "± 2995",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct",
+            "value": 838121,
+            "range": "± 1712",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count",
+            "value": 807721,
+            "range": "± 9099",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-count_distinct",
+            "value": 836864,
+            "range": "± 1481",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min",
+            "value": 811264,
+            "range": "± 1380",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-min_distinct",
+            "value": 837465,
+            "range": "± 1943",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max",
+            "value": 818941,
+            "range": "± 1751",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-max_distinct",
+            "value": 844620,
+            "range": "± 2548",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum",
+            "value": 808478,
+            "range": "± 1714",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-sum_distinct",
+            "value": 838887,
+            "range": "± 1869",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum",
+            "value": 1068182,
+            "range": "± 1752",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by",
+            "value": 1352496,
+            "range": "± 1925",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg-count-min-max-sum-group_by-group_as",
+            "value": 1877094,
+            "range": "± 8679",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct",
+            "value": 1220681,
+            "range": "± 3091",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by",
+            "value": 1526921,
+            "range": "± 5582",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "arith_agg-avg_distinct-count_distinct-min_distinct-max_distinct-sum_distinct-group_by-group_as",
+            "value": 2045043,
+            "range": "± 6233",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-1",
+            "value": 4182,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-15",
+            "value": 39648,
+            "range": "± 94",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-30",
+            "value": 76904,
+            "range": "± 367",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-1",
+            "value": 1353,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-15",
+            "value": 17466,
+            "range": "± 219",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "compile-30",
+            "value": 34974,
+            "range": "± 253",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-1",
+            "value": 46079,
+            "range": "± 88",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-15",
+            "value": 738277,
+            "range": "± 1768",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "plan-30",
+            "value": 1480928,
+            "range": "± 2080",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-1",
+            "value": 12791122,
+            "range": "± 27445",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-15",
+            "value": 76379003,
+            "range": "± 208755",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "eval-30",
+            "value": 144743530,
+            "range": "± 272829",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cartesian join",
+            "value": 504316209,
+            "range": "± 4829648",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "inner equi join",
+            "value": 393410719,
+            "range": "± 381769",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "order by one key, legacy",
+            "value": 3390488,
+            "range": "± 10562",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "order by one key, vm",
+            "value": 1250004,
+            "range": "± 4018",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "order by three keys, legacy",
+            "value": 6151587,
+            "range": "± 31298",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "order by three keys, vm",
+            "value": 2204769,
+            "range": "± 4617",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "join",
+            "value": 7954,
+            "range": "± 72",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple",
+            "value": 2433,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "simple-no",
+            "value": 313,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "numbers",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "json_text_rows/parse/10000",
+            "value": 4151457,
+            "range": "± 14002",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "json_text_rows/parse_unique_keys/10000",
+            "value": 6675213,
+            "range": "± 29121",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "json_text_rows/parse_invalid/10000",
+            "value": 17528636,
+            "range": "± 34306",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P0 compile/lax $.a.b",
+            "value": 895,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P0 compile/200 chars",
+            "value": 19353,
+            "range": "± 33",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P1/lax $.a.b/cached",
+            "value": 95542,
+            "range": "± 147",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P1/lax $.a.b/large",
+            "value": 10871173,
+            "range": "± 67560",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P2/strict $.a.b/cached",
+            "value": 70540,
+            "range": "± 330",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P2/strict $.a.b/large",
+            "value": 8627184,
+            "range": "± 89984",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P3/lax $.items[*].sku/cached",
+            "value": 270992,
+            "range": "± 1542",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P3/lax $.items[*].sku/large",
+            "value": 29221601,
+            "range": "± 134761",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P5 integer/lax $.a.n * 2 + 1/cached",
+            "value": 252004,
+            "range": "± 652",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P5 integer/lax $.a.n * 2 + 1/large",
+            "value": 26755625,
+            "range": "± 217371",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P5 decimal/lax $.a.n * 2 + 1/cached",
+            "value": 351641,
+            "range": "± 852",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P5 decimal/lax $.a.n * 2 + 1/large",
+            "value": 37040073,
+            "range": "± 163666",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P4/integers",
+            "value": 5144522,
+            "range": "± 14430",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P4/doubles",
+            "value": 7113114,
+            "range": "± 14768",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P4/members",
+            "value": 3503919,
+            "range": "± 15495",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P6/double/lax $.a.n.double()",
+            "value": 156089,
+            "range": "± 588",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P6/string/lax $.a.n.string()",
+            "value": 209464,
+            "range": "± 692",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P6/keyvalue/lax $.o.keyvalue()",
+            "value": 1038258,
+            "range": "± 5049",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "P6/date filter/lax $.xs ? (@.date() > \"2024-06-30\".date())",
+            "value": 2617097,
+            "range": "± 19294",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-simple",
+            "value": 635,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-ion",
+            "value": 1853,
+            "range": "± 8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-group",
+            "value": 5539,
+            "range": "± 19",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex",
+            "value": 14525,
+            "range": "± 24",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-fexpr",
+            "value": 21642,
+            "range": "± 177",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse-complex-match",
+            "value": 18001,
+            "range": "± 31",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B0 text/legacy/1000",
+            "value": 388580,
+            "range": "± 1221",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B0 text/vm/1000",
+            "value": 24599,
+            "range": "± 752",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B0 json/legacy/1000",
+            "value": 571075,
+            "range": "± 1436",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B0 json/vm/1000",
+            "value": 37965,
+            "range": "± 211",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B1 parse/legacy/1000",
+            "value": 1321128,
+            "range": "± 6981",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B1 parse/vm/1000",
+            "value": 906082,
+            "range": "± 5630",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B2 member of text/legacy/1000",
+            "value": 1059083,
+            "range": "± 15813",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B2 member of text/vm/1000",
+            "value": 503036,
+            "range": "± 14421",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B3 member of json/legacy/1000",
+            "value": 826322,
+            "range": "± 1936",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B3 member of json/vm/1000",
+            "value": 277386,
+            "range": "± 1504",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B4 exists/legacy/1000",
+            "value": 1005253,
+            "range": "± 13513",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B4 exists/vm/1000",
+            "value": 445821,
+            "range": "± 13796",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B5 iterate/legacy/1000",
+            "value": 12292046,
+            "range": "± 52340",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B5 iterate/vm/1000",
+            "value": 1471159,
+            "range": "± 2986",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B6 large parse/legacy/4",
+            "value": 12346822,
+            "range": "± 18667",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B6 large parse/vm/4",
+            "value": 10130400,
+            "range": "± 27509",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B6 large member/legacy/4",
+            "value": 5849570,
+            "range": "± 8067",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B6 large member/vm/4",
+            "value": 5568820,
+            "range": "± 6606",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B7 filter/legacy/100",
+            "value": 5866237,
+            "range": "± 13693",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "B7 filter/vm/100",
+            "value": 5780155,
+            "range": "± 10834",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "scan/one_field/permissive",
+            "value": 2182548,
+            "range": "± 11256",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "scan/one_field/strict",
+            "value": 2276059,
+            "range": "± 3692",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "scan/filter_sum/permissive",
+            "value": 7344985,
+            "range": "± 4483",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "scan/filter_sum/strict",
+            "value": 7510211,
+            "range": "± 18089",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "scan/group_by/permissive",
+            "value": 24931892,
+            "range": "± 37674",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "scan/group_by/strict",
+            "value": 25709610,
+            "range": "± 47609",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "scan/order_by/permissive",
+            "value": 24003782,
+            "range": "± 33523",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "scan/order_by/strict",
+            "value": 28123653,
+            "range": "± 73385",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "scan/join/permissive",
+            "value": 3416779,
+            "range": "± 2181",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "scan/join/strict",
+            "value": 3651169,
+            "range": "± 3617",
             "unit": "ns/iter"
           }
         ]
