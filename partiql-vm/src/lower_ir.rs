@@ -1564,7 +1564,7 @@ impl<'a> Lowerer<'a> {
         self.lower_join_over(join, (left_op, right_op), read_before, left, filter)
     }
 
-    /// Lower `join`, whose sides are lowered: `sides`. The right one's code starts at `read_before` in
+    /// Lower `join`, whose sides are lowered. The right one's code starts at `read_before` in
     /// `slots_read`. This is apart from [`Self::lower_from_join`], which recurses once per source, so that what
     /// one join needs is on the stack once.
     #[inline(never)]
