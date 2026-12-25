@@ -697,7 +697,9 @@ impl GroupProof {
         }
     }
 
-    /// Whether it holds of `graph`, from the facts kept with it ([`ShapeFacts`]).
+    /// Whether it holds of `graph`, from the facts kept with it ([`ShapeFacts`]). A graph keeps a
+    /// bounded number of facts ([`MAX_SHAPE_FACTS`]), and each call finds any other again with a
+    /// pass over the nodes.
     pub fn holds<G: NodePayloads + ?Sized>(&self, graph: &G) -> bool {
         let Some(label) = resolve(&self.label, graph) else {
             return false;

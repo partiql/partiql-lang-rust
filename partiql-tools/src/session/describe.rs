@@ -19,7 +19,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// only place to find them.
 const SCHEMA_ROWS: u64 = 1000;
 
-fn rows(n: u64) -> String {
+/// `0 rows`, `1 row`, `2 rows`
+pub(super) fn rows_text(n: u64) -> String {
     format!("{n} row{}", if n == 1 { "" } else { "s" })
 }
 
@@ -118,7 +119,7 @@ impl PqliteSession {
             .collect();
         let width = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
         for (name, (_, n)) in names.iter().zip(&tables) {
-            writeln!(out, "{name:width$}  {}", rows(*n))?;
+            writeln!(out, "{name:width$}  {}", rows_text(*n))?;
         }
         Ok(())
     }
@@ -139,7 +140,7 @@ impl PqliteSession {
             return self.show_tables(out);
         }
         for (table, n) in tables {
-            write!(out, "{} ({})", suggest::as_written(&table), rows(n))?;
+            write!(out, "{} ({})", suggest::as_written(&table), rows_text(n))?;
             match n > SCHEMA_ROWS {
                 true => writeln!(out, ", columns from a sample, its first {SCHEMA_ROWS} rows")?,
                 false => writeln!(out)?,
