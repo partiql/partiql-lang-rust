@@ -216,6 +216,10 @@ fn size(db: &Db) -> u64 {
     std::fs::metadata(&db.path).unwrap().len()
 }
 
+/// Between the two sizes that [`grows`] can see, in bytes. 100 small writes add nothing if they can use
+/// freed pages again. If not, each copies at least two pages, of 4 KiB or more.
+const GROWN: u64 = 500_000;
+
 /// Whether the file grows while many small writes commit. It does if LMDB can't use the pages
 /// again that they free, which is as long as an older snapshot is open.
 fn grows(db: &Db) -> bool {
@@ -224,7 +228,7 @@ fn grows(db: &Db) -> bool {
     (0..10).for_each(write);
     let before = size(db);
     (0..100).for_each(write);
-    size(db) - before > 500_000
+    size(db) - before > GROWN
 }
 
 #[test]
