@@ -22,7 +22,7 @@ const LINE_BREAKS: [char; 4] = ['\n', '\u{85}', '\u{2028}', '\u{2029}'];
 
 /// The words that may follow a missing item, as in `SELECT a, FROM t` and `FROM t, JOIN u ON b`.
 /// Quotes do not help there.
-const CLAUSES: [&str; 15] = [
+const CLAUSES: [&str; 9] = [
     "FROM",
     "WHERE",
     "HAVING",
@@ -32,13 +32,11 @@ const CLAUSES: [&str; 15] = [
     "INTERSECT",
     "EXCEPT",
     "JOIN",
-    "INNER",
-    "LEFT",
-    "RIGHT",
-    "FULL",
-    "OUTER",
-    "CROSS",
 ];
+
+/// The words that make the word before them a clause too, as in `ORDER BY` and `LEFT JOIN`. Alone,
+/// `order` and `left` are common names.
+const CLAUSE_ENDS: [&str; 3] = ["BY", "JOIN", "OUTER"];
 
 /// The text of the first [`MAX_ERRORS`] errors in `error`, each starting with `Parse error:`.
 pub(super) fn syntax_errors(error: &ParserError<'_>) -> String {
@@ -127,10 +125,9 @@ fn quote_hint(text: &str, error: &ParseError<'_>) -> Option<String> {
         return None;
     }
     let rest = &text[span.end..];
-    // `ORDER BY` and `GROUP BY` are clauses, but `order` and `group` alone are common names
     let next_word = rest.split_whitespace().next().unwrap_or_default();
-    if CLAUSES.iter().any(|c| word.eq_ignore_ascii_case(c)) || next_word.eq_ignore_ascii_case("BY")
-    {
+    let is_in = |words: &[&str], word: &str| words.iter().any(|w| word.eq_ignore_ascii_case(w));
+    if is_in(&CLAUSES, word) || is_in(&CLAUSE_ENDS, next_word) {
         return None;
     }
     // The quoted name must fit, and so must what comes right after it: in `SELECT 1 SELECT 2` a
@@ -160,6 +157,7 @@ fn starts_by(error: &ParseError<'_>, at: usize) -> bool {
         ParseError::UnexpectedEndOfInput(end) => end.0.to_usize(),
         ParseError::SyntaxError(e) => bytes(&e.location).start,
         ParseError::LexicalError(e) => bytes(&e.location).start,
+        ParseError::Unknown(at) => at.0.to_usize(),
         _ => return false,
     };
     start <= at
@@ -209,6 +207,10 @@ mod tests {
              `tables` is a keyword. To use it as a name, put it in double quotes: \"tables\""
         );
         assert!(errors("SELECT 1 AS order FROM t").contains("quotes: \"order\""));
+        for name in ["left", "right", "full", "inner", "group"] {
+            let error = errors(&format!("SELECT 1 AS {name} FROM t"));
+            assert!(error.contains(&format!("quotes: \"{name}\"")), "{error}");
+        }
         // A later error is another mistake
         assert!(errors("SELECT 1 AS order; SELECT 1 AS order").contains("quotes: \"order\""));
         assert!(parse_statements("CREATE TABLE \"tables\" AS (SELECT 1 AS a)").is_ok());
@@ -227,9 +229,14 @@ mod tests {
             ("SELECT a, from t", "from"),
             ("SELECT a, ORDER BY a", "ORDER"),
             ("SELECT * FROM t, LEFT JOIN u ON TRUE", "LEFT"),
+            ("SELECT * FROM t, full outer JOIN u ON TRUE", "full"),
+            ("SELECT * FROM t, CROSS JOIN u", "CROSS"),
             ("SELECT * FROM t, join u ON TRUE", "join"),
             ("SELECT * FROM t, GROUP BY a", "GROUP"),
             ("SELECT 1 SELECT 2", "SELECT"),
+            // What follows fails in the lexer, and in a check of the grammar
+            ("SELECT 1 AS order 'abc", "order"),
+            ("SELECT order(a) IGNORE NULLS OVER (w)", "order"),
             ("SELECT * FROM t CREATE TABLE u", "CREATE"),
         ] {
             let error = errors(text);

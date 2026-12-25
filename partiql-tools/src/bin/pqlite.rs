@@ -64,10 +64,10 @@ struct Cli {
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_STORED_GRAPH_BINDINGS)]
     max_graph_bindings: usize,
 
-    /// The most work the graph matches of one statement may do together, at most
-    /// --max-query-budget, or 1000000 if that is higher. Raise it when a query's graph matching
-    /// reaches its work limit. The memory a query may use grows with the limit, to about 190 bytes
-    /// per unit; see PQLITE.md. In the REPL, `.match-work N` changes it.
+    /// The most work the graph matches of one statement may do together. Its cap is
+    /// --max-query-budget, but at least 1000000. Raise it when a query's graph matching reaches its
+    /// work limit. The memory a query may use grows with the limit, to about 190 bytes per unit;
+    /// see PQLITE.md. In the REPL, `.match-work N` changes it.
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_MATCH_WORK)]
     max_match_work: usize,
 
@@ -376,7 +376,7 @@ fn print_help() {
     println!("  .budget       Show the graph work budget per statement; `.budget N` sets it,");
     println!("                up to the cap (--max-query-budget)");
     println!("  .match-work   Show the graph match limit per statement; `.match-work N` sets it,");
-    println!("                up to the same cap");
+    println!("                up to its cap (--max-query-budget, but at least 1000000)");
     println!("  .quit         Exit the REPL (alias: .exit)");
     println!("  .exit         Exit the REPL (alias: .quit)");
     println!();

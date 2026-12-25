@@ -3,6 +3,8 @@
 use partiql_graph::GraphError;
 use partiql_vm::EngineError;
 
+use crate::session::DEFAULT_MAX_MATCH_WORK;
+
 /// The text of `error`: how to raise the limit for a graph match that reached it, and the debug
 /// form of any other error. The engine's own text for that limit names `max_graph_bindings`, which
 /// in pqlite is another setting, the budget for reading stored graphs.
@@ -20,8 +22,8 @@ pub(super) fn engine_error(error: &EngineError) -> String {
     };
     format!(
         "the query's graph matching reached its work limit (--max-match-work {limit}) {place}. \
-         Raise it with --max-match-work N, or with .match-work N in the REPL. To go past its cap, \
-         raise --max-query-budget too"
+         Raise it with --max-match-work N, or with .match-work N in the REPL. Its cap is \
+         --max-query-budget, but at least {DEFAULT_MAX_MATCH_WORK}"
     )
 }
 
@@ -50,7 +52,7 @@ mod tests {
                 format!(
                     "the query's graph matching reached its work limit (--max-match-work 7) \
                      {place}. Raise it with --max-match-work N, or with .match-work N in the \
-                     REPL. To go past its cap, raise --max-query-budget too"
+                     REPL. Its cap is --max-query-budget, but at least 1000000"
                 )
             );
         }
