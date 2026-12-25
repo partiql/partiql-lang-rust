@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-vm (EXPERIMENTAL): `EXISTS` and `NOT EXISTS` with an equality to the outer row use a hash join, so the subquery runs a few times, not once per row. `PartiQLVM::graph_work_used` drops when it matches a graph ([#1003](https://github.com/partiql/partiql-lang-rust/pull/1003)).
 - pqlite (EXPERIMENTAL): the first query of a property graph is faster when the graph's keys are INTEGER or STRING columns. `--graph-build-threads`, or `GraphSettings::with_build_threads` in a library, sets how many threads build it. Results and `used()` are unchanged ([#1013](https://github.com/partiql/partiql-lang-rust/pull/1013)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): `(g MATCH ...)` finds the start of a path in an index and tests an element's `WHERE` in place, as `GRAPH_TABLE` does. `used()` is unchanged ([#1009](https://github.com/partiql/partiql-lang-rust/pull/1009)).
 - pqlite, partiql-graph (EXPERIMENTAL): building a property graph copies each id and property once, and takes less memory ([#1008](https://github.com/partiql/partiql-lang-rust/pull/1008)).
@@ -173,6 +174,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-parser, partiql-logical-planner, partiql-logical: `DROP TABLE t [RESTRICT | CASCADE]` parses, and `lower_statement` lowers it to `LogicalStatement::DropTable`. `CASCADE` is not implemented yet ([#1014](https://github.com/partiql/partiql-lang-rust/pull/1014)).
 - pqlite (EXPERIMENTAL): `DROP TABLE t [RESTRICT]` removes a table and its rows. A table that a property graph reads stays, and the error names the graph ([#1014](https://github.com/partiql/partiql-lang-rust/pull/1014)).
 - partiql-value, partiql-graph, partiql-vm (EXPERIMENTAL): `GraphTopology::heap_bytes`, `SeedIndexes::heap_bytes`, `VmGraph::heap_bytes` and `VmGraph::index_bytes` give about how much memory a graph and its indexes take, and `seed::allocated_bytes` what one allocation takes ([#997](https://github.com/partiql/partiql-lang-rust/pull/997)).
+- partiql-vm (EXPERIMENTAL): `ExecutionContext::with_max_join_memory` limits the memory of a query's hash joins, 1 GiB by default. Past it, the inner side runs once per batch of outer rows ([#1003](https://github.com/partiql/partiql-lang-rust/pull/1003)).
+- partiql-graph (EXPERIMENTAL): `GraphWork::restore` takes back the work of matches that an engine drops and runs again ([#1003](https://github.com/partiql/partiql-lang-rust/pull/1003)).
 - pqlite (EXPERIMENTAL): `--max-match-work N`, and `.match-work N` in the REPL, set how much work the graph matching of a statement may do. The error of a query that reaches the limit says how to raise it ([#995](https://github.com/partiql/partiql-lang-rust/pull/995)).
 - partiql-graph (EXPERIMENTAL): `plan::TripleStepMatch::has_no_where` tells an engine whether expanding a step evaluates no WHERE ([#994](https://github.com/partiql/partiql-lang-rust/pull/994)).
 - partiql-graph (EXPERIMENTAL): `GraphHost::proven_where` and `kernel::proven_where` give an engine one test for a proven WHERE, to run at every node of a scan ([#991](https://github.com/partiql/partiql-lang-rust/pull/991)).
