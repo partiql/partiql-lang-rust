@@ -33,7 +33,21 @@ pub(crate) const SUM_REGS: usize = 2;
 const CARRY: usize = 1;
 
 /// Fold `input` into the accumulator at the start of `accum`, `times` times.
-pub(crate) fn step_repeated<'a>(
+#[inline]
+pub(crate) fn step_times<'a>(
+    func: AggFunc,
+    accum: &mut [ValueRef<'a>],
+    input: ValueRef<'a>,
+    times: i64,
+    strict: bool,
+) -> Result<()> {
+    match times {
+        1 => step(func, accum, input, strict),
+        _ => step_repeated(func, accum, input, times, strict),
+    }
+}
+
+fn step_repeated<'a>(
     func: AggFunc,
     accum: &mut [ValueRef<'a>],
     input: ValueRef<'a>,

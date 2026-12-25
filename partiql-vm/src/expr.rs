@@ -18,6 +18,7 @@ use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 use std::fmt::{self, Write};
 use std::mem::replace;
+use std::ops::Range;
 
 #[derive(Clone, Debug)]
 pub enum Expr {
@@ -640,18 +641,23 @@ pub enum Inst {
     },
 
     /// Copy registers `src_reg..src_reg+reg_count` from the row bank into the
-    /// sorter's persistent bank, appending a new record.
+    /// sorter's persistent bank, appending a new record. It stands for as many rows as register `weight`
+    /// holds, or for one when that is no integer. With `group`, a row whose group has a record is
+    /// aggregated into it instead, as long as there is room.
     SorterInsert {
         sorter_id: u16,
         src_reg: u16,
         reg_count: u16,
+        weight: Option<u16>,
+        group: Option<Box<GroupSteps>>,
     },
 
-    /// The record that `SorterInsert` adds next stands for as many rows as register `src` holds, or
-    /// for one when that is no integer.
-    SorterSetWeight {
+    /// GROUP BY: if the current record's group was aggregated as its rows were read, read its
+    /// accumulators into registers from `accums` and jump to `target`, or raise its error.
+    SorterGroupAccums {
         sorter_id: u16,
-        src: u16,
+        accums: u16,
+        target: u32,
     },
 
     /// Write how many rows the current record stands for into `dst`.
@@ -935,6 +941,17 @@ pub enum Coercion {
     /// An operand of OUTER UNION, INTERSECT or EXCEPT (RFC-0007): NULL and MISSING are no
     /// rows, and any other value that is no collection is its one row.
     SetOp,
+}
+
+/// How `SorterInsert` aggregates a row into its group.
+#[derive(Debug, Clone)]
+pub struct GroupSteps {
+    /// The first register for the row's `eqg` keys.
+    pub key: u16,
+    /// The registers that a group's accumulators are stepped in.
+    pub accums: Range<u16>,
+    /// Each step's function, its first accumulator register and its input register.
+    pub steps: Vec<(AggFunc, u16, u16)>,
 }
 
 /// Aggregate function type used by AggStep and AggFinal instructions.
@@ -2160,7 +2177,7 @@ impl Program {
             | Inst::AssertCollection { .. }
             | Inst::SorterReset { .. }
             | Inst::SorterInsert { .. }
-            | Inst::SorterSetWeight { .. }
+            | Inst::SorterGroupAccums { .. }
             | Inst::SorterWeight { .. }
             | Inst::SorterSort { .. }
             | Inst::SorterData { .. }

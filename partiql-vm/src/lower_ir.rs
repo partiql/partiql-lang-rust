@@ -234,15 +234,18 @@ pub(crate) struct Cond {
     pub(crate) expr: Expr,
 }
 
-/// A sort-based GROUP BY. Each row of `input` is evaluated into a record (its group keys,
-/// then its aggregate inputs) and inserted into `sorter`. The sorted records are then read
-/// back, and each run of equal keys is folded into the aggregates: one row per group.
+/// GROUP BY. Each row of `input` is evaluated into a record (its group keys, then its aggregate
+/// inputs) and inserted into `sorter`, or folded into the aggregates of its group if that has a
+/// record and needs no more (see `Groups`). The sorted records are then read back, and each run of
+/// equal keys is folded into the aggregates: one row per group, in the order of the keys.
 pub(crate) struct Aggregate {
     pub(crate) input: Op,
     pub(crate) sorter: u16,
     /// The record's expressions, evaluated into consecutive registers from `insert`.
     pub(crate) record_exprs: Vec<Expr>,
     pub(crate) insert: SlotId,
+    /// The first register for a row's `eqg` keys.
+    pub(crate) eqg_keys: SlotId,
     /// Where each sorted record is read back into.
     pub(crate) record: SlotId,
     pub(crate) key_count: u16,
@@ -1866,6 +1869,7 @@ impl<'a> Lowerer<'a> {
             sorter,
             record_exprs,
             insert,
+            eqg_keys: self.alloc(keys.len())?.start,
             record,
             key_count,
             keys: group_keys,

@@ -1,5 +1,6 @@
 use crate::compare::{comparison_refused, contains_json, eqg_cmp, eqg_rows};
 use crate::error::{EngineError, Result};
+use crate::groups::Groups;
 use crate::plan::{SortKeys, SortOrder};
 use crate::value::ValueRef;
 use std::cmp::Ordering;
@@ -29,6 +30,10 @@ pub(crate) struct Sorter {
     position: usize,
     /// GROUP BY: where each group starts among the sorted records, ascending.
     group_starts: Vec<usize>,
+    /// GROUP BY: how many groups start at or before `position`.
+    started: usize,
+    /// GROUP BY: the groups whose rows are aggregated as they are read.
+    pub groups: Groups,
     /// GROUP BY: how many rows each record stands for, by insertion. It ends after the last record that stands for more
     /// than one, so it is empty when none does, and the records are no wider for it.
     weights: Vec<i64>,
@@ -50,6 +55,8 @@ impl Sorter {
             keys,
             position: 0,
             group_starts: Vec::new(),
+            started: 0,
+            groups: Groups::new(),
             weights: Vec::new(),
             json_keys: false,
             agg_error: None,
@@ -65,6 +72,7 @@ impl Sorter {
         self.order.clear();
         self.position = 0;
         self.group_starts.clear();
+        self.groups.reset();
         self.weights.clear();
         self.json_keys = false;
         self.agg_error = None;
@@ -139,6 +147,22 @@ impl Sorter {
         self.weights.get(record).copied().unwrap_or(1)
     }
 
+    /// The group of the row to insert, and whether the row is its first, so that it needs a record: see
+    /// [`Groups::join`].
+    pub fn join(&mut self, key: &[ValueRef<'_>], width: usize) -> Option<(usize, bool)> {
+        let Sorter { blocks, groups, .. } = self;
+        let record = self.width;
+        groups.join(key, width, |group| {
+            &blocks[group / BLOCK][group % BLOCK * record..][..key.len()]
+        })
+    }
+
+    /// The group that the current record is the first of, if its rows were aggregated as they were read.
+    pub fn current_group(&self) -> Option<usize> {
+        let record = self.inserted(self.position);
+        (record < self.groups.len()).then_some(record)
+    }
+
     /// Which record is at `position`, in sorted order once sorted.
     fn inserted(&self, position: usize) -> usize {
         // `order` is empty before a sort, and after one without keys
@@ -185,9 +209,11 @@ impl Sorter {
                         .find(|cmp| cmp.is_ne())
                         .unwrap_or(Ordering::Equal)
                 });
-                // Equal keys are now adjacent: a group starts wherever they change
+                // Equal keys are now adjacent: a group starts wherever they change, which is at every record when
+                // each is the first of its group
+                let distinct = self.groups.len() == self.len;
                 self.group_starts = (0..order.len())
-                    .filter(|&i| i == 0 || !eqg_rows(key(order[i - 1]), key(order[i])))
+                    .filter(|&i| i == 0 || distinct || !eqg_rows(key(order[i - 1]), key(order[i])))
                     .collect();
             }
             SortKeys::Order(orders) => {
@@ -210,6 +236,7 @@ impl Sorter {
         }
         self.order = order;
         self.position = 0;
+        self.started = 1;
         Ok(true)
     }
 
@@ -226,7 +253,7 @@ impl Sorter {
     /// Whether the current record starts a group: it is the first, or its GROUP BY keys are
     /// not `eqg` to the previous record's.
     pub fn new_group(&self) -> bool {
-        self.group_starts.binary_search(&self.position).is_ok()
+        self.started > 0 && self.group_starts.get(self.started - 1) == Some(&self.position)
     }
 
     /// Field `field` of each record of the group that just ended, in input order: the group
@@ -246,6 +273,9 @@ impl Sorter {
     /// Advance to the next record. Returns true if there is a next record.
     pub fn advance(&mut self) -> bool {
         self.position += 1;
+        if self.group_starts.get(self.started) == Some(&self.position) {
+            self.started += 1;
+        }
         self.position < self.len
     }
 }

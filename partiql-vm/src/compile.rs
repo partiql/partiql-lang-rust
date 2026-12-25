@@ -24,7 +24,7 @@
 use crate::arena::SlotId;
 use crate::catalog::CompilationContext;
 use crate::error::{count_u16, EngineError, Result};
-use crate::expr::{AggFunc, Expr, Inst, Program, ProgramBuilder, SubqueryCall};
+use crate::expr::{AggFunc, Expr, GroupSteps, Inst, Program, ProgramBuilder, SubqueryCall};
 use crate::graph_match::{GraphSiteCode, GroupSiteCode, Routine, SiteOutput};
 use crate::lower_ir::{
     self, Aggregate, Collect, Cond, Distinct, Filter, GraphSite, GroupAgg, GroupSite, Join,
@@ -232,7 +232,8 @@ impl Asm {
                 | Inst::DecrOrJump { target: t, .. }
                 | Inst::SkipRow { target: t, .. }
                 | Inst::Gosub { target: t, .. }
-                | Inst::SorterNext { target: t, .. } => *t = addr,
+                | Inst::SorterNext { target: t, .. }
+                | Inst::SorterGroupAccums { target: t, .. } => *t = addr,
                 other => unreachable!("not a jump: {other:?}"),
             }
         }
@@ -843,16 +844,17 @@ impl<'q> Emitter<'q> {
         Ok(())
     }
 
-    /// A sort-based GROUP BY. It reads all of its input into the sorter, then reads the
-    /// records back sorted, calling `row` (as subroutine OUTPUT) once per group:
+    /// GROUP BY. It reads all of its input into the sorter, then reads the records back
+    /// sorted, calling `row` (as subroutine OUTPUT) once per group:
     /// ```text
     ///         SorterReset; has_data = false; reset the accumulators
     ///         for each input row: evaluate its record (MISSING keys as NULL); SorterInsert
     ///         SorterSort, empty→done
     ///   read: SorterData
     ///         if SorterNewGroup: Gosub OUTPUT; AggReset; copy the keys
+    ///         SorterGroupAccums, the group's rows were aggregated as they were read→next
     ///         AggStep each aggregate (a DISTINCT one if HashInsert finds its input new)
-    ///         has_data = true
+    ///   next: has_data = true
     ///         SorterNext → read
     ///   last: Gosub OUTPUT             // the last group
     ///   done:
@@ -860,6 +862,9 @@ impl<'q> Emitter<'q> {
     /// Without keys the input is one group even when empty (`SELECT COUNT(*) FROM <<>>` is
     /// one row), so an empty sorter jumps to `last` rather than `done`. A group's keys are
     /// those of its first record (`1` and `1.0` are one group).
+    ///
+    /// Unless the query needs every row of a group (`group_steps`), SorterInsert makes a record only of a
+    /// group's first row, and steps the group's accumulators with each row, while there is room for groups.
     ///
     /// When the aggregates need no record after its row (`needs_no_records`), the sorter keeps none:
     /// ```text
@@ -913,17 +918,15 @@ impl<'q> Emitter<'q> {
                     e.asm.push(Inst::MissingToNull { dst, src: dst });
                 }
             }
-            if let Some((src, expr)) = &agg.weight {
-                e.emit_expr(expr, *src)?;
-                e.asm.push(Inst::SorterSetWeight {
-                    sorter_id,
-                    src: *src,
-                });
+            if let Some((dst, expr)) = &agg.weight {
+                e.emit_expr(expr, *dst)?;
             }
             e.asm.push(Inst::SorterInsert {
                 sorter_id,
                 src_reg: agg.insert,
                 reg_count: agg.record_exprs.len() as u16,
+                weight,
+                group: group_steps(agg).map(Box::new),
             });
             Ok(())
         })?;
@@ -943,9 +946,6 @@ impl<'q> Emitter<'q> {
             sorter_id,
             dst_reg: agg.record,
         });
-        if let Some(dst) = weight {
-            self.asm.push(Inst::SorterWeight { sorter_id, dst });
-        }
         if agg.key_count > 0 {
             self.asm.push(Inst::SorterNewGroup {
                 sorter_id,
@@ -964,6 +964,20 @@ impl<'q> Emitter<'q> {
             }
         }
         self.asm.bind(accumulate);
+        let aggregated = self.asm.label();
+        if group_steps(agg).is_some() {
+            self.asm.push_to(
+                Inst::SorterGroupAccums {
+                    sorter_id,
+                    accums: agg.accums.start,
+                    target: 0,
+                },
+                aggregated,
+            );
+        }
+        if let Some(dst) = weight {
+            self.asm.push(Inst::SorterWeight { sorter_id, dst });
+        }
         for group_agg in &agg.aggs {
             let skip = self.asm.label();
             if let Some(distinct) = &group_agg.distinct {
@@ -977,6 +991,7 @@ impl<'q> Emitter<'q> {
             self.emit_agg_steps(group_agg, weight, None);
             self.asm.bind(skip);
         }
+        self.asm.bind(aggregated);
         self.asm.load_const(agg.has_data, ValueOwned::Bool(true))?;
         self.asm.push_to(
             Inst::SorterNext {
@@ -1034,6 +1049,8 @@ impl<'q> Emitter<'q> {
                 sorter_id,
                 src_reg: sort.insert,
                 reg_count: key_count + sort.payload.len() as u16,
+                weight: None,
+                group: None,
             });
             Ok(())
         })?;
@@ -1186,6 +1203,8 @@ impl<'q> Emitter<'q> {
                     sorter_id,
                     src_reg: row,
                     reg_count: 1,
+                    weight: None,
+                    group: None,
                 });
                 self.asm.bind(close);
                 self.asm.push(Inst::CloseCursor { cursor_id: cursor });
@@ -1342,6 +1361,8 @@ impl<'q> Emitter<'q> {
                 sorter_id,
                 src_reg: record,
                 reg_count: row.len() as u16,
+                weight: None,
+                group: None,
             });
             Ok(())
         })?;
@@ -1403,6 +1424,25 @@ fn needs_no_records(agg: &Aggregate) -> bool {
             .aggs
             .iter()
             .all(|a| a.distinct.is_none() && !matches!(a.finalize, AggFunc::Min | AggFunc::Max))
+}
+
+/// How to aggregate a row as it is read, when its group needs no more than the accumulators: GROUP AS needs every row,
+/// and a DISTINCT aggregate the values it has taken.
+fn group_steps(agg: &Aggregate) -> Option<GroupSteps> {
+    if agg.group_as.is_some() || agg.aggs.iter().any(|a| a.distinct.is_some()) {
+        return None;
+    }
+    let steps = agg.aggs.iter().flat_map(|a| {
+        let input = a.input - agg.record + agg.insert;
+        a.steps
+            .iter()
+            .map(move |&(func, accum)| (func, accum, input))
+    });
+    Some(GroupSteps {
+        key: agg.eqg_keys,
+        accums: agg.accums.clone(),
+        steps: steps.collect(),
+    })
 }
 
 /// Every cursor an operator's subtree reads.

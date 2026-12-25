@@ -6,6 +6,7 @@ use crate::aggregate;
 use crate::arena::{Arena, ArenaMark};
 use crate::builtins::BuiltinFunctions;
 use crate::catalog::ExecutionContext;
+use crate::compare::eqg_key;
 use crate::error::{EngineError, Result};
 use crate::expr::{Coercion, Inst, Program};
 use crate::hash_table::HashTable;
@@ -1233,6 +1234,8 @@ impl<'vm> QueryIterator<'vm> {
                     sorter_id,
                     src_reg,
                     reg_count,
+                    weight,
+                    group,
                 } => {
                     let sorter = match self.vm.sorters.get_mut(*sorter_id as usize) {
                         Some(Some(s)) => s,
@@ -1258,10 +1261,55 @@ impl<'vm> QueryIterator<'vm> {
                             copy_value_ref_to_bank(value, bank),
                         )
                     };
+                    let weight = match weight.map(|reg| regs[reg as usize]) {
+                        Some(ValueRef::I64(weight)) => weight,
+                        _ => 1,
+                    };
+                    if let Some(group) = group.as_ref().filter(|_| sorter.groups.has_room()) {
+                        let key = group.key as usize..group.key as usize + group_keys;
+                        for (reg, key) in (start..).zip(key.clone()) {
+                            regs[key] = match eqg_key(regs[reg], &banks[1]) {
+                                Ok(key) => key,
+                                Err(e) => return Some(Err(e)),
+                            };
+                        }
+                        for reg in &mut regs[start + group_keys..start + count] {
+                            *reg = match variant::lower(*reg, &banks[1]) {
+                                Ok(value) => value,
+                                Err(e) => return Some(Err(e)),
+                            };
+                        }
+                        let accums = group.accums.start as usize..group.accums.end as usize;
+                        if let Some((index, new)) = sorter.join(&regs[key], accums.len()) {
+                            let strict = self.vm.compiled.mode == EvaluationMode::Strict;
+                            let groups = &mut sorter.groups;
+                            regs[accums.clone()].copy_from_slice(groups.accums(index));
+                            for &(func, accum, input) in &group.steps {
+                                let input = regs[input as usize];
+                                let accum = &mut regs[accum as usize..];
+                                if let Err(e) =
+                                    aggregate::step_times(func, accum, input, weight, strict)
+                                {
+                                    groups.fail(index, e);
+                                }
+                            }
+                            let kept = groups.accums_mut(index).iter_mut();
+                            for (kept, &value) in kept.zip(&regs[accums]) {
+                                // MIN and MAX may keep a value that lives only as long as its row
+                                if !same_storage(kept, &value) {
+                                    *kept = copy(value);
+                                }
+                            }
+                            if !new {
+                                continue;
+                            }
+                        }
+                    }
+                    sorter.set_weight(weight);
                     let row = &regs[start..start + count];
                     // A GROUP BY key is grouped by its `eqg` key (made in scratch, then copied)
                     for reg in &row[..group_keys] {
-                        match crate::compare::eqg_key(*reg, &banks[1]) {
+                        match eqg_key(*reg, &banks[1]) {
                             Ok(key) => sorter.push(copy(key)),
                             Err(e) => return Some(Err(e)),
                         }
@@ -1282,12 +1330,21 @@ impl<'vm> QueryIterator<'vm> {
                     sorter.end_record(count);
                 }
 
-                Inst::SorterSetWeight { sorter_id, src } => {
-                    if let (Some(Some(sorter)), ValueRef::I64(weight)) = (
-                        self.vm.sorters.get_mut(*sorter_id as usize),
-                        regs[*src as usize],
-                    ) {
-                        sorter.set_weight(weight);
+                Inst::SorterGroupAccums {
+                    sorter_id,
+                    accums,
+                    target,
+                } => {
+                    let sorter = self.vm.sorters.get_mut(*sorter_id as usize);
+                    let sorter = sorter.and_then(Option::as_mut);
+                    let group = sorter.and_then(|s| Some((s.current_group()?, &mut s.groups)));
+                    if let Some((index, groups)) = group {
+                        if let Some(e) = groups.take_error(index) {
+                            return Some(Err(e));
+                        }
+                        let kept = groups.accums(index);
+                        regs[*accums as usize..][..kept.len()].copy_from_slice(kept);
+                        self.vm.ip = *target as usize;
                     }
                 }
 
@@ -1502,12 +1559,11 @@ impl<'vm> QueryIterator<'vm> {
                     let strict = self.vm.compiled.mode == EvaluationMode::Strict;
                     let weight = weight_reg.map(|reg| regs[reg as usize]);
                     let accum = &mut regs[*accum_reg as usize..];
-                    let stepped = match weight {
-                        Some(ValueRef::I64(times)) if times != 1 => {
-                            aggregate::step_repeated(*func, accum, input, times, strict)
-                        }
-                        _ => aggregate::step(*func, accum, input, strict),
+                    let times = match weight {
+                        Some(ValueRef::I64(times)) => times,
+                        _ => 1,
                     };
+                    let stepped = aggregate::step_times(*func, accum, input, times, strict);
                     match (stepped, sorter_id) {
                         (Ok(()), _) => {}
                         (Err(e), None) => return Some(Err(e)),
@@ -1739,6 +1795,22 @@ fn copy_key(key: &[ValueRef<'_>], bank: &Arena) -> Vec<ValueRef<'static>> {
             unsafe { std::mem::transmute::<ValueRef<'_>, ValueRef<'static>>(copied) }
         })
         .collect()
+}
+
+/// Whether two values are one: the same bytes or elements in the same place, not only equal ones. It is false for a value
+/// that is held in a register.
+fn same_storage(a: &ValueRef<'_>, b: &ValueRef<'_>) -> bool {
+    match (a, b) {
+        (ValueRef::Str(a), ValueRef::Str(b)) => std::ptr::eq(*a, *b),
+        (ValueRef::Bytes(a), ValueRef::Bytes(b)) | (ValueRef::Json(a), ValueRef::Json(b)) => {
+            std::ptr::eq(*a, *b)
+        }
+        (ValueRef::List(a), ValueRef::List(b)) | (ValueRef::Bag(a), ValueRef::Bag(b)) => {
+            std::ptr::eq(*a, *b)
+        }
+        (ValueRef::Tuple(a), ValueRef::Tuple(b)) => std::ptr::eq(*a, *b),
+        _ => false,
+    }
 }
 
 /// Copy a ValueRef's data into the given arena bank, returning a new ValueRef
