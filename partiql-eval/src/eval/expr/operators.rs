@@ -406,7 +406,7 @@ impl BindEvalExpr for EvalOpBinary {
                                 // refused, as RFC 0107 doesn't specify how JSON compares.
                                 let lhs_json = lhs.contains_json();
                                 let ret = iter.try_fold(Boolean(false), |accum, elem| {
-                                    match &*elem.lower().unwrap_or(Cow::Borrowed(elem)) {
+                                    match &*lowered(elem) {
                                         // found null/missing; return `Null` if `lhs` is not subsequently found
                                         Null | Missing => ControlFlow::Continue(Null),
                                         x if lhs_json || x.contains_json() => {
@@ -626,6 +626,93 @@ impl BindEvalExpr for EvalFnCardinality {
             _ => Missing,
         })
     }
+}
+
+/// `row IN rows`, whose right side is a SQL `SELECT` of several columns or of `*`: true if the
+/// values of a row equal those of the left side one by one, else NULL if that is unknown for some
+/// row, else false (SQL:2023 part 2, 8.4 SR 5 and 8.9 GR 2).
+///
+/// SQL refuses a left side with another number of values from their static types, which PartiQL
+/// may not know. Such a row is not equal, as in PartiQL Kotlin.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct EvalFnInRows {}
+
+impl BindEvalExpr for EvalFnInRows {
+    fn bind<const STRICT: bool>(
+        self,
+        args: Vec<Box<dyn EvalExpr>>,
+    ) -> Result<Box<dyn EvalExpr>, BindError> {
+        EvalExprWrapper::create_checked::<{ STRICT }, 2, InArgChecker<STRICT>>(
+            BinaryValueExpr::default(),
+            [PartiqlShape::Dynamic, PartiqlShape::Dynamic],
+            args,
+            |lhs, rows, ctx| {
+                let Some(rows) = rows.sequence_iter() else {
+                    return Null;
+                };
+                // The operands are decoded already, but not the values in them
+                let with_json = |value: Cow<'_, Value>| {
+                    let json = value.contains_json();
+                    (value, json)
+                };
+                let one = [with_json(Cow::Borrowed(lhs))];
+                let elements: Vec<_> = match lhs {
+                    Value::List(elements) => elements.iter().map(lowered).map(with_json).collect(),
+                    _ => vec![],
+                };
+                let mut found = Boolean(false);
+                for row in rows {
+                    let row = &*lowered(row);
+                    let columns = match row {
+                        Value::Tuple(tuple) => tuple.len(),
+                        Value::List(list) => list.len(),
+                        _ => continue,
+                    };
+                    let expected = if columns == 1 { &one[..] } else { &elements };
+                    if columns == 0 || columns != expected.len() {
+                        continue;
+                    }
+                    let equal = match row {
+                        Value::Tuple(tuple) => row_equal(expected, tuple.values(), ctx),
+                        _ => row_equal(expected, row.iter(), ctx),
+                    };
+                    match equal {
+                        Boolean(true) | Missing => return equal,
+                        Null => found = Null,
+                        _ => {}
+                    }
+                }
+                found
+            },
+        )
+    }
+}
+
+/// `value`, with a variant decoded as the value it holds.
+fn lowered(value: &Value) -> Cow<'_, Value> {
+    value.lower().unwrap_or(Cow::Borrowed(value))
+}
+
+/// Whether the values of a row equal `expected` one by one: true, false, or NULL if that is
+/// unknown. MISSING if a pair holds a value of type JSON, which no `=` compares. `expected` has
+/// each value with whether it holds one.
+fn row_equal<'a>(
+    expected: &[(Cow<'_, Value>, bool)],
+    row: impl Iterator<Item = &'a Value>,
+    ctx: &dyn EvalContext,
+) -> Value {
+    let mut found = Boolean(true);
+    for ((a, a_json), b) in expected.iter().zip(row.map(lowered)) {
+        if a.is_absent() || b.is_absent() {
+            found = Null;
+        } else if *a_json || b.contains_json() {
+            refuse_json(ctx, feature::COMPARISON);
+            return Missing;
+        } else if equal(a, &b) != Boolean(true) {
+            return Boolean(false);
+        }
+    }
+    found
 }
 
 /// Represents PartiQL's `COLL_TO_SCALAR` coercion (spec §9.1): a collection consisting of a

@@ -12,7 +12,7 @@ pub use canonical::GraphPayload;
 pub use index::{EdgeEnds, GraphIndex, Step};
 pub use partiql_graph_store::{Adjacent, EdgeDirection};
 pub use store::property_value;
-pub use tables::TopologyBuilder;
+pub use tables::{ElementIds, TopologyBuilder};
 pub use topology::GraphTopology;
 
 mod canonical;
