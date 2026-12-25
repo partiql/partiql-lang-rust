@@ -7,7 +7,7 @@
 //! fields it loads, every register the query uses (from one allocator), and every
 //! expression, already lowered to register references. Emission only walks the tree.
 
-use crate::aggregate::SUM_REGS;
+use crate::aggregate;
 use crate::arena::SlotId;
 use crate::catalog::CompilationContext;
 use crate::error::{count_u16, EngineError, Result};
@@ -331,15 +331,18 @@ pub(crate) struct Cond {
     pub(crate) expr: Expr,
 }
 
-/// A sort-based GROUP BY. Each row of `input` is evaluated into a record (its group keys,
-/// then its aggregate inputs) and inserted into `sorter`. The sorted records are then read
-/// back, and each run of equal keys is folded into the aggregates: one row per group.
+/// GROUP BY. Each row of `input` is evaluated into a record (its group keys, then its aggregate
+/// inputs) and inserted into `sorter`, or folded into the aggregates of its group if that has a
+/// record and needs no more (see `Groups`). The sorted records are then read back, and each run of
+/// equal keys is folded into the aggregates: one row per group, in the order of the keys.
 pub(crate) struct Aggregate {
     pub(crate) input: Op,
     pub(crate) sorter: u16,
     /// The record's expressions, evaluated into consecutive registers from `insert`.
     pub(crate) record_exprs: Vec<Expr>,
     pub(crate) insert: SlotId,
+    /// The first register for a row's `eqg` keys.
+    pub(crate) eqg_keys: SlotId,
     /// Where each sorted record is read back into.
     pub(crate) record: SlotId,
     pub(crate) key_count: u16,
@@ -2280,11 +2283,7 @@ impl<'a> Lowerer<'a> {
                 false => None,
             };
             let func = agg_func(&agg.func)?;
-            let regs = match func {
-                AggFunc::Sum | AggFunc::Avg => SUM_REGS,
-                _ => 1,
-            };
-            let accum = self.alloc(regs)?.start;
+            let accum = self.alloc(aggregate::accums(func))?.start;
             let mut steps = vec![(func, accum)];
             // AVG keeps a count after its sum
             if let AggFunc::Avg = func {
@@ -2340,6 +2339,7 @@ impl<'a> Lowerer<'a> {
             sorter,
             record_exprs,
             insert,
+            eqg_keys: self.alloc(keys.len())?.start,
             record,
             key_count,
             keys: group_keys,
