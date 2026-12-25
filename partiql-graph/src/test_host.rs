@@ -21,8 +21,9 @@ pub(crate) struct TestHost {
     pub(crate) seeds: Vec<(String, FilterId, Vec<u64>)>,
     /// Whether [`GraphHost::proven_where`] has a proof of every filter.
     pub(crate) proven: bool,
-    /// The node that breaks that proof, if any, and how many nodes it was asked about.
+    /// The node that breaks that proof, if any.
     pub(crate) broken_at: Option<u64>,
+    /// How many nodes the test of [`GraphHost::proven_where`] was asked about.
     pub(crate) proven_tests: Cell<usize>,
     /// What [`GraphHost::failed`] answers.
     pub(crate) failed: Rc<Cell<bool>>,

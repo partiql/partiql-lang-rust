@@ -7,7 +7,6 @@ use crate::plan::{
     PathPatternMatch, SearchPrefix, TripleStepMatch, ValueFilter,
 };
 use crate::search::{PathProgram, Search};
-use crate::store_engine::no_where;
 use crate::string_graph::StringGraphTypes;
 use crate::types::GraphTypes;
 use crate::unroll::Unrolled;
@@ -194,7 +193,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             groups: Some(Groups {
                 variable,
                 matches: FxIndexMap::default(),
-                last: 0,
+                last: None,
             }),
         };
         let done = if counts_last_level(&matcher) {
@@ -712,9 +711,15 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// `filters` then apply to each whole path.
     ///
     /// With `count`, the paths of the last level are counted into it, not kept, and the
-    /// binding has no paths. Every charge, check and filter before the count runs as without
-    /// it. The caller passes it only when every filter is `Always`, so the set of paths below
-    /// would keep each path.
+    /// binding has no paths. The caller passes it only when every filter is `Always`, so the set
+    /// of paths below would keep each path.
+    ///
+    /// The last step may be counted from each path as soon as the step before reaches it, and
+    /// not after that step has extended every path. The rows, the work of a query that succeeds
+    /// and the errors that a WHERE records are the same in both orders. The order of the store
+    /// reads, the charges and the counts of the two steps is not. So a query that has two reasons
+    /// to stop, of a budget that runs out, a store that fails and a count that is too large, may
+    /// stop for either.
     fn eval_series(
         &self,
         steps: Vec<TripleStepMatch<GT>>,
@@ -810,11 +815,11 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             let (edge_pos, node_pos) = (2 * k + 1, 2 * k + 2);
             let mut extended = vec![];
             // The last step, counted as soon as a path reaches it, so that the path is not kept.
-            // A WHERE of this step is evaluated for every path before the last step is charged,
-            // so that a budget error does not hide an error it records.
+            // Only when this step evaluates no WHERE: otherwise a budget error from the last
+            // step's count could come before an error that a later expansion of this step records.
             let next = steps
                 .get(k + 1)
-                .filter(|_| factored && k + 1 == last_step && no_where(step));
+                .filter(|_| factored && k + 1 == last_step && step.has_no_where());
             for path in &paths {
                 let from = path.tail.last().map(|(_, n)| n).unwrap_or(&path.head);
                 if factored && k == last_step {
@@ -935,26 +940,31 @@ impl<GT: GraphTypes> Default for Count<'_, GT> {
 struct Groups<'v, GT: GraphTypes> {
     variable: &'v str,
     matches: FxIndexMap<GroupElement<GT>, usize>,
-    /// The position in `matches` of the group added to last.
-    last: usize,
+    /// The position in `matches` of the group added to last, if any.
+    last: Option<usize>,
 }
 
 impl<GT: GraphTypes> Groups<'_, GT> {
     /// Adds `found` matches of `element`. The caller has checked that their sum fits.
     fn add(&mut self, element: &GraphElement<'_, GT>, found: usize) {
-        let element = match *element {
-            GraphElement::Node(n) => GroupElement::Node(n.clone()),
-            GraphElement::Edge(e) => GroupElement::Edge(e.clone()),
-        };
         // The paths from one head come together, so the group is often the last one.
-        if let Some((last, matches)) = self.matches.get_index_mut(self.last) {
-            if *last == element {
+        let last = self.last.and_then(|at| self.matches.get_index_mut(at));
+        if let Some((last, matches)) = last {
+            let same = match (last, element) {
+                (GroupElement::Node(last), GraphElement::Node(n)) => last == *n,
+                (GroupElement::Edge(last), GraphElement::Edge(e)) => last == *e,
+                _ => false,
+            };
+            if same {
                 *matches += found;
                 return;
             }
         }
-        let entry = self.matches.entry(element);
-        self.last = entry.index();
+        let entry = self.matches.entry(match *element {
+            GraphElement::Node(n) => GroupElement::Node(n.clone()),
+            GraphElement::Edge(e) => GroupElement::Edge(e.clone()),
+        });
+        self.last = Some(entry.index());
         *entry.or_default() += found;
     }
 }
