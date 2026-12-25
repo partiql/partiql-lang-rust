@@ -415,7 +415,7 @@ fn push_rows(
     mut check: impl FnMut() -> Result<(), EngineError>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     for encoded in rows {
-        check().map_err(|e| engine_error(&e))?;
+        check().map_err(|e| format!("Error: {}", engine_error(&e)))?;
         writer
             .push_row(encoded)
             .map_err(|e| format!("Error: {e}"))?;
@@ -704,7 +704,7 @@ mod tests {
                 left -= 1;
                 Ok(())
             });
-            assert_eq!(stopped.unwrap_err().to_string(), "interrupted");
+            assert_eq!(stopped.unwrap_err().to_string(), "Error: interrupted");
             drop(writer);
             let txn = db.read_txn().unwrap();
             let rows = db.open_table(&txn, "t").unwrap().len(&txn).unwrap();

@@ -857,6 +857,13 @@ mod tests {
         assert!(e.to_string().contains("the disk may be full"), "{e}");
     }
 
+    #[test]
+    fn a_database_with_every_table_says_how_many_it_holds() {
+        let e = StorageError::Heed(heed::Error::Mdb(heed::MdbError::DbsFull));
+        let text = "the database is full: it holds at most 512 tables, its system tables included";
+        assert_eq!(e.to_string(), text);
+    }
+
     /// Open a DB and bootstrap `_tables` so user-table creates can proceed.
     fn open_bootstrapped(path: &std::path::Path) -> HeedDB {
         let db = HeedDB::open(path).unwrap();

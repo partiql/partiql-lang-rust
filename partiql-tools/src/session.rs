@@ -33,7 +33,7 @@ pub use crate::session::render::{
     flush_debug, render_outcome_ion, render_outcome_text, render_query_ion, render_query_text,
     render_statement_timing, render_total_timing,
 };
-pub use crate::session::script::{parse_script, Script};
+pub use crate::session::script::{parse_script, script_entries, Script};
 
 /// The unit of work `PqliteSession::run` dispatches on. Rendering choices
 /// (output format, timing footer, etc.) are the caller's — session only cares

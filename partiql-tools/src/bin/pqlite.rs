@@ -11,9 +11,9 @@ use partiql_tools::row_codec::{
 };
 use partiql_tools::session::{
     flush_debug, normalize_query, parse_script, render_outcome_ion, render_outcome_text,
-    render_query_ion, render_query_text, render_statement_timing, render_total_timing, DebugFlags,
-    GraphSettings, OutputFormat, PqliteSession, RunOutcome, Script, StatementTiming,
-    DEFAULT_MAX_MATCH_WORK,
+    render_query_ion, render_query_text, render_statement_timing, render_total_timing,
+    script_entries, DebugFlags, GraphSettings, OutputFormat, PqliteSession, RunOutcome, Script,
+    StatementTiming, DEFAULT_MAX_MATCH_WORK,
 };
 use partiql_tools::storage::DEFAULT_MAX_DB_BYTES;
 
@@ -85,7 +85,7 @@ struct Cli {
 
     /// The most bytes the database file may grow to, or a number with K, M, G or T. The file only
     /// takes the space it uses. Lower it where a process may reserve little memory address space.
-    #[arg(long, global = true, value_name = "SIZE", default_value_t = DEFAULT_MAX_DB_BYTES,
+    #[arg(long, global = true, value_name = "SIZE", default_value = DEFAULT_MAX_DB_SIZE,
           value_parser = parse_size)]
     max_db_size: usize,
 
@@ -93,18 +93,28 @@ struct Cli {
     command: CliCommand,
 }
 
-/// A number of bytes, or of K, M, G or T: 1024 bytes, and 1024 times each before it.
+/// [`DEFAULT_MAX_DB_BYTES`] as a user writes it.
+const DEFAULT_MAX_DB_SIZE: &str = match DEFAULT_MAX_DB_BYTES >> 30 {
+    64 => "64G",
+    _ => "1G",
+};
+
+/// A number of bytes, or of K, M, G or T: 1024 bytes, and 1024 times each before it. `64GB` and
+/// `64GiB` are `64G`.
 fn parse_size(text: &str) -> Result<usize, String> {
     let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     let shift = match text[digits.len()..].to_ascii_uppercase().as_str() {
-        "" => 0,
-        "K" => 10,
-        "M" => 20,
-        "G" => 30,
-        "T" => 40,
+        "" | "B" => 0,
+        "K" | "KB" | "KIB" => 10,
+        "M" | "MB" | "MIB" => 20,
+        "G" | "GB" | "GIB" => 30,
+        "T" | "TB" | "TIB" => 40,
         _ => return Err("write a number of bytes, or a number with K, M, G or T".to_string()),
     };
     let size = digits.parse::<usize>().map_err(|e| e.to_string())?;
+    if size == 0 {
+        return Err("the size must be more than 0".to_string());
+    }
     1usize
         .checked_shl(shift)
         .and_then(|unit| size.checked_mul(unit))
@@ -389,6 +399,11 @@ fn undotted_command(entry: &str) -> Option<&'static str> {
         .find(|command| command[1..].eq_ignore_ascii_case(word))
 }
 
+/// Whether a whole line of a script is a meta-command, with or without its dot.
+fn is_command_line(line: &str) -> bool {
+    line.trim_start().starts_with('.') || undotted_command(line).is_some()
+}
+
 /// Marks a REPL entry as complete when it ends with `;` or is a meta-command; anything
 /// else keeps reading on the next line.
 struct PqliteValidator;
@@ -396,10 +411,7 @@ struct PqliteValidator;
 impl Validator for PqliteValidator {
     fn validate(&self, line: &str) -> ValidationResult {
         let trimmed = line.trim_end();
-        if trimmed.trim_start().starts_with('.')
-            || trimmed.ends_with(';')
-            || undotted_command(trimmed).is_some()
-        {
+        if is_command_line(trimmed) || trimmed.ends_with(';') {
             ValidationResult::Complete
         } else {
             ValidationResult::Incomplete
@@ -453,6 +465,7 @@ fn print_help() {
     );
     println!("  .quit         Exit the REPL (alias: .exit)");
     println!("  .exit         Exit the REPL (alias: .quit)");
+    println!("help, exit and quit work without the dot too, on a line of their own.");
     println!();
     println!("To run a query, type any PartiQL statement ending in ';' and press Enter.");
     println!(
@@ -620,7 +633,7 @@ fn run_stdin(session: &mut PqliteSession) -> bool {
         return false;
     }
     let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
-    for entry in script_entries(&script) {
+    for entry in script_entries(&script, is_command_line) {
         match handle_entry(session, entry, &mut stdout, &mut stderr) {
             EntryOutcome::Continue => {}
             EntryOutcome::Failed => return false,
@@ -628,23 +641,6 @@ fn run_stdin(session: &mut PqliteSession) -> bool {
         }
     }
     true
-}
-
-/// Splits `script` before and after each line that is a meta-command. A line that starts with `.`
-/// inside a statement is part of it.
-fn script_entries(script: &str) -> Vec<&str> {
-    let (mut entries, mut start, mut at) = (vec![], 0, 0);
-    for line in script.split_inclusive('\n') {
-        let before = script[start..at].trim_end();
-        if line.trim_start().starts_with('.') && (before.is_empty() || before.ends_with(';')) {
-            entries.push(before);
-            entries.push(line);
-            start = at + line.len();
-        }
-        at += line.len();
-    }
-    entries.push(&script[start..]);
-    entries
 }
 
 /// Per-statement errors are reported but never terminate the session.
@@ -827,21 +823,19 @@ mod tests {
     }
 
     #[test]
-    fn a_script_splits_only_at_meta_commands() {
-        let script = "SELECT 1\n;\n.budget 5\nSELECT '\n.x\n';SELECT 2";
-        assert_eq!(
-            script_entries(script),
-            ["SELECT 1\n;", ".budget 5\n", "SELECT '\n.x\n';SELECT 2"]
-        );
-        assert_eq!(script_entries(".help"), ["", ".help", ""]);
-    }
-
-    #[test]
     fn sizes_take_a_unit() {
-        for (text, bytes) in [("5", 5), ("2k", 2048), ("64G", 64 << 30), ("1T", 1 << 40)] {
+        for (text, bytes) in [
+            ("5", 5),
+            ("2k", 2048),
+            ("64G", 64 << 30),
+            ("1T", 1 << 40),
+            ("3GB", 3 << 30),
+            ("3GiB", 3 << 30),
+            (DEFAULT_MAX_DB_SIZE, DEFAULT_MAX_DB_BYTES),
+        ] {
             assert_eq!(parse_size(text), Ok(bytes), "{text}");
         }
-        for text in ["", "G", "1X", "1.5G", "-1", "99999999999999T"] {
+        for text in ["", "0", "0G", "G", "1X", "1.5G", "-1", "99999999999999T"] {
             assert!(parse_size(text).is_err(), "{text}");
         }
     }

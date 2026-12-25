@@ -7,6 +7,7 @@ use partiql_common::quote::quoted_name;
 use partiql_vm::EngineError;
 
 use crate::common::TABLE_FUNCTIONS;
+use crate::highlight::{classify, Category, Classified};
 use crate::session::engine_error::engine_error;
 use crate::storage::HeedDB;
 
@@ -71,20 +72,29 @@ pub(super) fn table(db: &HeedDB, name: &str) -> String {
 
 fn did_you_mean(name: &str, names: Option<Vec<String>>) -> String {
     match closest(name, names.iter().flatten().map(String::as_str)) {
-        // A bare name reads as lowercase
-        Some(found) if found.to_lowercase() == found => format!(". Did you mean {found}?"),
+        Some(found) if is_bare(found) => format!(". Did you mean {found}?"),
         Some(found) => format!(". Did you mean {}?", quoted_name(found)),
         None => String::new(),
     }
+}
+
+/// Whether `name` names itself without quotes: it is no keyword, and a bare name reads as lowercase.
+fn is_bare(name: &str) -> bool {
+    let words = classify(name);
+    let is_word = |w: &Classified| w.category == Category::Identifier && w.span.len() == name.len();
+    words.len() == 1 && words.iter().all(is_word) && name.to_lowercase() == name
 }
 
 /// The name in `names` with the fewest typing mistakes from `name`, ignoring case: at most one for
 /// every three characters.
 fn closest<'n>(name: &str, names: impl IntoIterator<Item = &'n str>) -> Option<&'n str> {
     let name = name.to_lowercase();
-    let most = (name.chars().count() / 3).max(1);
+    let length = name.chars().count();
+    let most = (length / 3).max(1);
     names
         .into_iter()
+        // At least this many mistakes, so a very long name costs no search
+        .filter(|n| n.chars().count().abs_diff(length) <= most)
         .map(|n| (strsim::osa_distance(&name, &n.to_lowercase()), n))
         .filter(|(mistakes, n)| *mistakes <= most && *mistakes < n.chars().count())
         .min()
@@ -199,6 +209,10 @@ mod tests {
         ] {
             assert_eq!(closest(typed, names), found, "{typed}");
         }
+        let mean = |name, found: &str| did_you_mean(name, Some(vec![found.to_string()]));
+        assert_eq!(mean("ordr", "order"), ". Did you mean \"order\"?");
+        assert_eq!(mean("my table", "my-table"), ". Did you mean \"my-table\"?");
+        assert_eq!(mean("orders1", "orders"), ". Did you mean orders?");
         assert_eq!(function("uper"), ". Did you mean upper?");
         assert_eq!(function("frobnicate"), "");
     }

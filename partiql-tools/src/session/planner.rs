@@ -255,7 +255,7 @@ pub(super) fn drain_source(
     match vm.execute() {
         Ok(partiql_vm::ExecutionResult::Query(mut source)) => {
             while let Some(r) = source.next() {
-                interrupt::check().map_err(|e| engine_error(&e))?;
+                interrupt::check().map_err(|e| format!("Error: {}", engine_error(&e)))?;
                 let row =
                     r.map_err(|e| format!("Error: {}", StorageError::Execution(engine_error(&e))))?;
                 let codec_error = |e| format!("Error: {}", StorageError::Codec(format!("{e}")));

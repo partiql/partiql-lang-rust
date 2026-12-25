@@ -2477,6 +2477,10 @@ fn scripts_run_from_a_file_and_from_stdin() {
         out.starts_with("graph match limit: 7 ") && out.ends_with("<<\n  1,\n  2\n>>\n"),
         "{out}"
     );
+    let script = "SELECT VALUE a FROM t; -- both\n-- a limit\n.match-work 7\nexit\nnot a query";
+    let (code, out, err) = run_in(dir.path(), &open, script);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("graph match limit: 7 "), "{out}");
     let (code, out, err) = run_in(dir.path(), &open, "SELECT * FROM ghost;\n.budget\n");
     assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
     assert!(err.contains("Table 'ghost' not found"), "{err}");

@@ -92,6 +92,7 @@ pqlite open [--no-color] <db>                 # REPL against <db>
 pqlite open <db> < script.sql                 # run a script of statements and REPL commands
 pqlite exec [--db <path>] [--format text|ion|none] "<stmt>[; <stmt>...]"
 pqlite exec [--db <path>] --file script.sql   # run the statements in a file
+pqlite --max-db-size 200G open <db>           # let the file grow past 64 GiB
 pqlite --version
 pqlite --debug ast,plan,program ...           # or --debug all (alias '*')
 pqlite completions <shell>                    # print a shell completion script (see Installation)
@@ -563,8 +564,8 @@ writes, so it can keep using a graph from before the change. Close it first.
 
 **Size of a database**
 
-A database file grows as it is used, up to `--max-db-size`: 64 GiB by default on 64-bit macOS and
-Linux, and 1 GiB elsewhere. pqlite reserves this much address space, not disk space or memory. A
+A database file grows as it is used, up to `--max-db-size`: 64 GiB by default on 64-bit Unix,
+such as macOS and Linux, and 1 GiB elsewhere. pqlite reserves this much address space, not disk space or memory. A
 write that would pass the limit, or that fills the disk, fails as a whole, and the rows from before
 stay. The size is not stored in the file, so give the option each time, as in
 `pqlite --max-db-size 200G open big.pqlite`. A file larger than the limit still opens for reading.
