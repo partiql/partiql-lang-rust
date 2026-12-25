@@ -106,14 +106,16 @@ fn row_to_value_within(
 
 /// The `columns` columns named `c0`, `c1`, ... of one VM row. The VM gives no register for a
 /// MISSING column, so a column the row does not have is MISSING. A row that would copy more than
-/// `room` bytes is an error with the text [`TOO_LARGE`], before the copy.
+/// `room` bytes is an error with the text [`TOO_LARGE`], before the copy. Also returns the bytes
+/// that it did copy.
 pub(super) fn row_to_columns(
     row: &partiql_vm::value::RegisterReader<'_>,
     shape: &partiql_vm::value::Shape,
     columns: usize,
     room: usize,
-) -> Result<Vec<Value>, RowConvertError> {
-    let Value::Tuple(tuple) = row_to_value_within(row, shape, &mut Some(room))? else {
+) -> Result<(Vec<Value>, usize), RowConvertError> {
+    let mut left = Some(room);
+    let Value::Tuple(tuple) = row_to_value_within(row, shape, &mut left)? else {
         return Err(RowConvertError("the row has no columns".to_string()));
     };
     let mut values = vec![Value::Missing; columns];
@@ -123,7 +125,7 @@ pub(super) fn row_to_columns(
             .and_then(|i| values.get_mut(i))
             .ok_or_else(|| RowConvertError("the row has an unknown column".to_string()))? = value;
     }
-    Ok(values)
+    Ok((values, room - left.unwrap_or(room)))
 }
 
 fn value_view_to_value(
