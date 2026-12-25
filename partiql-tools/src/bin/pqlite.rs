@@ -273,6 +273,8 @@ fn main() {
                 &mut |_, _| {},
             ) {
                 let _ = writeln!(stderr, "{e}");
+                // An exit drops nothing, and the drop closes the database
+                drop(session);
                 std::process::exit(1);
             }
         }
@@ -281,6 +283,7 @@ fn main() {
             if std::io::stdin().is_terminal() {
                 run_repl(&mut session, &db, color_enabled(no_color), None);
             } else if !run_stdin(&mut session) {
+                drop(session);
                 std::process::exit(1);
             }
         }
