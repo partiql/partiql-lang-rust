@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm: `_1`, `_2`, ... name the SELECT items that have no name, and items with a name no longer count: `SELECT a, COUNT(*)` gives `a` and `_1`, where it gave `a` and `_2` ([#1020](https://github.com/partiql/partiql-lang-rust/pull/1020)).
 - *BREAKING* partiql-eval, partiql-vm (EXPERIMENTAL): a scalar `SELECT` subquery without rows is NULL, as in SQL, where it was MISSING ([#1019](https://github.com/partiql/partiql-lang-rust/pull/1019)).
 - partiql-vm (EXPERIMENTAL): the compiler's error for a name that nothing binds is `unresolved variable x`, without the scope's debug form ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
 - pqlite (EXPERIMENTAL): a database may grow to 64 GiB on 64-bit Unix, set with `--max-db-size`, and a session can use 512 tables. The limits were 1 GiB and 128 ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).

@@ -1271,13 +1271,13 @@ fn test_dynamic_from_looks_for_a_table_first_only_for_an_enclosing_name() {
 }
 
 #[test]
-fn test_unnamed_select_items_are_named_by_position() {
+fn test_unnamed_select_items_are_named_in_order() {
     let plan = lower_static("SELECT e.a, e.b + 1, 2 FROM example AS e").expect("lower");
     let names: Vec<&str> = project_exprs(&plan)
         .iter()
         .map(|(n, _)| n.as_str())
         .collect();
-    assert_eq!(names, ["a", "_2", "_3"]);
+    assert_eq!(names, ["a", "_1", "_2"]);
 }
 
 #[test]
