@@ -111,6 +111,8 @@ pub enum StatementOutcome {
     DropTable {
         table_name: BindingsName<'static>,
         canonical_key: String,
+        /// False if there was no such table, which only `IF EXISTS` allows.
+        dropped: bool,
         timing: StatementTiming,
         debug: DebugCapture,
     },

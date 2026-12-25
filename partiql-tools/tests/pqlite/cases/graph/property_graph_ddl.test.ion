@@ -229,7 +229,7 @@ CREATE PROPERTY GRAPH g
 }
 {
   sql: '''SELECT * FROM GRAPH_TABLE (g MATCH (a) COLUMNS (1 AS x1))''',
-  expect: { error: "unresolved var CaseInsensitive(\\\"g\\\")" }
+  expect: { error: "'g' is not a table, property graph or variable here" }
 }
 
 // The DDL words are not reserved: they still name tables and aliases.

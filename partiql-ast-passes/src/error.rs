@@ -60,6 +60,15 @@ pub enum AstTransformError {
     #[error("{0}")]
     InvalidPropertyGraph(String),
 
+    /// Indicates an aggregate, such as `SUM(x)`, where SQL allows none, or where it is not supported yet.
+    #[error("the aggregate {aggregate} is not allowed in {place}")]
+    AggregateNotAllowed {
+        /// The aggregate's name as the query wrote it, in double quotes.
+        aggregate: String,
+        /// Where it is, such as `WHERE`.
+        place: String,
+    },
+
     /// Indicates a `DELETE` or an `UPDATE` that breaks a rule of SQL.
     #[error("{0}")]
     InvalidDml(String),

@@ -1,14 +1,25 @@
 //! LMDB-backed storage for pqlite.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use partiql_common::quote::quoted_name;
 
-/// Virtual address space reserved for the LMDB map; sparse on disk.
-const DEFAULT_MAP_SIZE: usize = 1024 * 1024 * 1024; // 1 GiB
+/// The default of `--max-db-size`, the most bytes a database file may grow to. LMDB reserves this
+/// much address space at open, and the file grows only as it is used. On other systems it may take
+/// the disk space at once, or not fit the address space.
+pub const DEFAULT_MAX_DB_BYTES: usize = if cfg!(all(unix, target_pointer_width = "64")) {
+    1 << 36
+} else {
+    1 << 30
+};
 
-/// One catalog plus headroom for one named db per user table.
-const MAX_DBS: u32 = 128;
+/// The map size must be a multiple of the page size: this is one of every page size in use.
+const MAP_SIZE_STEP: usize = 1 << 20;
+
+/// The most tables that one open file can use, the system tables included. The file can hold more.
+/// Each transaction clears about 53 bytes for each, and a scan opens one per 64 rows.
+const MAX_DBS: u32 = 512;
 
 pub(crate) const TABLES_DB: &str = "_tables";
 
@@ -159,6 +170,8 @@ pub enum StorageError {
     /// Interior NUL byte (heed would otherwise panic).
     InvalidName(String),
     TableMissing(String),
+    /// The file is not a pqlite database.
+    NotADatabase,
     Execution(String),
     Codec(String),
     /// A statement cannot change a row: why, without the row's data.
@@ -178,10 +191,30 @@ pub enum StorageError {
     },
 }
 
+/// The "Input/output error" of every Unix.
+#[cfg(unix)]
+const EIO: i32 = 5;
+
 impl std::fmt::Display for StorageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StorageError::Io(e) => write!(f, "storage I/O error: {e}"),
+            StorageError::Heed(heed::Error::Mdb(heed::MdbError::MapFull)) => write!(
+                f,
+                "the database is full: it reached the size limit that --max-db-size sets. Start \
+                 pqlite with a larger one, such as --max-db-size 200G"
+            ),
+            StorageError::Heed(heed::Error::Mdb(heed::MdbError::DbsFull)) => write!(
+                f,
+                "one session can use at most {MAX_DBS} tables, the system tables and dropped tables \
+                 included. Open the database again to use others"
+            ),
+            // LMDB reports a write that a full disk cut short as EIO, the code of a failing disk.
+            #[cfg(unix)]
+            StorageError::Heed(heed::Error::Io(e)) if e.raw_os_error() == Some(EIO) => write!(
+                f,
+                "cannot read or write the database file, the disk may be full: {e}"
+            ),
             StorageError::Heed(e) => write!(f, "storage engine error: {e}"),
             StorageError::TableExists(name) => write!(f, "table already exists: {name}"),
             StorageError::PropertyGraphExists(name) => {
@@ -206,6 +239,7 @@ impl std::fmt::Display for StorageError {
                 write!(f, "invalid table name {name:?}: contains a NUL byte")
             }
             StorageError::TableMissing(name) => write!(f, "table not found: {name}"),
+            StorageError::NotADatabase => write!(f, "the file is not a pqlite database"),
             StorageError::Execution(msg) => write!(f, "execution error: {msg}"),
             StorageError::Codec(msg) | StorageError::CannotChange(msg) => write!(f, "{msg}"),
             StorageError::ScanTooLarge {
@@ -236,6 +270,7 @@ impl std::error::Error for StorageError {
             | StorageError::SystemTableReadOnly(_)
             | StorageError::InvalidName(_)
             | StorageError::TableMissing(_)
+            | StorageError::NotADatabase
             | StorageError::Execution(_)
             | StorageError::Codec(_)
             | StorageError::CannotChange(_)
@@ -269,6 +304,19 @@ fn normalize_db_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Whether `path` is a file that LMDB did not write. LMDB makes a lock file before it finds that
+/// out itself. A path that does not exist yet and an empty file can become a database.
+fn is_another_file(path: &Path) -> bool {
+    /// What LMDB writes after the header of the first page, which is 16 bytes, or 12 on a 32-bit
+    /// system.
+    const MAGIC: [u8; 4] = 0xBEEF_C0DE_u32.to_ne_bytes();
+    let mut start = Vec::new();
+    let read = std::fs::File::open(path).and_then(|f| f.take(20).read_to_end(&mut start));
+    read.is_ok_and(|n| n > 0)
+        && start.get(16..20) != Some(&MAGIC)
+        && start.get(12..16) != Some(&MAGIC)
+}
+
 /// The named-database handles are valid only while the env is alive, so they
 /// live together with it.
 #[derive(Debug)]
@@ -291,14 +339,26 @@ impl HeedDB {
     /// startup bootstrap running `CREATE TABLE _tables` through the query
     /// pipeline, and opened on demand thereafter.
     pub fn open(path: &Path) -> Result<HeedDB, StorageError> {
+        Self::open_sized(path, DEFAULT_MAX_DB_BYTES)
+    }
+
+    /// Like [`HeedDB::open`], with `max_bytes` as the most the file may grow to. A larger file
+    /// still opens, and stays readable.
+    pub fn open_sized(path: &Path, max_bytes: usize) -> Result<HeedDB, StorageError> {
         let normalized = normalize_db_path(path);
+        if is_another_file(&normalized) {
+            return Err(StorageError::NotADatabase);
+        }
+        let steps = max_bytes
+            .div_ceil(MAP_SIZE_STEP)
+            .clamp(1, usize::MAX / MAP_SIZE_STEP);
 
         // SAFETY: NO_SUB_DIR only changes the on-disk layout (single file vs.
         // directory). The dangerous flags (NO_SYNC / NO_META_SYNC / NO_LOCK)
         // are not set, and pqlite opens each env path at most once per process.
         let env = unsafe {
             heed::EnvOpenOptions::new()
-                .map_size(DEFAULT_MAP_SIZE)
+                .map_size(steps * MAP_SIZE_STEP)
                 .max_dbs(MAX_DBS)
                 .flags(heed::EnvFlags::NO_SUB_DIR)
                 .open(&normalized)?
@@ -596,25 +656,33 @@ impl HeedDB {
     }
 
     /// Drops the table `name` and its rows, unless `reads` is true for a property graph, by its name
-    /// and its definition's row. The write count goes up and stays.
+    /// and its definition's row. The write count goes up and stays. Without such a table it returns
+    /// false, and the file does not change.
     pub fn drop_table(
         &self,
         name: &str,
         reads: impl Fn(&str, &[u8]) -> Result<bool, StorageError>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         Self::guard_name(name)?;
         if is_system_table(name) {
             return Err(StorageError::SystemTableReadOnly(name.to_string()));
         }
         let mut wtxn = self.env.write_txn()?;
         self.refuse_newer_schema(&wtxn)?;
-        if let Some(graphs) = self.property_graphs_ro(&wtxn)? {
+        let graphs = self.property_graphs_ro(&wtxn)?;
+        if let Some(graphs) = graphs {
             if graphs.get(&wtxn, name)?.is_some() {
                 return Err(StorageError::CannotChange(format!(
                     "{} is a property graph, not a table",
                     quoted_name(name)
                 )));
             }
+        }
+        let table = match self.open_table(&wtxn, name) {
+            Err(StorageError::TableMissing(_)) => return Ok(false),
+            table => table?,
+        };
+        if let Some(graphs) = graphs {
             for graph in graphs.iter(&wtxn)? {
                 let (graph, row) = graph?;
                 if reads(graph, row)? {
@@ -626,7 +694,6 @@ impl HeedDB {
                 }
             }
         }
-        let table = self.open_table(&wtxn, name)?;
         // The empty LMDB database stays in the file, and a table of the same name uses it again
         table.clear(&mut wtxn)?;
         if let Some(tables) = self.tables_ro(&wtxn)? {
@@ -634,7 +701,8 @@ impl HeedDB {
         }
         self.count_write(&mut wtxn, name)?;
         self.stamp(&mut wtxn, ROW_CHANGES_SCHEMA_VERSION)?;
-        Ok(wtxn.commit()?)
+        wtxn.commit()?;
+        Ok(true)
     }
 
     /// Drop the returned txn to release the read snapshot.
@@ -865,6 +933,22 @@ mod tests {
         let mut v = Vec::new();
         crate::row_codec::serialize_name_row(&[name], &mut v).unwrap();
         v
+    }
+
+    /// On a full disk LMDB's write is cut short, which it reports as EIO.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_cut_short_says_that_the_disk_may_be_full() {
+        let e = StorageError::Heed(heed::Error::Io(std::io::Error::from_raw_os_error(EIO)));
+        assert!(e.to_string().contains("the disk may be full"), "{e}");
+    }
+
+    #[test]
+    fn a_session_out_of_tables_says_how_many_it_can_use() {
+        let e = StorageError::Heed(heed::Error::Mdb(heed::MdbError::DbsFull));
+        let text = "one session can use at most 512 tables, the system tables and dropped tables included. \
+                    Open the database again to use others";
+        assert_eq!(e.to_string(), text);
     }
 
     /// Open a DB and bootstrap `_tables` so user-table creates can proceed.
@@ -1412,7 +1496,7 @@ mod tests {
             writes,
             [
                 "push_row",
-                "open",
+                "open_sized",
                 "create_table",
                 "create_property_graph",
                 "drop_property_graph",
@@ -1633,7 +1717,12 @@ mod tests {
         let db = open_bootstrapped(&dir.path().join("t.pqlite"));
         table_of(&db, &[10, 11]);
         let first = version_of(&db);
-        db.drop_table("t", |_, _| Ok(false)).unwrap();
+        let commits = || db.env().info().last_txn_id;
+        let before = commits();
+        assert!(!db.drop_table("missing", |_, _| Ok(true)).unwrap());
+        assert_eq!(commits(), before, "a drop of nothing writes nothing");
+        assert_eq!(db.read_schema_version().unwrap(), 0);
+        assert!(db.drop_table("t", |_, _| Ok(false)).unwrap());
         assert_eq!(
             db.read_schema_version().unwrap(),
             ROW_CHANGES_SCHEMA_VERSION
@@ -1645,9 +1734,8 @@ mod tests {
         ));
         assert_eq!(db.table_writes(&rtxn, "t").unwrap(), first.writes + 1);
         drop(rtxn);
-        for name in ["t", TABLES_DB] {
-            db.drop_table(name, |_, _| Ok(false)).unwrap_err();
-        }
+        assert!(!db.drop_table("t", |_, _| Ok(false)).unwrap());
+        db.drop_table(TABLES_DB, |_, _| Ok(false)).unwrap_err();
         table_of(&db, &[12, 13]);
         assert_eq!(rows_of(&db), [(0, 12), (1, 13)]);
         let again = version_of(&db);

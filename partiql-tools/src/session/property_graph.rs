@@ -39,6 +39,7 @@ use crate::catalog::{
 };
 use crate::common;
 use crate::graph_cache::{BuildCost, BuiltGraph, GraphSource};
+use crate::interrupt;
 use crate::lexer::{PartiqlLexer, Token};
 use crate::row_codec::{
     serialize_name_row, take_array, take_byte, take_str, DeserializeError, GraphRead,
@@ -878,6 +879,7 @@ fn build_with_engine(
                 EngineError::ReaderError(why) if why == OVER_BUDGET => {
                     return over_budget(name, graphs);
                 }
+                EngineError::ReaderError(why) if interrupt::requested() => return why.into(),
                 EngineError::ReaderError(why) => why,
                 _ => "its query failed".to_string(),
             };
@@ -1855,7 +1857,6 @@ mod tests {
     fn no_other_statement_changes_or_removes_rows() {
         let (_dir, session) = open_people();
         for statement in [
-            "DROP TABLE IF EXISTS person",
             "UPSERT INTO person SELECT * FROM << {'id': 1} >>",
             "REPLACE INTO person SELECT * FROM << {'id': 1} >>",
             "TRUNCATE TABLE person",
@@ -1919,14 +1920,25 @@ mod tests {
         );
         run(&session, "SELECT * FROM person").unwrap_err();
         run(&session, "DROP TABLE person").unwrap_err();
+        run(&session, "DROP TABLE IF EXISTS person").unwrap();
         // `h` still reads its table
-        run(&session, "DROP TABLE names").unwrap_err();
+        for (statement, why) in [
+            ("DROP TABLE names", "property graph \"h\" reads"),
+            ("DROP TABLE IF EXISTS names", "property graph \"h\" reads"),
+            ("DROP TABLE IF EXISTS h", "\"h\" is a property graph"),
+        ] {
+            let error = run(&session, statement).unwrap_err();
+            assert!(error.contains(why), "{statement}: {error}");
+        }
 
         // A definition that cannot be read may read any table
         db(&session).inject_property_graph_for_tests("bad", &[0xEE]);
         run(&session, "CREATE TABLE unread").unwrap();
         let error = run(&session, "DROP TABLE unread").unwrap_err();
         assert!(error.contains("\"bad\" may read \"unread\""), "{error}");
+        run(&session, "DROP TABLE IF EXISTS nothing").unwrap();
+        let error = run(&session, "DROP TABLE nothing").unwrap_err();
+        assert!(error.contains("table not found"), "{error}");
         run_each(
             &session,
             &["DROP PROPERTY GRAPH bad RESTRICT", "DROP TABLE unread"],

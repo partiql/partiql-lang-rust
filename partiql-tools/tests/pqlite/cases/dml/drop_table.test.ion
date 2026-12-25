@@ -53,7 +53,29 @@
 
 {
   sql: '''
-    DROP TABLE t CASCADE
+    DROP TABLE IF EXISTS t
+  ''',
+  expect: { dropped_table: "t" }
+}
+
+// Nothing to drop is a success.
+{
+  sql: '''
+    DROP TABLE IF EXISTS t RESTRICT
+  ''',
+  expect: { dropped_table: null }
+}
+
+{
+  sql: '''
+    DROP TABLE IF EXISTS _tables
+  ''',
+  expect: { error: "cannot DROP system table \"_tables\"" }
+}
+
+{
+  sql: '''
+    DROP TABLE IF EXISTS t CASCADE
   ''',
   expect: { error: "Not yet implemented: DROP TABLE ... CASCADE" }
 }

@@ -20,5 +20,5 @@
     FULL JOIN << 1 >> a14 ON true
     FULL JOIN << 1 >> a15 ON true
   ''',
-  expect: { error: "TooLarge" }
+  expect: { error: "query too large: too many " }
 }
