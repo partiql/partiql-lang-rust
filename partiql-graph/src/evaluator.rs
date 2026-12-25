@@ -810,7 +810,6 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             })
             .collect();
         let series = Series {
-            graph: &self.graph,
             steps: &steps,
             earlier: &earlier,
             path_mode,
@@ -838,7 +837,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// order, and `used()` never passes what evaluating it at the end charges.
     fn extend_series(
         &self,
-        series: &Series<'_, GT, G>,
+        series: &Series<'_, GT>,
         heads: Vec<PathPatternNodes<GT>>,
         binders: &[BindSpec<GT>],
         filters: &[ValueFilter],
@@ -850,11 +849,11 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         let start = last_where.map_or(0, |k| k + 1).min(last_step);
 
         let mut paths = heads;
-        for k in 0..start {
+        for (k, step) in steps.iter().enumerate().take(start) {
             let mut extended = vec![];
             for path in &paths {
                 let from = path.nodes().last().unwrap_or(&path.head);
-                for (e, n) in self.graph.expand(from, &steps[k])? {
+                for (e, n) in self.graph.expand(from, step)? {
                     if !series.extends(path, k, &e, &n) {
                         continue;
                     }
@@ -911,7 +910,8 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 let (found, next) = &mut levels[k - start];
                 if arrived {
                     arrived = false;
-                    (found.clear(), *next = 0);
+                    found.clear();
+                    *next = 0;
                     let from = path.nodes().last().unwrap_or(&path.head);
                     let counted = match factored && k == last_step {
                         true => self.graph.count_steps(from, &steps[k]).transpose()?,
@@ -1013,15 +1013,14 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
 }
 
 /// What every step of a series of steps is matched by.
-struct Series<'a, GT: GraphTypes, G> {
-    graph: &'a G,
+struct Series<'a, GT: GraphTypes> {
     steps: &'a [TripleStepMatch<GT>],
     /// For each position of a path, the first earlier position with the same variable.
     earlier: &'a [Option<usize>],
     path_mode: PathMode,
 }
 
-impl<GT: GraphTypes, G> Series<'_, GT, G> {
+impl<GT: GraphTypes> Series<'_, GT> {
     /// Whether `path`, of `k` steps, and the step `(e, n)` that step `k` found are a path: each
     /// variable binds one element, and the path mode holds.
     #[inline]
