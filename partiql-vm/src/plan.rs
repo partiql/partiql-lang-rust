@@ -6,7 +6,6 @@ use crate::aggregate;
 use crate::arena::{Arena, ArenaMark};
 use crate::builtins::BuiltinFunctions;
 use crate::catalog::ExecutionContext;
-use crate::compare;
 use crate::error::{EngineError, Result};
 use crate::expr::{Coercion, Inst, Program};
 use crate::hash_join::{HashJoin, RowBatch};
@@ -1087,21 +1086,23 @@ impl<'vm> QueryIterator<'vm> {
                 // Not inline: with more code here, the pointer to the program no longer has a register
                 Inst::JoinProbe { .. }
                 | Inst::JumpIfJoining { .. }
+                | Inst::RowJoinPass { .. }
+                | Inst::BatchNext { .. }
+                | Inst::BatchYield { .. }
+                    if self.pass_row(inst, &program.joins, as_static(regs)) => {}
+
+                Inst::JoinProbe { .. }
                 | Inst::JoinKey { .. }
                 | Inst::JoinRow { .. }
                 | Inst::RowJoinStart { .. }
                 | Inst::RowJoinNext { .. }
-                | Inst::RowJoinPass { .. }
                 | Inst::RowJoinKeep { .. }
                 | Inst::BatchReset { .. }
                 | Inst::BatchNext { .. }
                 | Inst::BatchYield { .. }
                 | Inst::BatchEnd { .. } => {
-                    let regs = as_static(regs);
-                    if !self.pass_row(inst, &program.joins, regs) {
-                        if let Some(exit) = self.join_inst(inst, &program.joins, regs) {
-                            return Some(exit);
-                        }
+                    if let Some(exit) = self.join_inst(inst, &program.joins, as_static(regs)) {
+                        return Some(exit);
                     }
                 }
 

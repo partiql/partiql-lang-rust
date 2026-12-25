@@ -27,7 +27,7 @@ pub(super) enum Ran {
 }
 
 impl QueryIterator<'_> {
-    /// Run `inst` if it does nothing but pass an outer row on. It is apart from [`Self::join_inst`], as it needs no
+    /// Run `inst` if it only jumps, or passes an outer row on. It is apart from [`Self::join_inst`], as it needs no
     /// stack frame.
     #[inline(never)]
     pub(super) fn pass_row(
@@ -57,6 +57,18 @@ impl QueryIterator<'_> {
                 }
                 rows.head.is_some()
             }
+            Inst::JumpIfJoining { join, target } => {
+                if vm.joins[join as usize].running != Use::Rows {
+                    vm.ip = target as usize;
+                }
+                true
+            }
+            Inst::RowJoinPass { join, target } => {
+                if vm.row_joins[join as usize].running != Use::Rows {
+                    vm.ip = target as usize;
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -73,11 +85,6 @@ impl QueryIterator<'_> {
         let room = vm.join_share;
         match *inst {
             Inst::JoinProbe { join } => self.join_probe(regs, join),
-            Inst::JumpIfJoining { join, target } => {
-                if vm.joins[join as usize].running != Use::Rows {
-                    vm.ip = target as usize;
-                }
-            }
             Inst::JoinKey {
                 join,
                 reg,
@@ -122,11 +129,6 @@ impl QueryIterator<'_> {
                     // What the ON of the last one allocated is not read again
                     Some(scratch) => vm.banks[1].rewind(scratch),
                     None => vm.ip = target as usize,
-                }
-            }
-            Inst::RowJoinPass { join, target } => {
-                if vm.row_joins[join as usize].running != Use::Rows {
-                    vm.ip = target as usize;
                 }
             }
             Inst::RowJoinKeep { join } => {
