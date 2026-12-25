@@ -252,10 +252,11 @@ impl Sorter {
         }
         let mut order: Vec<usize> = match &self.keys {
             SortKeys::Group(0) => Vec::new(),
-            _ => (0..self.len)
-                .filter(|&record| !self.groups.is_aggregated(record))
-                .collect(),
+            _ => (0..self.len).collect(),
         };
+        if !self.groups.is_waiting() {
+            order.retain(|&record| !self.groups.is_aggregated(record));
+        }
         match &self.keys {
             // One group, in insertion order
             SortKeys::Group(0) => self.group_starts = vec![0],
@@ -265,8 +266,10 @@ impl Sorter {
                 // Equal keys are now adjacent: a group starts wherever they change, which is at every record when
                 // each is the first of its group
                 let distinct = self.groups.is_open();
+                let same = |pair: &[usize]| eqg_rows(key(pair[0]), key(pair[1]));
+                debug_assert!(!distinct || !order.windows(2).any(same));
                 self.group_starts = (0..order.len())
-                    .filter(|&i| i == 0 || distinct || !eqg_rows(key(order[i - 1]), key(order[i])))
+                    .filter(|&i| i == 0 || distinct || !same(&order[i - 1..=i]))
                     .collect();
             }
             SortKeys::Order(orders) => {

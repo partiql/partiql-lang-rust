@@ -1,7 +1,7 @@
 use crate::aggregate::{self, SUM_REGS};
 use crate::compare::{eqg_rows, eqg_rows_cmp, EqgHasher};
 use crate::error::EngineError;
-use crate::expr::{AggFunc, GroupSteps};
+use crate::expr::GroupSteps;
 use crate::sorter::Records;
 use crate::value::ValueRef;
 use rustc_hash::FxHashMap;
@@ -49,6 +49,8 @@ pub(crate) struct Groups {
     /// The first record of the group with each hash of its key. When two keys have one hash, the later group has the
     /// next free one.
     by_hash: FxHashMap<u64, u32>,
+    /// The first record of the group of the row before, when the first rows were in the order of their keys.
+    before: Option<usize>,
     /// The accumulators of each record's group, or `ALONE` or `AGGREGATED`, for the records until this closed.
     states: Vec<u32>,
     /// The accumulators, in blocks of [`BLOCK`] groups. They point into the sorter's bank.
@@ -80,6 +82,7 @@ impl Groups {
             phase: Phase::Waiting,
             hasher: EqgHasher::new(),
             by_hash: FxHashMap::default(),
+            before: None,
             states: Vec::new(),
             accums: Vec::new(),
             width: 0,
@@ -115,8 +118,9 @@ impl Groups {
         records: &Records<'_>,
         stepping: &Stepping<'_, C>,
     ) {
+        let sorted = rows_per_group_if_sorted(len, records);
         let opens = len == 0
-            || match rows_per_group_if_sorted(len, records) {
+            || match sorted {
                 Some(rows) => rows >= SORTED_ROWS,
                 None => self.repeats_in_sample(len, records) >= REPEATS,
             };
@@ -124,6 +128,7 @@ impl Groups {
             true => Phase::Open,
             false => Phase::Closed,
         };
+        self.before = sorted.map(|_| 0);
         for i in 0..len {
             if self.is_open() && self.join(records.key(i), records.inputs(i), i, records, stepping)
             {
@@ -157,8 +162,11 @@ impl Groups {
         records: &Records<'_>,
         stepping: &Stepping<'_, C>,
     ) -> bool {
-        let hash = self.hasher.hash_row(key);
-        let Some(first) = self.find(hash, key, next, records) else {
+        let same = |&first: &usize| first < next && eqg_rows(records.key(first), key);
+        let found = (self.before.filter(same))
+            .or_else(|| self.find(self.hasher.hash_row(key), key, next, records));
+        self.before = self.before.map(|_| found.unwrap_or(next));
+        let Some(first) = found else {
             return false;
         };
         if self.states[first] == ALONE {
@@ -174,8 +182,8 @@ impl Groups {
         true
     }
 
-    /// The first record of the group of `key`, which has the hash `hash`. When there is none, the row is to be record `next`, the group's first,
-    /// unless this closed.
+    /// The first record of the group of `key`, which has the hash `hash`. When there is none, the row is to be record
+    /// `next`, the group's first, unless this closed.
     fn find(
         &mut self,
         mut hash: u64,
@@ -244,10 +252,7 @@ impl Groups {
         let accums =
             &mut self.accums[state as usize / BLOCK][state as usize % BLOCK * self.width..];
         for &(func, accum, input) in &stepping.steps.steps {
-            let width = match func {
-                AggFunc::Sum | AggFunc::Avg => SUM_REGS,
-                _ => 1,
-            };
+            let width = aggregate::accums(func);
             let kept = &mut accums[accum as usize..][..width];
             let mut stepped = [ValueRef::Missing; SUM_REGS];
             stepped[..width].copy_from_slice(kept);
@@ -255,7 +260,8 @@ impl Groups {
             match aggregate::step_times(func, &mut stepped, input, weight, stepping.strict) {
                 Ok(()) => {
                     for (kept, value) in kept.iter_mut().zip(stepped) {
-                        // MIN and MAX may keep a value that lives only as long as its row
+                        // MIN and MAX may keep a value that lives only as long as its row. Its copy stays until the
+                        // query ends, also when a later value replaces it.
                         if !same_storage(kept, &value) {
                             *kept = (stepping.copy)(value);
                         }
@@ -313,6 +319,9 @@ fn same_storage(a: &ValueRef<'_>, b: &ValueRef<'_>) -> bool {
             std::ptr::eq(*a, *b)
         }
         (ValueRef::Tuple(a), ValueRef::Tuple(b)) => std::ptr::eq(*a, *b),
+        (ValueRef::Variant(a, a_type), ValueRef::Variant(b, b_type)) => {
+            std::ptr::eq(*a, *b) && a_type == b_type
+        }
         _ => false,
     }
 }
@@ -320,6 +329,7 @@ fn same_storage(a: &ValueRef<'_>, b: &ValueRef<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::expr::AggFunc;
     use crate::plan::SortKeys;
     use crate::sorter::Sorter;
     use std::collections::BTreeMap;
@@ -397,6 +407,23 @@ mod tests {
         // Sorted keys need more rows in a group
         assert_eq!(records((0..rows).map(|i| i / 2)), rows);
         assert!(records((0..rows).map(|i| i / 5)) < rows / 2);
+        // Then keys may come in any order, and none of these is new
+        let any_order = (0..FIRST).map(|i| i * 7_919 % (FIRST / 5));
+        let sorted = |rows| (0..rows).map(|i| i / 5);
+        assert_eq!(records(sorted(FIRST).chain(any_order)), FIRST);
+    }
+
+    /// The accumulators reach their limit while the keys are still in order: among the first rows, or later.
+    #[test]
+    fn sorted_keys_may_reach_the_most_values() {
+        for width in [1_000, 100] {
+            let groups = (MAX_VALUES / width) as i64;
+            let rows = 5 * (groups + 3_000);
+            let made = records_with(width as u16, (0..rows).map(|i| i / 5));
+            // Four rows of each group are aggregated, but those of the first rows are records too
+            let aggregated = 4 * groups - (FIRST - FIRST / 5).min(4 * groups);
+            assert!((made - (rows - aggregated)).abs() <= 1, "{made}");
+        }
     }
 
     /// Each of these stops part of the way. Then even a row of a group that has a record is one, and is still of that
