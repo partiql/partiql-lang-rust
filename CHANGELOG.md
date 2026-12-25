@@ -309,7 +309,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
-- *BREAKING* partiql-eval: `IN` compares as `=` does, so `1.0 IN (1)` is true. NaN is equal to nothing at the top level and to NaN inside a collection, as on partiql-vm ([#1021](https://github.com/partiql/partiql-lang-rust/pull/1021)).
+- *BREAKING* partiql-eval: `IN` compares as `=` does, so `1.0 IN (1)` is true. `=` and `<>` treat NaN as partiql-vm does: equal to nothing at the top level, and to NaN inside a collection ([#1021](https://github.com/partiql/partiql-lang-rust/pull/1021)).
 - *BREAKING* partiql-extension-ion: PartiQL-encoded Ion reads a `$date` or `$timestamp` struct as a DATE or TIMESTAMP, where it was a struct, and a `$time` with an `offset` in minutes, where it was an error ([#1017](https://github.com/partiql/partiql-lang-rust/pull/1017)).
 - partiql-graph (EXPERIMENTAL): `Materializer::finish` refuses a definition with two element tables of one alias, which could give two elements one id ([#1013](https://github.com/partiql/partiql-lang-rust/pull/1013)).
 - *BREAKING* partiql-eval, partiql-vm (EXPERIMENTAL): `ORDER BY x` sorts by the SELECT alias `x`, whatever its expression, even where a FROM variable or GROUP BY key has that name. In partiql-eval, the alias also wins over an attribute `x` inside a larger key, such as `x + 0` ([#999](https://github.com/partiql/partiql-lang-rust/pull/999)).

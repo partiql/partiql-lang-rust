@@ -262,8 +262,13 @@ impl<const STRICT: bool, OnMissing: ArgShortCircuit> ArgChecker
     }
 }
 
-/// PartiQL's `=` (spec section 7.1): MISSING if either side is MISSING, else NULL if either is NULL.
-/// NaN equals nothing, but inside a collection it equals NaN, as a NULL there equals a NULL.
+/// The `=` of this engine: MISSING if either side is MISSING, else NULL if either is NULL, and deep equality
+/// for collections (spec section 7.1.1, which has no MISSING result). NaN equals nothing, but inside a
+/// collection it equals NaN, as a NULL there equals a NULL or a MISSING.
+///
+/// An Ion value inside a collection is not decoded, so `` [1] = [`1e0`] `` is false here and true on
+/// partiql-vm. `9007199254740993` equals the float `9007199254740992e0` here, as the integer is compared as a
+/// float, and not on partiql-vm.
 fn equal(lhs: &Value, rhs: &Value) -> Value {
     match (lhs, rhs) {
         // `OrderedFloat` has NaN equal to NaN
@@ -342,7 +347,7 @@ impl BindEvalExpr for EvalOpBinary {
             EvalOpBinary::Eq => equality!(equal),
             EvalOpBinary::Neq => equality!(|lhs, rhs| match equal(lhs, rhs) {
                 Missing => Missing,
-                equal => !equal,
+                eq => !eq,
             }),
             EvalOpBinary::Gt => comparison!(NullableOrd::gt),
             EvalOpBinary::Gteq => comparison!(NullableOrd::gteq),

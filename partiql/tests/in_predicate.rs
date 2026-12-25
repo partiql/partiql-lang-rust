@@ -5,7 +5,7 @@
 use crate::common::eval_query;
 use partiql_eval::eval::DEFAULT_MAX_GRAPH_BINDINGS;
 use partiql_eval::plan::EvaluationMode;
-use partiql_value::{bag, Value};
+use partiql_value::{bag, list, Value};
 
 mod common;
 mod vm_runner;
@@ -134,7 +134,7 @@ fn not_in_no_rows_keeps_every_row() {
 }
 
 /// `x IN c` compares as `=` does, so `a IN <<b>>` is `a = b`, except that a comparison with MISSING
-/// counts as unknown. Left out are the pairs for which the engines' `=` differ: a NULL against a
+/// counts as unknown. `VALUES` leaves out the pairs for which the engines' `=` differ: a NULL against a
 /// MISSING in a collection, an Ion number in a collection, which partiql-eval does not decode, and a number
 /// with a float that is only close to it.
 #[test]
@@ -195,6 +195,23 @@ fn in_compares_as_the_equality_operator_does() {
     // The columns of a row
     let nans = "(SELECT t.a, t.b FROM <<{'a': 1, 'b': `nan`}>> AS t)";
     assert_eq!(of_row(&format!("(1, `nan`) IN {nans}")), Value::from(false));
+}
+
+/// Pairs that partiql-eval's `=` has as equal and partiql-vm's does not. `IN` follows the `=` of partiql-eval.
+#[test]
+fn in_follows_the_equality_of_partiql_eval() {
+    for (a, b) in [
+        ("[NULL]", "[MISSING]"),
+        ("<<[NULL]>>", "<<[MISSING]>>"),
+        ("{'a': [NULL]}", "{'a': [MISSING]}"),
+        ("9007199254740993", "`9007199254740992e0`"),
+    ] {
+        for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
+            let q = format!("[{a} = {b}, {a} IN <<{b}>>, {b} IN <<{a}>>]");
+            let found = eval_query(&q, mode).expect("evaluate").result;
+            assert_eq!(found, list![true, true, true].into(), "{mode:?}: {q}");
+        }
+    }
 }
 
 /// The value of `expr` in permissive mode, on both engines.
