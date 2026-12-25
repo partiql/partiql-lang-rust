@@ -172,6 +172,17 @@ pub struct PqliteSession {
     graphs: GraphSettings,
 }
 
+/// The graphs kept from the database go with the last session that has it open.
+impl Drop for PqliteSession {
+    fn drop(&mut self) {
+        if let Some(db) = &self.db {
+            if Arc::strong_count(db) == 1 {
+                self.graphs.graph_cache().drop_db(db.id());
+            }
+        }
+    }
+}
+
 impl PqliteSession {
     /// Open the database at `db_path`, bootstrapping it to the current schema.
     pub fn open(db_path: &Path, debug: DebugFlags) -> Result<Self, Box<dyn std::error::Error>> {

@@ -466,6 +466,15 @@ mod tests {
     }
 
     #[test]
+    fn commands_with_a_number_are_not_invalid() {
+        let help = style_of(".help", ".help");
+        for (text, command) in [(".budget 10", ".budget"), (".match-work 10", ".match-work")] {
+            assert_eq!(style_of(text, command), help, "{text}");
+        }
+        assert_ne!(style_of(".nope 10", ".nope"), help);
+    }
+
+    #[test]
     fn classifies_each_category() {
         use Category::*;
         assert_eq!(

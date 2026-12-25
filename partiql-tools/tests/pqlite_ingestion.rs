@@ -869,12 +869,17 @@ fn graph_match_limit_is_set_up_to_its_cap() {
     let (ok, _, err) = run(&["--max-match-work", "5"], matches, b"");
     assert!(!ok && err.contains(&reached("5")), "{err}");
     let (ok, out, err) = run(&["--max-match-work", "10000000"], matches, b"");
-    assert!(ok && out.contains("1000000"), "{out}{err}");
+    assert!(ok && out.contains("{n: 1000000}"), "{out}{err}");
 
-    // `@` names the row, as PQLITE.md says: without it, `t.g` reads the whole table
-    let of_row = "SELECT COUNT(*) AS n FROM t, GRAPH_TABLE (@t.g MATCH (a) COLUMNS (1 AS k)) AS r";
-    let (ok, out, err) = run(&[], of_row, b"");
-    assert!(ok && out.contains("10"), "{out}{err}");
+    // `@` names the row, as PQLITE.md says. Without it, `t.g` reads the whole table, so it is
+    // MISSING, and FROM gives one row for that
+    for (graph, rows) in [("@t.g", "{n: 10}"), ("t.g", "{n: 1}")] {
+        let query = format!(
+            "SELECT COUNT(*) AS n FROM t, GRAPH_TABLE ({graph} MATCH (a) COLUMNS (1 AS k)) AS r"
+        );
+        let (ok, out, err) = run(&[], &query, b"");
+        assert!(ok && out.contains(rows), "{query}: {out}{err}");
+    }
 
     // The cap bounds raising the limit. A cap below the default leaves the default as it is
     let pairs =

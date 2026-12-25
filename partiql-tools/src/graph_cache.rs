@@ -20,9 +20,12 @@
 //! # Memory and budget
 //!
 //! Entries of both kinds count against one memory cap (`--graph-cache-bytes`), and the least
-//! recently used go first. A hit charges the units its decode or build did, once per statement, so
-//! the graph work counted (`used()`) is the same with and without the cache; see
-//! [`crate::row_codec::GraphRead`] and [`BuildCost`].
+//! recently used go first. Queries add indexes to a graph after it is kept, so when a statement ends
+//! it counts the graphs it used again ([`GraphCache::count_indexes`]).
+//!
+//! A hit charges the units its decode or build did, once per statement, so the graph work counted
+//! (`used()`) is the same with and without the cache; see [`crate::row_codec::GraphRead`] and
+//! [`BuildCost`].
 
 use crate::storage::TableVersion;
 use partiql_vm::value::VmGraph;
@@ -131,7 +134,7 @@ pub struct BuiltGraph {
     pub graph: Arc<VmGraph>,
     pub source: GraphSource,
     pub cost: BuildCost,
-    /// The memory the graph is counted at.
+    /// The memory the graph is counted at, without the indexes that queries add to it.
     pub bytes: usize,
 }
 
@@ -155,8 +158,20 @@ enum Kept {
     Built(Arc<BuiltGraph>),
 }
 
+impl Kept {
+    fn graph(&self) -> &VmGraph {
+        match self {
+            Kept::Stored { cached, .. } => &cached.graph,
+            Kept::Built(built) => &built.graph,
+        }
+    }
+}
+
 struct Entry {
     kept: Kept,
+    /// What the graph alone counts at.
+    graph_size: usize,
+    /// That, and the indexes that queries have added to the graph, as last counted.
     size: usize,
     tick: u64,
 }
@@ -185,7 +200,7 @@ impl Inner {
         let seen = self.txns.get(&db).copied().unwrap_or(0);
         if txn > seen {
             if seen > 0 {
-                self.drop_db(db);
+                self.drop_stored(db);
             }
             self.txns.insert(db, txn);
         }
@@ -193,7 +208,7 @@ impl Inner {
     }
 
     /// Drops every stored graph of database `db`.
-    fn drop_db(&mut self, db: u64) {
+    fn drop_stored(&mut self, db: u64) {
         self.drop_where(|key| matches!(key, Key::Stored(k) if k.place.db == db));
     }
 
@@ -225,7 +240,22 @@ impl Inner {
     /// is at most `cap`, fits.
     fn keep(&mut self, cap: usize, key: Key, kept: Kept, size: usize) {
         self.remove(&key);
-        while self.bytes + size > cap {
+        self.drop_oldest(cap - size);
+        let tick = self.next_tick();
+        self.by_use.insert(tick, key.clone());
+        self.bytes += size;
+        let entry = Entry {
+            kept,
+            graph_size: size,
+            size,
+            tick,
+        };
+        self.entries.insert(key, entry);
+    }
+
+    /// Drops the least recently used entries until the others fit `cap`.
+    fn drop_oldest(&mut self, cap: usize) {
+        while self.bytes > cap {
             let Some((_, oldest)) = self.by_use.pop_first() else {
                 break;
             };
@@ -233,10 +263,6 @@ impl Inner {
                 self.bytes -= gone.size;
             }
         }
-        let tick = self.next_tick();
-        self.by_use.insert(tick, key.clone());
-        self.bytes += size;
-        self.entries.insert(key, Entry { kept, size, tick });
     }
 
     fn next_tick(&mut self) -> u64 {
@@ -391,6 +417,46 @@ impl GraphCache {
         self.lock().drop_where(|key| matches!(key, Key::Stored(_)));
     }
 
+    /// Drops every graph of database `db`, as when it closes.
+    pub fn drop_db(&self, db: u64) {
+        let mut inner = self.lock();
+        inner.txns.remove(&db);
+        inner.drop_where(|key| match key {
+            Key::Stored(k) => k.place.db == db,
+            Key::Built { db: of, .. } => *of == db,
+        });
+    }
+
+    /// A time for [`Self::count_indexes`]: every use of a graph after this call is later.
+    pub fn now(&self) -> u64 {
+        self.lock().tick
+    }
+
+    /// Counts again each graph used since `start`, with the indexes that queries have added to it.
+    /// Drops the graphs that do not fit the cap with their own indexes, and then the least
+    /// recently used until the others fit. A statement calls this when it ends, so its indexes can
+    /// take the cache past the cap only while it runs. A graph that fits only without its indexes
+    /// is built and dropped again and again by queries that add them; a larger cap avoids that.
+    pub fn count_indexes(&self, start: u64) {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        let mut too_large = Vec::new();
+        for (_, key) in inner.by_use.range(start.saturating_add(1)..) {
+            if let Some(e) = inner.entries.get_mut(key) {
+                let size = e.graph_size.saturating_add(e.kept.graph().index_bytes());
+                inner.bytes = inner.bytes - e.size + size;
+                e.size = size;
+                if size > self.cap {
+                    too_large.push(key.clone());
+                }
+            }
+        }
+        for key in too_large {
+            inner.remove(&key);
+        }
+        inner.drop_oldest(self.cap);
+    }
+
     /// How many graphs are cached.
     pub fn len(&self) -> usize {
         self.lock().entries.len()
@@ -417,6 +483,7 @@ impl GraphCache {
 mod tests {
     use super::*;
     use crate::storage::{HeedDB, TABLES_DB};
+    use partiql_graph::seed::{SeedIndexes, SeedKey, SeedRead, SeedValue};
     use partiql_value::{GraphBuilder, Value};
 
     fn graph(nodes: u32) -> Arc<VmGraph> {
@@ -640,6 +707,52 @@ mod tests {
         assert_eq!(cache.len(), 2);
         cache.clear_stored();
         assert_eq!(cache.len(), 2);
+    }
+
+    /// The indexes that queries add to a graph count for the graphs used since the statement began,
+    /// and then the least recently used graphs go.
+    #[test]
+    fn added_indexes_count_and_the_cap_holds() {
+        let one = estimated_bytes(STORED.len(), 3);
+        let (old, new) = (cached(3, STORED.len()), cached(3, STORED.len()));
+        for _ in 0..2 {
+            SeedIndexes::answer(&*new.graph, &SeedRead::ElementId, false, |_| {
+                SeedValue::Key(SeedKey::Str("x".repeat(64)))
+            });
+        }
+        let with_index = one + new.graph.index_bytes();
+        // The cap, and which of the two graphs stay: the older one goes first, but a graph that
+        // does not fit with its own index goes before it
+        for (cap, old_stays, new_stays) in [
+            (one + with_index, true, true),
+            (one + with_index - 1, false, true),
+            (with_index - 1, true, false),
+        ] {
+            let cache = GraphCache::new(cap);
+            cache.insert(key(0, 5), STORED, old.clone());
+            let start = cache.now();
+            cache.insert(key(1, 5), STORED, new.clone());
+            assert_eq!(cache.len(), 2);
+            cache.count_indexes(start);
+            assert!(cache.bytes() <= cap, "{}", cache.bytes());
+            let stays = |g| cache.get(&key(g, 5), STORED, |_| true).is_some();
+            assert_eq!((stays(0), stays(1)), (old_stays, new_stays), "{cap}");
+        }
+
+        // only the graphs used since `start`
+        let cache = GraphCache::new(usize::MAX);
+        cache.insert(key(1, 5), STORED, new.clone());
+        cache.count_indexes(cache.now());
+        assert_eq!(cache.bytes(), one);
+
+        // counted again, not twice
+        let cache = GraphCache::new(usize::MAX);
+        cache.insert(key(0, 5), STORED, new.clone());
+        cache.count_indexes(0);
+        cache.count_indexes(0);
+        assert_eq!(cache.bytes(), one + new.graph.index_bytes());
+        cache.drop_db(1);
+        assert_eq!((cache.len(), cache.bytes()), (0, 0));
     }
 
     /// The estimate is the larger of 9 bytes per byte stored and 48 per unit, without overflow.
