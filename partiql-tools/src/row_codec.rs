@@ -323,16 +323,17 @@ impl GraphRead {
     }
 }
 
-/// Where a row being decoded is stored: its database, table and row id, and the commit whose
-/// snapshot it was read from if known. With it, a stored graph in the row is charged once per
-/// statement, and, with the commit id, can be cached.
+/// Where a row being decoded is stored: its database, table and row id, and the write count of its
+/// table in the snapshot it was read from. With it, a stored graph in the row is charged once per
+/// statement, and can be cached.
 #[derive(Debug, Clone, Copy)]
 pub struct RowOrigin<'a> {
     /// The open database's number ([`crate::storage::HeedDB::id`]).
     pub db: u64,
     pub table: &'a std::sync::Arc<str>,
     pub row: u64,
-    pub txn: Option<u64>,
+    /// See [`crate::storage::HeedDB::table_writes`].
+    pub writes: u64,
 }
 
 impl RowOrigin<'_> {
