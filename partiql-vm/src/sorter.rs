@@ -29,6 +29,9 @@ pub(crate) struct Sorter {
     position: usize,
     /// GROUP BY: where each group starts among the sorted records, ascending.
     group_starts: Vec<usize>,
+    /// GROUP BY: how many rows each record stands for, by insertion. It ends after the last record that stands for more
+    /// than one, so it is empty when none does, and the records are no wider for it.
+    weights: Vec<i64>,
     /// ORDER BY: whether any record has a key that holds a value of type JSON.
     json_keys: bool,
     /// Aggregation without the sorter's records: the first error of an aggregate, raised after the last row, as an
@@ -47,6 +50,7 @@ impl Sorter {
             keys,
             position: 0,
             group_starts: Vec::new(),
+            weights: Vec::new(),
             json_keys: false,
             agg_error: None,
         }
@@ -61,6 +65,7 @@ impl Sorter {
         self.order.clear();
         self.position = 0;
         self.group_starts.clear();
+        self.weights.clear();
         self.json_keys = false;
         self.agg_error = None;
     }
@@ -120,11 +125,29 @@ impl Sorter {
         }
     }
 
+    /// Sets how many rows the record that is inserted next stands for. It is one unless set.
+    pub fn set_weight(&mut self, weight: i64) {
+        if weight != 1 {
+            self.weights.resize(self.len, 1);
+            self.weights.push(weight);
+        }
+    }
+
+    /// How many rows the current record stands for.
+    pub fn weight(&self) -> i64 {
+        let record = self.inserted(self.position);
+        self.weights.get(record).copied().unwrap_or(1)
+    }
+
+    /// Which record is at `position`, in sorted order once sorted.
+    fn inserted(&self, position: usize) -> usize {
+        // `order` is empty before a sort, and after one without keys
+        self.order.get(position).copied().unwrap_or(position)
+    }
+
     /// The fields of the record at `position`, in sorted order once sorted.
     fn fields(&self, position: usize) -> &[ValueRef<'static>] {
-        // `order` is empty before a sort, and after one without keys
-        let record = self.order.get(position).copied().unwrap_or(position);
-        &self.record(record)[self.group_key_fields()..]
+        &self.record(self.inserted(position))[self.group_key_fields()..]
     }
 
     /// The values of the record inserted at `index`: its `eqg` keys, then its fields.

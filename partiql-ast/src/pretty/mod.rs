@@ -8,6 +8,8 @@ use pretty::{DocAllocator, DocBuilder};
 mod graph;
 mod graph_ddl;
 
+use graph_ddl::pretty_drop;
+
 impl<T> PrettyDoc for AstNode<T>
 where
     T: PrettyDoc,
@@ -51,17 +53,28 @@ impl PrettyDoc for Dml {
             where_clause,
             returning,
         } = self;
-        // The grammar does not yet produce the FROM, WHERE, or RETURNING clauses.
-        if from_clause.is_some() {
-            todo!("DML FROM clause")
-        }
-        if where_clause.is_some() {
-            todo!("DML WHERE clause")
-        }
+        // The grammar does not yet produce the RETURNING clause.
         if returning.is_some() {
             todo!("DML RETURNING clause")
         }
-        op.pretty_doc(arena)
+        let from = from_clause.as_ref();
+        let mut clauses = match op {
+            DmlOp::Delete(_) => {
+                let from = from.map(|from| from.pretty_doc(arena));
+                std::iter::once(arena.text("DELETE")).chain(from).collect()
+            }
+            DmlOp::Set(set) => {
+                let table = from.map(|from| {
+                    pretty_prefixed_expr("UPDATE", &from.source, PRETTY_INDENT_MINOR_NEST, arena)
+                });
+                table.into_iter().chain([set.pretty_doc(arena)]).collect()
+            }
+            _ => vec![op.pretty_doc(arena)],
+        };
+        clauses.extend(where_clause.as_ref().map(|condition| {
+            pretty_prefixed_expr("WHERE", condition, PRETTY_INDENT_MINOR_NEST, arena)
+        }));
+        arena.intersperse(clauses, arena.softline()).group()
     }
 }
 
@@ -76,10 +89,38 @@ impl PrettyDoc for DmlOp {
             DmlOp::Insert(insert) => insert.pretty_doc(arena),
             // The remaining DML operations are not yet produced by the grammar.
             DmlOp::InsertValue(_) => todo!("DmlOp::InsertValue"),
-            DmlOp::Set(_) => todo!("DmlOp::Set"),
             DmlOp::Remove(_) => todo!("DmlOp::Remove"),
-            DmlOp::Delete(_) => todo!("DmlOp::Delete"),
+            DmlOp::Set(set) => set.pretty_doc(arena),
+            DmlOp::Delete(_) => arena.text("DELETE"),
         }
+    }
+}
+
+impl PrettyDoc for Set {
+    fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
+    where
+        D: DocAllocator<'b, A>,
+        D::Doc: Clone,
+        A: Clone,
+    {
+        let assignments = pretty_list(&self.assignments, PRETTY_INDENT_MINOR_NEST, arena);
+        pretty_prefixed_doc("SET", assignments, arena)
+    }
+}
+
+impl PrettyDoc for Assignment {
+    fn pretty_doc<'b, D, A>(&'b self, arena: &'b D) -> DocBuilder<'b, D, A>
+    where
+        D: DocAllocator<'b, A>,
+        D::Doc: Clone,
+        A: Clone,
+    {
+        let Assignment { target, value } = self;
+        target
+            .pretty_doc(arena)
+            .append(arena.text(" = "))
+            .append(value.pretty_doc(arena))
+            .group()
     }
 }
 
@@ -119,8 +160,10 @@ impl PrettyDoc for DdlOp {
     {
         match self {
             DdlOp::CreateTable(create_table) => create_table.pretty_doc(arena),
+            DdlOp::DropTable(drop) => {
+                pretty_drop("DROP TABLE", &drop.table_name, drop.behavior, arena)
+            }
             // The remaining DDL operations are not yet produced by the grammar.
-            DdlOp::DropTable(_) => todo!("DdlOp::DropTable"),
             DdlOp::CreateIndex(_) => todo!("DdlOp::CreateIndex"),
             DdlOp::DropIndex(_) => todo!("DdlOp::DropIndex"),
             DdlOp::CreatePropertyGraph(create) => create.pretty_doc(arena),

@@ -1,0 +1,372 @@
+//! Building a topology from tables of elements.
+
+use super::index;
+use super::topology::Elements;
+use super::{EdgeDirection, EdgeEnds, GLabelId, GNodeId, GraphBuildError, GraphTopology};
+use std::sync::Arc;
+
+/// The elements that follow one call of [`TopologyBuilder::table`].
+#[derive(Debug, Default)]
+struct Table {
+    /// Sorted and distinct.
+    labels: Vec<String>,
+    /// The position after its last element, among all elements.
+    end: usize,
+}
+
+/// Builds a [`GraphTopology`] from tables of elements, the nodes first, where the elements of a
+/// table have the same labels (EXPERIMENTAL). It copies each id once and keeps no map of them,
+/// so it takes less time and memory than [`super::GraphBuilder`].
+///
+/// The caller gives each element an id that no other element has. That is not checked: a graph
+/// with an id twice compares and hashes wrongly, and nothing else about it is wrong.
+///
+/// ```
+/// use partiql_value::{EdgeDirection, GElemRef, GEdgeId, TopologyBuilder};
+/// let mut graph = TopologyBuilder::new();
+/// graph.table(["Person"]);
+/// let (a, b) = (graph.node("a")?, graph.node("b")?);
+/// graph.table(["Knows"]);
+/// graph.edge("e", a, b, EdgeDirection::Directed)?;
+/// let graph = graph.build()?;
+/// assert_eq!(graph.id(GElemRef::Edge(GEdgeId::new(0))), Some("e"));
+/// # Ok::<(), partiql_value::GraphBuildError>(())
+/// ```
+#[derive(Debug)]
+pub struct TopologyBuilder {
+    ids: String,
+    /// Where each id starts in `ids`, and the end of the last.
+    id_offsets: Vec<u32>,
+    /// The first holds the elements added before any call of [`Self::table`].
+    tables: Vec<Table>,
+    ends: Vec<EdgeEnds>,
+    /// The most of anything that a graph holds, `u32::MAX` outside tests.
+    limit: u64,
+}
+
+impl Default for TopologyBuilder {
+    fn default() -> Self {
+        Self::within(u64::from(u32::MAX))
+    }
+}
+
+impl TopologyBuilder {
+    /// A builder without elements.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A builder with `limit`, which is at most `u32::MAX`, in place of `u32::MAX` for every
+    /// count, so tests can reach it.
+    pub(super) fn within(limit: u64) -> Self {
+        TopologyBuilder {
+            ids: String::new(),
+            id_offsets: vec![0],
+            tables: vec![Table::default()],
+            ends: vec![],
+            limit,
+        }
+    }
+
+    /// Starts a table: the elements added from here to the next table have `labels`. An element
+    /// before the first table has no label.
+    pub fn table<L: Into<String>>(&mut self, labels: impl IntoIterator<Item = L>) {
+        let mut labels: Vec<String> = labels.into_iter().map(Into::into).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        let end = self.len();
+        self.tables.push(Table { labels, end });
+    }
+
+    /// The number of elements so far.
+    fn len(&self) -> usize {
+        self.id_offsets.len() - 1
+    }
+
+    /// The number of nodes so far.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.len() - self.ends.len()
+    }
+
+    /// The id of `node`, or `None` for a node that is not added.
+    #[must_use]
+    pub fn node_id(&self, node: GNodeId) -> Option<&str> {
+        let at = node.index();
+        if at >= self.node_count() {
+            return None;
+        }
+        let (start, end) = (self.id_offsets[at], self.id_offsets[at + 1]);
+        self.ids.get(start as usize..end as usize)
+    }
+
+    fn check(&self, what: &'static str, count: usize) -> Result<u32, GraphBuildError> {
+        let limit = self.limit;
+        match u32::try_from(count) {
+            Ok(count) if u64::from(count) <= limit => Ok(count),
+            _ => Err(GraphBuildError::TooLarge { what, limit }),
+        }
+    }
+
+    /// Adds an element's id and returns the element's position among all elements.
+    fn element(&mut self, id: &str) -> Result<u32, GraphBuildError> {
+        self.check("elements", self.len().saturating_add(1))?;
+        let end = self.ids.len().saturating_add(id.len());
+        let end = self.check("bytes of element ids", end)?;
+        let at = self.check("elements", self.len())?;
+        self.ids.push_str(id);
+        self.id_offsets.push(end);
+        if let Some(table) = self.tables.last_mut() {
+            table.end += 1;
+        }
+        Ok(at)
+    }
+
+    /// Adds a node.
+    ///
+    /// # Errors
+    /// [`GraphBuildError::NodeAfterEdge`] once there is an edge, and
+    /// [`GraphBuildError::TooLarge`] past a `u32` limit.
+    pub fn node(&mut self, id: &str) -> Result<GNodeId, GraphBuildError> {
+        if !self.ends.is_empty() {
+            return Err(GraphBuildError::NodeAfterEdge(id.to_string()));
+        }
+        self.element(id).map(GNodeId)
+    }
+
+    /// Adds an edge.
+    ///
+    /// # Errors
+    /// [`GraphBuildError::UnknownEndpoint`], which names the position of the node, if an end is
+    /// not a node of this builder, and [`GraphBuildError::TooLarge`] past a `u32` limit.
+    pub fn edge(
+        &mut self,
+        id: &str,
+        from: GNodeId,
+        to: GNodeId,
+        direction: EdgeDirection,
+    ) -> Result<(), GraphBuildError> {
+        let nodes = self.node_count();
+        if let Some(node) = [from, to].iter().find(|n| n.index() >= nodes) {
+            return Err(GraphBuildError::UnknownEndpoint {
+                edge: id.to_string(),
+                node: node.index().to_string(),
+            });
+        }
+        self.element(id)?;
+        self.ends.push(EdgeEnds {
+            from,
+            to,
+            direction,
+        });
+        Ok(())
+    }
+
+    /// Builds the topology, whose elements are in the order they were added.
+    ///
+    /// # Errors
+    /// [`GraphBuildError::TooLarge`] past a `u32` limit.
+    pub fn build(self) -> Result<Arc<GraphTopology>, GraphBuildError> {
+        let nodes = self.node_count();
+        // Each table that has elements, with their positions. Another gives the graph no label.
+        let mut start = 0;
+        let mut tables = Vec::with_capacity(self.tables.len());
+        for Table { labels, end } in &self.tables {
+            if *end > start {
+                tables.push((labels, start..*end));
+                start = *end;
+            }
+        }
+
+        let mut names: Vec<String> = (tables.iter())
+            .flat_map(|(labels, _)| labels.iter().cloned())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+
+        let mut labels = 0usize;
+        let (mut entries, mut labeled) = (0u64, 0u64);
+        for (of_table, elements) in &tables {
+            labels = labels.saturating_add(of_table.len().saturating_mul(elements.len()));
+            let edges = elements.start.max(nodes) - nodes..elements.end.max(nodes) - nodes;
+            let of_table_entries: u64 = self.ends[edges].iter().map(index::entries).sum();
+            let of_table_labels = u64::try_from(of_table.len()).unwrap_or(u64::MAX);
+            entries = entries.saturating_add(of_table_entries);
+            labeled = labeled.saturating_add(of_table_entries.saturating_mul(of_table_labels));
+        }
+        let count = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+        self.check("adjacency entries", count(entries))?;
+        self.check("labeled adjacency entries", count(labeled))?;
+        self.check("element labels", labels)?;
+
+        let mut elem_label_offsets = Vec::with_capacity(self.len() + 1);
+        let mut elem_labels: Vec<GLabelId> = Vec::with_capacity(labels);
+        elem_label_offsets.push(0);
+        for (of_table, elements) in &tables {
+            let of_table: Vec<GLabelId> = (of_table.iter())
+                .filter_map(|label| names.binary_search(label).ok())
+                .map(|at| GLabelId(u32::try_from(at).unwrap_or(u32::MAX)))
+                .collect();
+            for _ in elements.clone() {
+                elem_labels.extend_from_slice(&of_table);
+                elem_label_offsets.push(self.check("element labels", elem_labels.len())?);
+            }
+        }
+        let elements = Elements {
+            ids: self.ids,
+            id_offsets: self.id_offsets,
+            elem_label_offsets,
+            elem_labels,
+            ends: self.ends,
+        };
+        GraphTopology::assemble(&names, elements, self.limit).map(Arc::new)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{GEdgeId, GElemRef};
+    use crate::{Graph, GraphBuilder, SimpleGraph};
+    use std::rc::Rc;
+
+    /// Tables of a graph: labels, and the elements' ids, with the ends of an edge.
+    type Tables<'a> = (
+        &'a [(&'a [&'a str], &'a [&'a str])],
+        &'a [(&'a [&'a str], &'a [(&'a str, u32, u32, EdgeDirection)])],
+    );
+
+    const D: EdgeDirection = EdgeDirection::Directed;
+    const U: EdgeDirection = EdgeDirection::Undirected;
+
+    const TABLES: Tables<'static> = (
+        &[
+            (&["Person", "Admin", "Person"], &["a", "b"]),
+            (&["Nobody"], &[]),
+            (&[], &["c"]),
+            (&["Admin"], &["d"]),
+        ],
+        &[
+            (
+                &["Knows"],
+                &[("e", 0, 1, D), ("f", 3, 3, D), ("g", 1, 0, D)],
+            ),
+            (&["Never"], &[]),
+            (&["Likes", "Hates"], &[("h", 2, 2, U), ("i", 0, 1, U)]),
+            (&[], &[("j", 0, 1, D)]),
+        ],
+    );
+
+    fn by_table(
+        (nodes, edges): Tables<'_>,
+        limit: u64,
+    ) -> Result<Arc<GraphTopology>, GraphBuildError> {
+        let mut b = TopologyBuilder::within(limit);
+        for (labels, ids) in nodes {
+            b.table(labels.iter().copied());
+            for id in *ids {
+                b.node(id)?;
+            }
+        }
+        for (labels, of_table) in edges {
+            b.table(labels.iter().copied());
+            for (id, from, to, direction) in *of_table {
+                b.edge(id, GNodeId(*from), GNodeId(*to), *direction)?;
+            }
+        }
+        b.build()
+    }
+
+    fn by_element(
+        (nodes, edges): Tables<'_>,
+        limit: u64,
+    ) -> Result<Arc<GraphTopology>, GraphBuildError> {
+        let mut b = GraphBuilder::new();
+        let mut ids = vec![];
+        for (labels, of_table) in nodes {
+            for id in *of_table {
+                b = b.node(*id, labels.iter().copied(), None);
+                ids.push(*id);
+            }
+        }
+        for (labels, of_table) in edges {
+            for (id, from, to, direction) in *of_table {
+                let (from, to) = (ids[*from as usize], ids[*to as usize]);
+                b = b.edge(*id, from, to, labels.iter().copied(), None, *direction);
+            }
+        }
+        b.build_within(limit).map(|(topology, _)| topology)
+    }
+
+    fn graph(t: &Arc<GraphTopology>) -> Graph {
+        let payloads = vec![None; t.node_count() + t.edge_count()].into_boxed_slice();
+        Graph::Simple(Rc::new(
+            SimpleGraph::try_from_parts(Arc::clone(t), payloads).unwrap(),
+        ))
+    }
+
+    #[test]
+    fn it_builds_what_the_graph_builder_does() {
+        let max = u64::from(u32::MAX);
+        let (a, b) = (
+            by_table(TABLES, max).unwrap(),
+            by_element(TABLES, max).unwrap(),
+        );
+        assert_eq!(graph(&a), graph(&b));
+        assert_eq!(a.label_count(), 5);
+        for t in [&a, &b] {
+            assert_eq!(t.label_id("Nobody"), None);
+            assert_eq!(t.label_id("Never"), None);
+        }
+        assert_eq!(format!("{:?}", a.index()), format!("{:?}", b.index()));
+        assert_eq!(format!("{:?}", a.tally()), format!("{:?}", b.tally()));
+        for label in 0..5 {
+            let label = GLabelId(label);
+            assert_eq!(a.label_name(label), b.label_name(label));
+            assert_eq!(a.labeled_nodes(label), b.labeled_nodes(label));
+        }
+        for elem in a
+            .nodes()
+            .map(GElemRef::Node)
+            .chain(a.edges().map(GElemRef::Edge))
+        {
+            assert_eq!(a.id(elem), b.id(elem));
+            assert_eq!(a.labels(elem), b.labels(elem));
+        }
+        assert_eq!(a.heap_bytes(), b.heap_bytes());
+    }
+
+    /// It fails at the same limits, though what it reports first can differ.
+    #[test]
+    fn every_count_is_checked_against_the_limit() {
+        for limit in 0..80 {
+            let (a, b) = (by_table(TABLES, limit), by_element(TABLES, limit));
+            assert_eq!(a.is_ok(), b.is_ok(), "{limit}");
+        }
+        assert!(by_table(TABLES, 80).is_ok());
+    }
+
+    #[test]
+    fn it_refuses_nodes_and_ends_out_of_place() {
+        let mut b = TopologyBuilder::new();
+        let a = b.node("a").unwrap();
+        assert_eq!((b.node_id(a), b.node_id(GNodeId(1))), (Some("a"), None));
+        let error = b.edge("e", a, GNodeId(1), D).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "edge 'e' has endpoint '1', which is not a node of the graph"
+        );
+        b.edge("e", a, a, D).unwrap();
+        assert_eq!(b.node_count(), 1);
+        assert_eq!(b.node_id(GNodeId(1)), None);
+        let error = b.node("b").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "graph has node 'b' after an edge; add every node first"
+        );
+        let t = b.build().unwrap();
+        assert_eq!(t.ends(GEdgeId(0)).map(|e| (e.from, e.to)), Some((a, a)));
+        assert_eq!(TopologyBuilder::new().build().unwrap().node_count(), 0);
+    }
+}
