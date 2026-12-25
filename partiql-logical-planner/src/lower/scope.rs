@@ -135,7 +135,7 @@ impl<'p> Scope<'p> {
     }
 
     /// Whether any visible binding is named `name`.
-    pub fn binds(&self, name: &SymbolPrimitive) -> bool {
+    pub(super) fn binds(&self, name: &SymbolPrimitive) -> bool {
         self.levels()
             .flat_map(|level| &level.bindings)
             .any(|b| names_match(name, &b.name.value))

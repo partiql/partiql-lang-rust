@@ -149,7 +149,7 @@ was deleted.
   - A GROUP BY key that is a SELECT alias stands for the aliased expression, but only in a query
     that is not valid without the alias. In SQL:2023 part 2, 7.13 SR 1, a key is a column of the
     FROM, never an alias, so `SELECT 1 AS b ... GROUP BY b` groups by the column `b`. The PartiQL
-    spec (section 11, "Aliases from SELECT clause") uses the alias there too. SQL comes first,
+    spec (section 11.2.4, "Aliases from SELECT clause") uses the alias there too. SQL comes first,
     so valid SQL keeps its answer. See `lower/group_alias.rs`.
   - Aggregates in HAVING and ORDER BY reach the GROUP BY.
   - Unnamed SELECT items are named by position (`_2`).

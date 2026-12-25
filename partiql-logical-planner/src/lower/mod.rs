@@ -716,6 +716,7 @@ impl<'a> Lowerer<'a> {
         // key as a whole.
         let item_cx = Cx::new(scope, Clause::GroupBy).coerce(true);
         let mut needed = FxHashMap::default();
+        let errors = self.errors.len();
         for item in named.iter().flatten().filter(|item| item.needs_alias) {
             if let Entry::Vacant(needed) = needed.entry(item.index) {
                 needed.insert(self.lower_expr(item.expr, item_cx)?);
@@ -724,6 +725,10 @@ impl<'a> Lowerer<'a> {
         let use_aliases = needed
             .values()
             .any(|expr| !columns.iter().flatten().any(|column| column == expr));
+        if !use_aliases {
+            // The projection lowers these items again, and reports their errors
+            self.errors.truncate(errors);
+        }
 
         let mut keys_and_names = vec![];
         let mut items: Vec<(usize, SymbolPrimitive)> = vec![];

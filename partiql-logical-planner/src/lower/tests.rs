@@ -2371,16 +2371,18 @@ fn group_by_alias_when_the_table_has_no_such_column() {
         shapes.new_bag_of(row)
     };
     let cases = [
-        (table(&["a", "B"], false), false),
-        (table(&["a"], false), true),
-        (table(&["a"], true), false),
+        (table(&["a", "B"], false), "b", false),
+        (table(&["a", "B"], false), "\"b\"", true),
+        (table(&["a"], false), "b", true),
+        (table(&["a"], true), "b", false),
     ];
-    for (table, is_alias) in cases {
+    for (table, key, is_alias) in cases {
         let mut catalog = PartiqlCatalog::default();
         let _oid = catalog.add_type_entry(TypeEnvEntry::new("t", &[], table));
         let catalog = catalog.to_shared_catalog();
+        let query = format!("SELECT 1 AS b FROM t GROUP BY {key}");
         let parsed = partiql_parser::Parser::default()
-            .parse("SELECT 1 AS b FROM t GROUP BY b")
+            .parse(&query)
             .expect("parses");
         for resolution in [VarRefResolution::Dynamic, VarRefResolution::Static] {
             let planner = LogicalPlanner::with_var_resolution(&catalog, resolution);
@@ -2392,4 +2394,20 @@ fn group_by_alias_when_the_table_has_no_such_column() {
             assert_eq!(matches!(key, Some(ValueExpr::Lit(_))), is_alias, "{key:?}");
         }
     }
+}
+
+/// The planner lowers an item to see whether GROUP BY needs its alias. An error in the item is still
+/// reported once.
+#[test]
+fn errors_of_an_item_that_group_by_names_are_reported_once() {
+    let parsed = partiql_parser::Parser::default()
+        .parse("SELECT no_such_function(t.a) AS b FROM t GROUP BY no_such_function(t.a), b")
+        .expect("parses");
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let errors = LogicalPlanner::new(&catalog)
+        .lower(&parsed)
+        .expect_err("no such function")
+        .errors;
+    // One for the key and one for the item
+    assert_eq!(errors.len(), 2, "{errors:?}");
 }

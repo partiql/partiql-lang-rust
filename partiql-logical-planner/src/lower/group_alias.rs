@@ -2,7 +2,7 @@
 //!
 //! The two specifications differ on it:
 //! - In SQL:2023 part 2, 7.13 SR 1, a GROUP BY key is a column of the FROM. It is never an alias.
-//! - The PartiQL spec, section 11 "Aliases from SELECT clause", rewrites a key that is an alias to
+//! - The PartiQL spec, section 11.2.4 "Aliases from SELECT clause", rewrites a key that is an alias to
 //!   the aliased expression, whatever the FROM has.
 //!
 //! SQL comes first here, so a query that is valid SQL keeps its SQL answer: an alias is used only
@@ -56,7 +56,7 @@ pub(super) fn named_items<'q>(
     }
     readable.extend(group_as.map(|name| Column::new(from.clone(), name)));
 
-    // Whether an item has an aggregate, and whether it needs its alias, by index.
+    // Whether an item has an aggregate, and whether it reads a column that is not a key, by index.
     let mut visited = FxHashMap::default();
     let named_item = |key: &&'q GroupKey| {
         let (Expr::VarRef(var), None) = (&*key.expr, &key.as_alias) else {
@@ -77,18 +77,17 @@ pub(super) fn named_items<'q>(
             names_match(name, &alias.value).then_some((i, &*item.expr))
         })?;
 
-        let (aggregate, needs_alias) = *visited.entry(index).or_insert_with(|| {
+        let (aggregate, reads_other_columns) = *visited.entry(index).or_insert_with(|| {
             let mut reads = Reads::new(&readable, scope, catalog);
             expr.visit(&mut reads);
-            let needs_alias = reads.reads_other_columns() || lacks_column(select, name, catalog);
-            (reads.aggregate, needs_alias)
+            (reads.aggregate, reads.other_columns)
         });
         (!aggregate).then(|| NamedItem {
             index,
             name,
             expr,
             same_column: column(expr, scope) == column(&key.expr, scope),
-            needs_alias,
+            needs_alias: reads_other_columns || lacks_column(select, name, catalog),
         })
     };
     keys.iter().map(named_item).collect()
@@ -172,10 +171,7 @@ fn lacks_column(select: &Select, name: &SymbolPrimitive, catalog: &dyn SharedCat
         .and_then(|table| catalog.resolve_binding_type(&table))
         .and_then(|table| table.ty().element_type()?.expect_struct().ok());
     row.is_some_and(|row| {
-        row.is_closed()
-            && row
-                .fields()
-                .all(|field| !unicase::eq(field.name(), name.value.as_str()))
+        row.is_closed() && row.fields().all(|field| !names_match(name, field.name()))
     })
 }
 
@@ -183,7 +179,7 @@ fn lacks_column(select: &Select, name: &SymbolPrimitive, catalog: &dyn SharedCat
 /// `readable`.
 ///
 /// In a subquery, only a variable of the FROM is such a read: a bare name there is taken as the
-/// subquery's own.
+/// subquery's own. A variable of an enclosing query is the same for every row, so it is not one.
 struct Reads<'q, 'a> {
     readable: &'a FxHashSet<Column>,
     scope: &'a Scope<'a>,
@@ -192,11 +188,15 @@ struct Reads<'q, 'a> {
     skip: Option<&'q VarRef>,
     other_columns: bool,
     aggregate: bool,
-    /// How many queries nested in the expression are open.
-    depth: usize,
-    /// The variables read in nested queries, and the names that those queries bind.
-    nested: Vec<Column>,
-    nested_names: FxHashSet<Column>,
+    /// The open queries nested in the expression, from the outermost.
+    nested: Vec<NestedQuery>,
+}
+
+/// A query nested in the expression: the variables read in it, and the names that its FROM binds.
+#[derive(Default)]
+struct NestedQuery {
+    reads: Vec<Column>,
+    names: FxHashSet<Column>,
 }
 
 impl<'q, 'a> Reads<'q, 'a> {
@@ -212,18 +212,8 @@ impl<'q, 'a> Reads<'q, 'a> {
             skip: None,
             other_columns: false,
             aggregate: false,
-            depth: 0,
             nested: vec![],
-            nested_names: FxHashSet::default(),
         }
-    }
-
-    fn reads_other_columns(&self) -> bool {
-        self.other_columns
-            || self
-                .nested
-                .iter()
-                .any(|read| !self.nested_names.contains(read))
     }
 
     fn is_table(&self, name: &SymbolPrimitive) -> bool {
@@ -233,25 +223,32 @@ impl<'q, 'a> Reads<'q, 'a> {
 
 impl<'q> Visitor<'q> for Reads<'q, '_> {
     fn enter_query(&mut self, _: &'q Query) -> Traverse {
-        self.depth += 1;
+        self.nested.push(NestedQuery::default());
         Traverse::Continue
     }
 
     fn exit_query(&mut self, _: &'q Query) -> Traverse {
-        self.depth -= 1;
+        let NestedQuery { mut reads, names } = self.nested.pop().unwrap_or_default();
+        reads.retain(|read| !names.contains(read));
+        match self.nested.last_mut() {
+            Some(outer) => outer.reads.append(&mut reads),
+            None => self.other_columns |= !reads.is_empty(),
+        }
         Traverse::Continue
     }
 
     fn enter_from_let(&mut self, from: &'q FromLet) -> Traverse {
         let name = from.as_alias.clone().or_else(|| infer_alias(&from.expr));
         let names = name.iter().chain(&from.at_alias);
-        self.nested_names
-            .extend(names.map(|name| Column::new(None, name)));
+        if let Some(query) = self.nested.last_mut() {
+            let names = names.map(|name| Column::new(None, name));
+            query.names.extend(names);
+        }
         Traverse::Continue
     }
 
     fn enter_call_agg(&mut self, _: &'q CallAgg) -> Traverse {
-        self.aggregate |= self.depth == 0;
+        self.aggregate |= self.nested.is_empty();
         Traverse::Continue
     }
 
@@ -281,11 +278,14 @@ impl<'q> Visitor<'q> for Reads<'q, '_> {
         if self.readable.contains(&read) {
             return Traverse::Continue;
         }
-        match (self.depth, binds(self.scope, &var.name)) {
-            (0, true) => self.other_columns = true,
-            (0, false) => self.other_columns |= !self.is_table(&var.name),
-            (_, true) => self.nested.push(read),
-            (_, false) => {}
+        match (self.nested.last_mut(), binds(self.scope, &var.name)) {
+            (Some(query), true) => query.reads.push(read),
+            (Some(_), false) => {}
+            (None, true) => self.other_columns = true,
+            (None, false) => {
+                let outside = self.scope.binds(&var.name) || self.is_table(&var.name);
+                self.other_columns |= !outside;
+            }
         }
         Traverse::Continue
     }

@@ -16,27 +16,44 @@ const R: &str =
 /// Rows without one.
 const N: &str = "<< {'a': 1, 'c': 1}, {'a': 1, 'c': 1}, {'a': 2, 'c': 2} >> AS t";
 
-/// Checks the rows of `query` on both engines and in both modes. `expected` is a PartiQL bag, or a
-/// list if the query has an ORDER BY.
+/// The rows of `query` on partiql-eval and on partiql-vm; `None` for an error.
+fn run(query: &str, strict: bool) -> [Option<Value>; 2] {
+    let mode = match strict {
+        true => EvaluationMode::Strict,
+        false => EvaluationMode::Permissive,
+    };
+    let eval = eval_query(query, mode).ok().map(|e| e.result);
+    let vm = run_vm(&Value::Missing, strict, usize::MAX, query);
+    [eval, vm.result.ok()]
+}
+
+/// Checks the rows of `query` on both engines in one mode. `expected` is a PartiQL bag, or a list if
+/// the query has an ORDER BY.
+#[track_caller]
+fn check_mode(query: &str, strict: bool, expected: &str) {
+    let [expected, _] = run(expected, false);
+    assert!(expected.is_some());
+    let [eval, vm] = run(query, strict);
+    assert_eq!(
+        eval, expected,
+        "partiql-eval, strict: {strict}, for `{query}`"
+    );
+    assert_eq!(vm, expected, "partiql-vm, strict: {strict}, for `{query}`");
+}
+
+/// As [`check_mode`], in both modes.
 #[track_caller]
 fn check(query: &str, expected: &str) {
-    for (strict, mode) in [
-        (false, EvaluationMode::Permissive),
-        (true, EvaluationMode::Strict),
-    ] {
-        let expected = eval_query(expected, EvaluationMode::Permissive)
-            .expect("a collection")
-            .result;
-        let eval = eval_query(query, mode).expect("evaluates").result;
-        assert_eq!(
-            eval, expected,
-            "partiql-eval, strict: {strict}, for `{query}`"
-        );
-        let vm = run_vm(&Value::Missing, strict, usize::MAX, query)
-            .result
-            .expect("runs");
-        assert_eq!(vm, expected, "partiql-vm, strict: {strict}, for `{query}`");
-    }
+    check_mode(query, false, expected);
+    check_mode(query, true, expected);
+}
+
+/// As [`check_mode`] in permissive mode, for a query that reads an attribute that a row does not have:
+/// that is an error in strict mode.
+#[track_caller]
+fn check_permissive(query: &str, expected: &str) {
+    check_mode(query, false, expected);
+    assert_eq!(run(query, true), [None, None], "strict, for `{query}`");
 }
 
 #[test]
@@ -62,6 +79,16 @@ fn alias_of_an_expression() {
     check(
         &format!("SELECT (SELECT u.v FROM << {{'v': t.a}} >> AS u) AS b, COUNT(*) AS n FROM {R} GROUP BY b"),
         counts,
+    );
+    // The first subquery has its own `t`. The second reads the outer one.
+    check(
+        &format!("SELECT (SELECT x FROM << 0 >> AS t, << 0 >> AS x) + (SELECT u.v FROM << {{'v': t.a}} >> AS u) AS b, COUNT(*) AS n FROM {R} GROUP BY b"),
+        counts,
+    );
+    // Rows where the expression is NULL or MISSING are one group.
+    check_permissive(
+        "SELECT t.a AS b, COUNT(*) AS n FROM << {'a': 1}, {'c': 1}, {'a': NULL} >> AS t GROUP BY b",
+        "<< {'b': 1, 'n': 1}, {'b': NULL, 'n': 2} >>",
     );
     // The item reads `b` and a column that is not a key.
     check(
@@ -139,6 +166,24 @@ fn column_of_the_same_name() {
         &format!("SELECT t.b AS b, COUNT(*) AS n FROM {R} GROUP BY b"),
         "<< {'b': 10, 'n': 2}, {'b': 20, 'n': 1} >>",
     );
+}
+
+/// A variable of an enclosing query is the same for every row, so SQL has it in a grouped query.
+#[test]
+fn variable_of_an_enclosing_query() {
+    check(
+        &format!("SELECT VALUE (SELECT o.x AS b, COUNT(*) AS n FROM {R} GROUP BY b) FROM << {{'x': 7}} >> AS o"),
+        "<< << {'b': 7, 'n': 2}, {'b': 7, 'n': 1} >> >>",
+    );
+}
+
+/// Without a schema, nothing says that the rows lack `b`, so it is the column.
+#[test]
+fn column_that_no_row_has() {
+    // In strict mode, partiql-vm has an error for the absent column, and partiql-eval does not yet.
+    let query = format!("SELECT 1 AS b, COUNT(*) AS n FROM {N} GROUP BY b");
+    check_mode(&query, false, "<< {'b': 1, 'n': 3} >>");
+    assert_eq!(run(&query, true)[1], None);
 }
 
 /// An aggregate cannot be a key, and a variable or a key with `AS` is not the alias.
