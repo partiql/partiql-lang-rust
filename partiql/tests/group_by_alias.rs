@@ -31,8 +31,9 @@ fn run(query: &str, strict: bool) -> [Option<Value>; 2] {
 /// the query has an ORDER BY.
 #[track_caller]
 fn check_mode(query: &str, strict: bool, expected: &str) {
-    let [expected, _] = run(expected, false);
-    assert!(expected.is_some());
+    let [value, _] = run(expected, false);
+    assert!(value.is_some(), "no value for the expected `{expected}`");
+    let expected = value;
     let [eval, vm] = run(query, strict);
     assert_eq!(
         eval, expected,
@@ -83,6 +84,22 @@ fn alias_of_an_expression() {
     // The first subquery has its own `t`. The second reads the outer one.
     check(
         &format!("SELECT (SELECT x FROM << 0 >> AS t, << 0 >> AS x) + (SELECT u.v FROM << {{'v': t.a}} >> AS u) AS b, COUNT(*) AS n FROM {R} GROUP BY b"),
+        counts,
+    );
+    // These read the outer `t` before they bind their own.
+    for subquery in [
+        "SELECT t.v FROM << {'v': t.a} >> AS t",
+        "SELECT t FROM << 1, 2 >> AS u WHERE u = t.a GROUP BY u AS t",
+        "SELECT t FROM << 0 >> AS u GROUP BY u + t.a AS t",
+    ] {
+        check(
+            &format!("SELECT ({subquery}) AS b, COUNT(*) AS n FROM {R} GROUP BY b"),
+            counts,
+        );
+    }
+    check(
+        "SELECT (SELECT t FROM t.vs AS t) AS b, COUNT(*) AS n
+         FROM << {'vs': [1], 'b': 5}, {'vs': [1], 'b': 6}, {'vs': [2], 'b': 5} >> AS t GROUP BY b",
         counts,
     );
     // Rows where the expression is NULL or MISSING are one group.
@@ -158,6 +175,17 @@ fn column_of_the_same_name() {
         &format!("SELECT (SELECT u.v FROM << {{'v': 5}} >> AS u) AS b, COUNT(*) AS n FROM {R} GROUP BY b"),
         "<< {'b': 5, 'n': 2}, {'b': 5, 'n': 1} >>",
     );
+    // The `t` that the subquery reads is its own: a key or a group.
+    for subquery in [
+        "SELECT t FROM << {'v': 5} >> AS u GROUP BY u.v AS t",
+        "SELECT t FROM << {'t': 5} >> AS u GROUP BY u.t",
+        "SELECT COLL_COUNT(t) + 4 FROM << {'v': 5} >> AS u GROUP BY u.v GROUP AS t",
+    ] {
+        check(
+            &format!("SELECT ({subquery}) AS b, COUNT(*) AS n FROM {R} GROUP BY b"),
+            "<< {'b': 5, 'n': 2}, {'b': 5, 'n': 1} >>",
+        );
+    }
     // An alias would give two groups, one per `c`.
     for keys in ["c, b", "b, c", "t.c, b", "t.c AS c, b"] {
         check(

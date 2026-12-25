@@ -712,8 +712,8 @@ impl<'a> Lowerer<'a> {
             .map(|key| self.lower_expr(&key.expr, Cx::new(scope, Clause::GroupBy)))
             .collect();
 
-        // The query is not valid without its aliases if an item needs its alias and is not another
-        // key as a whole.
+        // The query is not valid without its aliases if a key that names one is not a column, or if
+        // an item needs its alias and is not another key as a whole.
         let item_cx = Cx::new(scope, Clause::GroupBy).coerce(true);
         let mut needed = FxHashMap::default();
         let errors = self.errors.len();
@@ -722,9 +722,10 @@ impl<'a> Lowerer<'a> {
                 needed.insert(self.lower_expr(item.expr, item_cx)?);
             }
         }
-        let use_aliases = needed
-            .values()
-            .any(|expr| !columns.iter().flatten().any(|column| column == expr));
+        let use_aliases = named.iter().flatten().any(|item| item.not_a_column)
+            || needed
+                .values()
+                .any(|expr| !columns.iter().flatten().any(|column| column == expr));
         if !use_aliases {
             // The projection lowers these items again, and reports their errors
             self.errors.truncate(errors);

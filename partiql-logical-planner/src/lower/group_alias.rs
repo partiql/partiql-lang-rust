@@ -12,8 +12,10 @@
 //! has no such column, the name is the alias.
 
 use partiql_ast::ast::{
-    CallAgg, Expr, FromLet, FromLetKind, FromSource, GroupKey, Path, PathStep, ProjectItem,
-    ProjectionKind, Query, ScopeQualifier, Select, SymbolPrimitive, VarRef,
+    CallAgg, Expr, FromLet, FromLetKind, FromSource, GraphMatch, GraphMatchEdge, GraphMatchNode,
+    GraphPathPattern, GraphPathSubPattern, GroupByExpr, GroupKey, JoinSpec, Path, PathStep,
+    ProjectItem, ProjectionKind, Query, ScopeQualifier, Select, SymbolPrimitive, VarRef,
+    WhereClause,
 };
 use partiql_ast::visit::{Traverse, Visit, Visitor};
 use partiql_catalog::catalog::SharedCatalog;
@@ -34,6 +36,8 @@ pub(super) struct NamedItem<'q> {
     /// The item can only be the key by its alias: it reads a column that is not a key, or the key
     /// is not a column.
     pub needs_alias: bool,
+    /// The catalog says that the key is not a column.
+    pub not_a_column: bool,
 }
 
 /// For each GROUP BY key of `select`, the SELECT item it names. `scope` has the names from before
@@ -82,12 +86,14 @@ pub(super) fn named_items<'q>(
             expr.visit(&mut reads);
             (reads.aggregate, reads.other_columns)
         });
+        let not_a_column = lacks_column(select, name, catalog);
         (!aggregate).then(|| NamedItem {
             index,
             name,
             expr,
             same_column: column(expr, scope) == column(&key.expr, scope),
-            needs_alias: reads_other_columns || lacks_column(select, name, catalog),
+            needs_alias: reads_other_columns || not_a_column,
+            not_a_column,
         })
     };
     keys.iter().map(named_item).collect()
@@ -178,8 +184,9 @@ fn lacks_column(select: &Select, name: &SymbolPrimitive, catalog: &dyn SharedCat
 /// What an expression reads of the rows that GROUP BY groups, other than the columns in
 /// `readable`.
 ///
-/// In a subquery, only a variable of the FROM is such a read: a bare name there is taken as the
-/// subquery's own. A variable of an enclosing query is the same for every row, so it is not one.
+/// In a subquery, only a variable of the FROM is such a read, and only if the subquery does not bind
+/// its name: another bare name there is taken as the subquery's own. A variable of an enclosing
+/// query is the same for every row, so it is not one.
 struct Reads<'q, 'a> {
     readable: &'a FxHashSet<Column>,
     scope: &'a Scope<'a>,
@@ -188,15 +195,24 @@ struct Reads<'q, 'a> {
     skip: Option<&'q VarRef>,
     other_columns: bool,
     aggregate: bool,
-    /// The open queries nested in the expression, from the outermost.
-    nested: Vec<NestedQuery>,
+    /// The open queries and graph matches nested in the expression, from the outermost.
+    nested: Vec<Nested>,
 }
 
-/// A query nested in the expression: the variables read in it, and the names that its FROM binds.
+/// A query or a graph match nested in the expression: the variables read in it, and the names that
+/// it binds in FROM, GROUP BY or its graph pattern.
+///
+/// A clause sees the names that are bound before it: a FROM item those to its left, WHERE and the
+/// GROUP BY keys those of FROM. The visitor goes to SELECT first, which sees all of them, as HAVING
+/// and ORDER BY do.
 #[derive(Default)]
-struct NestedQuery {
+struct Nested {
     reads: Vec<Column>,
     names: FxHashSet<Column>,
+    /// The number of `reads` before the open clause.
+    before_clause: usize,
+    /// The reads of the closed clauses that `names` did not have.
+    outer: Vec<Column>,
 }
 
 impl<'q, 'a> Reads<'q, 'a> {
@@ -216,6 +232,56 @@ impl<'q, 'a> Reads<'q, 'a> {
         }
     }
 
+    fn enter_nested(&mut self) -> Traverse {
+        self.nested.push(Nested::default());
+        Traverse::Continue
+    }
+
+    /// Passes on the reads of the innermost nested query, except for the names that it binds.
+    fn exit_nested(&mut self) -> Traverse {
+        let query = self.nested.pop().expect("a query that was entered");
+        let reads = query.reads.into_iter();
+        let reads = reads.filter(|read| !query.names.contains(read));
+        for read in reads.chain(query.outer) {
+            self.read(read);
+        }
+        Traverse::Continue
+    }
+
+    /// Starts a clause of the innermost nested query that does not see the names bound after it.
+    fn enter_clause(&mut self) -> Traverse {
+        if let Some(query) = self.nested.last_mut() {
+            query.before_clause = query.reads.len();
+        }
+        Traverse::Continue
+    }
+
+    fn exit_clause(&mut self) -> Traverse {
+        if let Some(query) = self.nested.last_mut() {
+            let reads = query.reads.drain(query.before_clause..);
+            let reads = reads.filter(|read| !query.names.contains(read));
+            query.outer.extend(reads);
+        }
+        Traverse::Continue
+    }
+
+    /// Adds names that the innermost nested query binds.
+    fn bind<'n>(&mut self, names: impl IntoIterator<Item = &'n SymbolPrimitive>) -> Traverse {
+        if let Some(query) = self.nested.last_mut() {
+            let names = names.into_iter().map(|name| Column::new(None, name));
+            query.names.extend(names);
+        }
+        Traverse::Continue
+    }
+
+    /// Reads a variable of the FROM, unless a nested query binds its name.
+    fn read(&mut self, variable: Column) {
+        match self.nested.last_mut() {
+            Some(query) => query.reads.push(variable),
+            None => self.other_columns = true,
+        }
+    }
+
     fn is_table(&self, name: &SymbolPrimitive) -> bool {
         symprim_to_binding(name).is_ok_and(|n| self.catalog.resolve_binding_type(&n).is_some())
     }
@@ -223,28 +289,80 @@ impl<'q, 'a> Reads<'q, 'a> {
 
 impl<'q> Visitor<'q> for Reads<'q, '_> {
     fn enter_query(&mut self, _: &'q Query) -> Traverse {
-        self.nested.push(NestedQuery::default());
-        Traverse::Continue
+        self.enter_nested()
     }
 
     fn exit_query(&mut self, _: &'q Query) -> Traverse {
-        let NestedQuery { mut reads, names } = self.nested.pop().unwrap_or_default();
-        reads.retain(|read| !names.contains(read));
-        match self.nested.last_mut() {
-            Some(outer) => outer.reads.append(&mut reads),
-            None => self.other_columns |= !reads.is_empty(),
-        }
-        Traverse::Continue
+        self.exit_nested()
+    }
+
+    fn enter_graph_match(&mut self, _: &'q GraphMatch) -> Traverse {
+        self.enter_nested()
+    }
+
+    fn exit_graph_match(&mut self, _: &'q GraphMatch) -> Traverse {
+        self.exit_nested()
     }
 
     fn enter_from_let(&mut self, from: &'q FromLet) -> Traverse {
-        let name = from.as_alias.clone().or_else(|| infer_alias(&from.expr));
-        let names = name.iter().chain(&from.at_alias);
-        if let Some(query) = self.nested.last_mut() {
-            let names = names.map(|name| Column::new(None, name));
-            query.names.extend(names);
+        if let Expr::VarRef(table) = &*from.expr {
+            // `FROM t` is the table `t` before it is the variable
+            if table.node.qualifier == ScopeQualifier::Unqualified {
+                self.skip = Some(&table.node);
+            }
         }
-        Traverse::Continue
+        self.enter_clause()
+    }
+
+    fn exit_from_let(&mut self, from: &'q FromLet) -> Traverse {
+        self.exit_clause();
+        let name = from.as_alias.clone().or_else(|| infer_alias(&from.expr));
+        self.bind(name.iter().chain(&from.at_alias))
+    }
+
+    fn enter_join_spec(&mut self, _: &'q JoinSpec) -> Traverse {
+        self.enter_clause()
+    }
+
+    fn exit_join_spec(&mut self, _: &'q JoinSpec) -> Traverse {
+        self.exit_clause()
+    }
+
+    fn enter_where_clause(&mut self, _: &'q WhereClause) -> Traverse {
+        self.enter_clause()
+    }
+
+    fn exit_where_clause(&mut self, _: &'q WhereClause) -> Traverse {
+        self.exit_clause()
+    }
+
+    fn enter_group_by_expr(&mut self, _: &'q GroupByExpr) -> Traverse {
+        self.enter_clause()
+    }
+
+    fn exit_group_by_expr(&mut self, group_by: &'q GroupByExpr) -> Traverse {
+        self.exit_clause();
+        for key in &group_by.keys {
+            let name = key.node.as_alias.clone();
+            self.bind(&name.or_else(|| infer_alias(&key.node.expr)));
+        }
+        self.bind(&group_by.group_as_alias)
+    }
+
+    fn enter_graph_match_node(&mut self, node: &'q GraphMatchNode) -> Traverse {
+        self.bind(&node.variable)
+    }
+
+    fn enter_graph_match_edge(&mut self, edge: &'q GraphMatchEdge) -> Traverse {
+        self.bind(&edge.variable)
+    }
+
+    fn enter_graph_path_pattern(&mut self, path: &'q GraphPathPattern) -> Traverse {
+        self.bind(&path.variable)
+    }
+
+    fn enter_graph_path_sub_pattern(&mut self, path: &'q GraphPathSubPattern) -> Traverse {
+        self.bind(&path.variable)
     }
 
     fn enter_call_agg(&mut self, _: &'q CallAgg) -> Traverse {
@@ -278,14 +396,11 @@ impl<'q> Visitor<'q> for Reads<'q, '_> {
         if self.readable.contains(&read) {
             return Traverse::Continue;
         }
-        match (self.nested.last_mut(), binds(self.scope, &var.name)) {
-            (Some(query), true) => query.reads.push(read),
-            (Some(_), false) => {}
-            (None, true) => self.other_columns = true,
-            (None, false) => {
-                let outside = self.scope.binds(&var.name) || self.is_table(&var.name);
-                self.other_columns |= !outside;
-            }
+        if binds(self.scope, &var.name) {
+            self.read(read);
+        } else if self.nested.is_empty() {
+            let outside = self.scope.binds(&var.name) || self.is_table(&var.name);
+            self.other_columns |= !outside;
         }
         Traverse::Continue
     }

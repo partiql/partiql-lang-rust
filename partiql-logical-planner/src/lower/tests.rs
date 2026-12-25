@@ -2396,7 +2396,92 @@ fn group_by_alias_when_the_table_has_no_such_column() {
                 BindingsOp::GroupBy(group_by) => group_by.exprs.get("b"),
                 _ => None,
             });
-            assert_eq!(matches!(key, Some(ValueExpr::Lit(_))), is_alias, "{key:?}");
+            match key {
+                Some(ValueExpr::Lit(_)) => assert!(is_alias, "{query}"),
+                Some(ValueExpr::Path(..) | ValueExpr::DynamicLookup(_)) => {
+                    assert!(!is_alias, "{query}");
+                }
+                other => panic!("{query}: {other:?}"),
+            }
+        }
+    }
+}
+
+/// As above for an item that is another key as a whole: both keys are the item, not a column `b`.
+#[test]
+fn group_by_alias_of_another_key_when_the_table_has_no_such_column() {
+    let mut shapes = PartiqlShapeBuilder::default();
+    let field = StructField::new("a", shapes.new_static(Static::Int));
+    let row = shapes.new_struct(StructType::new(IndexSet::from([
+        StructConstraint::Open(false),
+        StructConstraint::Fields(IndexSet::from([field])),
+    ])));
+    let table = shapes.new_bag_of(row);
+    let mut catalog = PartiqlCatalog::default();
+    let _oid = catalog.add_type_entry(TypeEnvEntry::new("t", &[], table));
+    let catalog = catalog.to_shared_catalog();
+    let parsed = partiql_parser::Parser::default()
+        .parse("SELECT t.a + 1 AS b FROM t GROUP BY t.a + 1, b")
+        .expect("parses");
+    for resolution in [VarRefResolution::Dynamic, VarRefResolution::Static] {
+        let planner = LogicalPlanner::with_var_resolution(&catalog, resolution);
+        let plan = planner.lower(&parsed).expect("lowers");
+        let group_by = plan.operators().iter().find_map(|op| match op {
+            BindingsOp::GroupBy(group_by) => Some(group_by),
+            _ => None,
+        });
+        let keys = &group_by.expect("a GROUP BY").exprs;
+        assert!(
+            keys.values()
+                .all(|key| matches!(key, ValueExpr::BinaryExpr(..))),
+            "{keys:?}"
+        );
+    }
+}
+
+/// `t` in a subquery is not the outer `t` when it is a table or a graph variable there, so the key
+/// stays the column `b`.
+#[test]
+fn group_by_column_when_a_subquery_has_its_own_t() {
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    for (from, is_alias) in [
+        ("t AS u", false),
+        (
+            "GRAPH_TABLE (g MATCH (t WHERE t.x = 1) COLUMNS (t.x AS y)) AS u",
+            false,
+        ),
+        (
+            "GRAPH_TABLE (g MATCH () -[t]-> () COLUMNS (t.x AS y)) AS u",
+            false,
+        ),
+        (
+            "GRAPH_TABLE (g MATCH t = () COLUMNS (PATH_LENGTH(t) AS y)) AS u",
+            false,
+        ),
+        // These read the outer `t`
+        ("@t AS u", true),
+        ("t.rows AS u", true),
+        (
+            "GRAPH_TABLE (g MATCH (n WHERE n.x = t.x) COLUMNS (n.x AS y)) AS u",
+            true,
+        ),
+    ] {
+        let query = format!("SELECT (SELECT COUNT(*) FROM {from}) AS b FROM t GROUP BY b");
+        let parsed = partiql_parser::Parser::default()
+            .parse(&query)
+            .expect("parses");
+        // Graphs need the static resolution
+        let planner = LogicalPlanner::with_var_resolution(&catalog, VarRefResolution::Static);
+        let plan = planner.lower(&parsed).expect("lowers");
+        let key = plan.operators().iter().find_map(|op| match op {
+            BindingsOp::GroupBy(group_by) => group_by.exprs.get("b"),
+            _ => None,
+        });
+        match key {
+            // A call that takes the single value of the subquery
+            Some(ValueExpr::Call(_)) => assert!(is_alias, "{query}"),
+            Some(ValueExpr::Path(..)) => assert!(!is_alias, "{query}"),
+            other => panic!("{query}: {other:?}"),
         }
     }
 }
