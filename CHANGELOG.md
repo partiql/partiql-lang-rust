@@ -145,7 +145,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
-- pqlite (EXPERIMENTAL): `--max-match-work N`, and `.match-work N` in the REPL, set how much work the graph matching of a statement may do. The error of a query that reaches the limit says how to raise it.
+- pqlite (EXPERIMENTAL): `--max-match-work N`, and `.match-work N` in the REPL, set how much work the graph matching of a statement may do. The error of a query that reaches the limit says how to raise it ([#995](https://github.com/partiql/partiql-lang-rust/pull/995)).
 - partiql-value: `Tuple::attr_position`, `Tuple::value_at` and `GraphTopology::labeled_nodes` ([#987](https://github.com/partiql/partiql-lang-rust/pull/987)).
 - partiql-graph (EXPERIMENTAL): `lower::grouped_graph_match`, `MatchGroup`, `GroupedScan` and `GraphEvaluator::visit_groups`, so that an engine counts the matches of a `GROUP BY` per element ([#983](https://github.com/partiql/partiql-lang-rust/pull/983)).
 - partiql-vm (EXPERIMENTAL): `RegisterReader::to_value` copies a row to a `Value` that outlives it ([#976](https://github.com/partiql/partiql-lang-rust/pull/976)).
