@@ -99,6 +99,8 @@ pub struct EvaluatorPlanner<'c> {
     reach_next: bool,
     /// Set while a scan that [`grouped_graph_match`] rewrote is planned; its graph match takes it.
     group_next: Option<MatchGroup>,
+    /// How many rows each row of the next `GROUP BY` stands for, when it reads such a match.
+    weight_next: Option<logical::ValueExpr>,
 }
 
 impl From<(&str, BindError)> for PlanningError {
@@ -185,6 +187,7 @@ impl<'c> EvaluatorPlanner<'c> {
             exists_subquery: false,
             reach_next: false,
             group_next: None,
+            weight_next: None,
         }
     }
 
@@ -216,10 +219,11 @@ impl<'c> EvaluatorPlanner<'c> {
         // A scan of a graph match whose only reader is a `COUNT(*)` with no keys runs as one
         // operator, which counts the matches instead of building a row for each.
         let mut fused = FxHashMap::default();
-        // A scan of a graph match and a `GROUP BY` that counts its rows by one element of each
-        // run as this instead: a match that gives a row per element, and a `GROUP BY` of those.
+        // A scan of a graph match below a `GROUP BY` that reads one element of each row runs as
+        // this instead: a match that gives a row per element, and how many rows each stands for.
         let mut grouped = FxHashMap::default();
         let mut rewritten = FxHashMap::default();
+        let mut weights = FxHashMap::default();
         for (s, d, branch_num) in flows {
             if *branch_num != 0 || seen.contains_key(s) || seen.contains_key(d) {
                 continue;
@@ -240,7 +244,7 @@ impl<'c> EvaluatorPlanner<'c> {
             } else if let Some(group) = grouped_graph_match(scan, group, STRICT) {
                 grouped.insert(*s, group.match_group);
                 rewritten.insert(*s, group.scan);
-                rewritten.insert(*d, group.group);
+                weights.insert(*d, group.weight);
             }
         }
 
@@ -255,9 +259,11 @@ impl<'c> EvaluatorPlanner<'c> {
                 *seen.entry(*op_id).or_insert_with(|| {
                     self.reach_next = reach.contains(op_id);
                     self.group_next = grouped.remove(op_id);
+                    self.weight_next = weights.remove(op_id);
                     let node = self.get_eval_node::<{ STRICT }>(logical_op);
                     self.reach_next = false;
                     self.group_next = None;
+                    self.weight_next = None;
                     plan_graph.add_node(node)
                 })
             };
@@ -391,6 +397,8 @@ impl<'c> EvaluatorPlanner<'c> {
                 aggregate_exprs,
                 group_as_alias,
             }) => {
+                let weight = self.weight_next.take();
+                let weight = weight.map(|w| self.plan_value::<{ STRICT }>(&w));
                 let strategy = match strategy {
                     GroupingStrategy::GroupFull => EvalGroupingStrategy::GroupFull,
                     GroupingStrategy::GroupPartial => EvalGroupingStrategy::GroupPartial,
@@ -439,14 +447,15 @@ impl<'c> EvaluatorPlanner<'c> {
                 let group_as_alias = group_as_alias
                     .as_ref()
                     .map(std::string::ToString::to_string);
-                Box::new(eval::evaluable::EvalGroupBy::new(
+                let group_by = eval::evaluable::EvalGroupBy::new(
                     strategy,
                     exprs,
                     aliases,
                     aggs,
                     distinct_aggs,
                     group_as_alias,
-                ))
+                );
+                Box::new(group_by.with_weight(weight))
             }
             BindingsOp::ExprQuery(logical::ExprQuery { expr }) => {
                 let expr = self.plan_value::<{ STRICT }>(expr);
@@ -1036,8 +1045,26 @@ impl<'c> EvaluatorPlanner<'c> {
         // has a value the lookup is MISSING, with no error: it cannot tell a name that
         // nothing binds from a variable bound to MISSING, as `v` in
         // `SELECT VALUE v FROM << MISSING >> AS v`.
-        let lookups = self.plan_values::<false, _>(candidates.iter());
+        let lookups = candidates
+            .iter()
+            .map(|candidate| match candidate {
+                ValueExpr::DBRef(db_ref) => self.plan_table_candidate(db_ref),
+                candidate => self.plan_value::<false>(candidate),
+            })
+            .collect();
         Box::new(EvalDynamicLookup { lookups })
+    }
+
+    /// The table that a `FROM` in a subquery reads before a variable of an enclosing query. This
+    /// evaluator's tables are the bindings of its session, so the reference's catalog is not used.
+    fn plan_table_candidate(&mut self, table: &logical::DBRef) -> Box<dyn EvalExpr> {
+        match table.path.as_slice() {
+            [name] => {
+                let var = EvalVarRef::Session(name.clone());
+                self.unwrap_bind("table", var.bind::<false>(vec![]))
+            }
+            _ => self.err_nyi("a table whose path is not one name"),
+        }
     }
 
     fn plan_call_args<const STRICT: bool>(

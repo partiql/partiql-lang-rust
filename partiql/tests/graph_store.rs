@@ -277,6 +277,39 @@ fn a_store_gives_what_the_same_graph_in_memory_gives() {
     }
 }
 
+/// Nothing is known of the properties of a store without a read of each, so an aggregate that must
+/// know them gets a row per match there, for the same work as with a column that forces one.
+#[test]
+fn an_aggregate_over_a_store_reads_a_row_per_match() {
+    let memory = graph_value(in_memory());
+    let store = handle(store().with_label_lists().with_kept_degrees());
+    let forced = ", ELEMENT_ID(x) || '' AS forced";
+    for (label, aggregates, strict) in [
+        (
+            "Person",
+            "SUM(r.a) AS s, AVG(r.a) AS a, COUNT(*) AS n",
+            false,
+        ),
+        ("Person", "MIN(r.a) AS s, COUNT(r.a) AS n", false),
+        ("Person", "MAX(r.i) AS s, COUNT(*) AS n", false),
+        ("City", "SUM(r.a) AS s, COUNT(r.a) AS n", true),
+    ] {
+        let query = |more: &str| {
+            format!(
+                "SELECT x, {aggregates} FROM GRAPH_TABLE (g MATCH (x:{label}) -[]- (y) COLUMNS \
+                 (ELEMENT_ID(x) AS i, x.age AS a{more})) AS r GROUP BY r.i AS x"
+            )
+        };
+        let grouped = both(&store, strict, usize::MAX, &query(""));
+        assert_eq!(grouped, both(&store, strict, usize::MAX, &query(forced)));
+        let (rows, _) = both(&memory, strict, usize::MAX, &query(""));
+        match rows {
+            Ok(rows) => assert_eq!(grouped.0, Ok(rows)),
+            Err(error) => assert!(strict && error.contains("found no value"), "{error}"),
+        }
+    }
+}
+
 fn rows(columns: &str) -> String {
     format!("SELECT VALUE r FROM GRAPH_TABLE (g {columns}) AS r")
 }

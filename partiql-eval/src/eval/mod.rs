@@ -196,6 +196,13 @@ pub struct Evaluated {
 
 /// Represents an evaluation context that is used during evaluation of a plan.
 pub trait EvalContext: Bindings<Value> + SessionContext + Debug {
+    /// The value the session binds to `name`, as a table. The context of a subquery also binds
+    /// the variables of the queries around it, and leaves those out here. A context that wraps
+    /// another must pass this on to it.
+    fn session_binding<'a>(&'a self, name: &BindingsName<'_>) -> Option<Cow<'a, Value>> {
+        self.get(name)
+    }
+
     /// Records an evaluation error.
     fn add_error(&self, error: EvaluationError);
     /// Whether any error is recorded.
@@ -280,6 +287,7 @@ impl Bindings<Value> for QueryContext<'_> {
 impl EvalContext for QueryContext<'_> {
     delegate! {
         to self.inner {
+            fn session_binding<'a>(&'a self, name: &BindingsName<'_>) -> Option<Cow<'a, Value>>;
             fn add_error(&self, error: EvaluationError);
             fn has_errors(&self) -> bool;
             fn errors(&self) -> Vec<EvaluationError>;
@@ -386,6 +394,7 @@ impl<C: Bindings<Value>> Bindings<Value> for GraphLimitContext<C> {
 impl<C: EvalContext> EvalContext for GraphLimitContext<C> {
     delegate! {
         to self.inner {
+            fn session_binding<'a>(&'a self, name: &BindingsName<'_>) -> Option<Cow<'a, Value>>;
             fn add_error(&self, error: EvaluationError);
             fn has_errors(&self) -> bool;
             fn errors(&self) -> Vec<EvaluationError>;
@@ -501,6 +510,7 @@ impl Bindings<Value> for NestedContext<'_> {
 impl EvalContext for NestedContext<'_> {
     delegate! {
         to self.parent {
+            fn session_binding<'a>(&'a self, name: &BindingsName<'_>) -> Option<Cow<'a, Value>>;
             fn add_error(&self, error: EvaluationError);
             fn has_errors(&self) -> bool;
             fn errors(&self) -> Vec<EvaluationError>;
