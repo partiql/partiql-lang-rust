@@ -334,7 +334,9 @@ const PAYLOADS: &str = r#"$graph::{
     edges: [ { id: e1, labels: ["T"], payload: { n: 1 }, ends: (a -> b) },
              { id: e2, labels: ["T"], payload: { n: 2 }, ends: (b -> c) },
              { id: e3, labels: ["T"], payload: { s: "w" }, ends: (c -> d) },
-             { id: e4, labels: ["T"], ends: (d -> e) } ] }"#;
+             { id: e4, labels: ["T"], ends: (d -> e) },
+             { id: e5, labels: ["T"], payload: { n: 9 }, ends: (e -> g) },
+             { id: e6, labels: ["T"], payload: { n: 0 }, ends: (g -> h) } ] }"#;
 
 /// The VM reads a property in place, and `partiql-eval` steps into the payload.
 #[test]
@@ -384,10 +386,8 @@ fn a_property_is_what_a_path_step_reads() {
         path(steps, "SUM(t.n + a.n) AS s"),
         path(steps, "COUNT(t.none) AS c, SUM(t.n) AS s"),
         path("p = (a) -[t]-> (b)", "PATH_LENGTH(p) + a.n AS x"),
-        "SELECT * FROM GRAPH_TABLE (g MATCH (a:Q) COLUMNS (a.n AS i)) AS r WHERE NOT EXISTS \
-         (SELECT 1 AS x FROM GRAPH_TABLE (g MATCH (a)-[t]->(b) COLUMNS (b.n AS i)) AS q \
-          WHERE q.i = r.i)"
-            .to_string(),
+        path("(a) -[t]-> (b) WHERE a.n < b.n", "t.n AS y"),
+        path("(a) -[t]-> (b) WHERE t.n > a.n AND b.n <> 1", "t.n AS y"),
     ]);
     let mut read = 0;
     for strict in [false, true] {
@@ -395,6 +395,38 @@ fn a_property_is_what_a_path_step_reads() {
             let (rows, _) = both_over(&graph, strict, DEFAULT_MAX_GRAPH_BINDINGS, query);
             read += usize::from(rows.is_ok());
         }
+    }
+    // The VM matches the graph in a NOT EXISTS once, so it does less work
+    let query =
+        "SELECT * FROM GRAPH_TABLE (g MATCH (a:Q) COLUMNS (a.n AS i)) AS r WHERE NOT EXISTS \
+         (SELECT 1 AS x FROM GRAPH_TABLE (g MATCH (a)-[t]->(b) COLUMNS (b.n AS i)) AS q \
+          WHERE q.i = r.i)";
+    let run = |run: fn(&Value, bool, usize, &str) -> Outcome| {
+        run(&graph, false, DEFAULT_MAX_GRAPH_BINDINGS, query)
+    };
+    let (eval, vm) = (run(eval), run(vm));
+    assert_eq!(vm.0, eval.0);
+    assert!(vm.1 < eval.1, "{} {}", vm.1, eval.1);
+    // The first field that a name matches is the one read
+    for (columns, expected) in [
+        (
+            "a.n AS x",
+            "<<{'x': 1}, {'x': 2}, {'x': NULL}, {}, {'x': [1, 2]}>>",
+        ),
+        ("a.\"N\" AS x", "<<{}, {'x': 2}, {}, {}, {}>>"),
+        (
+            "a.\"n\" AS x",
+            "<<{'x': 1}, {'x': 3}, {'x': NULL}, {}, {'x': [1, 2]}>>",
+        ),
+        ("a['N'] AS x", "<<{}, {'x': 2}, {}, {}, {}>>"),
+        (
+            "a['n'] AS x",
+            "<<{'x': 1}, {'x': 3}, {'x': NULL}, {}, {'x': [1, 2]}>>",
+        ),
+    ] {
+        let query = nodes("P", columns);
+        let (rows, _) = both_over(&graph, false, DEFAULT_MAX_GRAPH_BINDINGS, &query);
+        assert_eq!(rows, Ok(value(expected)), "{query}");
     }
     assert!(
         read > queries.len(),

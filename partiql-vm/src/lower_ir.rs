@@ -27,7 +27,9 @@ use crate::source::{
 };
 use crate::value::{variant, FieldName, FieldShape, PhysicalType, RowShape, Shape, ValueOwned};
 use partiql_graph::kernel::KernelHint;
-use partiql_graph::lower::{self as graph_lower, LowerError, MatchGroup, WhereLowering, WhereSite};
+use partiql_graph::lower::{
+    self as graph_lower, GroupedScan, LowerError, MatchGroup, WhereLowering, WhereSite,
+};
 use partiql_graph::plan::{FilterId, PathPatternMatch};
 use partiql_graph::reach as graph_reach;
 use partiql_graph::store_read::StoreReads;
@@ -114,13 +116,33 @@ pub(crate) enum Op {
 impl Op {
     /// The key of a subquery that filters its rows by one and does no more than that.
     pub(crate) fn join_key(&self) -> Option<&JoinKey> {
+        self.join_filter()?.key.as_ref()
+    }
+
+    fn join_filter(&self) -> Option<&Filter> {
         match self {
             Op::Project(project) => match &project.input {
-                Op::Filter(filter) => filter.key.as_ref(),
+                Op::Filter(filter) => Some(filter),
                 _ => None,
             },
             _ => None,
         }
+    }
+
+    /// The subquery filters the rows of a graph match, which are all built before the first is read.
+    fn filters_graph(&self, subqueries: &[Subquery]) -> bool {
+        let Some(Op::Scan(scan)) = self.join_filter().map(|filter| &filter.input) else {
+            return false;
+        };
+        let Open::Expr {
+            expr: Expr::Subquery { id, .. },
+            ..
+        } = &scan.open
+        else {
+            return false;
+        };
+        let source = subqueries.get(*id as usize);
+        source.is_some_and(|source| matches!(source.body, SubqueryBody::Graph(_)))
     }
 }
 
@@ -240,6 +262,8 @@ pub(crate) struct SubqueryJoin {
     pub(crate) keyed: bool,
     /// For an `IN`, its left side, evaluated into this register.
     pub(crate) member: Option<(Expr, SlotId)>,
+    /// The first outer row fills the table: a run for that row alone would take as long.
+    pub(crate) at_once: bool,
 }
 
 pub(crate) struct Project {
@@ -524,6 +548,7 @@ pub(crate) fn lower(
         inner_read: Cell::new(false),
         slots_read: RefCell::default(),
         joins: 0,
+        where_conditions_left: MOST_WHERE_CONDITIONS,
         row_joins: 0,
         batches: 0,
         batch_joins: None,
@@ -693,6 +718,8 @@ struct Lowerer<'a> {
     /// The registers that names resolved to, in the order they were read.
     slots_read: RefCell<Vec<SlotId>>,
     joins: u16,
+    /// How many more conditions of a WHERE the joins may look at.
+    where_conditions_left: usize,
     row_joins: u16,
     batches: u16,
     /// While an expression that runs once per row of an operator is lowered: the hash joins it
@@ -810,6 +837,11 @@ impl Layout<'_> {
         }
     }
 }
+
+/// How many conditions of its WHEREs a query's joins look at, in all. Each join keeps the conditions before its
+/// equality, for their errors, so without a limit the work and the plan grow with the number of sources times the
+/// number of conditions. The joins past it are nested loops.
+pub(crate) const MOST_WHERE_CONDITIONS: usize = 16_384;
 
 /// The WHERE of a FROM clause, in which the joins without an ON look for an equality.
 struct FromFilter<'p> {
@@ -993,8 +1025,8 @@ impl<'a> Lowerer<'a> {
                 let input = self.batch(input, &resolver, read)?;
                 let key = self.join_key(&filter.expr, &cond, &resolver, subqueries)?;
                 let op = match input {
-                    // `FROM t, s WHERE t.a = s.a` is `FROM t JOIN s ON t.a = s.a`. With a key, the filter
-                    // stays, and the join only leaves out pairs, as a join before the last one does.
+                    // `FROM t, s WHERE t.a = s.a` is `FROM t JOIN s ON t.a = s.a`. With a key, or a batch for
+                    // the hash joins of its subqueries, the filter stays, and the join only leaves out pairs.
                     Op::Join(mut join) if is_joined_by_filter(&join) && key.is_none() => {
                         join.on = Some(cond);
                         Op::Join(join)
@@ -1274,8 +1306,14 @@ impl<'a> Lowerer<'a> {
             }
             _ => return Ok(None),
         };
+        let at_once = !keyed || lowered.op.filters_graph(&self.subqueries);
         let id = self.add_join()?;
-        Ok(id.map(|id| SubqueryJoin { id, keyed, member }))
+        Ok(id.map(|id| SubqueryJoin {
+            id,
+            keyed,
+            member,
+            at_once,
+        }))
     }
 
     /// Lower a bag operator. Its rows are values (a projection's row made into one), and it
@@ -1586,10 +1624,9 @@ impl<'a> Lowerer<'a> {
             _ if is_lateral => None,
             (Some(on), _) => self.row_join(join, on, &resolver, &[])?,
             (None, Some(filter)) => {
-                let own = [join.left.registers(), join.right.registers()].concat();
-                let regs = filter.regs.iter().copied();
-                let later: Vec<_> = regs.filter(|reg| !own.contains(reg)).collect();
-                self.row_join(join, filter.condition, filter.names, &later)?
+                // Only a join whose left side starts the FROM clause gets a filter
+                let own = left_regs.len() + join.right.registers().len();
+                self.row_join(join, filter.condition, filter.names, &filter.regs[own..])?
             }
             (None, None) => None,
         };
@@ -1657,6 +1694,12 @@ impl<'a> Lowerer<'a> {
         let (mut kept_checks, mut other_checks) = (vec![], vec![]);
         let count = conditions.len();
         for (i, condition) in conditions.into_iter().enumerate() {
+            if join.on.is_none() {
+                let Some(conditions_left) = self.where_conditions_left.checked_sub(1) else {
+                    return Ok(None);
+                };
+                self.where_conditions_left = conditions_left;
+            }
             if let ValueExpr::BinaryExpr(BinaryOp::Eq, a, b) = condition {
                 let a = self.lower_one_side(a, names, &kept, &other, later)?;
                 let b = self.lower_one_side(b, names, &kept, &other, later)?;
@@ -1946,18 +1989,45 @@ impl<'a> Lowerer<'a> {
         }
         let scan = graph.operator(graph.single_input(id)?)?;
         let strict = self.mode == EvaluationMode::Strict;
-        let Some(grouped) = graph_lower::grouped_graph_match(scan, op, strict) else {
-            return Ok(None);
-        };
+        let grouped = graph_lower::grouped_graph_match(scan, op, strict);
+        Ok(self.lower_grouped_next(grouped).map(Box::new))
+    }
+
+    /// Lower the graph match of `grouped` next, in place of the one it was rewritten from.
+    /// Returns the weight of its rows, or `None` if nothing was rewritten.
+    fn lower_grouped_next(&mut self, grouped: Option<GroupedScan>) -> Option<ValueExpr> {
+        let grouped = grouped?;
         let BindingsOp::Scan(partiql_logical::Scan {
             expr: ValueExpr::GraphMatch(table),
             ..
         }) = &grouped.scan
         else {
-            return Ok(None);
+            return None;
         };
         self.group_next = Some((table.as_ref().clone(), grouped.match_group));
-        Ok(Some(Box::new(grouped.weight)))
+        Some(grouped.weight)
+    }
+
+    /// If the plan of an `EXISTS`, with top operator `top`, reads only one element of each row of a
+    /// graph match, lower the graph match next as one that gives a row per element.
+    fn distinct_graph_match(&mut self, graph: &PlanGraph<'_>, top: OpId) -> Result<()> {
+        let mut exprs: Vec<&ValueExpr> = vec![];
+        match graph.operator(top)? {
+            BindingsOp::Project(project) => exprs.extend(project.exprs.iter().map(|(_, e)| e)),
+            BindingsOp::ProjectValue(value) => exprs.push(&value.expr),
+            _ => return Ok(()),
+        }
+        let filter = graph.single_input(top)?;
+        let BindingsOp::Filter(condition) = graph.operator(filter)? else {
+            return Ok(());
+        };
+        exprs.push(&condition.expr);
+        let scan = graph.operator(graph.single_input(filter)?)?;
+        let strict = self.mode == EvaluationMode::Strict;
+        let grouped = graph_lower::distinct_graph_match(scan, exprs, strict);
+        // An EXISTS does not count rows, so it needs no weight. `lower_op` checks that a scan took it.
+        self.lower_grouped_next(grouped);
+        Ok(())
     }
 
     /// GROUP BY `group` (operator `id`) over a scan of a `GRAPH_TABLE` whose rows it only
@@ -2160,7 +2230,11 @@ impl<'a> Lowerer<'a> {
         let further = self.scopes.len().checked_sub(2);
         // Whether this subquery reads further out, apart from what was read before it
         let read_before = further.map(|at| self.scopes[at].correlated.replace(false));
-        let lowered = self.lower_op(&graph, top, &mut CompileContext::new());
+        let grouped = match reader {
+            Reader::Exists => self.distinct_graph_match(&graph, top),
+            _ => Ok(()),
+        };
+        let lowered = grouped.and_then(|()| self.lower_op(&graph, top, &mut CompileContext::new()));
         self.batch_joins = batch_joins;
         self.reach_scans.pop();
         let scope = self.scopes.pop().expect("pushed above");

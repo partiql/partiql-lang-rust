@@ -19,6 +19,7 @@ use partiql_logical::{
     PathComponent, SetQuantifier, UnaryOp, ValueExpr, VarRefType,
 };
 use partiql_value::BindingsName;
+use std::borrow::Cow;
 use thiserror::Error;
 
 /// Why a graph pattern did not lower. Each text is the one `partiql-eval` reports.
@@ -664,15 +665,7 @@ pub fn grouped_graph_match(
         }
         columns_read(&aggregate.expr, as_key, needs, &mut reads)?;
     }
-    let whole: Vec<GraphColumn>;
-    let columns = match &graph_match.output {
-        GraphMatchOutput::Payloads => {
-            whole = payload_columns(&graph_match.pattern);
-            &whole
-        }
-        GraphMatchOutput::Columns(columns) => columns,
-        _ => return None,
-    };
+    let columns = row_columns(graph_match)?;
     let mut kept = vec![false; columns.len()];
     let mut variable: Option<&str> = None;
     let mut properties: Vec<(BindingsName<'static>, Needs)> = vec![];
@@ -696,7 +689,7 @@ pub fn grouped_graph_match(
             continue;
         };
         let steps = match (column, read.steps) {
-            (ValueExpr::Path(_, steps), []) => steps,
+            (ValueExpr::Path(_, steps), []) => steps.as_slice(),
             (ValueExpr::VarRef(..), steps) => steps,
             (_, []) if needs == Needs::Present => continue,
             // A whole element is refused too: a row leaves out one with no payload, and strict mode
@@ -761,6 +754,89 @@ pub fn grouped_graph_match(
             proof,
         },
     })
+}
+
+/// `scan` rewritten to give one row per element of one variable, for a subquery that only asks whether
+/// it has a row that `exprs`, its WHERE and its SELECT list, pass. They must read of each row only
+/// that element, so its other rows would give the same.
+///
+/// The rows come in the order of each element's first match, so the first error stays the first. The
+/// other conditions are those of [`grouped_graph_match`], with what `exprs` read as the keys.
+pub fn distinct_graph_match<'e>(
+    scan: &BindingsOp,
+    exprs: impl IntoIterator<Item = &'e ValueExpr>,
+    strict: bool,
+) -> Option<GroupedScan> {
+    let BindingsOp::Scan(logical::Scan {
+        expr: ValueExpr::GraphMatch(graph_match),
+        as_key,
+        at_key: None,
+    }) = scan
+    else {
+        return None;
+    };
+    let columns = row_columns(graph_match)?;
+    let mut reads = vec![];
+    for expr in exprs {
+        row_reads(expr, as_key, &columns, &mut reads)?;
+    }
+    let keys = reads.into_iter().enumerate();
+    let group = BindingsOp::GroupBy(logical::GroupBy {
+        strategy: GroupingStrategy::GroupFull,
+        exprs: keys.map(|(i, e)| (i.to_string(), e.clone())).collect(),
+        aggregate_exprs: vec![],
+        group_as_alias: None,
+    });
+    grouped_graph_match(scan, &group, strict)
+}
+
+/// Adds to `reads` each name or path of `expr` that may read the variable `row` of the `FROM`, whose
+/// rows have `columns`. `None` unless `expr` has only operators over names, paths and literals.
+fn row_reads<'e>(
+    expr: &'e ValueExpr,
+    row: &str,
+    columns: &[GraphColumn],
+    reads: &mut Vec<&'e ValueExpr>,
+) -> Option<()> {
+    let (first, operands) = expr.operator_chain();
+    for (_, operand) in operands {
+        row_reads(operand, row, columns, reads)?;
+    }
+    match first {
+        ValueExpr::Lit(_) => {}
+        ValueExpr::UnExpr(_, operand) => row_reads(operand, row, columns, reads)?,
+        ValueExpr::VarRef(..) | ValueExpr::Path(..) | ValueExpr::DynamicLookup(_) => {
+            if may_read(first, row, columns) {
+                reads.push(first);
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Whether `expr`, a name or a path, may read the variable `row` of the `FROM`.
+fn may_read(expr: &ValueExpr, row: &str, columns: &[GraphColumn]) -> bool {
+    match expr {
+        ValueExpr::VarRef(_, VarRefType::Global) => false,
+        ValueExpr::VarRef(name, VarRefType::Local) => names_variable(name, row),
+        // A name of the query around this one is looked up in the row first, where no column has it
+        ValueExpr::DynamicLookup(lookups) => lookups.iter().any(|e| match e {
+            ValueExpr::Path(base, steps) if is_row(base, row) => {
+                // A name with `$` may be that of the attribute with the number of matches
+                !matches!(steps.first(), Some(PathComponent::Key(
+                    name @ (BindingsName::CaseSensitive(text) | BindingsName::CaseInsensitive(text)),
+                )) if !text.starts_with('$')
+                    && !columns.iter().any(|c| names_variable(name, &c.name)))
+            }
+            e => may_read(e, row, columns),
+        }),
+        ValueExpr::Path(base, steps) => {
+            let known = |s: &_| matches!(s, PathComponent::Key(_) | PathComponent::Index(_));
+            !steps.iter().all(known) || may_read(base, row, columns)
+        }
+        _ => true,
+    }
 }
 
 /// What a key or an aggregate of a `GROUP BY` reads of a row of a graph match.
@@ -885,6 +961,15 @@ fn column_variable<'g>(expr: &ValueExpr, graph_match: &'g GraphMatchExpr) -> Opt
             [arg] => variables.get(arg.index).map(String::as_str),
             _ => None,
         },
+        _ => None,
+    }
+}
+
+/// The attributes of a row of `graph_match`, as `GRAPH_TABLE` columns.
+fn row_columns(graph_match: &GraphMatchExpr) -> Option<Cow<'_, [GraphColumn]>> {
+    match &graph_match.output {
+        GraphMatchOutput::Payloads => Some(payload_columns(&graph_match.pattern).into()),
+        GraphMatchOutput::Columns(columns) => Some(columns.into()),
         _ => None,
     }
 }

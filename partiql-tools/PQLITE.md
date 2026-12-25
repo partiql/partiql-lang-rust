@@ -731,7 +731,7 @@ A `LEFT`, `INNER` or `RIGHT JOIN` whose `ON` is an equality between its two side
 with one, is a hash join, and reads each side a few times. So is `FROM t, s WHERE t.a = s.a`.
 With more sources, write the equalities in the order of the `FROM`: `FROM t, s, u WHERE t.a =
 s.a AND s.b = u.b`. An equality counts only if every source after its two sources is a table of
-the database or a literal, not a path such as `t.arr` or a subquery. The right side must not
+the database or a literal of constants, not a path such as `t.arr` or a subquery. The right side must not
 refer to the left one, and a condition before the equality must not read both sides or have a
 subquery. Every other join is a nested loop, which reads its inner side once per outer row and
 can take very long on large tables. That includes `FULL JOIN`.
