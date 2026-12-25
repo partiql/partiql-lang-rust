@@ -18,10 +18,18 @@ impl SortOrder {
     /// Compare two sort keys as ORDER BY does, matching `partiql_value`'s
     /// `NullSortedValue`: NULL and MISSING are equal, and sort first or last (also when
     /// nested in a collection); other values follow PartiQL's total order (spec section 12.2).
+    ///
+    /// It is not inlined, as a sort by two strings then has more mispredicted branches.
+    #[inline(never)]
     pub(crate) fn compare(&self, a: &ValueRef<'_>, b: &ValueRef<'_>) -> Ordering {
         // A descending sort reverses the comparison, NULLs included
         let nulls_low = self.desc != self.nulls_first;
-        let cmp = order_cmp(a, b, nulls_low);
+        let cmp = match (a, b) {
+            // The most common keys, without one more call
+            (ValueRef::I64(a), ValueRef::I64(b)) => a.cmp(b),
+            (ValueRef::Str(a), ValueRef::Str(b)) => a.cmp(b),
+            _ => order_cmp(a, b, nulls_low),
+        };
         if self.desc {
             cmp.reverse()
         } else {
@@ -46,6 +54,9 @@ fn order_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>, nulls_low: bool) -> Ordering {
 
         (ValueRef::Bool(a), ValueRef::Bool(b)) => a.cmp(b),
         (ValueRef::Str(a), ValueRef::Str(b)) => a.cmp(b),
+        // As `Number` compares them, with less work
+        (ValueRef::Decimal(a), ValueRef::Decimal(b)) => a.cmp(b),
+        (ValueRef::F64(a), ValueRef::F64(b)) => cmp_floats(*a, *b),
         (ValueRef::Bytes(a), ValueRef::Bytes(b)) => a.cmp(b),
         // Times and timestamps without a time zone first, then those with, in UTC
         (ValueRef::Date(a), ValueRef::Date(b)) => a.cmp(b),
@@ -118,7 +129,7 @@ pub(crate) fn eqg_key<'a>(value: ValueRef<'a>, arena: &'a Arena) -> Result<Value
 }
 
 /// A value that is its own key: neither a collection, a variant, nor a value of type JSON, which `eqg_key` refuses.
-pub(crate) fn is_key_scalar(value: &ValueRef<'_>) -> bool {
+fn is_key_scalar(value: &ValueRef<'_>) -> bool {
     !matches!(
         value,
         ValueRef::List(_)

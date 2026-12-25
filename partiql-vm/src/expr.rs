@@ -947,6 +947,10 @@ pub enum Coercion {
 }
 
 /// How many rows LIMIT and OFFSET take, once the counter of LIMIT was decremented for the first one.
+///
+/// The sorter then keeps at most 16 times as many rows, or 2,048, but every row in two cases: a sort key holds a value
+/// of type JSON, or the keys before the last are mostly unique, as in `ORDER BY id, name`. It has to remember those of
+/// each row that it drops, so that a comparison with a value of type JSON is refused as in a sort of every row.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TopRows {
     pub counter_reg: u16,

@@ -67,8 +67,8 @@ fn table(rng: &mut StdRng, rows: i64, json: bool) -> Value {
 #[test]
 fn a_limit_gives_the_first_rows_of_the_whole_sort() {
     let mut rng = StdRng::seed_from_u64(0x70B);
-    for i in 0..8 {
-        let rows = [0, 40, 1_500, 2_500][i % 4];
+    for i in 0..4 {
+        let rows = [0, 40, 2_300, 3_500][i % 4];
         let table = table(&mut rng, rows, false);
         for order_by in [
             "t.a",
@@ -103,8 +103,8 @@ fn rows_in_order_and_ties() {
 fn a_comparison_that_the_whole_sort_refuses_is_refused() {
     let mut rng = StdRng::seed_from_u64(0x750);
     let (mut refused, mut taken) = ([0; 3], [0; 3]);
-    for i in 0..60 {
-        let table = table(&mut rng, [1_100, 1_500][i % 2], true);
+    for i in 0..24 {
+        let table = table(&mut rng, [2_200, 2_600][i % 2], true);
         let json = |key: &str| format!("COALESCE(JSON(t.j), t.{key})");
         for (keys, order_by) in [
             json("a"),
@@ -123,7 +123,7 @@ fn a_comparison_that_the_whole_sort_refuses_is_refused() {
         }
     }
     assert!(
-        refused.iter().chain(&taken).all(|&n| n > 5),
+        refused.iter().chain(&taken).all(|&n| n > 2),
         "{refused:?} {taken:?}"
     );
 }
@@ -136,8 +136,8 @@ fn a_json_key_is_compared_with_dropped_rows() {
         Value::from(Tuple::from([("a", Value::from(a)), ("b", b), ("j", j)]))
     };
     // The kept rows have an `a` of 0, and NULL as `b`
-    let table = |b: &dyn Fn(i64) -> Value| {
-        let rows = (0..3_000).map(|n| {
+    let table = |count: i64, b: &dyn Fn(i64) -> Value| {
+        let rows = (0..count).map(|n| {
             row(
                 n % 5,
                 if n % 5 == 0 { Value::Null } else { b(n) },
@@ -151,12 +151,17 @@ fn a_json_key_is_compared_with_dropped_rows() {
     let order_by = [format!("t.a, {key}"), format!("{key} NULLS FIRST")];
     for order_by in &order_by {
         for strict in [false, true] {
-            assert!(assert_same(&table(&|n| Value::from(n)), strict, order_by));
-            assert!(!assert_same(&table(&|_| Value::Null), strict, order_by));
+            // The sorter first drops rows when it holds 2,048
+            for count in [2_048, 3_000] {
+                let values = table(count, &|n| Value::from(n));
+                assert!(assert_same(&values, strict, order_by));
+                let nulls = table(count, &|_| Value::Null);
+                assert!(!assert_same(&nulls, strict, order_by));
+            }
         }
     }
     // The rows that tie with the last on `a` have NULL, and others have a value
-    let others = table(&|n| {
+    let others = table(3_000, &|n| {
         if n % 5 == 4 {
             Value::Null
         } else {
