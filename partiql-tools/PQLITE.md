@@ -131,7 +131,7 @@ none   runs every statement to completion (all rows drained) but writes nothing
 
 In `text` and `none` mode, timing is printed to stderr, one line per statement. The
 input is parsed once up front, so parse time appears only on the total line. Rows are
-rows returned (queries) or written (CTAS / INSERT), and the total sums them:
+rows returned (queries), written (CTAS / INSERT) or changed (UPDATE / DELETE), and the total sums them:
 
 ```
 Statement 1: (3 rows in 0.5ms, lower: 0.3ms, compile: 0.1ms, exec: 0.1ms)
@@ -345,8 +345,9 @@ below. A stored graph counts as whichever is larger of 9 bytes per byte in its r
 unit, an estimate from the measured decode: a 1M-edge graph of small tuple payloads counts about 490
 MB. A graph larger than the cap is not kept. A kept stored graph is known by its database, table,
 row, place in the row and the number of writes to the table that its read saw, so a write to the
-table, by this pqlite or another process, makes its kept stored graphs unreachable. This pqlite also
-drops all of them when it commits rows.
+table, by this pqlite or another process, makes its kept stored graphs unreachable. A pqlite from
+before these counts adds rows without counting them, which leaves the graphs of the other rows as they
+were. This pqlite also drops all of them when it commits rows.
 A kept graph charges the units its decode charged, so the budget and the point a query fails at are
 the same with or without it.
 
@@ -549,6 +550,43 @@ per element:
 `CREATE TABLE t AS (<< ... >>)` stores the bag as one row. To store its elements, write
 `CREATE TABLE t AS (SELECT VALUE x FROM << ... >> AS x)`.
 
+`DELETE FROM t [AS a] [WHERE condition]` removes rows, and
+`UPDATE t [AS a] SET path = expression [, ...] [WHERE condition]` changes them:
+
+```
+pqlite exec --db repos.pqlite "UPDATE issues SET state = 'closed', meta.by = 'me' WHERE number = 7"
+pqlite exec --db repos.pqlite "DELETE FROM issues WHERE state = 'closed'"
+```
+
+- They change the rows for which the condition is true. Without WHERE they change every row. A
+  condition that is FALSE, NULL or MISSING leaves its row alone. The count they print includes a row
+  that UPDATE sets to the values it had.
+- Every expression reads the rows from before the statement, so `SET a = b, b = a` swaps two
+  attributes, and a subquery on the same table sees no change. A statement that fails changes
+  nothing.
+- A path starts with an attribute of the row, not with the table or its alias, and goes on with
+  names, `['Name']` and list indexes, as in `SET a.b[0]."C" = 1`. An attribute that the row does not
+  have is added at its end, and so is an element at the index one past the end of a list. A step into
+  anything that is not a tuple or a list is an error, also when it is NULL or absent.
+- `SET a = MISSING` removes the attribute `a`. An expression whose value is MISSING does too, such as
+  `b + 1` when `b` is a string or the row has no `b`.
+- An unquoted name matches any case. If a row has several attributes that match, `SET a = 1` changes
+  the first, and `SET a = MISSING` removes them all.
+- Two paths of one UPDATE may not overlap, as in `SET a = 1, a.b = 2`.
+- Rows keep their order. The system tables can't be changed.
+- `RETURNING`, `SET (a, b) = ...`, `DEFAULT` and a qualified table name are not supported.
+
+The statement keeps its changes in memory until it has read the whole table: about 16 bytes per
+deleted row, and about 32 bytes plus the new values per updated row. If another connection writes to
+the table meanwhile, the statement runs again. After 3 runs it fails. A write to another table that
+a subquery reads does not make it run again. A file does not get smaller when rows are deleted, and
+grows while many rows change. Later writes use the free space, but the first write after the delete
+cannot yet.
+
+The first UPDATE or DELETE that changes a row stamps the file with schema version 6, so an older
+pqlite refuses to open it. An older pqlite that already has the file open does not count the
+writes, so it can keep using a graph from before the change. Close it first.
+
 **Files**
 
 ```
@@ -591,6 +629,7 @@ partiql-tools/
 │   ├── storage.rs              # HeedDB: LMDB env, tables, writers
 │   ├── catalog.rs              # HeedTableSource (chunked reader), metadata
 │   ├── row_codec.rs            # tagged binary row format
+│   ├── row_edit.rs             # changes one value of an encoded row, for UPDATE
 │   ├── common.rs               # parse/lower helpers; mem, table-function stubs
 │   ├── ingest.rs               # read, stdin, exec, curl: JSON/Ion decoder and byte sources
 │   └── lib.rs
@@ -618,7 +657,7 @@ Full stack from REPL down to disk:
 
 • Frontend: Interactive terminal REPL with pqlite open / pqlite exec subcommands, file-backed history, multiline statements terminated by ;, and five streaming table functions (mem, read, stdin, exec, curl) that pull rows from files, subprocesses, and live HTTP endpoints.
 
-• Compiler: Extended the LALRPOP grammar to parse `CREATE TABLE`, `CREATE TABLE AS (query)`, and `INSERT INTO … SELECT`, added multi-statement parsing to run the bootstrap DDL script, and threaded each statement through the AST → logical-planner pipeline as a new LogicalStatement variant.
+• Compiler: Extended the LALRPOP grammar to parse `CREATE TABLE`, `CREATE TABLE AS (query)`, `INSERT INTO … SELECT`, `UPDATE` and `DELETE`, added multi-statement parsing to run the bootstrap DDL script, and threaded each statement through the AST → logical-planner pipeline as a new LogicalStatement variant.
 
 • Execution: Wired the read-only bytecode VM into pqlite's write path via a session-owned dispatcher that drains query rows into the writer.
 
@@ -630,9 +669,9 @@ Full stack from REPL down to disk:
 
 ## Overview
 
-Currently supports INSERT INTO with a SELECT or a single value (a bag is one row per element), and CREATE TABLE AS (SELECT)
+Currently supports INSERT INTO with a SELECT or a single value (a bag is one row per element), CREATE TABLE AS (SELECT), UPDATE and DELETE
 
-The CLI orchestrates writes from the Session. `exec.rs::dispatch_write` reads a `LogicalStatement`, and routes CTAS/INSERT/CREATE TABLE statements to their handler functions. After that, each handler will drain rows through the engine and open an LMDB write and commit.
+The CLI orchestrates writes from the Session. `exec.rs::dispatch_write` reads a `LogicalStatement`, and routes CTAS/INSERT/UPDATE/DELETE/CREATE TABLE statements to their handler functions. After that, each handler will drain rows through the engine and open an LMDB write and commit.
 
 LMDB (Lightning Memory-Mapped Database) was used for storage via the heed crate. It was chosen because of its ability to have multiple concurrent readers at the same time. It gives us atomic writes, and a single file memory-mapped database. A bonus is its quick compile time (relative to RocksDB).
 
