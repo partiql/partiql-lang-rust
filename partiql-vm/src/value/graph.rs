@@ -70,20 +70,36 @@ impl VmGraph {
     /// seconds, or an Ion variant. The message names the element's
     /// position, never its id or payload.
     pub fn try_from_simple(graph: &SimpleGraph) -> Result<Arc<VmGraph>> {
-        let topology = graph.topology();
-        let payloads = graph
-            .payloads()
-            .iter()
+        let payloads = graph.payloads().iter().map(Option::as_ref);
+        Self::try_convert(Arc::clone(graph.topology()), payloads, from_value)
+    }
+
+    /// As [`Self::try_from_simple`], for a graph that nothing else needs: the text and the lists
+    /// of its payloads are moved, not copied.
+    ///
+    /// # Errors
+    /// As [`Self::try_from_simple`].
+    pub fn try_from_owned(graph: SimpleGraph) -> Result<Arc<VmGraph>> {
+        let (topology, payloads) = graph.into_parts();
+        Self::try_convert(topology, Vec::from(payloads).into_iter(), from_owned_value)
+    }
+
+    fn try_convert<V>(
+        topology: Arc<GraphTopology>,
+        payloads: impl Iterator<Item = Option<V>>,
+        convert: impl Fn(V) -> std::result::Result<ValueOwned, String>,
+    ) -> Result<Arc<VmGraph>> {
+        let payloads = payloads
             .enumerate()
             .map(|(i, payload)| match payload {
                 None => Ok(None),
-                Some(v) => from_value(v)
+                Some(v) => convert(v)
                     .map(Some)
-                    .map_err(|why| payload_error(topology, i, why)),
+                    .map_err(|why| payload_error(&topology, i, why)),
             })
             .collect::<Result<Box<[_]>>>()?;
         Ok(Arc::new(VmGraph {
-            topology: Arc::clone(topology),
+            topology,
             payloads,
             derived: Derived::default(),
         }))
@@ -384,6 +400,36 @@ pub(crate) fn from_value(value: &Value) -> std::result::Result<ValueOwned, Strin
         // The item's node, as `ValueRef::Json` holds it. `to_value` turns it back into the item.
         Value::Json(item) => ValueOwned::Json(item.view().as_bytes().into()),
         _ => return Err("has a kind of value the VM cannot hold".into()),
+    })
+}
+
+/// As [`from_value`], moving text, binary data and lists where it can.
+fn from_owned_value(value: Value) -> std::result::Result<ValueOwned, String> {
+    Ok(match value {
+        Value::String(s) => ValueOwned::String(*s),
+        Value::Blob(b) => ValueOwned::Bytes(*b),
+        Value::List(l) => ValueOwned::List(
+            l.into_iter()
+                .map(from_owned_value)
+                .collect::<std::result::Result<_, _>>()?,
+        ),
+        Value::Bag(b) => ValueOwned::Bag(
+            b.into_iter()
+                .map(from_owned_value)
+                .collect::<std::result::Result<_, _>>()?,
+        ),
+        Value::Tuple(t) => ValueOwned::Tuple(TupleOwned {
+            fields: t
+                .into_pairs()
+                .map(|(name, v)| {
+                    Ok(TupleFieldOwned {
+                        name,
+                        value: from_owned_value(v)?,
+                    })
+                })
+                .collect::<std::result::Result<_, String>>()?,
+        }),
+        value => from_value(&value)?,
     })
 }
 

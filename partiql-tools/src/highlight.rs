@@ -120,8 +120,8 @@ fn category(tok: &Token<'_>) -> Category {
         | IsDirected | IsNotDirected | IsSourceOf | IsNotSourceOf | IsDestinationOf
         | IsNotDestinationOf => Category::Keyword,
         // Unreachable: the raw lexer never makes these, since `KeywordJoinLexer` joins them only
-        // inside property graph DDL or the JSON operators. So the REPL shows `KEY`, `SOURCE`,
-        // `DROP`, `JSON` or `JSON_VALUE` there as plain identifiers; an accepted gap until
+        // inside property graph DDL, `DELETE`, `UPDATE` or the JSON operators. So the REPL shows `KEY`,
+        // `SOURCE`, `DROP`, `DELETE`, `JSON` or `JSON_VALUE` there as plain identifiers; an accepted gap until
         // highlighting runs through `KeywordJoinLexer`.
         Drop
         | Key
@@ -131,6 +131,9 @@ fn category(tok: &Token<'_>) -> Category {
         | Cascade
         | Default
         | Are
+        | Delete
+        | Update
+        | Set
         | JsonParen(_)
         | FormatJson
         | WithUniqueKeys

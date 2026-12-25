@@ -9,8 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Changed
 - partiql-eval, partiql-vm (EXPERIMENTAL): `(g MATCH ...)` finds the start of a path in an index and tests an element's `WHERE` in place, as `GRAPH_TABLE` does. `used()` is unchanged ([#1009](https://github.com/partiql/partiql-lang-rust/pull/1009)).
+- pqlite, partiql-graph (EXPERIMENTAL): building a property graph copies each id and property once, and takes less memory ([#1008](https://github.com/partiql/partiql-lang-rust/pull/1008)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): `SUM`, `AVG`, `MIN`, `MAX` and `COUNT` of a node's property over a graph match read it once per node, not once per match, when the graph's values allow it. Results are unchanged, and `used()` usually drops ([#1001](https://github.com/partiql/partiql-lang-rust/pull/1001)).
 - partiql-value (EXPERIMENTAL): building a graph takes less time and memory. Its index is built without a sort of all its edges, and its elements are sorted by id only when it is first compared or hashed ([#1005](https://github.com/partiql/partiql-lang-rust/pull/1005)).
+- *BREAKING* partiql-ast: `ast::Set` holds a list of `assignments`, not one `assignment` ([#1007](https://github.com/partiql/partiql-lang-rust/pull/1007)).
+- *BREAKING* partiql-tools: `StatementOutcome` has the variants `Delete` and `Update`, and `StorageError` has `CannotChange`. The fields of `storage::TableVersion` are private ([#1007](https://github.com/partiql/partiql-lang-rust/pull/1007)).
 - partiql-value (EXPERIMENTAL): a graph finds the edges of a node with one label without a hash lookup, and usually keeps less memory. Results and `used()` are unchanged ([#994](https://github.com/partiql/partiql-lang-rust/pull/994)).
 - pqlite (EXPERIMENTAL): a session keeps the property graphs it builds within `--graph-cache-bytes`, which counts the indexes that queries add too, and builds one again only when its tables or its definition change ([#993](https://github.com/partiql/partiql-lang-rust/pull/993), [#997](https://github.com/partiql/partiql-lang-rust/pull/997)).
 - pqlite (EXPERIMENTAL): the file counts the writes to each table, and a kept graph is used only while the counts of its tables stay the same ([#1002](https://github.com/partiql/partiql-lang-rust/pull/1002)).
@@ -154,6 +157,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-eval: an `EvalContext` that wraps another must pass on the new `EvalContext::session_binding` ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
 
 ### Added
+- pqlite (EXPERIMENTAL): `UPDATE t [AS a] SET path = expr, ... [WHERE cond]` and `DELETE FROM t [AS a] [WHERE cond]` change and remove rows. The first one that changes a row stamps the file with schema version 6 ([#1007](https://github.com/partiql/partiql-lang-rust/pull/1007)).
+- partiql-parser, partiql-logical-planner: `UPDATE` and `DELETE` parse, and `lower_statement` lowers them to `LogicalStatement::Update` and `Delete`. `DELETE`, `UPDATE` and `SET` stay usable as names ([#1007](https://github.com/partiql/partiql-lang-rust/pull/1007)).
+- partiql-logical: `UpdateTarget`, `UpdateStep` and `ROW_POSITION`. partiql-ast-passes: `AstTransformError::InvalidDml` ([#1007](https://github.com/partiql/partiql-lang-rust/pull/1007)).
+- partiql-value, partiql-vm (EXPERIMENTAL): `TopologyBuilder` builds a graph's topology from tables of elements, and `VmGraph::try_from_owned` converts a graph without copying its text ([#1008](https://github.com/partiql/partiql-lang-rust/pull/1008)).
 - partiql-value, partiql-graph, partiql-vm (EXPERIMENTAL): `GraphTopology::heap_bytes`, `SeedIndexes::heap_bytes`, `VmGraph::heap_bytes` and `VmGraph::index_bytes` give about how much memory a graph and its indexes take, and `seed::allocated_bytes` what one allocation takes ([#997](https://github.com/partiql/partiql-lang-rust/pull/997)).
 - pqlite (EXPERIMENTAL): `--max-match-work N`, and `.match-work N` in the REPL, set how much work the graph matching of a statement may do. The error of a query that reaches the limit says how to raise it ([#995](https://github.com/partiql/partiql-lang-rust/pull/995)).
 - partiql-graph (EXPERIMENTAL): `plan::TripleStepMatch::has_no_where` tells an engine whether expanding a step evaluates no WHERE ([#994](https://github.com/partiql/partiql-lang-rust/pull/994)).

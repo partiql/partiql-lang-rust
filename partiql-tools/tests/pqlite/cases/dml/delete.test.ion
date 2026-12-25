@@ -1,0 +1,184 @@
+// DELETE removes the rows for which WHERE is true.
+'''
+  CREATE TABLE t;
+  INSERT INTO t << {'id': 1, 'a': 1}, {'id': 2, 'a': NULL}, {'id': 3}, {'id': 4, 'a': 4}, {'id': 5, 'a': 'x'} >>;
+  CREATE TABLE mixed;
+  INSERT INTO mixed << 1, NULL, [2], {'a': 3} >>;
+  CREATE TABLE "Orders";
+  INSERT INTO "Orders" << {'id': 1} >>;
+'''
+
+// NULL, MISSING and a comparison of two types are not true
+{
+  sql: '''
+    DELETE FROM t WHERE a < 4
+  ''',
+  expect: { affected_rows: 1 }
+}
+
+{
+  sql: '''
+    SELECT VALUE x.id FROM t AS x
+  ''',
+  expect: $bag::[2, 3, 4, 5]
+}
+
+{
+  sql: '''
+    DELETE FROM t WHERE NOT (a = 4) AND id = 3
+  ''',
+  expect: { affected_rows: 0 }
+}
+
+{
+  sql: '''
+    DELETE FROM t WHERE no_such_attribute
+  ''',
+  expect: { affected_rows: 0 }
+}
+
+// A subquery reads the rows from before the statement
+{
+  sql: '''
+    DELETE FROM t AS x WHERE x.id = (SELECT MAX(y.id) AS m FROM t AS y)
+      OR EXISTS (SELECT 1 FROM t AS z WHERE z.id = x.id + 3)
+  ''',
+  expect: { affected_rows: 2 }
+}
+
+{
+  sql: '''
+    SELECT VALUE x.id FROM t AS x
+  ''',
+  expect: $bag::[3, 4]
+}
+
+// The alias hides the table's name
+{
+  sql: '''
+    DELETE FROM t x WHERE x.id = 3
+  ''',
+  expect: { affected_rows: 1 }
+}
+
+{
+  sql: '''
+    DELETE FROM t WHERE t.id = 4
+  ''',
+  expect: { affected_rows: 1 }
+}
+
+{
+  sql: '''
+    SELECT * FROM t
+  ''',
+  expect: $bag::[]
+}
+
+// The row id of the last row is free again
+{
+  sql: '''
+    INSERT INTO t << {'id': 6} >>
+  ''',
+  expect: { affected_rows: 1 }
+}
+
+{
+  sql: '''
+    SELECT VALUE x.id FROM t AS x
+  ''',
+  expect: $bag::[6]
+}
+
+// A row need not be a tuple
+{
+  sql: '''
+    DELETE FROM mixed AS m WHERE m = 1 OR m IS NULL OR m[0] = 2
+  ''',
+  expect: { affected_rows: 3 }
+}
+
+{
+  sql: '''
+    SELECT VALUE m FROM mixed AS m
+  ''',
+  expect: $bag::[{ a: 3 }]
+}
+
+{
+  sql: '''
+    DELETE FROM mixed
+  ''',
+  expect: { affected_rows: 1 }
+}
+
+// Names follow the rules of INSERT
+{
+  sql: '''
+    DELETE FROM Orders
+  ''',
+  expect: { error: "table not found: orders" }
+}
+
+{
+  sql: '''
+    DELETE FROM "Orders"
+  ''',
+  expect: { affected_rows: 1 }
+}
+
+{
+  sql: '''
+    DELETE FROM ghost
+  ''',
+  expect: { error: "table not found: ghost" }
+}
+
+{
+  sql: '''
+    DELETE FROM _tables
+  ''',
+  expect: { error: "cannot DELETE system table \"_tables\"" }
+}
+
+{
+  sql: '''
+    DELETE FROM s.t
+  ''',
+  expect: { error: "Not yet implemented: DELETE target other than a bare table name" }
+}
+
+{
+  sql: '''
+    DELETE FROM t WHERE COUNT(id) > 1
+  ''',
+  expect: { error: "the WHERE of a DELETE cannot have an aggregate function" }
+}
+
+{
+  sql: '''
+    DELETE t
+  ''',
+  expect: { error: "unexpected" }
+}
+
+{
+  sql: '''
+    DELETE FROM t WHERE id = 6 RETURNING id
+  ''',
+  expect: { error: "unexpected" }
+}
+
+{
+  sql: '''
+    DELETE FROM t WHERE no_such_function(id)
+  ''',
+  expect: { error: "no_such_function" }
+}
+
+{
+  sql: '''
+    SELECT VALUE x.id FROM t AS x
+  ''',
+  expect: $bag::[6]
+}

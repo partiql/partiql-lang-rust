@@ -710,6 +710,22 @@ fn sorting_graphs_sorts_each_graph_once() {
     assert_eq!(canonical::sorts() - before, 64);
 }
 
+/// pqlite counts a kept graph's memory once, before anything compares it.
+#[test]
+fn heap_bytes_do_not_change_when_the_order_is_sorted() {
+    let a = graph(small());
+    let Graph::Simple(simple) = &a else {
+        panic!("a simple graph");
+    };
+    let (t, sorts) = (simple.topology(), canonical::sorts());
+    let before = t.heap_bytes();
+    assert_eq!(a.cmp(&a.clone()), Ordering::Equal);
+    let _ = hash_of(&a);
+    assert_eq!(canonical::sorts() - sorts, 1);
+    assert_eq!(t.heap_bytes(), before);
+    assert_eq!(t.order().size(), canonical::CanonicalOrder::heap_bytes(t));
+}
+
 #[test]
 fn comparing_and_hashing_two_graphs_sorts_each_once() {
     let a = graph(small());

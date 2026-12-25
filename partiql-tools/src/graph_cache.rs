@@ -196,18 +196,18 @@ impl Inner {
     /// were. Returns whether `key`'s graph may be kept: not if it is older than they are.
     fn at_writes(&mut self, key: &GraphKey) -> bool {
         let GraphPlace { db, table, .. } = &key.place;
-        let seen = self.writes.insert((*db, Arc::clone(table)), key.writes);
-        match seen {
-            Some(seen) if seen > key.writes => {
-                self.writes.insert((*db, Arc::clone(table)), seen);
-                return false;
-            }
-            Some(seen) if seen < key.writes => self.drop_where(
+        let seen = self
+            .writes
+            .entry((*db, Arc::clone(table)))
+            .or_insert(key.writes);
+        if *seen < key.writes {
+            *seen = key.writes;
+            self.drop_where(
                 |k| matches!(k, Key::Stored(k) if k.place.db == *db && k.place.table == *table),
-            ),
-            _ => {}
+            );
+            return true;
         }
-        true
+        *seen == key.writes
     }
 
     fn drop_where(&mut self, gone: impl Fn(&Key) -> bool) {
