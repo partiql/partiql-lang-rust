@@ -9,7 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Changed
 - partiql-graph, partiql-vm (EXPERIMENTAL): `EXISTS`, `NOT EXISTS` and `IN` over a graph match run the match once. An `EXISTS` that reads only one of its elements reads each element once. Results are unchanged, and the work charged can drop ([#1038](https://github.com/partiql/partiql-lang-rust/pull/1038)).
-- partiql-vm (EXPERIMENTAL): `COLUMNS (a.name)`, and a `WHERE` that is not tested in place, read one property of an element instead of building its whole payload. Results and the work a query is charged are unchanged ([#1034](https://github.com/partiql/partiql-lang-rust/pull/1034)).
 - *BREAKING* partiql-vm (EXPERIMENTAL): a NULL and a MISSING are one value for `DISTINCT`, `GROUP BY` and set operations, and inside a list or bag for `=`, `<=` and the like: `[NULL] = [MISSING]` is true ([#1031](https://github.com/partiql/partiql-lang-rust/pull/1031)).
 - partiql-vm (EXPERIMENTAL): `COLUMNS (a.name)`, and a `WHERE` that is not tested in place, read one property of an element where they built its whole payload. Results and the work a query is charged are unchanged ([#1034](https://github.com/partiql/partiql-lang-rust/pull/1034)).
 - partiql-graph, partiql-eval, partiql-vm (EXPERIMENTAL): a path `WHERE` that compares properties is tested as soon as its variables are bound, and fixed-length paths are matched without storing the shorter ones. The work a query is charged can drop ([#1030](https://github.com/partiql/partiql-lang-rust/pull/1030)).
