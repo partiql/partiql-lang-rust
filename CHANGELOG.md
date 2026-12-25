@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- pqlite (EXPERIMENTAL): the first query of a property graph is faster when the graph's keys are INTEGER or STRING columns. `--graph-build-threads` sets how many threads build it. Results and `used()` are unchanged.
+- pqlite (EXPERIMENTAL): the first query of a property graph is faster when the graph's keys are INTEGER or STRING columns. `--graph-build-threads` sets how many threads build it. Results and `used()` are unchanged ([#1013](https://github.com/partiql/partiql-lang-rust/pull/1013)).
 - pqlite, partiql-graph (EXPERIMENTAL): building a property graph copies each id and property once, and takes less memory ([#1008](https://github.com/partiql/partiql-lang-rust/pull/1008)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): `SUM`, `AVG`, `MIN`, `MAX` and `COUNT` of a node's property over a graph match read it once per node, not once per match, when the graph's values allow it. Results are unchanged, and `used()` usually drops ([#1001](https://github.com/partiql/partiql-lang-rust/pull/1001)).
 - partiql-value (EXPERIMENTAL): building a graph takes less time and memory. Its index is built without a sort of all its edges, and its elements are sorted by id only when it is first compared or hashed ([#1005](https://github.com/partiql/partiql-lang-rust/pull/1005)).
@@ -155,7 +155,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-eval: an `EvalContext` that wraps another must pass on the new `EvalContext::session_binding` ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
 
 ### Added
-- partiql-vm, partiql-value, partiql-graph (EXPERIMENTAL): `VmGraph::try_from_payloads` takes `PayloadValue`s, `TopologyBuilder` takes many `ElementIds` at once, and `materialize::write_text` writes a string of an element id.
+- partiql-vm, partiql-value, partiql-graph (EXPERIMENTAL): `VmGraph::try_from_payloads` takes `PayloadValue`s, `TopologyBuilder` takes many `ElementIds` at once, and `materialize::write_text` writes a string of an element id ([#1013](https://github.com/partiql/partiql-lang-rust/pull/1013)).
 - partiql-value, partiql-vm (EXPERIMENTAL): `TopologyBuilder` builds a graph's topology from tables of elements, and `VmGraph::try_from_owned` converts a graph without copying its text ([#1008](https://github.com/partiql/partiql-lang-rust/pull/1008)).
 - partiql-value, partiql-graph, partiql-vm (EXPERIMENTAL): `GraphTopology::heap_bytes`, `SeedIndexes::heap_bytes`, `VmGraph::heap_bytes` and `VmGraph::index_bytes` give about how much memory a graph and its indexes take, and `seed::allocated_bytes` what one allocation takes ([#997](https://github.com/partiql/partiql-lang-rust/pull/997)).
 - pqlite (EXPERIMENTAL): `--max-match-work N`, and `.match-work N` in the REPL, set how much work the graph matching of a statement may do. The error of a query that reaches the limit says how to raise it ([#995](https://github.com/partiql/partiql-lang-rust/pull/995)).
