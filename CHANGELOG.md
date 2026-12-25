@@ -327,6 +327,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - *BREAKING* partiql-logical-planner: the names `_1`, `_2`, ... that it generates no longer replace a name of the query. `GROUP BY t.c * 10, t._1` gave both keys the value of `_1`, and the column `_1` of a FROM item without a name was the whole row. A query can no longer read a FROM item by such a name ([#1036](https://github.com/partiql/partiql-lang-rust/pull/1036)).
+- pqlite (EXPERIMENTAL): a statement reads all its tables, and the graphs built from them, in one snapshot. A write by another process in between could change its result ([#1033](https://github.com/partiql/partiql-lang-rust/pull/1033)).
 - pqlite (EXPERIMENTAL): a database closes with its last session. On macOS each new file left two of the system's semaphores behind until a restart ([#1027](https://github.com/partiql/partiql-lang-rust/pull/1027)).
 - pqlite (EXPERIMENTAL): the graph page names lit nodes that have others close by, and messages say `1 row`, not `1 rows` ([#1026](https://github.com/partiql/partiql-lang-rust/pull/1026)).
 - *BREAKING* partiql-eval: `IN` compares as `=` does, so `1.0 IN (1)` is true. `=` and `<>` treat NaN as partiql-vm does: equal to nothing at the top level, and to NaN inside a collection ([#1021](https://github.com/partiql/partiql-lang-rust/pull/1021)).
