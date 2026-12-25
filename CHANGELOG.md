@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-graph (EXPERIMENTAL): a query that reads only the two ends of its paths, such as `COUNT(DISTINCT b.id)`, no longer rebuilds each path. `used()` drops ([#1039](https://github.com/partiql/partiql-lang-rust/pull/1039)).
 - *BREAKING* partiql-vm (EXPERIMENTAL): a NULL and a MISSING are one value for `DISTINCT`, `GROUP BY` and set operations, and inside a list or bag for `=`, `<=` and the like: `[NULL] = [MISSING]` is true ([#1031](https://github.com/partiql/partiql-lang-rust/pull/1031)).
 - partiql-vm (EXPERIMENTAL): `COLUMNS (a.name)`, and a `WHERE` that is not tested in place, read one property of an element where they built its whole payload. Results and the work a query is charged are unchanged ([#1034](https://github.com/partiql/partiql-lang-rust/pull/1034)).
 - partiql-graph, partiql-eval, partiql-vm (EXPERIMENTAL): a path `WHERE` that compares properties is tested as soon as its variables are bound, and fixed-length paths are matched without storing the shorter ones. The work a query is charged can drop ([#1030](https://github.com/partiql/partiql-lang-rust/pull/1030)).
@@ -176,6 +177,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-eval: an `EvalContext` that wraps another must pass on the new `EvalContext::session_binding` ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
 
 ### Added
+- partiql-graph (EXPERIMENTAL): `GraphEvaluator::with_ends_only` is for a caller that reads no whole path, so fewer paths are built ([#1039](https://github.com/partiql/partiql-lang-rust/pull/1039)).
 - partiql-graph (EXPERIMENTAL): `GraphHost::property` gives a host's property to the new `ValueFilter::Compare`, a comparison in a path `WHERE`. By default it gives none ([#1030](https://github.com/partiql/partiql-lang-rust/pull/1030)).
 - pqlite (EXPERIMENTAL): `read()` reads CSV and TSV files. Each column gets one type from all of its values, and a second argument has the options ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022)).
 - pqlite (EXPERIMENTAL): `exec --format json` writes JSON Lines and `--format csv` writes CSV. A closed output pipe ends pqlite quietly ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022)).

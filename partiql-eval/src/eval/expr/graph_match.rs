@@ -345,7 +345,7 @@ impl<const STRICT: bool> BoundGraphMatch<STRICT> {
                 HostGraph::Store(_) => Rc::default(),
             },
         };
-        let evaluator = GraphEvaluator::new(StoreEngine::new(store, &host));
+        let evaluator = GraphEvaluator::new(StoreEngine::new(store, &host)).with_ends_only();
         let result = run.run(graph.bindings(), &evaluator);
         match evaluator.engine().stop_error() {
             Some(error) => Err(error),

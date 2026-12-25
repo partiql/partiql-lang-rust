@@ -229,6 +229,99 @@ fn reachability_equals_enumeration() {
     assert!(cheaper > 100, "{cheaper} cases did less work");
 }
 
+/// The rows of `query` in the order one engine gives them, or `None` for an error, and its work.
+fn in_order(graph: &Value, query: &str, vm: bool, budget: usize) -> (Option<String>, usize) {
+    if vm {
+        let run = vm_runner::run_vm(graph, true, budget, query);
+        return (run.result.ok().map(|v| v.to_string()), run.used);
+    }
+    let parsed = parse(query).expect("parse");
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let lowered = lower(&catalog, &parsed).expect("lower");
+    let plan = compile(EvaluationMode::Strict, &catalog, lowered).expect("compile");
+    let ctx = CountingContext::new(tuple![("g", graph.clone())].into(), budget);
+    let result = plan.execute(&ctx).ok().map(|r| r.result.to_string());
+    (result, ctx.used())
+}
+
+/// Checks `pattern`, read only through its ends, against `ANY`, which keeps the same pairs of
+/// ends and builds each path: the same rows in the same order, for no more work, on both engines.
+/// Whatever fits a budget with `ANY` fits it here. Gives whether the work was less.
+fn check_ends(graph: &Value, pattern: &str, case: &str) -> bool {
+    let rest = format!("{pattern} COLUMNS (a.id AS a, b.id AS b)) AS r");
+    let ends = format!("SELECT DISTINCT r.a, r.b FROM GRAPH_TABLE (g MATCH {rest}");
+    let paths = format!("SELECT r.a, r.b FROM GRAPH_TABLE (g MATCH ANY {rest}");
+    let mut less = false;
+    for vm in [false, true] {
+        let case = format!("{case}: `{pattern}`, VM: {vm}");
+        let (expected, most) = in_order(graph, &paths, vm, LARGE);
+        let (rows, used) = in_order(graph, &ends, vm, LARGE);
+        assert!(expected.is_some(), "{case}");
+        assert_eq!(rows, expected, "{case}");
+        assert!(used <= most, "{case}: {used} units, {most} for whole paths");
+        less = used < most;
+        for budget in [used / 2, used.saturating_sub(1), used, most] {
+            let (rows, _) = in_order(graph, &ends, vm, budget);
+            let fits = budget >= used;
+            assert_eq!(rows, expected.clone().filter(|_| fits), "{case}: {budget}");
+        }
+    }
+    less
+}
+
+#[test]
+fn the_ends_come_in_the_order_of_whole_paths() {
+    let mut rng = StdRng::seed_from_u64(0x0011_0E4D);
+    let mut cheaper = 0;
+    for i in 0..200 {
+        let (graph, shape) = random_graph(&mut rng, 10);
+        let pattern = [
+            "TRAIL (a) -[]->+ (b)",
+            "TRAIL (a) -[]->* (b)",
+            "TRAIL (a WHERE a.id = 'n1') <-[]-* (b)",
+            "ACYCLIC (a) -[]->+ (b)",
+            "SIMPLE (a) -[]->+ (b)",
+            "WALK (a) -[]-> (t) (-[]-> () -[]->){0,3} (b)",
+        ][i % 6];
+        cheaper += usize::from(check_ends(&graph, pattern, &shape));
+    }
+    assert!(cheaper > 100, "{cheaper} cases did less work");
+}
+
+#[test]
+fn many_sources_and_few_ends_come_in_the_order_of_whole_paths() {
+    // More sources than one narrow batch holds, on a ring with chords. Each search may stop when
+    // it has found every node with the label.
+    const NODES: usize = 90;
+    let mut g = GraphBuilder::new();
+    for n in 0..NODES {
+        let labels = if n % 40 == 7 { vec!["T"] } else { vec!["N"] };
+        let payload = Value::from(tuple![("id", format!("n{n}"))]);
+        g = g.node(format!("n{n}"), labels, Some(payload));
+    }
+    for (i, (from, step)) in (0..NODES).flat_map(|n| [(n, 1), (n, 11)]).enumerate() {
+        let (from, to) = (format!("n{from}"), format!("n{}", (from + step) % NODES));
+        let labels = Vec::<&str>::new();
+        g = g.edge(
+            format!("e{i}"),
+            from,
+            to,
+            labels,
+            None,
+            EdgeDirection::Directed,
+        );
+    }
+    let graph = Value::from(Graph::from(g.build().expect("graph")));
+    for pattern in [
+        "TRAIL (a) -[]->+ (b)",
+        "TRAIL (a) -[]->* (b:T)",
+        "TRAIL (a:T) -[]->+ (b:T)",
+        "WALK (a) -[]->{1,4} (b:T)",
+    ] {
+        assert!(check_ends(&graph, pattern, "a ring"), "`{pattern}`");
+    }
+}
+
 #[test]
 fn other_shapes_are_enumerated() {
     // The work is the same with the rewrite on and off, so it did not apply.
