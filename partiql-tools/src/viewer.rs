@@ -27,13 +27,15 @@ use partiql_vm::value::VmGraph;
 use self::browser::Opener;
 use self::picture::{graph_json, text, Drawn, Picture};
 use self::server::{Elements, Publisher, Server};
+use crate::session::value::cut;
 use crate::session::{
     GraphNow, HeldGraph, Matches, NoMatches, PqliteSession, QueryAgain, StatementTiming,
 };
 
 /// The rows that the tables of the graph may have together for the shell to build it again after a
-/// write. Building one of that many small rows took about 30 ms on a laptop.
-const REBUILD_ROWS: u64 = 20_000;
+/// write, which the prompt waits for. Building one of that many small rows took about 0.07 s on a
+/// busy laptop, and about 0.5 s when a property is an expression.
+const REBUILD_ROWS: u64 = if cfg!(test) { 10_000 } else { 250_000 };
 /// A query that ran for longer is not run again to find its matches, and the second run ends at
 /// the first row after this long.
 const MAX_AGAIN: Duration = Duration::from_secs(5);
@@ -43,6 +45,7 @@ const VIEW_STACK: usize = 8 << 20;
 const MAX_SHOWN_TEXT: usize = 4096;
 
 const BEHIND_TABLES: &str = "Enter .graph to draw the graph as its tables are now.";
+const MISSED: &str = "A pattern in this query is not shown.";
 const TOO_MUCH: &str = "This query does too much to run again for its matches.";
 
 /// How a statement ended.
@@ -240,14 +243,17 @@ impl Viewer {
                 Ok(GraphNow::Ready(held)) => self.hold(held),
                 Ok(GraphNow::Changed) => Seen::Kept(BEHIND_TABLES.to_string(), None),
                 Ok(GraphNow::Gone) => Seen::Nothing,
-                Err(e) => Seen::Kept(cut(&e.to_string()), None),
+                Err(e) => Seen::Kept(cut(&e.to_string(), MAX_SHOWN_TEXT), None),
             },
         };
         let is_query = matches!(ran.statement.node, Statement::Query(_));
+        let mut reads_graph = false;
         let again = match (&ran.result, &self.name, &graph) {
             (Ok((_, timing)), Some(name), Seen::Graph(_)) => {
                 // Before the time, so that a slow query on other data gets the right note
-                match session.query_again(ran.statement, name) {
+                let again = session.query_again(ran.statement, name);
+                reads_graph = !matches!(again, Err(NoMatches::NoGraphPattern));
+                match again {
                     Ok(_) if timing.exec > MAX_AGAIN => Err(Some(TOO_MUCH)),
                     Ok(again) => Ok(again),
                     Err(why) => Err(is_query.then(|| note_of(why))),
@@ -255,18 +261,18 @@ impl Viewer {
             }
             _ => Err(None),
         };
-        let reads_graph = !matches!(again, Err(None));
         let built = match ran.graphs {
-            (_, 1..) => Some(true),
-            (1.., _) => Some(false),
+            (0, 1..) => Some(true),
+            (1.., 0) => Some(false),
+            // With some of each, this cannot tell which graph was built
             _ => None,
         };
         self.mailbox.put(Report {
             name: self.name.clone(),
             graph,
             said: Some(Said {
-                text: cut(ran.text),
-                result: ran.result.map_err(|e| cut(&e)),
+                text: cut(ran.text, MAX_SHOWN_TEXT),
+                result: ran.result.map_err(|e| cut(&e, MAX_SHOWN_TEXT)),
                 built: built.filter(|_| reads_graph),
             }),
             again,
@@ -307,21 +313,14 @@ fn pick(session: &PqliteSession, name: Option<String>) -> Result<Option<String>,
 /// What the page says when the matches of a query are not known.
 fn note_of(why: NoMatches) -> &'static str {
     match why {
-        NoMatches::NoGraphPattern => "No pattern on this graph in the main FROM.",
+        NoMatches::NoGraphPattern => "No pattern on this graph in its FROM.",
         NoMatches::ReadsMore => {
             "This query also reads something else, so its matches are not shown."
         }
+        NoMatches::NotFollowed => "This query uses its pattern in a way that is not shown here.",
         NoMatches::TooMuch => TOO_MUCH,
         NoMatches::Failed => "The matches could not be shown.",
     }
-}
-
-/// The start of `text`, short enough for the page.
-fn cut(text: &str) -> String {
-    let short = (0..=MAX_SHOWN_TEXT.min(text.len()))
-        .rev()
-        .find(|&i| text.is_char_boundary(i));
-    text[..short.unwrap_or(0)].to_string()
 }
 
 /// What the view thread remembers between reports.
@@ -384,13 +383,26 @@ impl Board {
             }
         }
 
+        let rows = report
+            .said
+            .as_ref()
+            .and_then(|said| said.result.as_ref().ok()?.0);
         let mut out = "{\"graph\":".to_string();
         let mut matches = None;
         match (&self.drawn, &self.name) {
             (Some(drawn), Some(name)) => {
                 match report.again {
                     Ok(again) => match run_again(&again, &drawn.graph, stale) {
-                        Ok(found) => matches = Some(found),
+                        // Not the rows that the user got
+                        Ok(found) if !found.behind && rows != Some(found.rows as u64) => {
+                            note.get_or_insert(note_of(NoMatches::Failed).to_string());
+                        }
+                        Ok(found) => {
+                            if found.missed {
+                                note.get_or_insert(MISSED.to_string());
+                            }
+                            matches = Some(found);
+                        }
                         Err(why) => {
                             note.get_or_insert(note_of(why).to_string());
                         }
@@ -638,9 +650,22 @@ mod tests {
         assert_eq!(int(&none, &["graph", "picture"]), picture);
         assert_eq!(
             string(&none, &["note"]),
-            "No pattern on this graph in the main FROM."
+            "No pattern on this graph in its FROM."
         );
         assert!(!has(at(&none, &["statement"]), "built"));
+
+        let beside = "SELECT r.a.id, t.n FROM (g MATCH (a)) AS r, \
+                      (SELECT COUNT(*) AS n FROM (g MATCH (b)) AS s) AS t";
+        let part = after(&session, &mut viewer, &mut board, beside);
+        assert_eq!(int(&part, &["matched", "nodes"]), 3);
+        assert_eq!(string(&part, &["note"]), MISSED);
+        // The text ends before a character that does not fit
+        let long = format!("SELECT '{}' AS x FROM n AS n", "é".repeat(MAX_SHOWN_TEXT));
+        let long = string(
+            &after(&session, &mut viewer, &mut board, &long),
+            &["statement", "text"],
+        );
+        assert!(long.ends_with("é…") && long.len() <= MAX_SHOWN_TEXT + "…".len());
 
         let failed = after(&session, &mut viewer, &mut board, "SELECT * FROM ghost");
         assert!(string(&failed, &["statement", "error"]).contains("ghost"));
@@ -805,6 +830,33 @@ mod tests {
         assert_eq!(version(&grown), 2);
     }
 
+    /// A second run that gives other rows than the user got lights nothing.
+    #[test]
+    fn other_rows_than_the_user_got_light_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = open(dir.path());
+        let mut viewer = quiet(&session, None).unwrap();
+        let mut board = Board::default();
+        after(&session, &mut viewer, &mut board, PATH);
+        let query = "SELECT 1 AS x FROM (g MATCH (a WHERE a.id < 2)) AS r";
+        let script = parse_script(query, &DebugFlags::default()).unwrap();
+        let mut say = |rows| {
+            let ran = Ran {
+                statement: &script.statements()[0],
+                text: query,
+                result: Ok((Some(rows), StatementTiming::default())),
+                graphs: (1, 0),
+            };
+            viewer.after(&session, ran);
+            event(&viewer, &mut board)
+        };
+        let right = say(1);
+        assert!(has(&right, "matched") && !has(&right, "note"), "{right}");
+        let wrong = say(2);
+        assert!(!has(&wrong, "matched"), "{wrong}");
+        assert_eq!(string(&wrong, &["note"]), note_of(NoMatches::Failed));
+    }
+
     /// Only `.graph` builds a large graph that the cache does not keep. Until the next write, a
     /// query on it lights up.
     #[test]
@@ -813,7 +865,8 @@ mod tests {
         let session = open_uncached(dir.path());
         let mut viewer = quiet(&session, None).unwrap();
         let mut board = Board::default();
-        let rows = REBUILD_ROWS as usize;
+        // The three tables have one and a half times REBUILD_ROWS together
+        let rows = REBUILD_ROWS as usize / 2;
         let none = after(&session, &mut viewer, &mut board, &ring(rows));
         assert!(at(&none, &["graph"]).is_null());
         assert_eq!(string(&none, &["note"]), BEHIND_TABLES);
@@ -843,6 +896,21 @@ mod tests {
         after(&session, &mut viewer, &mut board, PATH);
         let two = "CREATE PROPERTY GRAPH h VERTEX TABLES (n KEY (id))";
         after(&session, &mut viewer, &mut board, two);
+        let other = "SELECT 1 AS x FROM (h MATCH (a)) AS r";
+        let other = after(&session, &mut viewer, &mut board, other);
+        assert!(
+            !has(at(&other, &["statement"]), "built"),
+            "it built h, not g"
+        );
+        let within =
+            "SELECT 1 AS x FROM << 1 >> AS o WHERE EXISTS (SELECT 1 AS y FROM (g MATCH (a)) AS r)";
+        let within = after(&session, &mut viewer, &mut board, within);
+        assert!(has(at(&within, &["statement"]), "built"), "it read g");
+        // The page built `g` again after the write, so only `h` is left to build
+        after(&session, &mut viewer, &mut board, "INSERT INTO n {'id': 9}");
+        let both = "SELECT 1 AS x FROM (g MATCH (a)) AS r, (h MATCH (b)) AS s";
+        let both = after(&session, &mut viewer, &mut board, both);
+        assert!(!has(at(&both, &["statement"]), "built"), "{both}");
         assert_eq!(viewer.name(), Some("g"), "it stays on its graph");
         assert_eq!(error(None), "name one of the property graphs: \"g\", \"h\"");
         assert_eq!(
