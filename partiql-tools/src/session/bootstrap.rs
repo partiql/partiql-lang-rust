@@ -8,20 +8,7 @@ use crate::common::parse_statements;
 use crate::session::debug::DebugFlags;
 use crate::session::exec;
 use crate::session::syntax_error::syntax_errors;
-use crate::storage::{HeedDB, StorageError, ROW_CHANGES_SCHEMA_VERSION};
-
-/// The schema version this binary bootstraps to and requires.
-///
-/// Version 2 adds graph columns (`TAG_GRAPH`), version 3 graphs with more than
-/// `V2_MAX_GRAPH_ELEMENTS` nodes or edges, in the same layout, version 4 values of type JSON
-/// (`TAG_JSON`), version 5 property graphs (`_property_graphs`), and version 6 tables whose rows
-/// changed or were removed. Each is a valid file of the
-/// next version, so opening one migrates nothing; the first value written that needs a version
-/// stamps the file with it (see [`require_schema`]), and the first property graph does the same
-/// (see [`HeedDB::create_property_graph`]), as does the first `DELETE` or `UPDATE` (see
-/// [`HeedDB::change_rows`]), so that an older binary refuses it at open rather
-/// than failing per row.
-pub(super) const CURRENT_SCHEMA_VERSION: u32 = ROW_CHANGES_SCHEMA_VERSION;
+use crate::storage::{newer_schema_error, HeedDB, StorageError, CURRENT_SCHEMA_VERSION};
 
 /// Stamp `db` with at least `version`, before rows that need it are written to it.
 ///
@@ -37,17 +24,9 @@ pub(super) fn require_schema(
         _ => db.set_schema_version(needed)?,
     };
     if version > CURRENT_SCHEMA_VERSION {
-        return Err(newer_than_this_binary(version));
+        return Err(newer_schema_error(version).into());
     }
     Ok(())
-}
-
-fn newer_than_this_binary(version: u32) -> Box<dyn std::error::Error> {
-    format!(
-        "database schema version {version} is newer than this binary \
-         supports ({CURRENT_SCHEMA_VERSION}); upgrade pqlite"
-    )
-    .into()
 }
 
 #[cfg(test)]
@@ -104,11 +83,7 @@ pub(super) fn open_and_bootstrap(path: &Path) -> Result<Arc<HeedDB>, Box<dyn std
     let db = Arc::new(HeedDB::open(path)?);
     let version = db.read_schema_version()?;
     if version > CURRENT_SCHEMA_VERSION {
-        return Err(format!(
-            "database schema version {version} is newer than this binary \
-             supports ({CURRENT_SCHEMA_VERSION}); upgrade pqlite"
-        )
-        .into());
+        return Err(newer_schema_error(version).into());
     }
     // A stamped current version must satisfy its postcondition (one extra
     // catalog lookup at startup — a deliberate integrity check).
@@ -130,11 +105,7 @@ pub(super) fn open_and_bootstrap(path: &Path) -> Result<Arc<HeedDB>, Box<dyn std
         // Guards a concurrent writer that stamped a newer version between our
         // read above and this stamp; monotonic set returns that higher version.
         if stamped > CURRENT_SCHEMA_VERSION {
-            return Err(format!(
-                "database schema version {stamped} is newer than this binary \
-                 supports ({CURRENT_SCHEMA_VERSION}); upgrade pqlite"
-            )
-            .into());
+            return Err(newer_schema_error(stamped).into());
         }
     }
     Ok(db)

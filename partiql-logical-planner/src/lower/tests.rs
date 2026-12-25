@@ -730,6 +730,7 @@ fn test_update_targets_may_not_overlap() {
         ("a[1] = 1, a[2] = 2", false),
         ("a.b = 1, a.c = 2, b.b = 3", false),
         ("a.b = 1, a['B'] = 2", true),
+        ("\"Stra\u{df}e\" = 1, STRASSE = 2", true),
     ] {
         let lowered = lower_dml(&format!("UPDATE t SET {targets}"));
         match overlap {
@@ -737,6 +738,35 @@ fn test_update_targets_may_not_overlap() {
             false => assert!(lowered.is_ok(), "{targets}: {lowered:?}"),
         }
     }
+}
+
+#[test]
+fn test_update_has_a_limit_of_assignments() {
+    let update = |n: usize| {
+        let assignments: Vec<String> = (0..n).map(|i| format!("a{i} = 1")).collect();
+        lower_dml(&format!("UPDATE t SET {}", assignments.join(", ")))
+    };
+    assert!(update(1023).is_ok());
+    let error = update(1024).expect_err("too many");
+    assert!(
+        error.contains("SET has 1024 assignments, more than 1023"),
+        "{error}"
+    );
+}
+
+#[test]
+fn test_drop_table_is_restrict() {
+    for sql in ["DROP TABLE t", "DROP TABLE t RESTRICT"] {
+        let expected = logical::LogicalStatement::DropTable {
+            table_name: BindingsName::CaseInsensitive("t".into()),
+        };
+        assert_eq!(lower_dml(sql), Ok(expected), "{sql}");
+    }
+    let error = lower_dml("DROP TABLE t CASCADE").expect_err("CASCADE");
+    assert!(
+        error.contains("Not yet implemented: DROP TABLE ... CASCADE"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -2134,4 +2164,160 @@ fn other_json_shapes_are_calls() {
             errs => panic!("{expr}: {errs:?}"),
         }
     }
+}
+
+// --- The limit on the SELECT expressions that ORDER BY keys copy ---
+
+/// Checks in both ways to resolve names that `query` lowers, or that its one error is the limit.
+#[track_caller]
+fn check_copy_limit(query: &str, within: bool) {
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let parsed = partiql_parser::Parser::default()
+        .parse(query)
+        .expect("parses");
+    for resolution in [VarRefResolution::Dynamic, VarRefResolution::Static] {
+        let plan = LogicalPlanner::with_var_resolution(&catalog, resolution).lower(&parsed);
+        match plan {
+            Ok(_) => assert!(within, "expected the limit"),
+            Err(e) => {
+                assert!(!within, "{e:?}");
+                assert_matches!(e.errors.as_slice(), [AstTransformError::LimitExceeded(_)]);
+            }
+        }
+    }
+}
+
+/// A `SELECT` of a list of `nodes` nodes as `x`, with `keys` as its sort keys.
+fn order_by_list(nodes: usize, keys: &[&str]) -> String {
+    let list = vec!["0"; nodes - 1].join(", ");
+    let keys = keys.join(", ");
+    format!("SELECT [{list}] AS x FROM << 1 >> AS t ORDER BY {keys}")
+}
+
+#[test]
+fn order_by_copies_stop_at_the_limit() {
+    let nodes = 2_000;
+    let most = MAX_COPIED_NODES / nodes;
+    // The whole key is the alias, or the alias is inside a larger key.
+    for key in ["x", "CARDINALITY(x)"] {
+        check_copy_limit(&order_by_list(nodes, &vec![key; most]), true);
+        check_copy_limit(&order_by_list(nodes, &vec![key; most + 1]), false);
+    }
+}
+
+/// A long chain in one sort key copies a long chain at each of its operands.
+#[test]
+fn order_by_copies_in_an_operator_chain_count() {
+    let chain = |operand: &str, terms| vec![operand; terms].join(" + ");
+    let query = |terms| {
+        let (item, key) = (chain("t.a", terms), chain("x", terms));
+        format!("SELECT ({item}) AS x FROM << {{'a': 1}} >> AS t ORDER BY {key}")
+    };
+    check_copy_limit(&query(100), true);
+    check_copy_limit(&query(6_000), false);
+}
+
+#[test]
+fn order_by_copies_of_one_statement_share_the_limit() {
+    let nodes = 2_000;
+    let half = order_by_list(nodes, &vec!["x"; MAX_COPIED_NODES / nodes / 2]);
+    check_copy_limit(&format!("({half}) UNION ALL ({half})"), true);
+    check_copy_limit(
+        &format!("({half}) UNION ALL ({half}) UNION ALL ({half})"),
+        false,
+    );
+}
+
+/// Each level copies the copies of the level inside it.
+#[test]
+fn order_by_copies_of_nested_queries_count() {
+    let nest = |levels| {
+        (0..levels).fold("1".to_string(), |inner, _| {
+            format!("(SELECT {inner} AS x FROM << 1 >> AS t ORDER BY x, x, x, x)")
+        })
+    };
+    check_copy_limit(&nest(3), true);
+    check_copy_limit(&nest(20), false);
+}
+
+/// Every kind of expression counts what it holds.
+#[test]
+fn node_count_grows_with_the_expression() {
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let count = |item: &str| {
+        let query = format!("SELECT {item} AS x FROM << 1 >> AS t");
+        let parsed = partiql_parser::Parser::default()
+            .parse(&query)
+            .map_err(|e| format!("{:?}", e.errors))?;
+        let plan = LogicalPlanner::new(&catalog)
+            .lower(&parsed)
+            .map_err(|e| format!("{:?}", e.errors))?;
+        let counts = plan.operators().iter().filter_map(|op| match op {
+            Project(p) => Some(p.exprs[0].1.node_count()),
+            _ => None,
+        });
+        Ok::<_, String>(counts.max().expect("a SELECT list"))
+    };
+    let mut wrong = vec![];
+    let n = 300;
+    let many = |part: &str, separator: &str| vec![part; n].join(separator);
+    let list = many("t", ", ");
+    let text = "a".repeat(n * 32);
+    let chain = many("t", " + ");
+    for item in [
+        format!("[{list}]"),
+        format!("<<{list}>>"),
+        format!("{{ 'a': [{list}] }}"),
+        chain.clone(),
+        format!("-({chain})"),
+        format!("t[{chain}]"),
+        format!("t.\"{text}\""),
+        format!("t{}", ".a".repeat(n)),
+        format!("'{text}'"),
+        format!("`[{}]`", many("1", ", ")),
+        format!("t LIKE '{text}'"),
+        format!("t LIKE t ESCAPE ({})", many("t", " || ")),
+        format!("t BETWEEN 0 AND {chain}"),
+        format!("(t, t) OVERLAPS (t, {chain})"),
+        format!("({chain}) IS NULL"),
+        format!("CAST({chain} AS INT)"),
+        format!("NULLIF(t, {chain})"),
+        format!("COALESCE(t, {chain})"),
+        format!("ABS({chain})"),
+        format!("CASE t {} END", many("WHEN 1 THEN 2", " ")),
+        format!("CASE {} END", many("WHEN t THEN 2", " ")),
+        format!("CASE WHEN t THEN 1 ELSE {chain} END"),
+        format!("(SELECT {list} FROM << 1 >> AS u)"),
+        format!("(SELECT VALUE {chain} FROM << 1 >> AS u)"),
+        format!("(SELECT u FROM << {list} >> AS u)"),
+        format!("(SELECT u FROM << 1 >> AS u WHERE {chain} = 1)"),
+        format!("(SELECT u FROM << 1 >> AS u ORDER BY {list})"),
+        format!("(SELECT u FROM << 1 >> AS u LIMIT {chain})"),
+        format!("(SELECT u FROM << 1 >> AS u JOIN << 2 >> AS v ON {chain} = 1)"),
+        format!("(SELECT k FROM << 1 >> AS u GROUP BY {chain} AS k)"),
+        format!("(SELECT SUM({chain}) FROM << 1 >> AS u)"),
+        format!("(SELECT k FROM << 1 >> AS u GROUP BY u AS k HAVING {chain} = 1)"),
+        format!("(PIVOT u AT {chain} FROM << 1 >> AS u)"),
+        format!("(SELECT u FROM UNPIVOT {{ 'a': [{list}] }} AS u AT v)"),
+        format!("(SELECT VALUE 1 FROM << 1 >> AS u) UNION ALL <<{list}>>").replacen('(', "((", 1)
+            + ")",
+        format!("(g MATCH (a:{}))", many("L", "|")),
+        format!("(g MATCH (a WHERE {chain} = 1))"),
+        format!("(g MATCH (a) -[e:{}]-> (b))", many("L", "|")),
+        format!("(g MATCH (a) -[e WHERE {chain} = 1]-> (b) -> (c))"),
+        format!("(g MATCH (a) {})", many("-> (b)", " ")),
+        format!("(g MATCH (a) -[e WHERE {chain} = 1]->{{1,2}} (b))"),
+        format!("JSON({})", many("t", " || ")),
+        format!("JSON_EXISTS({}, 'lax $')", many("t", " || ")),
+        format!("JSON_VALUE(t, 'lax $.{}')", "a".repeat(n)),
+        format!("JSON_QUERY(t, 'lax $' PASSING {chain} AS \"v\")"),
+        format!("JSON_VALUE(t, 'lax $' DEFAULT '{text}' ON EMPTY)"),
+    ] {
+        let start: String = item.chars().take(60).collect();
+        match count(&item) {
+            Ok(nodes) if (n..20 * n).contains(&nodes) => {}
+            other => wrong.push(format!("`{start}...`: {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

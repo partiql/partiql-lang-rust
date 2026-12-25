@@ -11,7 +11,7 @@ use partiql_ast_passes::error::AstTransformError;
 use partiql_logical::{PathComponent, ValueExpr, VarRefType};
 use partiql_value::BindingsName;
 
-use super::{symprim_to_binding, Lowerer, Position, Result, VarRefResolution};
+use super::{symprim_to_binding, Lowerer, Position, Result, VarRefResolution, MAX_COPIED_NODES};
 use crate::graph_ddl::quoted;
 
 /// The clause an expression belongs to; selects the name-resolution rules.
@@ -177,13 +177,6 @@ impl<'p> Scope<'p> {
     }
 }
 
-/// A SELECT-list item's alias and expression; visible to ORDER BY.
-#[derive(Debug, Clone)]
-pub(super) struct SelectAlias {
-    pub alias: String,
-    pub expr: ValueExpr,
-}
-
 /// Where an expression is being lowered.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Cx<'s> {
@@ -192,8 +185,9 @@ pub(super) struct Cx<'s> {
     /// Whether this position expects a single value, so a scalar-position SQL `SELECT`
     /// subquery here is coerced to its single value (spec section 9.1).
     pub coerce: bool,
-    /// The SELECT list, when lowering the ORDER BY of a SELECT query.
-    pub select_aliases: Option<&'s [SelectAlias]>,
+    /// The SELECT list, each item's alias and expression, when lowering the ORDER BY of a SELECT
+    /// query.
+    pub select_aliases: Option<&'s [(String, ValueExpr)]>,
     /// Where aggregate arguments resolve: the scope before GROUP BY, since an aggregate's
     /// argument is evaluated on each input row of its group, not on the group.
     pub aggregate_scope: Option<&'s Scope<'s>>,
@@ -219,6 +213,17 @@ impl<'s> Cx<'s> {
 
     pub fn coerce(self, coerce: bool) -> Self {
         Cx { coerce, ..self }
+    }
+
+    /// The expression of the first SELECT-list item whose alias is `name`, in ORDER BY.
+    ///
+    /// TODO: partiql-lang-kotlin reports `VAR_REF_AMBIGUOUS` when several items have the alias.
+    pub fn select_alias(&self, name: &SymbolPrimitive) -> Option<&'s ValueExpr> {
+        self.select_aliases
+            .into_iter()
+            .flatten()
+            .find(|(alias, _)| names_match(name, alias))
+            .map(|(_, expr)| expr)
     }
 }
 
@@ -252,11 +257,39 @@ fn global(name: &SymbolPrimitive) -> Result<ValueExpr> {
 }
 
 impl Lowerer<'_> {
+    /// In ORDER BY, a SELECT alias that no visible binding shadows stands for its projected
+    /// expression, and for nothing else: a row where that is `MISSING` does not read an attribute
+    /// of the same name. An alias that is the whole sort key is not shadowed
+    /// ([`Self::lower_sort_key`]).
+    ///
+    /// Reading an alias inside a larger key, as in `ORDER BY -x`, is a deliberate extension: the
+    /// spec defines only a key that is the whole alias, and partiql-lang-kotlin expands only that.
+    /// So in `SELECT -t.a AS a ... ORDER BY a + 0`, `a` is the alias, not the attribute `t.a`:
+    /// without a schema, lowering does not know that `t` has it.
     pub(super) fn resolve_var(&self, var: &VarRef, cx: &Cx<'_>) -> Result<ValueExpr> {
+        if let Some(expr) = cx.select_alias(&var.name) {
+            if !cx.scope.binds(&var.name) {
+                return self.copy_select_item(expr);
+            }
+        }
         match self.resolution {
             VarRefResolution::Dynamic => self.resolve_dynamic(var, cx),
             VarRefResolution::Static => self.resolve_static(var, cx),
         }
+    }
+
+    /// A copy of a SELECT item's expression, for an ORDER BY name that stands for it; an error past
+    /// [`MAX_COPIED_NODES`].
+    pub(super) fn copy_select_item(&self, expr: &ValueExpr) -> Result<ValueExpr> {
+        let copied = self.copied.get().saturating_add(expr.node_count());
+        self.copied.set(copied);
+        if copied > MAX_COPIED_NODES {
+            return Err(AstTransformError::LimitExceeded(format!(
+                "the ORDER BY keys repeat too many SELECT expressions, or too large ones \
+                 (limit: {MAX_COPIED_NODES} expression nodes)"
+            )));
+        }
+        Ok(expr.clone())
     }
 
     /// A catalog table named `name`.
@@ -304,21 +337,9 @@ impl Lowerer<'_> {
     /// Order (spec section 10; partiql-lang-kotlin's `TypeEnv`): an unqualified name in a FROM
     /// source is a table first, then a visible binding; anywhere else (or with `@`) a visible
     /// binding comes first. Failing both, outside FROM it is an attribute of the single FROM
-    /// binding in scope, else a global. In ORDER BY, a SELECT alias that no binding shadows
-    /// stands for its projected expression.
+    /// binding in scope, else a global.
     fn resolve_static(&self, var: &VarRef, cx: &Cx<'_>) -> Result<ValueExpr> {
         let name = &var.name;
-        if cx.clause == Clause::OrderBy && !cx.scope.binds(name) {
-            let alias = cx
-                .select_aliases
-                .into_iter()
-                .flatten()
-                .find(|a| names_match(name, &a.alias));
-            if let Some(alias) = alias {
-                return Ok(alias.expr.clone());
-            }
-        }
-
         let globals_first = match var.qualifier {
             ScopeQualifier::Unqualified => cx.clause == Clause::From,
             ScopeQualifier::Qualified => false,
@@ -374,23 +395,9 @@ impl Lowerer<'_> {
         let binding = symprim_to_binding(name)?;
         let mut lookups: Vec<ValueExpr> = vec![];
 
-        if let (Clause::OrderBy, Some(aliases)) = (cx.clause, cx.select_aliases) {
-            // A SELECT alias of a projected variable reads that variable.
-            let target = aliases
-                .iter()
-                .find(|a| match name.case {
-                    CaseSensitivity::CaseSensitive => name.value == a.alias,
-                    _ => unicase::eq(name.value.as_str(), a.alias.as_str()),
-                })
-                .and_then(|a| match &a.expr {
-                    ValueExpr::VarRef(target, _) => Some(target.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| binding.clone());
-            lookups.push(ValueExpr::DynamicLookup(Box::new(vec![ValueExpr::VarRef(
-                target,
-                VarRefType::Local,
-            )])));
+        if cx.select_aliases.is_some() {
+            // In ORDER BY, a variable comes before an attribute of another variable.
+            lookups.push(ValueExpr::DynamicLookup(Box::new(vec![local(name)?])));
         }
 
         let locals_first = match var.qualifier {
