@@ -2512,7 +2512,9 @@ fn a_full_database_says_so_and_keeps_its_rows() {
     let (code, _, err) = small("INSERT INTO t SELECT * FROM mem(100000, 2)");
     assert_eq!(code, Some(1));
     assert!(
-        err.contains("the database is full") && err.contains("--max-db-size 200G"),
+        err.contains("the database is full")
+            && err.contains("--max-db-size 200G")
+            && err.contains("still open"),
         "{err}"
     );
     let (_, out, _) = small("SELECT VALUE COUNT(*) FROM t");
@@ -2674,13 +2676,19 @@ fn rows_print_as_json_and_csv() {
 #[cfg(unix)]
 fn a_closed_pipe_is_no_error() {
     let query = "SELECT * FROM mem(1000000, 2)";
+    // Commands of the shell that write more than a pipe holds
+    let tables = ".tables\n".repeat(5000);
+    let help = ".help\n".repeat(200);
     let exec = |format| vec!["exec", "--db", "t.pqlite", "--format", format, query];
     for (args, stdin) in [
         (exec("text"), ""),
         (exec("ion"), ""),
         (exec("json"), ""),
         (exec("csv"), ""),
+        (vec!["exec", query], ""),
         (vec!["open", "t.pqlite"], query),
+        (vec!["open", "t.pqlite"], &tables),
+        (vec!["open", "t.pqlite"], &help),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut child = Command::new(PQLITE)
@@ -2704,7 +2712,9 @@ fn a_closed_pipe_is_no_error() {
             "{args:?}"
         );
         #[cfg(target_os = "macos")]
-        assert_no_semaphores(dir.path(), &format!("{args:?}"));
+        if args.contains(&"t.pqlite") {
+            assert_no_semaphores(dir.path(), &format!("{args:?}"));
+        }
     }
 }
 

@@ -207,6 +207,9 @@ impl Default for GraphSettings {
 }
 
 /// A stateful pqlite session: an optionally-open database plus debug and graph settings.
+///
+/// Use all sessions of one database file from one thread at a time, and the rows of their queries
+/// too. Two threads at once can get the rows of the wrong table. Other processes are no problem.
 pub struct PqliteSession {
     db: Option<Arc<HeedDB>>,
     debug: DebugFlags,

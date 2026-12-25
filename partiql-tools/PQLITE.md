@@ -389,9 +389,9 @@ Reading a stored graph charges one unit of graph work per node, edge and payload
 decodes, nested values and graphs included, before it reads each one. A statement's reads must
 fit the budget together, and a statement charges each stored graph, by its table, row and place
 in the row, once: a join that reads a table again for each outer row charges each of its graphs
-once, not once per outer row, even if another process commits in between. Past the budget, the
-query fails with `the statement's stored-graph reads passed the limit of N units of graph work
-(--max-graph-bindings)`, at the same point every time.
+once, not once per outer row. Past the budget, the query fails with `the statement's stored-graph
+reads passed the limit of N units of graph work (--max-graph-bindings)`, at the same point every
+time.
 
 Writing counts the same units, and refuses a graph that needs more than the budget on its own:
 raise `--max-graph-bindings` together with `--max-graph-bytes`. So a graph stored with some
@@ -547,8 +547,7 @@ table. A table and a property graph cannot share a name.
 
 pqlite stores the definition, not the graph. A statement that names the graph uses the graph that
 its tables' rows make in the statement's snapshot, and has it before it runs. The property graphs of
-one statement all see one snapshot of the tables. A table that the statement also reads directly
-is read later, so it can have rows that another process added in between.
+one statement, and the tables that it also reads directly, all come from that one snapshot.
 
 A session keeps the graphs it builds, so in the REPL the second query of a graph costs only its
 match. Each statement checks a kept graph in its own snapshot. It builds the graph again if the
@@ -671,10 +670,10 @@ pqlite> SELECT r.name FROM GRAPH_TABLE (lineage
   when a subquery returns, groups or sorts by one, or when it uses a match outside a `FROM`. The
   columns of the query itself may show one, as in `SELECT r`. A subquery that is the first item in
   `FROM` may group by one or return it as `SELECT VALUE r`, if no other pattern is beside it.
-- A picture has at most 200 nodes and 400 edges, and says how many the graph has. When nodes are close
-  together only some show their names. Hover over a node or zoom in to see the others. It starts from
-  the nodes that the last query matched, or from a sample. Click a node to see its properties and add
-  up to 100 of its neighbors, until the page has 400 nodes.
+- A picture has at most 200 nodes and 400 edges, and says how many the graph has. When nodes are
+  close together only some show their names. Hover over a node or zoom in to see the others. The
+  picture starts from the nodes that the last query matched, or from a sample. Click a node to see
+  its properties and add up to 100 of its neighbors, until the page has 400 nodes.
 - After a write the page draws the graph again if its tables have at most 250,000 rows. Otherwise
   `.graph` does, and so does the next query on the graph if its graph is kept.
 - The terminal never waits for the page. The page keeps the graph in memory until it shows another.
@@ -782,6 +781,14 @@ not stored in the file, so give the option each time, as in
 A session can use at most 512 tables, the system tables and the tables it dropped
 included. The file can hold more: open it again to use others.
 
+### Snapshots
+
+Each statement reads one snapshot of the file: all its tables, however often it scans them, are as
+they were when it started. A write by another process during the statement does not change its rows
+and does not wait for it. While a statement is open, the file cannot reuse the space that writes
+free, so a query that runs long, or waits in the pager, can make the file grow. Quit the pager to
+close it. A file can have at most 126 statements open at once, in all processes together.
+
 ### Files
 
 ```
@@ -863,6 +870,7 @@ partiql-tools/
 │   ├── storage.rs              # HeedDB: LMDB env, tables, writers
 │   ├── catalog.rs              # HeedTableSource (chunked reader), metadata
 │   ├── row_codec.rs            # tagged binary row format
+│   ├── snapshot.rs             # one read snapshot of the file for each statement
 │   ├── row_edit.rs             # changes one value of an encoded row, for UPDATE
 │   ├── common.rs               # parse/lower helpers; mem, table-function stubs
 │   ├── ingest.rs               # read, stdin, exec, curl: JSON/Ion decoder and byte sources
