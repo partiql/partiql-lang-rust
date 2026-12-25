@@ -263,8 +263,8 @@ fn property_graph_exists(snapshot: &Snapshot, canonical: &str) -> bool {
 }
 
 /// The planner's catalog: the table functions of `functions`, and the tables and property
-/// graphs of a snapshot, looked up when the planner resolves a name, so that it plans a table's name as the table
-/// (`COLL_COUNT(t)` in a query with FROM) rather than as an attribute of a FROM binding.
+/// graphs of a snapshot, looked up when the planner resolves a name, so that it plans a table's name
+/// as the table (`COLL_COUNT(t)` in a query with FROM) rather than as an attribute of a FROM binding.
 #[derive(Debug)]
 pub struct HeedPlannerCatalog {
     functions: PartiqlSharedCatalog,

@@ -173,8 +173,9 @@ pub(super) enum BagSource {
 /// Compile the source plan, run it, and buffer every result row into owned
 /// bytes. The source is fully drained and `snapshot` closed here, before any
 /// caller opens a write txn, because LMDB fails a write whose table handles a
-/// read txn that ends meanwhile had too (MDB_BAD_DBI). Returns the buffered rows, the compile time, and the exec
-/// start instant so the caller can finish timing after its own write + commit.
+/// read txn that ends meanwhile had too (MDB_BAD_DBI). Returns the buffered
+/// rows, the compile time, and the exec start instant so the caller can finish
+/// timing after its own write + commit.
 pub(super) fn drain_source_rows(
     query: &partiql_logical::LogicalPlan<partiql_logical::BindingsOp>,
     bag: BagSource,
