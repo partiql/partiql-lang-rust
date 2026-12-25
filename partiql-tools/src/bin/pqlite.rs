@@ -65,8 +65,9 @@ struct Cli {
     max_graph_bindings: usize,
 
     /// The most work the graph matches of one statement may do together, at most
-    /// --max-query-budget. Raise it when a query's graph matching reaches its work limit. A higher
-    /// limit lets a query use more memory, see PQLITE.md. In the REPL, `.match-work N` changes it.
+    /// --max-query-budget. Raise it when a query's graph matching reaches its work limit. The memory
+    /// a query may use grows with the limit, to about 200 bytes per unit; see PQLITE.md. In the
+    /// REPL, `.match-work N` changes it.
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_MATCH_WORK)]
     max_match_work: usize,
 
