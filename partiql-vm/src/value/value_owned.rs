@@ -1,6 +1,7 @@
 use super::datetime::{Date, Time, Timestamp};
 use super::graph::GraphHandle;
 use ordered_float::OrderedFloat;
+use partiql_graph::seed::allocated_bytes;
 use rust_decimal::Decimal as RustDecimal;
 use std::fmt;
 
@@ -45,6 +46,41 @@ pub(crate) enum ValueOwned {
     Graph(GraphHandle),
     /// A value of type JSON (EXPERIMENTAL): the bytes of one SQL/JSON item's node, as in `ValueRef::Json`.
     Json(Box<[u8]>),
+}
+
+impl ValueOwned {
+    /// About how much heap memory it holds, in bytes. A graph is shared, so it counts nothing.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            ValueOwned::Missing
+            | ValueOwned::Null
+            | ValueOwned::Bool(_)
+            | ValueOwned::I64(_)
+            | ValueOwned::F64(_)
+            | ValueOwned::Decimal(_)
+            | ValueOwned::Date(_)
+            | ValueOwned::Time(_)
+            | ValueOwned::Timestamp(_)
+            | ValueOwned::Interval(_)
+            | ValueOwned::Graph(_) => 0,
+            ValueOwned::String(s) => allocated_bytes(s.capacity()),
+            ValueOwned::Bytes(b) => allocated_bytes(b.capacity()),
+            ValueOwned::Variant(b, name) => {
+                allocated_bytes(b.capacity()) + allocated_bytes(name.capacity())
+            }
+            ValueOwned::Json(b) => allocated_bytes(b.len()),
+            ValueOwned::List(items) | ValueOwned::Bag(items) => {
+                let own = allocated_bytes(items.capacity() * size_of::<ValueOwned>());
+                own + items.iter().map(ValueOwned::heap_bytes).sum::<usize>()
+            }
+            ValueOwned::Tuple(t) => {
+                let own = allocated_bytes(t.fields.capacity() * size_of::<TupleFieldOwned>());
+                let field =
+                    |f: &TupleFieldOwned| allocated_bytes(f.name.capacity()) + f.value.heap_bytes();
+                own + t.fields.iter().map(field).sum::<usize>()
+            }
+        }
+    }
 }
 
 impl fmt::Display for ValueOwned {

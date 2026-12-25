@@ -106,6 +106,14 @@ fn offsets_of(nodes: usize, entries: impl Iterator<Item = (GNodeId, Adjacent)>) 
 }
 
 impl GraphIndex {
+    pub(super) fn heap_bytes(&self) -> usize {
+        size_of_val(&*self.offsets)
+            + size_of_val(&*self.steps)
+            + size_of_val(&*self.run_offsets)
+            + size_of_val(&*self.runs)
+            + size_of_val(&*self.labeled)
+    }
+
     /// An index of no nodes, a placeholder until [`Self::build`] replaces it.
     pub(crate) fn empty() -> Self {
         GraphIndex {

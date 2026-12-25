@@ -144,8 +144,9 @@ A single statement prints only the `Total Timing:` line.
 
 ```
 .help
-.budget [N]   show the graph work budget per statement, or set it up to --max-query-budget
-.quit    (alias .exit)
+.budget [N]       show the graph work budget per statement, or set it up to --max-query-budget
+.match-work [N]   show the graph match limit per statement, or set it up to its cap
+.quit             (alias .exit)
 ```
 
 **REPL syntax highlighting**
@@ -210,8 +211,8 @@ statement may do 1,000,000 units of work, about one per node or edge it reads or
 Past that, the query fails with `the query's graph matching reached its work limit
 (--max-match-work N)`. This limit is apart from `--max-graph-bindings` below. To raise it, pass
 `--max-match-work N`, or enter `.match-work N` in the REPL for the statements that follow.
-`.match-work` shows it. It may be raised to `--max-query-budget`, 536,870,912 by default. A
-`--max-query-budget` below 1,000,000 does not lower what it may be set to, which stays 1,000,000:
+`.match-work` shows it. Its cap is `--max-query-budget` (536,870,912 by
+default), but at least 1,000,000:
 
 ```
 pqlite open --max-match-work 10000000 my.pqlite
@@ -338,23 +339,30 @@ element table can also be a query, `(SELECT ...) AS v KEY (id)`. A definition re
 It cannot call `read()`, `exec()`, `curl()`, `stdin()` or `mem()`, match a graph or name a system
 table. A table and a property graph cannot share a name.
 
-pqlite stores the definition, not the graph. A statement that names the graph matches the graph
-that its tables' rows make at that time, and has it before the statement runs. The property graphs
-of one statement all see one snapshot of the tables. A table that the statement also reads directly
+pqlite stores the definition, not the graph. A statement that names the graph uses the graph that
+its tables' rows make in the statement's snapshot, and has it before it runs. The property graphs of
+one statement all see one snapshot of the tables. A table that the statement also reads directly
 is read later, so it can have rows that another process added in between.
 
 A session keeps the graphs it builds, so in the REPL the second query of a graph costs only its
 match. Each statement checks a kept graph in its own snapshot. It builds the graph again if the
 definition is another one, or if a table that the definition reads, in a subquery too, has another
-number of rows or another last row id. Rows are only ever appended, so nothing else can change them.
-A write to any other table keeps the graph, and it does not matter which process wrote. These graphs
-are built for every statement:
+number of rows or another last row id. pqlite only ever appends rows, so this finds every change
+that pqlite makes, in this process or another one. If something else replaces a table with one that
+has as many rows and the same last row id, the kept graph is out of date and pqlite does not notice.
+A write to any other table keeps the graph. These graphs are built for every statement:
 
-- One that is larger than `--graph-cache-bytes`. A kept property graph counts as 192 bytes per unit
-  its build charged and 64 per label of each vertex and edge. That is at or above what each measured
-  shape takes, and about twice what one with a few numbers per row takes.
-- One whose definition has the word `TIMESTAMP` anywhere, since `JSON_VALUE(... RETURNING TIMESTAMP)`
-  gives a TIME today's date.
+- One that is larger than `--graph-cache-bytes`. A kept property graph counts about the memory it
+  takes, and so do the indexes that later queries add to a kept graph of either kind. This is an
+  estimate that was measured on macOS, so leave some room elsewhere. The indexes count when each
+  statement ends, so a statement can go past the limit while it runs. Then a graph that does not fit
+  with its own indexes goes, and the least recently used graphs go until the others fit. If a graph
+  fits only without its indexes, the queries that add them build it again and again. Raise
+  `--graph-cache-bytes` to avoid that.
+- One whose definition has the word `TIMESTAMP` anywhere: as a type, in `CAST(... AS TIMESTAMP)`,
+  in a literal such as `TIMESTAMP '2024-01-31 10:00:00'`, or in a name or a string. Only
+  `JSON_VALUE(... RETURNING TIMESTAMP)` reads the clock, for the date it gives a TIME, but pqlite
+  looks for the word alone.
 - One whose tables have graph values in the rows it reads.
 
 The rows must make a graph, and an error names the graph, the table and the row, not its data:
@@ -488,6 +496,21 @@ pqlite exec --db repos.pqlite "SELECT * FROM _tables"
 pqlite open repos.pqlite -> opens the REPL for commands like CREATE TABLE/INSERT directly 
 ```
 
+`INSERT INTO t <source>` stores the rows of a SELECT. If the source is a bag, it stores one row
+per element:
+
+| Source | Rows added |
+|---|---|
+| `SELECT ...` | one per result row |
+| `<< {'a': 1}, {'a': 2} >>`, with or without parentheses | 2 |
+| `<< >>` | 0 |
+| `u`, the name of a table | one per row of `u`. `INSERT INTO t t` doubles `t` |
+| `[ {'a': 1}, {'a': 2} ]`, an array | 1, the array |
+| `{'a': 1}` or `5`, a tuple or a scalar | 1 |
+
+`CREATE TABLE t AS (<< ... >>)` stores the bag as one row. To store its elements, write
+`CREATE TABLE t AS (SELECT VALUE x FROM << ... >> AS x)`.
+
 **Files**
 
 ```
@@ -562,7 +585,7 @@ Full stack from REPL down to disk:
 
 ## Overview
 
-Currently supports INSERT INTO ... SELECT, and CREATE TABLE AS (SELECT)
+Currently supports INSERT INTO with a SELECT or a single value (a bag is one row per element), and CREATE TABLE AS (SELECT)
 
 The CLI orchestrates writes from the Session. `exec.rs::dispatch_write` reads a `LogicalStatement`, and routes CTAS/INSERT/CREATE TABLE statements to their handler functions. After that, each handler will drain rows through the engine and open an LMDB write and commit.
 

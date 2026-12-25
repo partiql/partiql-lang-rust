@@ -25,6 +25,12 @@ pub(super) struct EdgeGroup {
 }
 
 impl LabelTally {
+    pub(super) fn heap_bytes(&self) -> usize {
+        let nodes = self.nodes.iter().map(|(labels, _)| size_of_val(&**labels));
+        let edges = self.edges.iter().map(|g| size_of_val(&*g.labels));
+        size_of_val(&*self.nodes) + size_of_val(&*self.edges) + nodes.chain(edges).sum::<usize>()
+    }
+
     pub(super) fn build(topology: &GraphTopology) -> Self {
         let nodes = topology.nodes().map(|n| topology.labels(GElemRef::Node(n)));
         let edges = topology.edges().map(|e| {

@@ -70,6 +70,10 @@ impl CanonicalOrder {
             edges: edges.into_iter().map(|e| e.0).collect(),
         }
     }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        size_of_val(&*self.nodes) + size_of_val(&*self.edges)
+    }
 }
 
 /// One end of an edge, by node ids. For an undirected edge, `from` is the smaller endpoint.

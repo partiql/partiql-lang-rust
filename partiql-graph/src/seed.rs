@@ -156,9 +156,37 @@ pub struct SeedIndex {
     /// The kind of every value read, or `None` when every read gave NULL or MISSING.
     kind: Option<KeyKind>,
     nodes: FxHashMap<SeedKey, Vec<GNodeId>>,
+    /// About how much heap memory it holds. An index never changes, so this is counted once.
+    bytes: usize,
+}
+
+/// What an allocator adds to an allocation, in bytes, and as one part in so many of its size: it
+/// rounds sizes up. No graph we measured on macOS took more. Another allocator can differ.
+const ALLOCATION_OVERHEAD: usize = 16;
+const ALLOCATION_ROUNDING: usize = 8;
+
+/// About how much memory an allocation of `bytes` takes, with what the allocator adds.
+pub fn allocated_bytes(bytes: usize) -> usize {
+    match bytes {
+        0 => 0,
+        _ => bytes + bytes / ALLOCATION_ROUNDING + ALLOCATION_OVERHEAD,
+    }
 }
 
 impl SeedIndex {
+    fn count_bytes(&self) -> usize {
+        // A hash table has a power of two of slots, each an entry and a byte, at most 7/8 full
+        let slots = (self.nodes.capacity() * 8).div_ceil(7).next_power_of_two();
+        let entries = self.nodes.iter().map(|(key, nodes)| {
+            let key = match key {
+                SeedKey::Int(_) => 0,
+                SeedKey::Str(s) => allocated_bytes(s.capacity()),
+            };
+            key + allocated_bytes(nodes.capacity() * size_of::<GNodeId>())
+        });
+        slots * (size_of::<(SeedKey, Vec<GNodeId>)>() + 1) + entries.sum::<usize>()
+    }
+
     /// The nodes whose read equals `key`, in node order, or `None` when the index does not
     /// answer a key of that kind exactly.
     #[inline]
@@ -181,6 +209,7 @@ impl SeedIndex {
         let mut index = SeedIndex {
             kind: None,
             nodes: FxHashMap::default(),
+            bytes: 0,
         };
         for node in nodes {
             match read_node(node) {
@@ -195,6 +224,7 @@ impl SeedIndex {
                 SeedValue::Missing | SeedValue::Inexact => return None,
             }
         }
+        index.bytes = index.count_bytes();
         Some(index)
     }
 }
@@ -249,6 +279,20 @@ enum SeedSlot {
 }
 
 impl SeedIndexes {
+    /// About how much heap memory the indexes of `graph` hold, in bytes. It does not count the
+    /// slots and their names, at most 2 * [`MAX_SEED_READS`] of [`MAX_SEED_NAME_SIZE`].
+    pub fn heap_bytes<G: NodePayloads + ?Sized>(graph: &G) -> usize {
+        let indexes = graph.derived::<SeedIndexes>();
+        let slots = indexes.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let slots = slots.permissive.values().chain(slots.strict.values());
+        slots
+            .map(|slot| match slot {
+                SeedSlot::Built(Some(index)) => index.bytes,
+                SeedSlot::Built(None) | SeedSlot::Asked => 0,
+            })
+            .sum()
+    }
+
     /// The index of `read` over `graph`, built the second time it is asked for, or
     /// `None` to scan, and whether that answer is final for this graph value: a built index,
     /// exact or not, or a read past [`MAX_SEED_READS`] or with a name longer than
@@ -512,6 +556,29 @@ mod tests {
         );
         let slots = graph.derived::<SeedIndexes>();
         assert_eq!(slots.slots.lock().expect("lock").of(false).len(), 3);
+    }
+
+    #[test]
+    fn a_graph_counts_the_indexes_it_keeps() {
+        let nodes = 100;
+        let graph = graph_of(nodes);
+        let ask = |name: &str, text: &str| {
+            let hint = property_hint(BindingsName::CaseSensitive(name.to_string().into()));
+            ask_index(&graph, &hint, false, |n| {
+                Value::from(format!("{text}{}", n.index()))
+            })
+        };
+        assert_eq!(SeedIndexes::heap_bytes(&graph), 0);
+        assert!(ask("a", "short").is_none());
+        assert_eq!(SeedIndexes::heap_bytes(&graph), 0, "only asked for");
+        assert!(ask("a", "short").is_some());
+        let one = SeedIndexes::heap_bytes(&graph);
+        let slot = size_of::<(SeedKey, Vec<GNodeId>)>();
+        assert!(one > nodes as usize * (slot + "short".len()), "{one}");
+        let text = "x".repeat(1_000);
+        ask("b", &text);
+        assert!(ask("b", &text).is_some());
+        assert!(SeedIndexes::heap_bytes(&graph) > 2 * one + nodes as usize * text.len());
     }
 
     #[test]

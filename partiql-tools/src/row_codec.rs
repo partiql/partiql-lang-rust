@@ -166,6 +166,17 @@ pub struct GraphRead {
     // The catalog that hands this to every scan is `Sync`
     state: std::sync::Mutex<ReadState>,
     cache: Option<std::sync::Arc<crate::graph_cache::GraphCache>>,
+    /// [`GraphCache::now`](crate::graph_cache::GraphCache::now) before the statement used it.
+    start: u64,
+}
+
+/// The statement has ended, so the indexes that its queries added to the kept graphs count now.
+impl Drop for GraphRead {
+    fn drop(&mut self) {
+        if let Some(cache) = &self.cache {
+            cache.count_indexes(self.start);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -197,11 +208,13 @@ impl GraphRead {
             budget,
             state: std::sync::Mutex::default(),
             cache: None,
+            start: 0,
         }
     }
 
     /// The same, finding and keeping decoded graphs in `cache`.
     pub fn with_cache(mut self, cache: std::sync::Arc<crate::graph_cache::GraphCache>) -> Self {
+        self.start = cache.now();
         self.cache = Some(cache);
         self
     }
@@ -410,6 +423,33 @@ pub fn serialize_row(
         RowShape::Struct(fields) => write_tuple(row, fields, 0, graphs, buf),
         RowShape::Register(slot, _) => write_value_at_root(row, *slot, graphs, buf),
     }
+}
+
+/// Encode each element of the bag in register `slot` as a row of its own, and hand it to `push`.
+/// Returns false, with nothing encoded, if the value is not a bag. `graphs` is as in
+/// [`serialize_row`].
+pub(crate) fn serialize_bag_elements(
+    row: &RegisterReader<'_>,
+    slot: usize,
+    graphs: &GraphWrite,
+    buf: &mut Vec<u8>,
+    mut push: impl FnMut(&[u8]),
+) -> Result<bool, SerializeError> {
+    let mut view = row.get_value_view(slot).expect("register slot from shape");
+    if view.get_type() != ValueType::Bag {
+        return Ok(false);
+    }
+    // `step_in` errors on an empty bag, which has no rows
+    let mut has_element = view.step_in().is_ok();
+    while has_element {
+        buf.clear();
+        write_value_from_view(&mut view, None, 0, graphs, buf)?;
+        push(buf);
+        has_element = view
+            .advance()
+            .map_err(|e| SerializeError::Unsupported(format!("bag advance: {e}")))?;
+    }
+    Ok(true)
 }
 
 /// Encode a `_tables` catalog row: `{ name: [<elements>] }`, where `name` is a

@@ -50,7 +50,9 @@ type RowDb = heed::Database<RowKey, heed::types::Bytes>;
 /// row never changes or goes, and no table is dropped. A write that rolls back frees its row ids
 /// for the next one, but no snapshot ever has its rows. A way to change or remove rows, such as
 /// UPDATE, DELETE or DROP TABLE, breaks this: it must change the version too, for example with a
-/// counter stored for each table. The test `rows_are_only_appended` lists the ways to write.
+/// counter stored for each table. The test `rows_are_only_appended` lists the ways to write. The
+/// test support has more: `inject_row_for_tests` can overwrite a row, and the version then stays
+/// the same, so a test must not match a kept graph after it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableVersion {
     rows: u64,
@@ -605,7 +607,7 @@ impl HeedDB {
 #[doc(hidden)]
 impl HeedDB {
     /// Test-only: write `payload` at `row_id` bypassing the encoder, so tests
-    /// can inject malformed rows.
+    /// can inject malformed rows. Overwriting a row does not change the table's [`TableVersion`].
     pub fn inject_row_for_tests(&self, table: &str, row_id: u64, payload: &[u8]) {
         let mut wtxn = self.env.write_txn().unwrap();
         let tbl: heed::Database<heed::types::Bytes, heed::types::Bytes> = self
