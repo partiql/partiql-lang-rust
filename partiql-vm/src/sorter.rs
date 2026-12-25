@@ -159,9 +159,6 @@ impl Sorter {
                 || self.record(self.len)[..orders.len()]
                     .iter()
                     .any(contains_json);
-            if let Some(top) = self.top.as_mut().filter(|_| self.json_keys) {
-                top.stop();
-            }
         }
         self.len += 1;
         debug_assert_eq!(
@@ -185,7 +182,7 @@ impl Sorter {
     pub fn drops_rows(&self) -> bool {
         self.top
             .as_ref()
-            .is_some_and(|top| top.trimmed && top.drops())
+            .is_some_and(|top| top.worst.is_some() && top.drops())
     }
 
     /// Drop the row to insert, with these sort keys, if enough records sort before it. A row sorts after the records
@@ -198,36 +195,41 @@ impl Sorter {
         let (SortKeys::Order(orders), Some(top)) = (&self.keys, &mut self.top) else {
             return false;
         };
-        let worst = record(&self.blocks, self.width, top.keep - 1);
+        let Some(worst) = top.worst else {
+            return false;
+        };
+        let worst = record(&self.blocks, self.width, worst);
         compare_keys(orders, keys, worst).is_ge() && top.drop_record(keys, copy)
     }
 
-    /// Keep the best records only, in order, so that later ones that tie with them still sort after them.
+    /// Keep the best records only, in insertion order, so that ties still sort by it.
+    #[inline(never)]
     fn trim(&mut self) {
         let (SortKeys::Order(orders), Some(top)) = (&self.keys, &mut self.top) else {
             return;
         };
-        let record = |index: usize| record(&self.blocks, self.width, index);
+        let keys = |index: usize| &record(&self.blocks, self.width, index)[..orders.len()];
         let mut order: Vec<usize> = (0..self.len).collect();
-        order.sort_by(|&a, &b| compare_keys(orders, record(a), record(b)));
-        let (best, worst) = order.split_at(top.keep);
-        let mut dropped = worst.iter().map(|&i| &record(i)[..orders.len()]);
-        top.trimmed = dropped.all(|keys| top.drop_record(keys, |value| value));
-        if !top.trimmed {
+        // Rows that come in the reverse order, of which none is dropped before it is kept, are one run for this sort
+        order.sort_by(|&a, &b| compare_keys(orders, keys(a), keys(b)));
+        let (best, dropped) = order.split_at(top.keep);
+        let worst = best[top.keep - 1];
+        if !dropped.iter().all(|&i| top.drop_record(keys(i), |v| v)) {
             return;
         }
-        let best: Vec<_> = best.iter().flat_map(|&i| record(i)).copied().collect();
-        self.blocks.truncate(1);
-        self.blocks[0].clear();
-        self.len = 0;
-        for record in best.chunks_exact(self.width) {
-            let last = self.blocks.len() - 1;
-            self.blocks[last].extend_from_slice(record);
-            self.len += 1;
-            if self.len.is_multiple_of(BLOCK) {
-                self.blocks.push(Vec::with_capacity(BLOCK * self.width));
+        order.truncate(top.keep);
+        order.sort_unstable();
+        top.worst = order.iter().position(|&i| i == worst);
+        // No record moves to a later place, so none is overwritten before it is read
+        for (to, &from) in order.iter().enumerate().filter(|(to, from)| to != *from) {
+            for field in 0..self.width {
+                self.blocks[to / BLOCK][to % BLOCK * self.width + field] =
+                    self.blocks[from / BLOCK][from % BLOCK * self.width + field];
             }
         }
+        self.len = top.keep;
+        self.blocks.truncate(self.len / BLOCK + 1);
+        self.blocks[self.len / BLOCK].truncate(self.len % BLOCK * self.width);
     }
 
     /// Sets how many rows the record that is inserted next stands for. It is one unless set.
@@ -396,6 +398,7 @@ impl Sorter {
 }
 
 /// Compares two records by their leading fields, the sort keys.
+#[inline]
 fn compare_keys(orders: &[SortOrder], a: &[ValueRef<'_>], b: &[ValueRef<'_>]) -> Ordering {
     orders
         .iter()

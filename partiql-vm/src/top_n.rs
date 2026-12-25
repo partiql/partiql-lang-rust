@@ -1,11 +1,14 @@
 use crate::compare::{contains_json, is_key_scalar};
 use crate::hash_table::HashTable;
 use crate::value::ValueRef;
+use std::mem::replace;
 
 /// The most distinct keys of dropped records that are kept. Past it, every later record is kept.
 const MAX_DROPPED: usize = 1 << 14;
-/// The fewest records to add before the worst are dropped again.
-const FEWEST_MORE: usize = 16;
+/// The fewest records to hold before the worst are dropped, and how many times those that are kept. Each time sorts all
+/// of them, so with fewer an ORDER BY of not many more rows than LIMIT takes would be slower than one whole sort.
+const FEWEST_HELD: usize = 1024;
+const TIMES_KEPT: usize = 8;
 
 /// ORDER BY with a LIMIT: the sorter drops a record when at least as many as LIMIT and OFFSET take come before it.
 ///
@@ -15,24 +18,27 @@ const FEWEST_MORE: usize = 16;
 pub(crate) struct TopN {
     /// How many records LIMIT and OFFSET take.
     pub keep: usize,
-    /// Whether the first `keep` records are the best so far, in order.
-    pub trimmed: bool,
+    /// The record that sorts last of the first `keep`, once those are the best so far.
+    pub worst: Option<usize>,
     /// Whether records may still be dropped.
     drops: bool,
     /// The sort keys of each dropped record, with only whether the last is a value.
     dropped: HashTable,
     /// How many keys that has.
     distinct: usize,
+    /// For one sort key: whether a record without and with a value for it is dropped.
+    noted: [bool; 2],
 }
 
 impl TopN {
     pub fn new(keep: usize) -> Self {
         TopN {
             keep,
-            trimmed: false,
+            worst: None,
             drops: true,
             dropped: HashTable::new(0),
             distinct: 0,
+            noted: [false; 2],
         }
     }
 
@@ -40,13 +46,9 @@ impl TopN {
         self.drops
     }
 
-    pub fn stop(&mut self) {
-        self.drops = false;
-    }
-
     /// Whether to drop the worst of `len` records.
     pub fn is_full(&self, len: usize) -> bool {
-        self.drops && len >= self.keep.saturating_add(self.keep.max(FEWEST_MORE))
+        self.drops && len >= self.keep.saturating_mul(TIMES_KEPT).max(FEWEST_HELD)
     }
 
     /// Note that a record with these sort keys is dropped, and give whether it may be. If not, none is from then on.
@@ -63,7 +65,8 @@ impl TopN {
             && self.distinct < MAX_DROPPED
             && earlier.iter().all(is_key_scalar)
             && !contains_json(last);
-        if self.drops {
+        let noted = &mut self.noted[usize::from(present(last))];
+        if self.drops && !(earlier.is_empty() && replace(noted, true)) {
             let mut key = earlier.to_vec();
             key.push(ValueRef::Bool(present(last)));
             let copied = || key.iter().map(|value| copy(*value)).collect();
