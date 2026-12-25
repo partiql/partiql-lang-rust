@@ -12,6 +12,7 @@ use crate::expr::{Coercion, Inst, Program};
 use crate::hash_join::{HashJoin, RowBatch, Use};
 use crate::hash_table::HashTable;
 use crate::json::SiteScratch;
+use crate::row_join::RowJoin;
 use crate::source::RegisterWriter;
 use crate::source::{BorrowedSource, DataSourceImpl, InlineDataSource, ScanLayout};
 use crate::value::{value_ref_to_owned, variant, RegisterReader, Shape, ValueOwned, ValueRef};
@@ -23,12 +24,13 @@ use std::rc::Rc;
 mod absent_fields;
 mod graph_run;
 mod join_run;
+mod row_join_run;
 
 /// Where a run of the dispatch loop stopped.
 pub(super) enum Exit {
     /// At `EmitRow`, with a result row in the output registers.
     Row,
-    /// At the `GraphYield` that ends a routine another instruction runs.
+    /// At the `GraphYield` or `BatchYield` that ends a routine another instruction runs.
     Yield,
     /// At the `BatchEnd` after the last row of a batch's input.
     BatchEnd,
@@ -438,6 +440,7 @@ pub struct PartiQLVM {
     /// The hash joins, and the batches of outer rows they read (indexed by id from bytecode).
     joins: Vec<HashJoin>,
     batches: Vec<RowBatch>,
+    row_joins: Vec<RowJoin>,
     /// The most bytes one join's table or one batch may keep.
     join_share: usize,
     /// Whether each cursor's data source is open, so closing is idempotent.
@@ -481,7 +484,7 @@ fn query_clock(exec_context: &ExecutionContext) -> Result<Option<partiql_value::
 /// The memory limit of a query's hash joins, split evenly between their tables and batches.
 fn join_share(compiled: &CompiledPlan, exec_context: &ExecutionContext) -> usize {
     let code = &compiled.program.joins;
-    let parts = code.joins.len() + code.batches.len();
+    let parts = code.joins.len() + code.batches.len() + code.row_joins.len();
     exec_context.max_join_memory() / parts.max(1)
 }
 
@@ -544,6 +547,7 @@ impl PartiQLVM {
             hash_tables,
             joins: Vec::new(),
             batches: Vec::new(),
+            row_joins: Vec::new(),
             join_share,
             source_open: Vec::new(),
             positions: Vec::new(),
@@ -638,6 +642,9 @@ impl PartiQLVM {
         self.batches.clear();
         self.batches
             .resize_with(code.batches.len(), RowBatch::default);
+        self.row_joins.clear();
+        self.row_joins
+            .resize_with(code.row_joins.len(), RowJoin::default);
     }
 
     /// Forget which sources are open.
@@ -820,7 +827,7 @@ impl<'vm> QueryIterator<'vm> {
     }
 
     /// Run the bytecode from the current IP until `EmitRow` or `Halt`, or, in a `nested` run
-    /// of a routine, until its `GraphYield` or `BatchEnd`. A nested run must not emit a row.
+    /// of a routine, until its `GraphYield`, `BatchYield` or `BatchEnd`. A nested run must not emit a row.
     pub(super) fn dispatch(
         &mut self,
         registers: &mut [ValueRef<'static>],
@@ -1077,7 +1084,13 @@ impl<'vm> QueryIterator<'vm> {
                 Inst::GraphYield if nested => return Some(Ok(Exit::Yield)),
 
                 // === Hash Join Instructions ===
-                Inst::JoinProbe { join } => self.join_probe(regs, *join),
+                Inst::JoinProbe { join } => match self.vm.joins[*join as usize].few() {
+                    Some(few) => {
+                        let site = &compiled.program.joins.joins[*join as usize];
+                        regs[site.dst as usize] = few;
+                    }
+                    None => self.join_probe(regs, *join),
+                },
 
                 Inst::JumpIfJoining { join, target } => {
                     if self.vm.joins[*join as usize].running != Use::Rows {
@@ -1097,7 +1110,11 @@ impl<'vm> QueryIterator<'vm> {
                         Err(e) => return Some(Err(e)),
                     };
                     if *first {
-                        match self.vm.joins[*join as usize].is_skipped(*reg, &banks[1]) {
+                        match self.vm.joins[*join as usize].is_skipped(
+                            &compiled.program.joins.joins[*join as usize],
+                            *reg,
+                            &banks[1],
+                        ) {
                             Ok(true) => self.vm.ip = *target as usize,
                             Ok(false) => {}
                             Err(e) => return Some(Err(e)),
@@ -1105,13 +1122,14 @@ impl<'vm> QueryIterator<'vm> {
                     }
                 }
 
-                Inst::JoinRow { join, reg, target } => {
+                Inst::JoinRow { join, target } => {
                     let room = self.vm.join_share;
+                    let site = &compiled.program.joins.joins[*join as usize];
                     let join = &mut self.vm.joins[*join as usize];
                     if join.running == Use::Rows {
                         continue;
                     }
-                    if let Err(e) = join.inner_key(regs[*reg as usize], room, &banks[1]) {
+                    if let Err(e) = join.inner_row(site, regs, room, &banks[1]) {
                         return Some(Err(e));
                     }
                     if join.full {
@@ -1120,15 +1138,65 @@ impl<'vm> QueryIterator<'vm> {
                     self.vm.ip = *target as usize;
                 }
 
+                Inst::RowJoinStart { join, target } => {
+                    if !self.row_join_start(regs, *join) {
+                        self.vm.ip = *target as usize;
+                    }
+                }
+
+                Inst::RowJoinNext { join, target } => {
+                    let site = &compiled.program.joins.row_joins[*join as usize];
+                    match self.vm.row_joins[*join as usize].next(site, as_static(regs)) {
+                        // What the ON of the last one allocated is not read again
+                        Some(scratch) => self.vm.banks[1].rewind(scratch),
+                        None => self.vm.ip = *target as usize,
+                    }
+                }
+
+                Inst::RowJoinKeep { join } => {
+                    let room = self.vm.join_share;
+                    let site = &compiled.program.joins.row_joins[*join as usize];
+                    let join = &mut self.vm.row_joins[*join as usize];
+                    if let Err(e) = join.keep_other(site, as_static(regs), room, &banks[1]) {
+                        return Some(Err(e));
+                    }
+                    if join.full {
+                        return Some(Ok(Exit::Yield));
+                    }
+                }
+
                 Inst::BatchReset { batch } => self.batch_reset(*batch),
 
-                Inst::BatchNext { batch, target } => match self.batch_next(regs, *batch) {
-                    Ok(true) => {}
-                    Ok(false) => self.vm.ip = *target as usize,
-                    Err(e) => return Some(Err(e)),
-                },
+                Inst::BatchNext { batch, target } => {
+                    match self.vm.batches[*batch as usize].passing() {
+                        Some(ip) => self.vm.ip = ip,
+                        None => match self.batch_next(regs, *batch) {
+                            Ok(true) => {}
+                            Ok(false) => self.vm.ip = *target as usize,
+                            Err(e) => return Some(Err(e)),
+                        },
+                    }
+                }
 
-                Inst::BatchEnd if nested => return Some(Ok(Exit::BatchEnd)),
+                Inst::BatchYield { batch } => {
+                    let rows = &mut self.vm.batches[*batch as usize];
+                    match rows.body {
+                        Some(body) => rows.ip = std::mem::replace(&mut self.vm.ip, body),
+                        None => return Some(Ok(Exit::Yield)),
+                    }
+                }
+
+                Inst::BatchEnd { batch } => {
+                    let rows = &mut self.vm.batches[*batch as usize];
+                    match rows.body {
+                        // Back to the `BatchNext`, which ends the batch
+                        Some(body) => {
+                            rows.ended = true;
+                            self.vm.ip = body - 1;
+                        }
+                        None => return Some(Ok(Exit::BatchEnd)),
+                    }
+                }
 
                 Inst::GraphMatch { site, src, dst } => {
                     if let Err(e) = self.graph_match(as_static(regs), *site, *src, *dst) {

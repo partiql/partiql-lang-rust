@@ -1,16 +1,26 @@
-//! `EXISTS` as a hash join. Each query is compared with a form of it that runs its subquery once
-//! per outer row: a LIMIT that the subquery never reaches keeps it from being a join.
+//! `EXISTS` and `IN` as hash joins. Each query is compared with a form of it that has no join: a LIMIT that
+//! the subquery of an `EXISTS` never reaches, a COALESCE around that of an `IN`, and two NOTs around the ON of
+//! a join prevent one.
 
 use super::{parse_ion, read_rows, start_vm};
 use partiql_value::Value;
-use partiql_vm::{EvaluationMode, ExecutionContext, DEFAULT_MAX_JOIN_MEMORY};
+use partiql_vm::{EvaluationMode, ExecutionContext, PartiQLVM, DEFAULT_MAX_JOIN_MEMORY};
 
 /// Stands in a query for what makes its subquery a join, or not.
 const END: &str = "<end>";
+const IN: &str = "<in>";
+const NI: &str = "<ni>";
+const ON: &str = "<on>";
+const NO: &str = "<no>";
 
 /// `query` with subqueries that are joins.
 fn joined(query: &str) -> String {
-    query.replace(END, "")
+    query
+        .replace(END, "")
+        .replace(IN, "")
+        .replace(NI, "")
+        .replace(ON, "")
+        .replace(NO, "")
 }
 
 /// `query` with subqueries that are not. A LIMIT in `EXISTS` needs parentheses of its own.
@@ -18,6 +28,10 @@ fn unjoined(query: &str) -> String {
     query
         .replace("EXISTS (", "EXISTS ((")
         .replace("<end>)", " LIMIT 1000000))")
+        .replace(IN, "COALESCE(")
+        .replace(NI, ")")
+        .replace(ON, "NOT (NOT (")
+        .replace(NO, "))")
 }
 
 /// The default limit, limits that some or all of the keys pass, and one with room for a single row.
@@ -49,7 +63,15 @@ impl Settings {
 }
 
 fn is_join(plan: &str) -> bool {
-    plan.contains("JoinProbe")
+    plan.contains("JoinProbe") || plan.contains("RowJoinStart")
+}
+
+fn outcome(query: &str, vm: &mut PartiQLVM) -> Outcome {
+    let (rows, error) = read_rows(query, vm, usize::MAX);
+    Outcome {
+        rows: rows.iter().map(|row| format!("{row:?}")).collect(),
+        error: error.map(|e| e.to_string()),
+    }
 }
 
 fn run(query: &str, tables: &[(&str, &str)], settings: &Settings) -> (Outcome, usize, bool) {
@@ -57,16 +79,10 @@ fn run(query: &str, tables: &[(&str, &str)], settings: &Settings) -> (Outcome, u
         .with_max_join_memory(settings.join_memory)
         .with_max_graph_bindings(settings.graph_work);
     let (mut vm, plan) = start_vm(query, tables, settings.mode, context);
-    let (rows, error) = read_rows(query, &mut vm, usize::MAX);
-    let first = Outcome {
-        rows: rows.iter().map(|row| format!("{row:?}")).collect(),
-        error: error.map(|e| e.to_string()),
-    };
+    let first = outcome(query, &mut vm);
     let work = vm.graph_work_used();
     // Another run of the same VM starts from nothing
-    let (rows, _) = read_rows(query, &mut vm, usize::MAX);
-    let again: Vec<String> = rows.iter().map(|row| format!("{row:?}")).collect();
-    assert_eq!(first.rows, again, "a second run of `{query}`");
+    assert_eq!(first, outcome(query, &mut vm), "a second run of `{query}`");
     (first, work, is_join(&plan))
 }
 
@@ -174,7 +190,7 @@ const QUERIES: &[&str] = &[
     "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r WHERE [r.k, r.v] = [t.k, t.v]<end>)",
     // What the outer rows come from
     "SELECT VALUE [t.id, a.k] FROM t, t.arr AS a WHERE EXISTS (SELECT 1 FROM r WHERE r.k = a.k<end>)",
-    "SELECT VALUE [t.id, s.id] FROM t LEFT JOIN s ON t.v = s.id \
+    "SELECT VALUE [t.id, s.id] FROM t LEFT JOIN s ON <on>t.v = s.id<no> \
      WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.k = s.k<end>)",
     "SELECT VALUE [a.k, i] FROM t, t.arr AS a AT i WHERE EXISTS (SELECT 1 FROM r WHERE r.v = i<end>)",
     "SELECT t.v AS v, COUNT(*) AS n FROM t WHERE EXISTS (SELECT 1 FROM r WHERE r.k = t.k<end>) GROUP BY t.v",
@@ -184,7 +200,7 @@ const QUERIES: &[&str] = &[
     // What the inner rows come from
     "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r, s WHERE r.v = s.v AND r.k = t.k<end>)",
     "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r, r.arr AS a WHERE a.k = t.k<end>)",
-    "SELECT VALUE t.id FROM t WHERE NOT EXISTS (SELECT 1 FROM r LEFT JOIN s ON r.id = s.id WHERE s.k = t.k<end>)",
+    "SELECT VALUE t.id FROM t WHERE NOT EXISTS (SELECT 1 FROM r LEFT JOIN s ON <on>r.id = s.id<no> WHERE s.k = t.k<end>)",
     "SELECT VALUE t.id FROM t WHERE EXISTS \
      (SELECT 1 FROM (SELECT r.k AS k, COUNT(*) AS n FROM r GROUP BY r.k) AS x WHERE x.n = t.v<end>)",
     // Two joins over the same rows, and over the rows of each other
@@ -202,15 +218,76 @@ const QUERIES: &[&str] = &[
     "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 / (r.id - 5) FROM r WHERE r.v = t.v<end>)",
 ];
 
+/// The same with `IN`.
+const IN_QUERIES: &[&str] = &[
+    "SELECT VALUE t.id FROM t WHERE t.k IN <in>(SELECT VALUE r.k FROM r WHERE r.v = t.v)<ni>",
+    "SELECT VALUE t.id FROM t WHERE t.k NOT IN <in>(SELECT VALUE r.k FROM r WHERE r.v = t.v)<ni>",
+    "SELECT VALUE [t.id, t.k IN <in>(SELECT VALUE r.k FROM r WHERE r.v = t.v)<ni>] FROM t",
+    "SELECT VALUE [t.id, t.v IN <in>(SELECT VALUE r.v FROM r WHERE r.k = t.k)<ni>] FROM t",
+    // Other conditions, and values that are computed
+    "SELECT VALUE [t.id, t.k IN <in>(SELECT VALUE r.k FROM r WHERE r.id > 2 AND r.v = t.v AND r.id < 30)<ni>] FROM t",
+    "SELECT VALUE [t.id, [t.k] IN <in>(SELECT VALUE [r.k] FROM r WHERE r.v + 1 = t.v)<ni>] FROM t",
+    "SELECT VALUE [t.id, CAST(t.v AS STRING) || 'x' IN <in>(SELECT VALUE CAST(r.v AS STRING) || 'x' FROM r \
+     WHERE CAST(r.id AS STRING) || 'y' = CAST(t.id AS STRING) || 'y')<ni>] FROM t",
+    "SELECT VALUE [t.id, CASE WHEN t.v = 1 THEN NULL ELSE t.k END IN <in>(SELECT VALUE r.k FROM r WHERE r.v = t.v)<ni>] \
+     FROM t",
+    // A subquery that reads nothing of the outer row
+    "SELECT VALUE [t.id, t.k IN <in>(SELECT VALUE r.k FROM r)<ni>] FROM t",
+    "SELECT VALUE [t.id, t.k NOT IN <in>(SELECT VALUE r.k FROM r WHERE r.v = 1)<ni>] FROM t",
+    "SELECT VALUE [t.id, t.k IN <in>(SELECT DISTINCT VALUE r.k FROM r ORDER BY r.k LIMIT 7)<ni>] FROM t",
+    "SELECT VALUE [t.id, t.v IN <in>(SELECT VALUE x.n FROM (SELECT COUNT(*) AS n FROM r \
+     GROUP BY r.v) AS x)<ni>] FROM t",
+    // Joins over the same rows, and inside each other
+    "SELECT VALUE t.id FROM t WHERE t.k IN <in>(SELECT VALUE r.k FROM r)<ni> \
+     OR t.k IN <in>(SELECT VALUE s.k FROM s WHERE s.v = t.v)<ni>",
+    "SELECT VALUE t.id FROM t WHERE t.k IN <in>(SELECT VALUE r.k FROM r WHERE r.v = t.v \
+     AND r.v IN <in>(SELECT VALUE s.v FROM s WHERE s.id = r.v)<ni>)<ni>",
+    // The inner side reads a row two queries out
+    "SELECT VALUE t.id FROM t WHERE COLL_COUNT(SELECT VALUE r.id FROM r \
+     WHERE r.k IN <in>(SELECT VALUE s.k FROM s WHERE s.v = t.v)<ni>) > 1",
+];
+
+/// The same with joins of FROM clauses.
+const FROM_QUERIES: &[&str] = &[
+    "SELECT VALUE [t.id, r.id] FROM t LEFT JOIN r ON <on>t.k = r.k<no>",
+    "SELECT VALUE [t.id, r.id] FROM t RIGHT JOIN r ON <on>t.k = r.k<no>",
+    "SELECT VALUE [t.id, r.id] FROM t INNER JOIN r ON <on>r.k = t.k<no>",
+    "SELECT * FROM t LEFT JOIN r ON <on>t.k = r.k<no>",
+    "SELECT VALUE [t, r] FROM t LEFT JOIN r ON <on>t.v = r.v<no>",
+    // Other conditions, before and after the key
+    "SELECT VALUE [t.id, r.id] FROM t LEFT JOIN r ON <on>t.k = r.k AND r.id > t.v<no>",
+    "SELECT VALUE [t.id, r.id] FROM t JOIN r ON <on>t.k = r.k AND r.id > t.v AND t.id < 9<no>",
+    "SELECT VALUE [t.id, r.id] FROM t LEFT JOIN r ON <on>r.v > 1 AND t.id > 2 AND t.k = r.k AND r.id > t.v<no>",
+    "SELECT VALUE [t.id, r.id] FROM t RIGHT JOIN r ON <on>r.v > 1 AND t.id > 2 AND t.k = r.k AND r.id > t.v<no>",
+    "SELECT VALUE [t.id, r.id] FROM t LEFT JOIN r ON <on>t.k = r.k AND (r.k IS NULL OR t.id = 1)<no>",
+    "SELECT VALUE [t.id, r.id] FROM t LEFT JOIN r ON <on>t.v + 1 = r.v * 2 AND EXISTS (SELECT 1 FROM s WHERE s.v = r.v<end>)<no>",
+    // More than two sources
+    "SELECT VALUE [t.id, r.id, s.id] FROM t LEFT JOIN r ON <on>t.k = r.k<no> LEFT JOIN s ON <on>s.v = r.v<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t LEFT JOIN r ON <on>t.k = r.k<no> JOIN s ON <on>s.v = t.v<no> LIMIT 40",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t LEFT JOIN (r JOIN s ON <on>r.v = s.v<no>) ON <on>t.k = r.k<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM (t LEFT JOIN r ON <on>t.k = r.k<no>) FULL JOIN s ON s.v = r.v",
+    "SELECT VALUE [t.id, r.id, a.k] FROM t LEFT JOIN r ON <on>t.k = r.k<no>, r.arr AS a",
+    "SELECT VALUE [t.id, a.k, i, r.id] FROM t, t.arr AS a AT i LEFT JOIN r ON <on>r.k = a.k<no>",
+    "SELECT VALUE [t.id, x.v, x.n] FROM t LEFT JOIN (SELECT r.v AS v, COUNT(*) AS n FROM r GROUP BY r.v) AS x \
+     ON <on>x.v = t.v<no>",
+    // Above the join
+    "SELECT r.v AS v, COUNT(*) AS n FROM t LEFT JOIN r ON <on>t.k = r.k<no> GROUP BY r.v",
+    "SELECT VALUE [t.id, r.id] FROM t LEFT JOIN r ON <on>t.k = r.k<no> ORDER BY t.v, r.v, t.id, r.id",
+    "SELECT VALUE [t.id, r.id] FROM t LEFT JOIN r ON <on>t.k = r.k<no> \
+     WHERE NOT EXISTS (SELECT 1 FROM s WHERE s.k = r.k<end>)",
+    // In a subquery, which starts it again
+    "SELECT VALUE [t.id, (SELECT VALUE [r.id, s.id] FROM r LEFT JOIN s ON <on>r.v = s.v AND s.id < t.v<no>)] FROM t",
+];
+
 #[test]
 fn generated_rows_are_the_same() {
     let mut rng = Rng(7);
-    for (outer, inner) in [(0, 5), (1, 5), (8, 0), (18, 18), (30, 6)] {
+    for (outer, inner) in [(0, 5), (1, 5), (4, 6), (8, 0), (18, 18), (30, 6)] {
         for missing in [false, true] {
             let t = table(&mut rng, outer, KEYS, missing);
             let r = table(&mut rng, inner, KEYS, missing);
             let s = table(&mut rng, 6, KEYS, missing);
-            for query in QUERIES {
+            for query in QUERIES.iter().chain(IN_QUERIES).chain(FROM_QUERIES) {
                 assert_same(query, &[("t", &t), ("r", &r), ("s", &s)]);
             }
         }
@@ -226,7 +303,11 @@ fn several_batches_are_the_same() {
     let t = table(&mut rng, 1200, &keys, false);
     let r = table(&mut rng, 12, &keys, false);
     let tables = [("t", &*t), ("r", &*r)];
-    for query in [QUERIES[0], QUERIES[1], QUERIES[2], QUERIES[14]] {
+    let queries = [QUERIES[0], QUERIES[1], QUERIES[2], QUERIES[14]];
+    for query in queries
+        .iter()
+        .chain([&IN_QUERIES[2], &IN_QUERIES[8], &FROM_QUERIES[0]])
+    {
         assert_same(query, &tables[..]);
     }
 }
@@ -263,6 +344,35 @@ fn errors_are_the_same() {
          THEN JSON('1') ELSE t.id END<end>)",
         "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r WHERE CASE WHEN r.v = 0 \
          THEN JSON('1') ELSE r.k END = t.k<end>)",
+        // The same in a FROM clause
+        "SELECT VALUE [t.id, r.k] FROM t LEFT JOIN r ON <on>r.k = t.id AND 1 / r.v = 1<no>",
+        "SELECT VALUE [t.id, r.k] FROM t LEFT JOIN r ON <on>1 / r.v = 1 AND r.k = t.id<no>",
+        "SELECT VALUE [t.id, r.k] FROM t LEFT JOIN r ON <on>4 / (t.id - 3) < 100 AND r.k = t.id<no>",
+        "SELECT VALUE [t.id, r.k] FROM t JOIN r ON <on>6 / r.v = t.id<no>",
+        "SELECT VALUE [t.id, r.k] FROM t LEFT JOIN r ON <on>r.k = 4 / (t.id - 3)<no>",
+        "SELECT VALUE [t.id, r.k] FROM t LEFT JOIN none AS r ON <on>r.k = 4 / (t.id - 3)<no>",
+        "SELECT VALUE [t.id, r.k] FROM t LEFT JOIN r ON <on>CASE WHEN t.id = 2 THEN NULL ELSE t.id END = r.k \
+         AND 1 / r.v = 1<no>",
+        "SELECT VALUE [t.id, r.k] FROM t LEFT JOIN r ON <on>CASE WHEN r.v = 0 THEN NULL ELSE r.k END = t.id \
+         AND 1 / r.v = 1<no>",
+        "SELECT VALUE [t.id, r.k] FROM t LEFT JOIN r ON <on>CASE WHEN r.v = 0 THEN JSON('1') ELSE r.k END = t.id<no>",
+        "SELECT VALUE [t.id, 1 / r.v] FROM t LEFT JOIN r ON <on>r.k = t.id<no>",
+        // The same with an `IN`, whose sides fail too
+        "SELECT VALUE t.id FROM t WHERE t.k IN <in>(SELECT VALUE 1 / r.v FROM r WHERE r.k = t.id)<ni>",
+        "SELECT VALUE t.id FROM t WHERE t.k IN <in>(SELECT VALUE r.k FROM r WHERE 1 / r.v = t.id)<ni>",
+        "SELECT VALUE t.id FROM t WHERE t.k + 1 IN <in>(SELECT VALUE r.k FROM r WHERE r.k = t.id)<ni>",
+        "SELECT VALUE t.id FROM t WHERE t.k + 1 IN <in>(SELECT VALUE r.k FROM r)<ni>",
+        "SELECT VALUE t.id FROM t WHERE t.k IN <in>(SELECT VALUE 1 / r.v FROM r)<ni>",
+        "SELECT VALUE t.id FROM t WHERE t.k IN <in>(SELECT VALUE CASE WHEN r.v = 0 THEN JSON('1') \
+         ELSE r.k END FROM r)<ni>",
+        "SELECT VALUE t.id FROM t WHERE t.id < 4 AND t.k IN <in>(SELECT VALUE CASE WHEN r.v = 0 THEN JSON('1') \
+         ELSE r.k END FROM r WHERE r.k = t.id)<ni>",
+        "SELECT VALUE t.id FROM t WHERE CASE WHEN t.id = 3 THEN JSON('1') ELSE t.id END \
+         IN <in>(SELECT VALUE r.k FROM r)<ni>",
+        "SELECT VALUE t.id FROM t WHERE CASE WHEN t.id > 1 THEN JSON('1') ELSE t.id END \
+         IN <in>(SELECT VALUE CASE WHEN r.k = 1 THEN 0e0 ELSE NULL END FROM r WHERE r.k = t.id)<ni>",
+        "SELECT VALUE t.id FROM t WHERE CASE WHEN t.id > 1 THEN JSON('1') ELSE t.id END \
+         IN <in>(SELECT VALUE NULL FROM r)<ni>",
     ] {
         let outcomes = assert_same(query, &tables);
         failed += outcomes.iter().filter(|o| o.error.is_some()).count();
@@ -349,7 +459,20 @@ fn the_plan_has_a_join_only_where_it_can_be_one() {
          EXISTS (SELECT 1 FROM t AS u WHERE u.k < r.k))",
         // The rows of a subquery are read, not only whether there is one
         "SELECT 1 FROM t WHERE COLL_COUNT(SELECT VALUE 1 FROM r WHERE r.k = t.k) > 0",
-        // A FROM clause has no rows to keep yet
+        "SELECT 1 FROM t WHERE t.k IN COALESCE(SELECT VALUE r.k FROM r)",
+        "SELECT 1 FROM t WHERE t.k IN (SELECT VALUE r.k FROM r WHERE r.k < t.k)",
+        "SELECT 1 FROM t WHERE t.k IN (SELECT VALUE r.k + t.v FROM r WHERE r.k = t.k)",
+        "SELECT 1 FROM t WHERE COLL_COUNT(SELECT VALUE 1 FROM r) IN (SELECT VALUE r.k FROM r)",
+        // In a FROM clause: no equality of the two sides, one side that reads the other, and FULL JOIN
+        "SELECT 1 FROM t LEFT JOIN r ON r.k < t.k",
+        "SELECT 1 FROM t LEFT JOIN r ON r.k = 1",
+        "SELECT 1 FROM t LEFT JOIN r ON r.k + t.k = t.v AND r.k = t.k",
+        "SELECT 1 FROM t LEFT JOIN r ON r.v AND r.k = t.k",
+        "SELECT 1 FROM t LEFT JOIN r ON r.k = t.k OR r.k = 2",
+        "SELECT 1 FROM t AS o LEFT JOIN (SELECT r.k AS k FROM r WHERE r.v = o.v) AS x ON x.k = o.k",
+        "SELECT 1 FROM t AS o INNER JOIN o.arr AS x ON x.k = o.k",
+        "SELECT 1 FROM t FULL JOIN r ON r.k = t.k",
+        // An ON has no rows to keep for its subqueries
         "SELECT 1 FROM t LEFT JOIN r ON EXISTS (SELECT 1 FROM r AS x WHERE x.k = t.k)",
     ] {
         assert!(!joins(query, EvaluationMode::Permissive), "`{query}`");
@@ -483,18 +606,20 @@ fn a_null_or_missing_key_matches_nothing() {
         ),
         ("r", "[{k: null}, {}, {k: 1e0}]"),
     ];
-    let rows = |query: &str| -> Vec<Value> {
-        let context = ExecutionContext::new();
-        let query = joined(query);
-        let (mut vm, _) = start_vm(&query, &tables, EvaluationMode::Permissive, context);
-        read_rows(&query, &mut vm, usize::MAX).0
-    };
     let ids = |ion: &str| match parse_ion(ion) {
         Value::List(ids) => ids.iter().cloned().collect::<Vec<_>>(),
         other => panic!("{other:?}"),
     };
-    assert_eq!(rows(QUERIES[0]), ids("[1]"));
     let missing =
         "SELECT VALUE t.id FROM t WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.k = t.k<end>)";
-    assert_eq!(rows(missing), ids("[2, 3, 4]"));
+    for (query, expected) in [(QUERIES[0], "[1]"), (missing, "[2, 3, 4]")] {
+        let query = joined(query);
+        for limit in LIMITS {
+            let context = ExecutionContext::new().with_max_join_memory(limit);
+            let (mut vm, plan) = start_vm(&query, &tables, EvaluationMode::Permissive, context);
+            assert!(is_join(&plan), "`{query}`");
+            let (rows, _) = read_rows(&query, &mut vm, usize::MAX);
+            assert_eq!(rows, ids(expected), "`{query}`, limit {limit}");
+        }
+    }
 }
