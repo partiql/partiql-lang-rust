@@ -598,7 +598,7 @@ smaller, as after a DELETE.
 
 With `IF EXISTS`, a table that does not exist is no error, and the file does not change. The Ion
 output is then `{dropped_table: null}`. A system table or the name of a property graph is still an
-error. SQL:2023 has no `IF EXISTS`.
+error. `IF EXISTS` is an extension: SQL:2023 does not have it.
 
 The first DROP TABLE, or UPDATE or DELETE that changes a row, stamps the file with schema version 6,
 so an older pqlite refuses to open it. An older pqlite that already has the file open does not count
