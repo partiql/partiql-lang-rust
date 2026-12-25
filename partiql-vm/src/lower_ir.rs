@@ -1698,7 +1698,6 @@ impl<'a> Lowerer<'a> {
             scan_alias: String::new(),
             at_alias: None,
             at_slot: None,
-            table_name: None,
             column_slots,
             field_slots: vec![],
             row_present: None,
@@ -2104,7 +2103,6 @@ impl<'a> Lowerer<'a> {
             scan_alias: String::new(),
             at_alias: None,
             at_slot: None,
-            table_name: None,
             column_slots,
             field_slots: vec![],
             row_present: None,
@@ -2209,9 +2207,8 @@ impl<'a> Lowerer<'a> {
         if let ValueExpr::Call(call) = &scan.expr {
             if let CallName::ByName(func_name) = &call.name {
                 if let Some(handle) = self.resolve_table_function(func_name) {
-                    let table_name = Some(func_name.clone());
                     let (binding, layout) =
-                        pushdown(scan, table_name, ctx, strict, |field| handle.resolve(field));
+                        pushdown(scan, ctx, strict, |field| handle.resolve(field));
                     let width = binding.width(&layout);
                     let tf = TableFnScan {
                         func_name: func_name.clone(),
@@ -2249,10 +2246,7 @@ impl<'a> Lowerer<'a> {
                 "FROM clause requires collection value".to_string(),
             ));
         }
-        let table_name = extract_table_name(&scan.expr);
-        let (binding, layout) = pushdown(scan, table_name, ctx, strict, |field| {
-            reader_factory.resolve(field)
-        });
+        let (binding, layout) = pushdown(scan, ctx, strict, |field| reader_factory.resolve(field));
         let width = binding.width(&layout);
         let scan_id = self.alloc_scan_id();
         let object_id = ObjectId::new(catalog_id, reader_factory.entry_id);
@@ -2351,26 +2345,23 @@ impl<'a> Lowerer<'a> {
 /// name also gets a register for whether its row is not NULL ([`PipelineSlotResolver::row_present`]).
 fn pushdown(
     scan: &Scan,
-    table_name: Option<String>,
     ctx: &CompileContext,
     strict: bool,
     resolve: impl Fn(&BindingsName<'_>) -> Option<ScanSource>,
 ) -> (PipelineSlotResolver, ScanLayout) {
-    let requests = ctx.requests_for_alias(&scan.as_key, table_name.as_deref());
+    let requests = ctx.requests_for_alias(&scan.as_key);
     // Two names that differ only in case, such as `t.a` and `t."A"`, may read the same field of a row,
     // which a source loads into one register
     let mut names = FxHashSet::default();
     let clash = !requests
         .iter()
         .all(|r| names.insert(UniCase::new(bindings_name_to_string(&r.field))));
-    let whole_value =
-        requests.is_empty() || ctx.needs_whole_value(&scan.as_key, table_name.as_deref()) || clash;
+    let whole_value = requests.is_empty() || ctx.needs_whole_value(&scan.as_key) || clash;
     let mut binding = PipelineSlotResolver {
         base_row_slot: None,
         scan_alias: scan.as_key.clone(),
         at_alias: scan.at_key.clone(),
         at_slot: None,
-        table_name,
         column_slots: FxHashMap::default(),
         field_slots: vec![],
         row_present: None,
@@ -2409,7 +2400,6 @@ fn whole_row_binding(scan: &Scan) -> PipelineSlotResolver {
         scan_alias: scan.as_key.clone(),
         at_alias: scan.at_key.clone(),
         at_slot: None,
-        table_name: None,
         column_slots: FxHashMap::default(),
         field_slots: vec![],
         row_present: None,
@@ -2845,7 +2835,7 @@ fn scope_of(mut bindings: Vec<PipelineSlotResolver>) -> ResolverKind {
     }
 }
 
-/// The join binding `name` refers to: an alias match first, then a table name. `None` when
+/// The join binding `name` refers to: an alias match first, then an `AT` variable. `None` when
 /// no binding or more than one matches (`FROM t1 AS x, t2 AS X` makes `x` ambiguous).
 fn binding_for<'r>(
     bindings: &'r [PipelineSlotResolver],
@@ -2855,10 +2845,10 @@ fn binding_for<'r>(
         let mut matches = bindings.iter().filter(move |r| pred(r));
         (matches.next(), matches.next())
     };
-    match first_two(&|r| field_matches(name, &r.scan_alias)) {
+    match first_two(&|r| r.matches_alias(name)) {
         (Some(r), None) => Some(r),
         (Some(_), Some(_)) => None,
-        (None, _) => match first_two(&|r| r.matches_at(name) || r.matches_alias_or_table(name)) {
+        (None, _) => match first_two(&|r| r.matches_at(name)) {
             (Some(r), None) => Some(r),
             _ => None,
         },
@@ -2970,7 +2960,6 @@ struct PipelineSlotResolver {
     /// The scan's `AT` variable, and the register holding each row's position.
     at_alias: Option<String>,
     at_slot: Option<SlotId>,
-    table_name: Option<String>,
     /// GROUP BY's keys and aggregates, by the names they are given.
     column_slots: FxHashMap<String, SlotId>,
     /// The fields the scan loads, each by the name the query reads it by.
@@ -2996,16 +2985,10 @@ impl PipelineSlotResolver {
             .is_some_and(|at| field_matches(name, at))
     }
 
-    fn matches_alias_or_table(&self, name: &BindingsName<'_>) -> bool {
-        if field_matches(name, &self.scan_alias) {
-            return true;
-        }
-        if let Some(ref table) = self.table_name {
-            if field_matches(name, table) {
-                return true;
-            }
-        }
-        false
+    /// Whether `name` is the binding's alias. The name of the table it scans is not another name
+    /// for it: `FROM t AS x` binds `x` alone, so `t` is an enclosing query's `t` or the table.
+    fn matches_alias(&self, name: &BindingsName<'_>) -> bool {
+        field_matches(name, &self.scan_alias)
     }
 
     /// The binding's registers that names read in `reads` resolve to: the requested
@@ -3015,10 +2998,9 @@ impl PipelineSlotResolver {
         if self.group_output {
             return self.column_slots.values().copied().collect();
         }
-        let table = self.table_name.as_deref();
-        let mut whole_row = reads.needs_whole_value(&self.scan_alias, table);
+        let mut whole_row = reads.needs_whole_value(&self.scan_alias);
         let mut regs = vec![];
-        for request in reads.requests_for_alias(&self.scan_alias, table) {
+        for request in reads.requests_for_alias(&self.scan_alias) {
             match self.resolve_field(&request.field) {
                 Some(slot) => {
                     regs.push(slot);
@@ -3060,7 +3042,7 @@ impl SlotResolver for PipelineSlotResolver {
         field: &BindingsName<'_>,
     ) -> Option<SlotId> {
         // An AT variable is a position, with no pushed-down fields
-        if !self.matches_at(alias) && self.matches_alias_or_table(alias) {
+        if !self.matches_at(alias) && self.matches_alias(alias) {
             self.resolve_field(field)
         } else {
             None
@@ -3068,7 +3050,7 @@ impl SlotResolver for PipelineSlotResolver {
     }
 
     fn resolve_var(&self, name: &BindingsName<'_>, _scope: VarRefType) -> Option<SlotId> {
-        if self.matches_at(name) || self.matches_alias_or_table(name) {
+        if self.matches_at(name) || self.matches_alias(name) {
             return self.resolve_alias(name);
         }
         self.resolve_field(name)
@@ -3077,7 +3059,7 @@ impl SlotResolver for PipelineSlotResolver {
     fn resolve_alias(&self, name: &BindingsName<'_>) -> Option<SlotId> {
         if self.matches_at(name) {
             self.at_slot
-        } else if self.matches_alias_or_table(name) {
+        } else if self.matches_alias(name) {
             self.base_row_slot
         } else {
             None
@@ -3101,7 +3083,7 @@ impl SlotResolver for PipelineSlotResolver {
     }
 
     fn is_alias(&self, name: &BindingsName<'_>) -> bool {
-        self.matches_at(name) || self.matches_alias_or_table(name)
+        self.matches_at(name) || self.matches_alias(name)
     }
 }
 
@@ -3190,14 +3172,6 @@ fn from_source_exprs<'p>(graph: &PlanGraph<'p>, id: OpId) -> Result<Vec<&'p Valu
             Ok(exprs)
         }
         _ => Ok(vec![]),
-    }
-}
-
-fn extract_table_name(expr: &ValueExpr) -> Option<String> {
-    match expr {
-        ValueExpr::VarRef(name, _) => binding_name_string(name),
-        ValueExpr::DBRef(db_ref) => db_ref.path.last().and_then(binding_name_string),
-        _ => None,
     }
 }
 
@@ -3333,14 +3307,6 @@ fn negative_literal(expr: &ValueExpr) -> bool {
     }
 }
 
-fn binding_name_string(name: &BindingsName<'_>) -> Option<String> {
-    match name {
-        BindingsName::CaseSensitive(s) => Some(s.as_ref().to_string()),
-        BindingsName::CaseInsensitive(s) => Some(s.as_ref().to_string()),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3355,7 +3321,6 @@ mod tests {
             scan_alias: alias.to_string(),
             at_alias: None,
             at_slot: None,
-            table_name: None,
             column_slots: fields.iter().map(|&(f, s)| (f.to_string(), s)).collect(),
             field_slots: vec![],
             row_present: None,

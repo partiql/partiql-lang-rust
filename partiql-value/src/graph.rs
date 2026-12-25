@@ -452,7 +452,7 @@ struct PendingEdge<P> {
 ///
 /// [`GraphBuilder::node`] and [`GraphBuilder::edge`] only record elements; the build checks
 /// them, so edges may be added before their endpoints. Elements keep the order in which they
-/// were added. The build makes the adjacency index and the canonical order once.
+/// were added. The build makes the adjacency index once.
 ///
 /// ```
 /// use partiql_value::{EdgeDirection, GElemRef, GNodeId, GraphBuilder, Value};

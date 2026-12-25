@@ -1036,7 +1036,8 @@ fn test_static_order_by_sees_select_aliases() {
 
 #[test]
 fn test_dynamic_outer_query_bindings_are_globals_in_a_subquery() {
-    // The evaluator binds an enclosing query's variables as globals of the subquery.
+    // The evaluator binds an enclosing query's variables as globals of the subquery. FROM reads a
+    // table of the name before one.
     let catalog = PartiqlCatalog::default().to_shared_catalog();
     let parsed = partiql_parser::Parser::default()
         .parse("SELECT o.a FROM outer_t AS o WHERE EXISTS (SELECT i.b FROM o.items AS i)")
@@ -1044,9 +1045,49 @@ fn test_dynamic_outer_query_bindings_are_globals_in_a_subquery() {
     let plan = LogicalPlanner::new(&catalog).lower(&parsed).expect("lower");
     let plan = format!("{plan:?}");
     assert!(
-        plan.contains(r#"Scan(Scan { expr: Path(DynamicLookup([VarRef(CaseInsensitive("o"), Global)]), [Key(CaseInsensitive("items"))]), as_key: "i""#),
+        plan.contains(r#"Scan(Scan { expr: Path(DynamicLookup([DBRef(DBRef { catalog: "default", path: [CaseInsensitive("o")] }), VarRef(CaseInsensitive("o"), Global)]), [Key(CaseInsensitive("items"))]), as_key: "i""#),
         "{plan}"
     );
+}
+
+#[test]
+fn test_dynamic_from_looks_for_a_table_first_only_for_an_enclosing_name() {
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    for (sql, table_first) in [
+        ("SELECT (SELECT i.b FROM g AS i) AS x FROM t AS g", true),
+        (
+            "SELECT (SELECT i.b FROM \"G\" AS i) AS x FROM t AS g",
+            false,
+        ),
+        // Two levels up
+        (
+            "SELECT (SELECT (SELECT i.b FROM g AS i) AS y FROM u AS h) AS x FROM t AS g",
+            true,
+        ),
+        // The enclosing query does not bind the name
+        ("SELECT (SELECT i.b FROM g AS i) AS x FROM t AS o", false),
+        // A variable of the same FROM
+        (
+            "SELECT o.b FROM <<{'items': []}>> AS g, g.items AS o",
+            false,
+        ),
+        ("SELECT (SELECT i.b FROM @g AS i) AS x FROM t AS g", false),
+        // In a graph pattern, whose scope is part of its query level
+        (
+            "SELECT r.a FROM t AS g, GRAPH_TABLE (gr MATCH (x WHERE EXISTS (SELECT i.b FROM g AS i)) \
+             COLUMNS (x.a AS a)) AS r",
+            true,
+        ),
+        (
+            "SELECT r.a FROM GRAPH_TABLE (gr MATCH (x WHERE EXISTS (SELECT i.b FROM g AS i)) \
+             COLUMNS (x.a AS a)) AS r",
+            false,
+        ),
+    ] {
+        let parsed = partiql_parser::Parser::default().parse(sql).expect(sql);
+        let plan = LogicalPlanner::new(&catalog).lower(&parsed).expect(sql);
+        assert_eq!(format!("{plan:?}").contains("DBRef"), table_first, "{sql}");
+    }
 }
 
 #[test]

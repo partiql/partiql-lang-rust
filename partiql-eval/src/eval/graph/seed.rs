@@ -126,6 +126,10 @@ impl Bindings<Value> for QuietContext<'_> {
 }
 
 impl EvalContext for QuietContext<'_> {
+    fn session_binding<'a>(&'a self, name: &BindingsName<'_>) -> Option<Cow<'a, Value>> {
+        self.inner.session_binding(name)
+    }
+
     fn add_error(&self, _error: EvaluationError) {
         self.noted.set(true);
     }

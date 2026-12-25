@@ -1036,8 +1036,26 @@ impl<'c> EvaluatorPlanner<'c> {
         // has a value the lookup is MISSING, with no error: it cannot tell a name that
         // nothing binds from a variable bound to MISSING, as `v` in
         // `SELECT VALUE v FROM << MISSING >> AS v`.
-        let lookups = self.plan_values::<false, _>(candidates.iter());
+        let lookups = candidates
+            .iter()
+            .map(|candidate| match candidate {
+                ValueExpr::DBRef(db_ref) => self.plan_table_candidate(db_ref),
+                candidate => self.plan_value::<false>(candidate),
+            })
+            .collect();
         Box::new(EvalDynamicLookup { lookups })
+    }
+
+    /// The table that a `FROM` in a subquery reads before a variable of an enclosing query. This
+    /// evaluator's tables are the bindings of its session, so the reference's catalog is not used.
+    fn plan_table_candidate(&mut self, table: &logical::DBRef) -> Box<dyn EvalExpr> {
+        match table.path.as_slice() {
+            [name] => {
+                let var = EvalVarRef::Session(name.clone());
+                self.unwrap_bind("table", var.bind::<false>(vec![]))
+            }
+            _ => self.err_nyi("a table whose path is not one name"),
+        }
     }
 
     fn plan_call_args<const STRICT: bool>(
