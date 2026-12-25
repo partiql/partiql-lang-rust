@@ -16,14 +16,14 @@ use crate::arena::{Arena, SlotId};
 use crate::catalog::MATCH_ELEMENTS;
 use crate::compare::type_name;
 use crate::error::{EngineError, Result};
-use crate::graph_match::{GraphFunc, GraphSiteCode, Routine, SeedHint, SiteOutput};
+use crate::graph_match::{GraphFunc, GraphSiteCode, Routine, SeedHint, SiteOutput, VarReg};
 use crate::plan::{copy_value_ref_to_bank, EvaluationMode};
-use crate::value::{from_value, GraphHandle, NodeField, ValueOwned, VmGraph};
+use crate::value::{from_value, ElemField, GraphHandle, ValueOwned, VmGraph};
 use crate::value::{variant, ValueRef};
 use crate::value::{TupleField, TupleRef};
 use partiql_graph::element::{self, ElementError, ElementValue};
 use partiql_graph::evaluator::GraphEvaluator;
-use partiql_graph::kernel::{self, ProvenKernels};
+use partiql_graph::kernel::{self, Operable, ProvenKernels};
 use partiql_graph::plan::FilterId;
 use partiql_graph::result::{GraphElement, PathPatternNodes};
 use partiql_graph::seed::{SeedIndexes, SeedKey, SeedRead, SeedValue};
@@ -32,7 +32,7 @@ use partiql_graph::store_read::StoreReader;
 use partiql_graph::store_types::StoreTypes;
 use partiql_graph::{GraphError, GraphHost, GraphWork};
 use partiql_graph_store::{Elem, ElemKey, GraphStore, StoreError, StoreKey};
-use partiql_value::{GNodeId, GraphPayload};
+use partiql_value::{BindingsName, GNodeId, GraphPayload};
 use rustc_hash::FxHashMap;
 use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;
@@ -44,6 +44,16 @@ use std::sync::Arc;
 pub(crate) struct GraphFrame {
     graph: FrameGraph,
     vars: Vec<FrameVar>,
+}
+
+impl GraphFrame {
+    /// The register to write the payload of a variable to before a routine reads it, if any.
+    fn writes(&self, var_reg: Option<VarReg>) -> Option<SlotId> {
+        let stored = matches!(self.graph, FrameGraph::Store(_));
+        var_reg
+            .filter(|var| var.payload || stored)
+            .map(|var| var.reg)
+    }
 }
 
 /// The graph of a match.
@@ -354,12 +364,13 @@ impl QueryIterator<'_> {
         let mut result = Ok(());
         // The variable's register holds the group's list for the rest of the row; each element
         // is written over it, and the list is put back after
-        let saved = code.var_reg.map(|reg| regs[reg as usize]);
+        let var_reg = self.vm.graph_frames[depth].writes(code.var_reg);
+        let saved = var_reg.map(|reg| regs[reg as usize]);
         for element in &elements {
             let mark = self.vm.banks[1].mark();
             let frame = &mut self.vm.graph_frames[depth];
             frame.vars[code.var] = FrameVar::One(*element);
-            if let Some(reg) = code.var_reg {
+            if let Some(reg) = var_reg {
                 match payload_ref(frame, &code.name, *element, &self.vm.banks[1]) {
                     Ok(payload) => regs[reg as usize] = to_static(payload),
                     Err(e) => {
@@ -380,7 +391,7 @@ impl QueryIterator<'_> {
                 break;
             }
         }
-        if let (Some(reg), Some(list)) = (code.var_reg, saved) {
+        if let (Some(reg), Some(list)) = (var_reg, saved) {
             regs[reg as usize] = list;
         }
         if let Some(frame) = self.vm.graph_frames.get_mut(depth) {
@@ -412,6 +423,27 @@ impl QueryIterator<'_> {
             ));
         };
         let value = match &code.func {
+            GraphFunc::Property { name, reg, step } => {
+                let (arg, var) = code.args.first().ok_or_else(|| no_binding("argument 1"))?;
+                let var = frame.vars.get(*var).ok_or_else(|| no_binding(arg))?;
+                let scratch = &self.vm.banks[1];
+                let payload = match (&frame.graph, var) {
+                    (FrameGraph::Store(_), _) => regs[*reg as usize],
+                    (FrameGraph::Value(graph), FrameVar::One(element)) => {
+                        let field = Elem::from_key(*element).map(|e| graph.field(e, name));
+                        if let Some(ElemField::Value(value)) = field {
+                            regs[dst as usize] = to_static(ValueRef::from_owned(value, scratch));
+                            return Ok(());
+                        }
+                        payload_of(frame, arg, var, scratch)?
+                    }
+                    _ => payload_of(frame, arg, var, scratch)?,
+                };
+                let mut value = [variant::lower(payload, scratch)?];
+                let program = &compiled.program;
+                program.eval_decoded(step, scratch, &mut value, None)?;
+                to_static(value[0])
+            }
             GraphFunc::PathLength => {
                 let (name, var) = code.args.first().ok_or_else(|| no_binding("argument 1"))?;
                 let Some(FrameVar::Path(edges)) = frame.vars.get(*var) else {
@@ -521,6 +553,20 @@ fn payload_ref<'a>(
     ))
 }
 
+/// What a read of the variable `name`, which binds `var`, gives.
+fn payload_of<'a>(
+    frame: &'a GraphFrame,
+    name: &str,
+    var: &FrameVar,
+    scratch: &'a Arena,
+) -> Result<ValueRef<'a>> {
+    match var {
+        FrameVar::One(element) => payload_ref(frame, name, *element, scratch),
+        FrameVar::Group(elements) => payload_list(frame, name, elements, scratch),
+        FrameVar::Unbound | FrameVar::Path(_) => Ok(ValueRef::Missing),
+    }
+}
+
 /// The list of the payloads the group variable `var` reads at `elements`.
 fn payload_list<'a>(
     frame: &'a GraphFrame,
@@ -587,15 +633,10 @@ impl Cx<'_, '_> {
             return Ok(());
         };
         for ((var, reg), name) in frame.vars.iter().zip(&code.var_regs).zip(&code.declared) {
-            let Some(reg) = reg else {
+            let Some(reg) = frame.writes(*reg) else {
                 continue;
             };
-            let value = match var {
-                FrameVar::One(element) => payload_ref(frame, name, *element, scratch)?,
-                FrameVar::Group(elements) => payload_list(frame, name, elements, scratch)?,
-                FrameVar::Unbound | FrameVar::Path(_) => ValueRef::Missing,
-            };
-            self.regs[*reg as usize] = to_static(value);
+            self.regs[reg as usize] = to_static(payload_of(frame, name, var, scratch)?);
         }
         Ok(())
     }
@@ -888,21 +929,21 @@ impl VmHost<'_, '_, '_> {
                     None => SeedValue::Inexact,
                 }
             }
-            SeedRead::Property(key) => graph.node_field(node, key),
+            SeedRead::Property(key) => graph.field(Elem::Node(node), key),
         };
         match field {
-            NodeField::Value(ValueOwned::I64(i)) => SeedValue::Key(SeedKey::Int(*i)),
-            NodeField::Value(ValueOwned::String(s)) => SeedValue::Key(SeedKey::Str(s.clone())),
-            NodeField::Value(ValueOwned::Null) => SeedValue::Null,
-            NodeField::Value(ValueOwned::Missing) => SeedValue::Missing,
-            NodeField::Value(_) => SeedValue::Inexact,
+            ElemField::Value(ValueOwned::I64(i)) => SeedValue::Key(SeedKey::Int(*i)),
+            ElemField::Value(ValueOwned::String(s)) => SeedValue::Key(SeedKey::Str(s.clone())),
+            ElemField::Value(ValueOwned::Null) => SeedValue::Null,
+            ElemField::Value(ValueOwned::Missing) => SeedValue::Missing,
+            ElemField::Value(_) => SeedValue::Inexact,
             // A step on NULL finds MISSING with no error
-            NodeField::Null => SeedValue::Missing,
+            ElemField::Null => SeedValue::Missing,
             // A step that finds no value is an error in strict mode
-            NodeField::NoPayload | NodeField::NotStruct | NodeField::Absent if self.strict => {
+            ElemField::NoPayload | ElemField::NotStruct | ElemField::Absent if self.strict => {
                 SeedValue::Inexact
             }
-            NodeField::NoPayload | NodeField::NotStruct | NodeField::Absent => SeedValue::Missing,
+            ElemField::NoPayload | ElemField::NotStruct | ElemField::Absent => SeedValue::Missing,
         }
     }
 }
@@ -973,6 +1014,25 @@ impl GraphHost for VmHost<'_, '_, '_> {
 
     fn failed(&self) -> bool {
         self.failed.get()
+    }
+
+    fn property(&self, element: ElemKey, key: &BindingsName<'_>) -> Option<Operable<'_>> {
+        let FrameGraph::Value(graph) = self.graph else {
+            return None;
+        };
+        if self.failed.get() {
+            return None;
+        }
+        match graph.field(Elem::from_key(element)?, key) {
+            ElemField::Value(ValueOwned::I64(i)) => Some(Operable::Int(*i)),
+            ElemField::Value(ValueOwned::String(s)) => Some(Operable::Str(s)),
+            ElemField::Value(ValueOwned::Null) => Some(Operable::Absent),
+            // A step that finds no value is an error in strict mode
+            ElemField::NoPayload | ElemField::NotStruct | ElemField::Absent if !self.strict => {
+                Some(Operable::Absent)
+            }
+            _ => None,
+        }
     }
 
     fn node_where(&self, variable: &str, filters: &[FilterId], node: u64) -> Option<bool> {

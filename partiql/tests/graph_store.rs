@@ -6,9 +6,9 @@ use partiql_eval::plan::EvaluationMode;
 use partiql_graph::engine::GraphExpand;
 use partiql_graph::evaluator::GraphEvaluator;
 use partiql_graph::plan::{
-    BindSpec, DirectionFilter, EdgeFilter, EdgeStep, LabelFilter, NodeFilter, NodeMatch,
-    PathElement, PathGroup, PathMode, PathPatternMatch, SearchKind, SearchPrefix, TripleFilter,
-    TripleStepFilter, TripleStepMatch, ValueFilter,
+    BindSpec, DirectionFilter, EdgeFilter, EdgeStep, GraphPlanConvert, LabelFilter, NodeFilter,
+    NodeMatch, PathElement, PathGroup, PathMode, PathPatternMatch, SearchKind, SearchPrefix,
+    TripleFilter, TripleStepFilter, TripleStepMatch, ValueFilter,
 };
 use partiql_graph::result::GraphElement;
 use partiql_graph::store_engine::StoreEngine;
@@ -572,9 +572,13 @@ fn a_counted_last_step_stops_for_the_first_reason_it_meets() {
     }
 }
 
-/// A graph with an edge from each of `nodes` nodes to each, itself too, which computes its edges.
+/// A graph with `parallel` edges from each of `nodes` nodes to each, itself too, which computes its
+/// edges.
 struct Complete {
     nodes: u64,
+    parallel: u64,
+    /// Whether it says that node 0 has 5 steps and each other node 1, which breaks a rule.
+    wrong_degrees: bool,
     degree_reads_edges: bool,
     /// The edges read, for a list or for a degree.
     read: Cell<u64>,
@@ -619,7 +623,7 @@ impl GraphStore for Complete {
 
     fn ends(&self, edge: u64) -> Result<EdgeEnds<u64>, StoreError> {
         Ok(EdgeEnds {
-            from: edge / self.nodes,
+            from: edge / self.nodes % self.nodes,
             to: edge % self.nodes,
             direction: EdgeDirection::Directed,
         })
@@ -643,22 +647,29 @@ impl GraphStore for Complete {
     where
         F: FnMut(u64, u64) -> ControlFlow<()>,
     {
-        let _ = (0..self.nodes).try_for_each(|other| {
+        let _ = (0..self.nodes * self.parallel).try_for_each(|step| {
             self.read.set(self.read.get() + 1);
+            let other = step % self.nodes;
+            let first = (step - other) * self.nodes;
             match dir {
-                Adjacent::Out => f(node * self.nodes + other, other),
-                Adjacent::In => f(other * self.nodes + node, other),
+                Adjacent::Out => f(first + node * self.nodes + other, other),
+                Adjacent::In => f(first + other * self.nodes + node, other),
                 Adjacent::Undirected => ControlFlow::Break(()),
             }
         });
         Ok(())
     }
 
-    fn degree(&self, _: u64, _: Adjacent, _: Option<u32>) -> Option<Result<u64, StoreError>> {
+    fn degree(&self, node: u64, _: Adjacent, _: Option<u32>) -> Option<Result<u64, StoreError>> {
+        let steps = self.nodes * self.parallel;
         if self.degree_reads_edges {
-            self.read.set(self.read.get() + self.nodes);
+            self.read.set(self.read.get() + steps);
         }
-        Some(Ok(self.nodes))
+        Some(Ok(match (self.wrong_degrees, node) {
+            (false, _) => steps,
+            (true, 0) => 5,
+            (true, _) => 1,
+        }))
     }
 
     fn degree_reads_edges(&self) -> bool {
@@ -681,43 +692,50 @@ impl GraphStore for Complete {
     }
 }
 
+/// `(a) -[e]-> (b)`, with the names of the three.
+fn out_step(names: [&str; 3]) -> TripleStepMatch<StringGraphTypes> {
+    let node = || NodeFilter {
+        label: LabelFilter::Always,
+        filter: ValueFilter::Always,
+    };
+    let [a, e, b] = names.map(|name| BindSpec(name.to_string()));
+    TripleStepMatch {
+        binders: (a, e, b),
+        spec: TripleStepFilter {
+            dir: DirectionFilter::R,
+            triple: TripleFilter {
+                lhs: node(),
+                e: EdgeFilter {
+                    label: LabelFilter::Always,
+                    filter: ValueFilter::Always,
+                },
+                rhs: node(),
+            },
+        },
+        filter: ValueFilter::Always,
+        path_mode: PathMode::Walk,
+    }
+}
+
 /// `(a) -> (b) -> (c)` is counted from the degrees of each `b` when they cost no edge. That count
 /// is charged at its end, so a store that reads edges for a degree is not asked for it: it would
 /// read the whole graph whatever the budget is.
 #[test]
 fn a_two_step_count_reads_no_more_edges_than_the_budget_and_one_node_has() {
     const NODES: u64 = 20;
-    let step = |names: [&str; 3]| {
-        let node = || NodeFilter {
-            label: LabelFilter::Always,
-            filter: ValueFilter::Always,
-        };
-        let [a, e, b] = names.map(|name| BindSpec(name.to_string()));
-        PathPatternMatch::Match(TripleStepMatch {
-            binders: (a, e, b),
-            spec: TripleStepFilter {
-                dir: DirectionFilter::R,
-                triple: TripleFilter {
-                    lhs: node(),
-                    e: EdgeFilter {
-                        label: LabelFilter::Always,
-                        filter: ValueFilter::Always,
-                    },
-                    rhs: node(),
-                },
-            },
-            filter: ValueFilter::Always,
-            path_mode: PathMode::Walk,
-        })
-    };
     let pattern = PathPatternMatch::Concat(
-        vec![step(["a", "_e", "b"]), step(["b", "_f", "c"])],
+        vec![
+            PathPatternMatch::Match(out_step(["a", "_e", "b"])),
+            PathPatternMatch::Match(out_step(["b", "_f", "c"])),
+        ],
         ValueFilter::Always,
         PathMode::Walk,
     );
     let count = |degree_reads_edges, limit| {
         let store = Complete {
             nodes: NODES,
+            parallel: 1,
+            wrong_degrees: false,
             degree_reads_edges,
             read: Cell::new(0),
         };
@@ -741,6 +759,40 @@ fn a_two_step_count_reads_no_more_edges_than_the_budget_and_one_node_has() {
             "{limit}: {error:?}"
         );
         assert!(read <= limit as u64 + NODES, "{limit}: {read} edges");
+    }
+}
+
+/// The step back to a bound node reads the edges of one end, and those of the other for their order.
+/// Each read stops at the budget, even where the store has more edges than it says.
+#[test]
+fn a_step_to_a_bound_node_stops_at_the_budget_when_the_degrees_are_wrong() {
+    let (nodes, parallel) = (20, 50);
+    let edges = nodes * parallel;
+    for (limit, done) in [(edges + 10, false), (3 * edges, true)] {
+        let store = Complete {
+            nodes,
+            parallel,
+            wrong_degrees: true,
+            degree_reads_edges: false,
+            read: Cell::new(0),
+        };
+        let host = Ends {
+            ends: [0, 0],
+            limit: limit as usize,
+        };
+        let evaluator = GraphEvaluator::new(StoreEngine::new(&store, &host));
+        let engine = evaluator.engine();
+        let step = engine.convert_path_match(&out_step(["a", "_e", "b"]));
+        let mut steps = vec![];
+        let found = engine.expand_to(&0, &step, &1, true, &mut steps);
+        assert_eq!(found.is_ok(), done, "{limit}");
+        assert_eq!(engine.stop_error().is_none(), done, "{limit}");
+        assert!(
+            done || store.read.get() <= limit + 5,
+            "{} edges",
+            store.read.get()
+        );
+        assert!(!done || steps.len() as u64 == parallel);
     }
 }
 
