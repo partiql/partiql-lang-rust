@@ -162,12 +162,25 @@ fn check(graph: &Value, strict: bool, grouped: &str, reference: &str) {
         // Two bags are equal in any order, and 1 is equal to 1.0 in them. What they print is not.
         let printed = |rows: &Result<Value, String>| format!("{rows:?}");
         assert_eq!(printed(&rows), printed(&expected), "{}", at(usize::MAX));
+        assert_eq!(run(graph, strict, used, grouped), (rows.clone(), used));
         if rows.is_err() {
+            // A budget error does not come before an error that a WHERE recorded.
+            for limit in 0..used {
+                let error = run(graph, strict, limit, grouped).0;
+                let (expected, reference_used) = run(graph, strict, limit, reference);
+                if reference_used > limit {
+                    assert_eq!(error, expected, "{}", at(limit));
+                } else {
+                    // On a sparse graph the count can charge more than matching.
+                    let error = error.expect_err("an error");
+                    let expected = format!("limit of {limit} ");
+                    assert!(error.contains(&expected), "{}: {error}", at(limit));
+                }
+            }
             // After an error in strict mode, `eval` finishes the match and the VM does not.
             continue;
         }
         work.push(used);
-        assert_eq!(run(graph, strict, used, grouped), (rows, used));
         if let Some(limit) = used.checked_sub(1) {
             let error = run(graph, strict, limit, grouped).0.expect_err("an error");
             let expected = format!("limit of {limit} ");

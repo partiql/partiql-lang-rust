@@ -134,6 +134,18 @@ pub struct TripleStepMatch<GT: GraphTypes> {
     pub path_mode: PathMode,
 }
 
+impl<GT: GraphTypes> TripleStepMatch<GT> {
+    /// Whether extending a path by this step evaluates no WHERE: none on its edge, its
+    /// right-hand node or the triple. Its left-hand node ends the path already, so it was tested
+    /// before. An engine that expands the step must evaluate no other WHERE.
+    pub fn has_no_where(&self) -> bool {
+        let triple = &self.spec.triple;
+        [&self.filter, &triple.e.filter, &triple.rhs.filter]
+            .into_iter()
+            .all(|f| matches!(f, ValueFilter::Always))
+    }
+}
+
 /// A plan specification for path patterns (i.e., sequences of [`TripleStepMatch`]s) matching.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
