@@ -974,6 +974,10 @@ A bare string step is a setup script. In a struct step, `expect: $bag::[...]` is
 ### Common issues
 
 - `the database is full: it reached the size limit that --max-db-size sets`: see "Size of a database" above.
+- `No space left on device` on macOS, with space on the disk: the system has no semaphores left. Each
+  database uses two while it is open. An older pqlite never gave them back. A kill, Ctrl-C in
+  `pqlite exec` or a script, and a second Ctrl-C at the prompt still leave those of a new file behind.
+  A restart frees them.
 
 ### Next steps
 

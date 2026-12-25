@@ -1,7 +1,9 @@
 //! LMDB-backed storage for pqlite.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use partiql_common::quote::quoted_name;
 
@@ -317,11 +319,62 @@ fn is_another_file(path: &Path) -> bool {
         && start.get(12..16) != Some(&MAGIC)
 }
 
+/// How many [`OpenEnv`]s each file has in this process.
+static OPEN_ENVS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+/// An open LMDB environment, which the last one for its file closes. heed keeps every environment
+/// open until it is told to close it. On macOS one that is never closed leaves two of the system's
+/// semaphores behind for each file, until a restart, and the system has only so many.
+///
+/// Never keep a clone of the [`heed::Env`] in it: the file would stay open after the last drop, and
+/// heed would refuse to open it again.
+#[derive(Debug)]
+struct OpenEnv(Option<heed::Env>);
+
+impl OpenEnv {
+    /// # Safety
+    /// As for [`heed::EnvOpenOptions::open`].
+    unsafe fn open(options: &heed::EnvOpenOptions, path: &Path) -> Result<OpenEnv, heed::Error> {
+        // Held while heed opens, so that no other thread closes the environment meanwhile
+        let mut open = OPEN_ENVS.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: the caller's
+        let env = unsafe { options.open(path)? };
+        *open.entry(env.path().to_path_buf()).or_default() += 1;
+        Ok(OpenEnv(Some(env)))
+    }
+}
+
+impl std::ops::Deref for OpenEnv {
+    type Target = heed::Env;
+
+    fn deref(&self) -> &heed::Env {
+        self.0
+            .as_ref()
+            .expect("the environment is here until the drop")
+    }
+}
+
+impl Drop for OpenEnv {
+    fn drop(&mut self) {
+        let mut open = OPEN_ENVS.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(env) = self.0.take() else { return };
+        match open.remove(env.path()) {
+            Some(count) if count > 1 => {
+                open.insert(env.path().to_path_buf(), count - 1);
+            }
+            // This was the last use, so it closes here
+            _ => {
+                env.prepare_for_closing();
+            }
+        }
+    }
+}
+
 /// The named-database handles are valid only while the env is alive, so they
 /// live together with it.
 #[derive(Debug)]
 pub struct HeedDB {
-    env: heed::Env,
+    env: OpenEnv,
     /// Unnamed LMDB db holding raw schema-version bytes (NUL-prefixed key).
     default_db: heed::Database<heed::types::Str, heed::types::Bytes>,
     path: PathBuf,
@@ -355,13 +408,12 @@ impl HeedDB {
 
         // SAFETY: NO_SUB_DIR only changes the on-disk layout (single file vs.
         // directory). The dangerous flags (NO_SYNC / NO_META_SYNC / NO_LOCK)
-        // are not set, and pqlite opens each env path at most once per process.
+        // are not set, and heed has each env path open at most once at a time in a
+        // process: `OpenEnv` closes one under the lock that it opens them under.
         let env = unsafe {
-            heed::EnvOpenOptions::new()
-                .map_size(steps * MAP_SIZE_STEP)
-                .max_dbs(MAX_DBS)
-                .flags(heed::EnvFlags::NO_SUB_DIR)
-                .open(&normalized)?
+            let mut options = heed::EnvOpenOptions::new();
+            options.map_size(steps * MAP_SIZE_STEP).max_dbs(MAX_DBS);
+            OpenEnv::open(options.flags(heed::EnvFlags::NO_SUB_DIR), &normalized)?
         };
 
         // As before every write
@@ -972,6 +1024,45 @@ mod tests {
         let text = "one session can use at most 512 tables, the system tables and dropped tables included. \
                     Open the database again to use others";
         assert_eq!(e.to_string(), text);
+    }
+
+    #[test]
+    fn the_last_handle_closes_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.pqlite");
+        let is_open = || heed::env_closing_event(path.canonicalize().unwrap()).is_some();
+        let first = HeedDB::open(&path).unwrap();
+        let second = HeedDB::open(&path).unwrap();
+        drop(first);
+        assert!(is_open());
+        assert!(HeedDB::open(&path).is_ok(), "while another handle has it");
+        second.read_txn().unwrap();
+        drop(second);
+        assert!(!is_open());
+        // Threads that open and close one file never find it closing
+        std::thread::scope(|threads| {
+            for _ in 0..4 {
+                threads.spawn(|| (0..50).for_each(|_| drop(HeedDB::open(&path).unwrap())));
+            }
+        });
+        assert!(!is_open());
+    }
+
+    #[test]
+    fn a_closed_file_opens_with_another_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.pqlite");
+        let first = HeedDB::open_sized(&path, MAP_SIZE_STEP).unwrap();
+        let refused = HeedDB::open_sized(&path, 2 * MAP_SIZE_STEP);
+        assert!(matches!(
+            refused,
+            Err(StorageError::Heed(heed::Error::BadOpenOptions { .. }))
+        ));
+        // The error holds the environment too
+        drop(refused);
+        drop(first);
+        let again = HeedDB::open_sized(&path, 2 * MAP_SIZE_STEP).unwrap();
+        assert_eq!(again.env().info().map_size, 2 * MAP_SIZE_STEP);
     }
 
     /// Open a DB and bootstrap `_tables` so user-table creates can proceed.
