@@ -1404,8 +1404,9 @@ pub enum VarRefType {
     Global,
     /// Resolve the variable by looking in the local/lexical scope environment.
     Local,
-    /// The variable is an element variable of a `GRAPH_TABLE`: it names a node or an edge of
-    /// the current match, and a path from it reads the element's payload.
+    /// The variable is an element variable of a graph match: it names a node or an edge of the
+    /// current match, and a path from it reads the element's payload. In the `(g MATCH ...)` form
+    /// only the WHERE of a node or edge pattern has them, for the variable the pattern declares.
     GraphElement,
 }
 

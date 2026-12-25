@@ -73,7 +73,9 @@ pub struct GraphAnalysis {
     pub variables: Vec<GraphVariable>,
     /// For a `GRAPH_TABLE`, the name of each `COLUMNS` item, in order.
     pub columns: Vec<SymbolPrimitive>,
-    /// For a `GRAPH_TABLE`, each reference to an element variable, by the id of its `VarRef`.
+    /// Each reference to an element variable, by the id of its `VarRef`. For the
+    /// `(g MATCH ...)` form, only those where the WHERE of a node or edge pattern reads a
+    /// property of the variable that the same pattern declares.
     pub references: HashMap<NodeId, ElementReference>,
     /// For a `GRAPH_TABLE`, each aggregate over a group variable, by the id of its `CallAgg`.
     pub aggregates: HashMap<NodeId, GraphAggregate>,
@@ -286,6 +288,18 @@ pub fn analyze_graph_match(
                         errors: &mut errors,
                     };
                     expr.visit(&mut outside);
+                }
+                if let (Some(expr), Locals::Only(locals, NonLocal::Element)) =
+                    (site.expr, &site.locals)
+                {
+                    expr.visit(&mut OwnRefs {
+                        vars: &collector.vars,
+                        locals,
+                        references: &mut analysis.references,
+                        nodes: vec![],
+                        property_roots: HashSet::new(),
+                        nested: 0,
+                    });
                 }
             }
             let mut find = FindElementCall(None);
@@ -1082,6 +1096,88 @@ impl<'ast> Visitor<'ast> for OutsideRefs<'_, '_> {
     }
 }
 
+/// The `VarRef` at the root of `path`, when the first step of the path names a property.
+fn property_root(path: &ast::Path) -> Option<NodeId> {
+    match (&*path.root, path.steps.first()) {
+        (Expr::VarRef(root), Some(step)) if key_name(step).is_some() => Some(root.id),
+        _ => None,
+    }
+}
+
+/// Records where the WHERE of a node or edge pattern of the `(g MATCH ...)` form reads a property
+/// of the variable that the pattern declares. In this form a WHERE may also read other variables,
+/// or a whole payload, and those references are not recorded: an engine may test a WHERE that
+/// reads only its own element without evaluating it.
+struct OwnRefs<'s> {
+    vars: &'s [Declared],
+    /// The variable that the pattern declares, if it has one.
+    locals: &'s [usize],
+    references: &'s mut HashMap<NodeId, ElementReference>,
+    /// The ids of the AST nodes entered and not yet exited.
+    nodes: Vec<NodeId>,
+    /// `VarRef`s that are the root of a property reference.
+    property_roots: HashSet<NodeId>,
+    /// How many subqueries and other graph matches are around the current AST node. Their names have
+    /// scopes of their own.
+    nested: u32,
+}
+
+impl<'ast> Visitor<'ast> for OwnRefs<'_> {
+    fn enter_ast_node(&mut self, id: NodeId) -> Traverse {
+        self.nodes.push(id);
+        Traverse::Continue
+    }
+
+    fn exit_ast_node(&mut self, _id: NodeId) -> Traverse {
+        self.nodes.pop();
+        Traverse::Continue
+    }
+
+    fn enter_query(&mut self, _query: &'ast ast::Query) -> Traverse {
+        self.nested += 1;
+        Traverse::Continue
+    }
+
+    fn exit_query(&mut self, _query: &'ast ast::Query) -> Traverse {
+        self.nested -= 1;
+        Traverse::Continue
+    }
+
+    fn enter_graph_match(&mut self, _graph_match: &'ast ast::GraphMatch) -> Traverse {
+        self.nested += 1;
+        Traverse::Continue
+    }
+
+    fn exit_graph_match(&mut self, _graph_match: &'ast ast::GraphMatch) -> Traverse {
+        self.nested -= 1;
+        Traverse::Continue
+    }
+
+    fn enter_path(&mut self, path: &'ast ast::Path) -> Traverse {
+        self.property_roots.extend(property_root(path));
+        Traverse::Continue
+    }
+
+    fn enter_var_ref(&mut self, var_ref: &'ast ast::VarRef) -> Traverse {
+        let Some(&id) = self.nodes.last() else {
+            return Traverse::Continue;
+        };
+        if self.nested > 0 || !self.property_roots.contains(&id) {
+            return Traverse::Continue;
+        }
+        let mut named = (0..self.vars.len())
+            .filter(|v| refers_to(&var_ref.name, &self.vars[*v].var.name.value));
+        if let (Some(variable), None) = (named.next(), named.next()) {
+            if self.locals.contains(&variable) {
+                let degree = Degree::Singleton;
+                self.references
+                    .insert(id, ElementReference { variable, degree });
+            }
+        }
+        Traverse::Continue
+    }
+}
+
 /// Checks the references to element variables in one WHERE clause or `COLUMNS` item, and
 /// records them.
 struct RefCheck<'s, 'a> {
@@ -1212,11 +1308,7 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
         }
         // The positions where an element variable may appear: the root of a path whose first
         // step names a property. Further kinds (such as function arguments) can be added here.
-        if let (Expr::VarRef(root), Some(step)) = (&*path.root, path.steps.first()) {
-            if key_name(step).is_some() {
-                self.property_roots.insert(root.id);
-            }
-        }
+        self.property_roots.extend(property_root(path));
         Traverse::Continue
     }
 
@@ -2007,6 +2099,13 @@ mod tests {
         let ok = analyze("(g MATCH (x WHERE x = 1) -[e]-> (y))", GraphForm::Match).expect("ok");
         assert_eq!(ok.variables.len(), 3);
         assert!(ok.references.is_empty());
+        let own = analyze(
+            "(g MATCH (x WHERE x.a = 1) -[e]-> (y WHERE x.a = 1))",
+            GraphForm::Match,
+        )
+        .expect("ok");
+        let references: Vec<_> = own.references.values().map(|r| r.variable).collect();
+        assert_eq!(references, vec![0]);
     }
 
     #[test]
