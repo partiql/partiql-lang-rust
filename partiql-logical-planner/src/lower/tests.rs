@@ -1036,7 +1036,8 @@ fn test_static_order_by_sees_select_aliases() {
 
 #[test]
 fn test_dynamic_outer_query_bindings_are_globals_in_a_subquery() {
-    // The evaluator binds an enclosing query's variables as globals of the subquery.
+    // The evaluator binds an enclosing query's variables as globals of the subquery. FROM reads a
+    // table of the name before one.
     let catalog = PartiqlCatalog::default().to_shared_catalog();
     let parsed = partiql_parser::Parser::default()
         .parse("SELECT o.a FROM outer_t AS o WHERE EXISTS (SELECT i.b FROM o.items AS i)")
@@ -1044,7 +1045,7 @@ fn test_dynamic_outer_query_bindings_are_globals_in_a_subquery() {
     let plan = LogicalPlanner::new(&catalog).lower(&parsed).expect("lower");
     let plan = format!("{plan:?}");
     assert!(
-        plan.contains(r#"Scan(Scan { expr: Path(DynamicLookup([VarRef(CaseInsensitive("o"), Global)]), [Key(CaseInsensitive("items"))]), as_key: "i""#),
+        plan.contains(r#"Scan(Scan { expr: Path(DynamicLookup([DBRef(DBRef { catalog: "default", path: [CaseInsensitive("o")] }), VarRef(CaseInsensitive("o"), Global)]), [Key(CaseInsensitive("items"))]), as_key: "i""#),
         "{plan}"
     );
 }

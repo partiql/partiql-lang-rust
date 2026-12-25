@@ -296,3 +296,19 @@ fn the_vm_seeds_and_proves_kernels_as_partiql_eval_does() {
         assert_eq!(kernel_proof_passes() - passes, 4, "strict: {strict}");
     }
 }
+
+/// A graph match in an inner query reads the table `g`, though the outer query binds `g`, and in
+/// its WHERE `g` is the outer query's.
+#[test]
+fn a_match_reads_the_table_that_an_outer_variable_is_named_as() {
+    for source in [
+        "GRAPH_TABLE (g MATCH (x:Account WHERE x.n = g.k) COLUMNS (x.n AS n)) AS r",
+        "GRAPH_TABLE (g MATCH (x:Account) COLUMNS (x.n AS n)) AS r WHERE r.n = g.k",
+    ] {
+        rows(
+            false,
+            &format!("SELECT (SELECT r.n FROM {source}) AS m FROM <<{{'k': 1}}, {{'k': 3}}>> AS g"),
+            "<<{'m': 1}, {'m': 3}>>",
+        );
+    }
+}

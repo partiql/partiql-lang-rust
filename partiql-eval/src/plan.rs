@@ -650,12 +650,7 @@ impl<'c> EvaluatorPlanner<'c> {
             ValueExpr::Lit(lit) => self.plan_literal::<{ STRICT }>(lit),
             ValueExpr::Path(expr, components) => self.plan_path::<{ STRICT }>(expr, components),
             ValueExpr::VarRef(name, scope) => self.plan_var_ref::<{ STRICT }>(name, scope),
-            // TODO: Convert DBReg to VarRef for legacy evaluator.
-            // DBRef should be resolved at compile time by PlanCompiler, not during evaluation
-            ValueExpr::DBRef(_) => self.err(PlanningError::IllegalState(
-                "DBRef expressions must be resolved by PlanCompiler before evaluation planning"
-                    .to_string(),
-            )),
+            ValueExpr::DBRef(db_ref) => self.plan_db_ref::<{ STRICT }>(db_ref),
             ValueExpr::TupleExpr(expr) => {
                 let attrs = self.plan_values::<{ STRICT }, _>(expr.attrs.iter());
                 let vals = self.plan_values::<{ STRICT }, _>(expr.values.iter());
@@ -789,6 +784,17 @@ impl<'c> EvaluatorPlanner<'c> {
             _ => return self.err_nyi("variable reference type"),
         };
         self.unwrap_bind("var ref", var.bind::<{ STRICT }>(vec![]))
+    }
+
+    /// An object of the catalog is a binding of the session, whatever an enclosing query binds.
+    fn plan_db_ref<const STRICT: bool>(&mut self, db_ref: &logical::DBRef) -> Box<dyn EvalExpr> {
+        match db_ref.path.as_slice() {
+            [name] => {
+                let var = EvalVarRef::Session(name.clone());
+                self.unwrap_bind("catalog object", var.bind::<{ STRICT }>(vec![]))
+            }
+            _ => self.err_nyi("a catalog object whose path is not one name"),
+        }
     }
 
     fn plan_between<const STRICT: bool>(

@@ -136,6 +136,14 @@ impl<'p> Scope<'p> {
             .any(|b| names_match(name, &b.name.value))
     }
 
+    /// Whether an enclosing query binds `name`.
+    fn enclosing_query_binds(&self, name: &SymbolPrimitive) -> bool {
+        let own = self.levels().take_while(|level| level.graph).count() + 1;
+        self.levels()
+            .nth(own)
+            .is_some_and(|enclosing| enclosing.binds(name))
+    }
+
     /// `name` as an attribute of the single FROM binding of the innermost level that has any;
     /// an error if that level has several. GROUP BY keys and `AT` names are not candidates.
     fn implicit_attr(&self, name: &SymbolPrimitive) -> Result<Option<ValueExpr>> {
@@ -359,6 +367,7 @@ impl Lowerer<'_> {
     /// [`VarRefResolution::Dynamic`]: a [`ValueExpr::DynamicLookup`] of every candidate, in
     /// order; the evaluator uses the first that is not `MISSING`. Candidates come from the
     /// current query level only: the evaluator binds enclosing queries' variables as globals.
+    /// A [`partiql_logical::DBRef`] candidate is only the catalog's object.
     fn resolve_dynamic(&self, var: &VarRef, cx: &Cx<'_>) -> Result<ValueExpr> {
         let name = &var.name;
         let binding = symprim_to_binding(name)?;
@@ -397,6 +406,11 @@ impl Lowerer<'_> {
             Ok(())
         };
         if !locals_first {
+            // The evaluator binds an enclosing query's `t` as a global too, but `FROM t` reads
+            // the table `t` before it
+            if cx.scope.enclosing_query_binds(name) {
+                lookups.push(self.catalog_object(binding.clone()));
+            }
             add_global(&mut lookups)?;
         }
 

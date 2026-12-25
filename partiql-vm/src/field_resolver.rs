@@ -78,28 +78,19 @@ impl CompileContext {
         self.whole_values_all = true;
     }
 
-    /// Whether the scan bound to `alias` (or named `table_name`) must load its whole value.
-    pub fn needs_whole_value(&self, alias: &str, table_name: Option<&str>) -> bool {
+    /// Whether the scan bound to `alias` must load its whole value.
+    pub fn needs_whole_value(&self, alias: &str) -> bool {
         self.whole_values_all
-            || self.whole_values.iter().any(|a| {
-                a.eq_ignore_ascii_case(alias)
-                    || table_name.is_some_and(|t| a.eq_ignore_ascii_case(t))
-            })
+            || self
+                .whole_values
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(alias))
     }
 
-    pub fn requests_for_alias<'a>(
-        &'a self,
-        alias: &str,
-        table_name: Option<&str>,
-    ) -> Vec<&'a FieldRequest> {
+    pub fn requests_for_alias<'a>(&'a self, alias: &str) -> Vec<&'a FieldRequest> {
         self.requests
             .iter()
-            .filter(|r| {
-                r.alias.eq_ignore_ascii_case(alias)
-                    || table_name
-                        .map(|t| r.alias.eq_ignore_ascii_case(t))
-                        .unwrap_or(false)
-            })
+            .filter(|r| r.alias.eq_ignore_ascii_case(alias))
             .collect()
     }
 }
@@ -238,7 +229,7 @@ mod tests {
     }
 
     fn fields(ctx: &CompileContext, alias: &str) -> Vec<String> {
-        ctx.requests_for_alias(alias, None)
+        ctx.requests_for_alias(alias)
             .iter()
             .map(|r| bindings_name_to_string(&r.field))
             .collect()
@@ -248,7 +239,7 @@ mod tests {
     fn nested_path_requests_its_first_field() {
         let ctx = extract(&path("a", &["x", "y"]));
         assert_eq!(fields(&ctx, "a"), ["x"]);
-        assert!(!ctx.needs_whole_value("a", None));
+        assert!(!ctx.needs_whole_value("a"));
     }
 
     #[test]
@@ -265,7 +256,7 @@ mod tests {
         });
         let ctx = extract(&expr);
         assert_eq!(fields(&ctx, "a"), ["flag", "name"]);
-        assert!(!ctx.needs_whole_value("a", None));
+        assert!(!ctx.needs_whole_value("a"));
     }
 
     #[test]
@@ -276,7 +267,7 @@ mod tests {
             Box::new(path("b", &["x"])),
         );
         let ctx = extract(&expr);
-        assert!(ctx.needs_whole_value("a", None));
-        assert!(!ctx.needs_whole_value("b", None));
+        assert!(ctx.needs_whole_value("a"));
+        assert!(!ctx.needs_whole_value("b"));
     }
 }
