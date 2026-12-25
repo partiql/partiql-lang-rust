@@ -10,6 +10,10 @@
 //! `SELECT 1 AS b, COUNT(*) ... GROUP BY b`, which counts per value of the column `b`. Without a
 //! schema, a name that nothing binds counts as a column. If the catalog says that the only table
 //! has no such column, the name is the alias.
+//!
+//! An item is valid without its alias if it reads only keys that are columns, or if it is one whole
+//! key. An expression with such a key inside it, as in `SELECT (t.a + 1) * 2 AS b ... GROUP BY
+//! t.a + 1, b`, is not valid without the alias yet, so there `b` is the alias.
 
 use partiql_ast::ast::{
     CallAgg, Expr, FromLet, FromLetKind, FromSource, GraphMatch, GraphMatchEdge, GraphMatchNode,
