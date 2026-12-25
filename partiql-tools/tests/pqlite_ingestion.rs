@@ -1177,7 +1177,7 @@ fn csv_errors_name_the_line() {
     for (bytes, error) in [
         (
             &b"a,b\n1,2\n3\n"[..],
-            "line 3 has 1 values, but line 1 has 2",
+            "line 3 has 1 value, but line 1 has 2",
         ),
         (
             b"a,b\n1,\"x\n2,y\n",
@@ -1194,6 +1194,25 @@ fn csv_errors_name_the_line() {
     }
     let (ok, _, stderr) = run_exec("SELECT * FROM read('/dev/null', {'type': 'csv'})");
     assert!(!ok && stderr.contains("it cannot be a pipe"), "{stderr}");
+}
+
+/// Two columns can get one name. `*` has both, and the name reads the first.
+#[test]
+fn csv_columns_can_share_a_name() {
+    assert_eq!(
+        csv_rows("x.csv", b"a,,_2,a\n1,2,3,4\n", ""),
+        "{ 'a': 1, '_2': 2, '_2': 3, 'a': 4 }"
+    );
+    let (ok, stdout, stderr) = read_file(
+        "x.csv",
+        b"a,,_2,a\n1,2,3,4\n",
+        "select t.a, t._2 from read(F) t",
+    );
+    assert!(ok, "stderr: {stderr}");
+    assert_eq!(stdout, "<<\n  { 'a': 1, '_2': 2 }\n>>\n");
+    let stderr = csv_error(",".repeat(65_536).as_bytes(), "");
+    let error = "line 1 has 65537 values, and a row can have at most 65536";
+    assert!(stderr.contains(error), "{stderr}");
 }
 
 /// Columns by name, in any case, a column that is not there, and a join that reads the file again.

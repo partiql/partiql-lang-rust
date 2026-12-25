@@ -29,7 +29,7 @@ fn each_row(
     Ok(())
 }
 
-/// Writes one JSON text per row and line (JSON Lines), which `read()` reads back.
+/// Writes one JSON text per row and line (JSON Lines). `read()` reads rows that are tuples back.
 pub fn render_query_json(
     rows: &mut CountingRows<'_>,
     shape: &Shape,
@@ -39,12 +39,25 @@ pub fn render_query_json(
     let mut line = String::new();
     let result = each_row(rows, shape, |row| {
         line.clear();
-        write_json(&mut line, &row).map_err(|e| format!("Execution error: {e}"))?;
+        write_json(&mut line, &row).map_err(not_written)?;
         line.push('\n');
         Ok(out.write_all(line.as_bytes())?)
     });
     out.flush()?;
     result
+}
+
+/// The text of `e` without its "as Ion", which this is not.
+fn not_written(e: RowConvertError) -> String {
+    format!("Execution error: {}", e.0)
+}
+
+/// The error of the output that `e` is about, for a caller that looks for a closed pipe.
+fn io_error(e: csv::Error) -> io::Error {
+    match e.into_kind() {
+        csv::ErrorKind::Io(e) => e,
+        kind => io::Error::other(format!("{kind:?}")),
+    }
 }
 
 /// Writes a header and one line per row. The columns are those of the SELECT list, or else those of
@@ -68,7 +81,7 @@ pub fn render_query_csv(
         RowShape::Register(..) => None,
     };
     if let Some(columns) = &columns {
-        out.write_record(columns).map_err(io::Error::from)?;
+        out.write_record(columns).map_err(io_error)?;
     }
     let mut n = 0u64;
     let mut record: Vec<String> = vec![];
@@ -85,7 +98,7 @@ pub fn render_query_csv(
                 if names.is_empty() {
                     return Err(format!("row {n} has no columns to write as CSV").into());
                 }
-                out.write_record(&names).map_err(io::Error::from)?;
+                out.write_record(&names).map_err(io_error)?;
                 columns.insert(names)
             }
         };
@@ -105,9 +118,9 @@ pub fn render_query_csv(
                     )
                 })?;
             filled[column] = true;
-            record[column] = csv_field(value).map_err(|e| format!("Execution error: {e}"))?;
+            record[column] = csv_field(value).map_err(not_written)?;
         }
-        Ok(out.write_record(&record).map_err(io::Error::from)?)
+        Ok(out.write_record(&record).map_err(io_error)?)
     });
     out.flush()?;
     result
@@ -120,16 +133,19 @@ fn csv_field(value: &Value) -> Result<String, RowConvertError> {
     match value {
         Value::Null | Value::Missing => {}
         Value::String(text) => out.push_str(text),
-        Value::DateTime(t) => out = datetime_text(t),
+        Value::DateTime(t) => out = datetime_text(t)?,
         Value::Interval(i) => out = i.to_string(),
         value => write_json(&mut out, value)?,
     }
     Ok(out)
 }
 
+fn no_json<T>(what: &str) -> Result<T, RowConvertError> {
+    Err(RowConvertError(format!("JSON and CSV cannot hold {what}")))
+}
+
 /// `value` as JSON text.
 fn write_json(out: &mut String, value: &Value) -> Result<(), RowConvertError> {
-    let no_json = |what: &str| Err(RowConvertError(format!("JSON and CSV cannot hold {what}")));
     match value {
         // MISSING is only here as a row or an element of a list: a tuple has no such field
         Value::Null | Value::Missing => out.push_str("null"),
@@ -145,7 +161,7 @@ fn write_json(out: &mut String, value: &Value) -> Result<(), RowConvertError> {
         }
         Value::Real(f) => return no_json(&format!("the number {}", f.0)),
         Value::String(text) => write_string(out, text),
-        Value::DateTime(t) => write_string(out, &datetime_text(t)),
+        Value::DateTime(t) => write_string(out, &datetime_text(t)?),
         Value::Interval(i) => write_string(out, &i.to_string()),
         Value::List(list) => write_array(out, list.iter())?,
         Value::Bag(bag) => write_array(out, bag.iter())?,
@@ -187,8 +203,11 @@ fn write_array<'a>(
 
 /// A datetime in the form of ISO 8601 and RFC 3339: `2024-01-02`, `03:04:05.5`,
 /// `2024-01-02T03:04:05+01:00`.
-fn datetime_text(t: &DateTime) -> String {
-    let date = |y: i32, m: u8, d: u8| format!("{y:04}-{m:02}-{d:02}");
+fn datetime_text(t: &DateTime) -> Result<String, RowConvertError> {
+    let date = |y: i32, m: u8, d: u8| {
+        let sign = if y < 0 { "-" } else { "" };
+        format!("{sign}{:04}-{m:02}-{d:02}", y.unsigned_abs())
+    };
     let time = |(h, m, s, nanos): (u8, u8, u8, u32)| {
         let mut text = format!("{h:02}:{m:02}:{s:02}");
         if nanos > 0 {
@@ -202,7 +221,7 @@ fn datetime_text(t: &DateTime) -> String {
         let minutes = minutes.unsigned_abs();
         format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60)
     };
-    match t {
+    Ok(match t {
         DateTime::Date(d) => date(d.year(), d.month().into(), d.day()),
         DateTime::Time(t) => time(t.as_hms_nano()),
         DateTime::TimeWithTz(t, tz) => time(t.as_hms_nano()) + &offset(tz.whole_minutes()),
@@ -217,6 +236,6 @@ fn datetime_text(t: &DateTime) -> String {
             time(t.to_hms_nano()),
             offset(t.offset().whole_minutes())
         ),
-        t => format!("{t:?}"),
-    }
+        _ => return no_json("a datetime of this type; use --format ion"),
+    })
 }

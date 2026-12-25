@@ -23,12 +23,14 @@ use std::sync::{Arc, Mutex};
 /// The most bytes of one row. A quote that is never closed takes the rest of the file for one value.
 const MAX_ROW_BYTES: usize = 64 * 1024 * 1024;
 
+/// The most columns. Each takes memory of its own, and a line of only commas would make millions.
+const MAX_COLUMNS: usize = 65_536;
+
 /// Read after the file. It is a row of one empty value, unless the file ends inside a quoted value:
 /// then it closes that value, and no such row follows.
 const END: &[u8] = b"\n\"";
 
-/// How to read a CSV file: the second argument of `read()`, with the option names of
-/// partiql-lang-kotlin's `read_file`.
+/// How to read a CSV file: the second argument of `read()`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct CsvOptions {
     path: String,
@@ -150,6 +152,8 @@ fn decimal(text: &str) -> Option<Decimal> {
         .filter(|d| d.to_string() == text)
 }
 
+/// Unlike a number, a boolean may be written in another case than pqlite prints it: `TRUE` is a common
+/// form of it, and no code or text would lose a part.
 fn boolean(text: &str) -> Option<bool> {
     ["false", "true"]
         .iter()
@@ -345,12 +349,18 @@ impl Rows {
             self.ahead = Some(ahead);
         }
         let (width, first) = *self.width.get_or_insert((self.row.len(), line(&self.row)));
-        if self.row.len() != width {
+        if width > MAX_COLUMNS {
             return Err(self.error(format!(
-                "line {} has {} values, but line {first} has {width}; a value that holds the \
+                "line {first} has {width} values, and a row can have at most {MAX_COLUMNS}"
+            )));
+        }
+        if self.row.len() != width {
+            let n = self.row.len();
+            return Err(self.error(format!(
+                "line {} has {n} value{}, but line {first} has {width}; a value that holds the \
                  delimiter goes in double quotes",
                 line(&self.row),
-                self.row.len()
+                if n == 1 { "" } else { "s" }
             )));
         }
         Ok(Some(&self.row))
@@ -470,5 +480,26 @@ impl DataSource for CsvDataSource {
         self.rows = None;
         self.scratch.clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_has_a_most_bytes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "ab").unwrap();
+        let read = |before: usize| {
+            let mut input = Input {
+                file: File::open(file.path()).unwrap(),
+                since_row: Arc::new(AtomicUsize::new(before)),
+            };
+            input.read(&mut [0; 8]).map_err(|e| e.to_string())
+        };
+        assert_eq!(read(MAX_ROW_BYTES), Ok(2));
+        let error = read(MAX_ROW_BYTES + 1).unwrap_err();
+        assert!(error.starts_with("a row is longer than 64 MiB"), "{error}");
     }
 }
