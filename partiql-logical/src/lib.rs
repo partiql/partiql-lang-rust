@@ -1344,7 +1344,7 @@ pub enum CallName {
     Mod,
     Cardinality,
     /// The value of a scalar subquery: the one attribute of its one row, NULL without rows, and MISSING
-    /// otherwise.
+    /// otherwise, in permissive mode. Strict mode has no error for it yet.
     CollToScalar,
     /// `row IN rows`, where `rows` is a SQL `SELECT` of several columns or of `*`. Each of its
     /// rows is a list or a tuple of the columns' values, which are compared one by one with those

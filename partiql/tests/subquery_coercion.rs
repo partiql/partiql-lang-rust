@@ -100,14 +100,18 @@ fn empty_stays_a_collection_where_nothing_coerces() {
     }
 }
 
-/// More than one row, or a row of two attributes, coerces to `MISSING`.
+/// More than one row, or a row of two attributes, coerces to `MISSING` in permissive mode. Strict mode
+/// has no error for it yet, as SQL has.
 #[test]
 fn other_than_one_value_coerces_to_missing() {
-    check("1 + (SELECT v.n FROM [{'n': 1}, {'n': 2}] AS v)", "MISSING");
-    check(
+    for query in [
+        "1 + (SELECT v.n FROM [{'n': 1}, {'n': 2}] AS v)",
         "1 + (SELECT v.n, v.m FROM [{'n': 1, 'm': 2}] AS v)",
-        "MISSING",
-    );
+    ] {
+        assert_eq!(eval(query), Value::Missing, "{query}");
+        let vm = run_vm(&Value::Missing, false, usize::MAX, query).result;
+        assert_eq!(vm.expect("runs"), Value::Missing, "{query}");
+    }
 }
 
 /// `SELECT VALUE` explicitly constructs a collection and is NOT coerced, even in a

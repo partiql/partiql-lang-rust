@@ -8,8 +8,9 @@
 //! SQL comes first here, so a query that is valid SQL keeps its SQL answer: an alias is used only
 //! in a query that is not valid without it. This differs from the PartiQL text for a query such as
 //! `SELECT 1 AS b, COUNT(*) ... GROUP BY b`, which counts per value of the column `b`. Without a
-//! schema, a name that nothing binds counts as a column. If the catalog says that the only table
-//! has no such column, the name is the alias.
+//! schema, a name that nothing binds counts as a column. A name is the alias if the catalog says that
+//! the only table has no such column, or if it is a variable of an enclosing query or a table: that
+//! is what the name reads otherwise, and it is the same for every row.
 //!
 //! An item is valid without its alias if it reads only keys that are columns, or if it is one whole
 //! key. An expression with such a key inside it, as in `SELECT (t.a + 1) * 2 AS b ... GROUP BY
@@ -40,7 +41,8 @@ pub(super) struct NamedItem<'q> {
     /// The item can only be the key by its alias: it reads a column that is not a key, or the key
     /// is not a column.
     pub needs_alias: bool,
-    /// The catalog says that the key is not a column.
+    /// The key is not a column: the catalog says so, or its name is one from outside of the query
+    /// ([`is_outside`]).
     pub not_a_column: bool,
 }
 
@@ -57,7 +59,17 @@ pub(super) fn named_items<'q>(
     let from = single_from(scope);
     let mut readable = FxHashSet::default();
     for key in keys {
-        readable.extend(column(&key.expr, scope));
+        let column = column(&key.expr, scope);
+        if let Expr::VarRef(var) = &*key.expr {
+            // Such a key is not a column, unless its item says that it is
+            let is_item = |(_, item): (_, &Expr)| self::column(item, scope) == column;
+            if is_outside(scope, &var.node.name, catalog)
+                && !item_named(select, &var.node.name).is_some_and(is_item)
+            {
+                continue;
+            }
+        }
+        readable.extend(column);
         // After GROUP BY, a key is read by its name too.
         let name = key.as_alias.clone().or_else(|| infer_alias(&key.expr));
         readable.extend(name.map(|name| Column::new(from.clone(), &name)));
@@ -71,31 +83,23 @@ pub(super) fn named_items<'q>(
             return None;
         };
         let VarRef { name, qualifier } = &var.node;
-        let ProjectionKind::ProjectList(items) = &select.project.node.kind else {
-            return None;
-        };
         if *qualifier != ScopeQualifier::Unqualified || binds(scope, name) {
             return None;
         }
-        let (index, expr) = items.iter().enumerate().find_map(|(i, item)| {
-            let ProjectItem::ProjectExpr(item) = &item.node else {
-                return None;
-            };
-            let alias = item.as_alias.as_ref()?;
-            names_match(name, &alias.value).then_some((i, &*item.expr))
-        })?;
-
+        let (index, expr) = item_named(select, name)?;
         let (aggregate, reads_other_columns) = *visited.entry(index).or_insert_with(|| {
             let mut reads = Reads::new(select, &readable, scope, catalog);
             expr.visit(&mut reads);
             (reads.aggregate, reads.other_columns)
         });
-        let not_a_column = lacks_column(select, name, catalog);
+        let same_column = column(expr, scope) == column(&key.expr, scope);
+        let not_a_column = lacks_column(select, name, catalog)
+            || (!same_column && is_outside(scope, name, catalog));
         (!aggregate).then(|| NamedItem {
             index,
             name,
             expr,
-            same_column: column(expr, scope) == column(&key.expr, scope),
+            same_column,
             needs_alias: reads_other_columns || not_a_column,
             not_a_column,
         })
@@ -169,6 +173,30 @@ fn path_column(path: &Path, scope: &Scope<'_>) -> Option<Column> {
     binds(scope, &root.node.name).then(|| Column::new(Some(variable), &attribute.node.name))
 }
 
+/// The first SELECT item whose `AS` is `name`, and its index.
+fn item_named<'q>(select: &'q Select, name: &SymbolPrimitive) -> Option<(usize, &'q Expr)> {
+    let ProjectionKind::ProjectList(items) = &select.project.node.kind else {
+        return None;
+    };
+    items.iter().enumerate().find_map(|(i, item)| {
+        let ProjectItem::ProjectExpr(item) = &item.node else {
+            return None;
+        };
+        let alias = item.as_alias.as_ref()?;
+        names_match(name, &alias.value).then_some((i, &*item.expr))
+    })
+}
+
+/// Whether `name` is a variable of an enclosing query or a table, and not a FROM variable. Without a
+/// schema, that is what `name` reads, not a column.
+fn is_outside(scope: &Scope<'_>, name: &SymbolPrimitive, catalog: &dyn SharedCatalog) -> bool {
+    !binds(scope, name) && (scope.binds(name) || is_table(name, catalog))
+}
+
+fn is_table(name: &SymbolPrimitive, catalog: &dyn SharedCatalog) -> bool {
+    symprim_to_binding(name).is_ok_and(|name| catalog.resolve_binding_type(&name).is_some())
+}
+
 /// Whether the catalog says that the only table of the FROM has no column `name`.
 fn lacks_column(select: &Select, name: &SymbolPrimitive, catalog: &dyn SharedCatalog) -> bool {
     let Some(FromSource::FromLet(from)) = select.from.as_ref().map(|from| &from.node.source) else {
@@ -234,9 +262,11 @@ struct Nested {
     before_clause: usize,
     /// The reads of the closed clauses that `names` did not have.
     outer: Vec<Column>,
-    /// The names of the SELECT items that are not that variable themselves. Only a sort key and a
-    /// GROUP BY key read them.
-    items: Vec<SymbolPrimitive>,
+    /// The names of the SELECT items that are not that variable themselves, each with whether a
+    /// GROUP BY key can name it: it has an `AS` and no aggregate. A sort key can name any.
+    items: Vec<(SymbolPrimitive, bool)>,
+    /// Whether the last of `items` is open.
+    in_item: bool,
 }
 
 impl<'q, 'a> Reads<'q, 'a> {
@@ -310,20 +340,18 @@ impl<'q, 'a> Reads<'q, 'a> {
 
     /// A sort key or a GROUP BY key that is only the name of a SELECT item is that item, not a
     /// variable of an enclosing query.
-    fn skip_item(&mut self, key: &'q Expr) -> Traverse {
+    fn skip_item(&mut self, key: &'q Expr, is_sort_key: bool) -> Traverse {
         if let (Expr::VarRef(key), Some(query)) = (key, self.nested.last()) {
             let mut items = query.items.iter();
             if key.node.qualifier == ScopeQualifier::Unqualified
-                && items.any(|item| names_match(&key.node.name, &item.value))
+                && items.any(|(item, group_by)| {
+                    (is_sort_key || *group_by) && names_match(&key.node.name, &item.value)
+                })
             {
                 self.skip = Some(&key.node);
             }
         }
         Traverse::Continue
-    }
-
-    fn is_table(&self, name: &SymbolPrimitive) -> bool {
-        symprim_to_binding(name).is_ok_and(|n| self.catalog.resolve_binding_type(&n).is_some())
     }
 }
 
@@ -350,7 +378,7 @@ impl<'q> Visitor<'q> for Reads<'q, '_> {
             let from = self.select.from.as_ref();
             let name = &table.node.name;
             if table.node.qualifier == ScopeQualifier::Unqualified
-                && (self.is_table(name)
+                && (is_table(name, self.catalog)
                     || from.is_some_and(|from| has_table(&from.node.source, name)))
             {
                 self.skip = Some(&table.node);
@@ -401,17 +429,31 @@ impl<'q> Visitor<'q> for Reads<'q, '_> {
             _ => true,
         });
         if let Some(query) = self.nested.last_mut() {
-            query.items.extend(name);
+            query.in_item = name.is_some();
+            query
+                .items
+                .extend(name.map(|name| (name, item.as_alias.is_some())));
+        }
+        Traverse::Continue
+    }
+
+    fn exit_project_expr(&mut self, _: &'q ProjectExpr) -> Traverse {
+        if let Some(query) = self.nested.last_mut() {
+            query.in_item = false;
         }
         Traverse::Continue
     }
 
     fn enter_group_key(&mut self, key: &'q GroupKey) -> Traverse {
-        self.skip_item(&key.expr)
+        // With an `AS`, a key names no item
+        match key.as_alias {
+            Some(_) => Traverse::Continue,
+            None => self.skip_item(&key.expr, false),
+        }
     }
 
     fn enter_sort_spec(&mut self, spec: &'q SortSpec) -> Traverse {
-        self.skip_item(&spec.expr)
+        self.skip_item(&spec.expr, true)
     }
 
     fn enter_graph_match_node(&mut self, node: &'q GraphMatchNode) -> Traverse {
@@ -431,7 +473,15 @@ impl<'q> Visitor<'q> for Reads<'q, '_> {
     }
 
     fn enter_call_agg(&mut self, _: &'q CallAgg) -> Traverse {
-        self.aggregate |= self.nested.is_empty();
+        match self.nested.last_mut() {
+            None => self.aggregate = true,
+            Some(query) if query.in_item => {
+                if let Some((_, group_by)) = query.items.last_mut() {
+                    *group_by = false;
+                }
+            }
+            Some(_) => {}
+        }
         Traverse::Continue
     }
 
@@ -464,8 +514,7 @@ impl<'q> Visitor<'q> for Reads<'q, '_> {
         if binds(self.scope, &var.name) {
             self.read(read);
         } else if self.nested.is_empty() {
-            let outside = self.scope.binds(&var.name) || self.is_table(&var.name);
-            self.other_columns |= !outside;
+            self.other_columns |= !is_outside(self.scope, &var.name, self.catalog);
         }
         Traverse::Continue
     }

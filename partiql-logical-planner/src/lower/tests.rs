@@ -2454,11 +2454,46 @@ fn group_by_alias_of_another_key_when_the_table_has_no_such_column() {
             _ => None,
         });
         let keys = &group_by.expect("a GROUP BY").exprs;
+        assert_eq!(keys.len(), 2, "{keys:?}");
         assert!(
             keys.values()
                 .all(|key| matches!(key, ValueExpr::BinaryExpr(..))),
             "{keys:?}"
         );
+    }
+}
+
+/// A key that has the name of a table is the alias: the table is no column. If the item is a column of
+/// that name, the key is that column, and `b` stays one too.
+#[test]
+fn group_by_alias_that_is_the_name_of_a_table() {
+    let mut catalog = PartiqlCatalog::default();
+    let mut shapes = PartiqlShapeBuilder::default();
+    let int = shapes.new_static(Static::Int);
+    let table = shapes.new_bag_of(int);
+    let _oid = catalog.add_type_entry(TypeEnvEntry::new("dept", &[], table));
+    let catalog = catalog.to_shared_catalog();
+    for (items, by_alias) in [
+        ("1 AS dept, 2 AS b", true),
+        ("t.dept AS dept, 2 AS b", false),
+    ] {
+        let query = format!("SELECT {items} FROM <<>> AS t GROUP BY dept, b");
+        let parsed = partiql_parser::Parser::default()
+            .parse(&query)
+            .expect("parses");
+        for resolution in [VarRefResolution::Dynamic, VarRefResolution::Static] {
+            let planner = LogicalPlanner::with_var_resolution(&catalog, resolution);
+            let plan = planner.lower(&parsed).expect("lowers");
+            let keys = plan.operators().iter().find_map(|op| match op {
+                BindingsOp::GroupBy(group_by) => Some(&group_by.exprs),
+                _ => None,
+            });
+            let keys = keys.expect("a GROUP BY");
+            for name in ["dept", "b"] {
+                let is_literal = matches!(keys.get(name), Some(ValueExpr::Lit(_)));
+                assert_eq!(is_literal, by_alias, "{keys:?}");
+            }
+        }
     }
 }
 

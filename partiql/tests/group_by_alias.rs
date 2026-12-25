@@ -244,6 +244,109 @@ fn variable_of_an_enclosing_query() {
     );
 }
 
+/// Each way the name `b` of a key can be bound, for each kind of SELECT item `b`.
+#[test]
+fn what_binds_the_name_of_the_key() {
+    let subquery = "(SELECT u.v FROM << {'v': t.a} >> AS u)";
+    // `t.a` needs the alias, as it is not a key; `t.b` is the column, and the others are not rows' values.
+    let items = ["t.a", subquery, "1", "o.w", "t.b"];
+    let of_a = "<< {'b': 1, 'n': 2}, {'b': 2, 'n': 1} >>";
+    let by_column = [
+        of_a,
+        of_a,
+        "<< {'b': 1, 'n': 2}, {'b': 1, 'n': 1} >>",
+        "<< {'b': 7, 'n': 2}, {'b': 7, 'n': 1} >>",
+        "<< {'b': 10, 'n': 2}, {'b': 20, 'n': 1} >>",
+    ];
+    let one_group = [
+        of_a,
+        of_a,
+        "<< {'b': 1, 'n': 3} >>",
+        "<< {'b': 7, 'n': 3} >>",
+        "<< {'b': NULL, 'n': 3} >>",
+    ];
+    let mut by_alias = one_group;
+    by_alias[4] = by_column[4];
+    // A row that is a key: the rows of `R` are three values.
+    let by_row = [
+        "<< {'b': 1, 'n': 1}, {'b': 1, 'n': 1}, {'b': 2, 'n': 1} >>",
+        "<< {'b': 1, 'n': 1}, {'b': 1, 'n': 1}, {'b': 2, 'n': 1} >>",
+        "<< {'b': 1, 'n': 1}, {'b': 1, 'n': 1}, {'b': 1, 'n': 1} >>",
+        "<< {'b': 7, 'n': 1}, {'b': 7, 'n': 1}, {'b': 7, 'n': 1} >>",
+        "<< {'b': 10, 'n': 1}, {'b': 20, 'n': 1}, {'b': 10, 'n': 1} >>",
+    ];
+    let outer = "<< {'w': 7} >> AS o";
+    let outer_variable = "<< {'w': 7} >> AS o, << {'x': 7} >> AS b";
+    let outer_column = "<< {'w': 7, 'b': 8} >> AS o";
+    for (outer, rows, expected) in [
+        // A variable of the same FROM is the key.
+        (outer, R.replace("AS t", "AS b"), by_row),
+        // Nothing binds it, or a query around this one may have it as a column: it is a column.
+        (outer, R.to_string(), by_column),
+        (outer, N.to_string(), one_group),
+        (outer_column, R.to_string(), by_column),
+        (outer_column, N.to_string(), one_group),
+        // A variable of a query around this one is no column, so the key is the alias.
+        (outer_variable, R.to_string(), by_alias),
+        (outer_variable, N.to_string(), one_group),
+    ] {
+        let from = if rows.ends_with("AS b") { "b." } else { "t." };
+        for (item, expected) in items.iter().zip(expected) {
+            let item = item.replace("t.", from);
+            let query = format!(
+                "SELECT VALUE s FROM {outer}, (SELECT {item} AS b, COUNT(*) AS n FROM {rows} GROUP BY b) AS s"
+            );
+            check_mode(&query, false, expected);
+            // In strict mode, an attribute that the rows lack can be an error.
+            if !rows.starts_with(N) {
+                check_mode(&query, true, expected);
+            }
+        }
+    }
+}
+
+/// The key is what HAVING reads: the alias, not the variable of the query around this one.
+#[test]
+fn having_of_a_key_that_an_enclosing_query_binds() {
+    let query = |item: &str, key: &str| {
+        format!(
+            "SELECT VALUE (SELECT {item}, COUNT(*) AS n FROM {R} GROUP BY {key}) FROM << {{'x': 7}} >> AS o"
+        )
+    };
+    check(
+        &query("1 AS o", "o HAVING o = 1"),
+        "<< << {'o': 1, 'n': 3} >> >>",
+    );
+    check(
+        &query("t.a AS o", "o HAVING o = 1"),
+        "<< << {'o': 1, 'n': 2} >> >>",
+    );
+    // `o` is not the column `t.o`, so `t.a` is not a key either.
+    check(
+        &query("t.a AS b", "o, b"),
+        "<< << {'b': 1, 'n': 2}, {'b': 2, 'n': 1} >> >>",
+    );
+}
+
+/// A key of a subquery in the item reads the outer `t` only if it is not an item of that subquery.
+#[test]
+fn key_of_a_subquery_in_the_item() {
+    let by_column = "<< {'b': 1, 'n': 2}, {'b': 1, 'n': 1} >>";
+    let by_alias = "<< {'b': 1, 'n': 3} >>";
+    for (item, key, expected) in [
+        ("1 AS t", "t", by_column),
+        ("1 AS t", "t AS g", by_alias),
+        ("COUNT(*) AS t", "t", by_alias),
+    ] {
+        check(
+            &format!(
+                "SELECT (SELECT {item} FROM << 0 >> AS u GROUP BY {key}) AS b, COUNT(*) AS n FROM {R} GROUP BY b"
+            ),
+            expected,
+        );
+    }
+}
+
 /// Without a schema, nothing says that the rows lack `b`, so it is the column.
 #[test]
 fn column_that_no_row_has() {
