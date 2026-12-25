@@ -152,8 +152,11 @@ pub(super) fn build_exec_context(
     Ok(exec_context)
 }
 
-/// The encoded rows, compile time, execution start, and the schema version the rows' graphs and
-/// values of type JSON need (0 for none).
+/// The compile time, execution start, and the schema version the rows' graphs and values of type
+/// JSON need (0 for none).
+pub(super) type Drained = (std::time::Duration, Instant, u32);
+
+/// The encoded rows, and the rest of [`Drained`].
 pub(super) type DrainedSource = (Vec<Vec<u8>>, std::time::Duration, Instant, u32);
 
 /// What a write stores for a source that is one bag, such as `<< 1, 2 >>` or a table's name. The
@@ -180,6 +183,26 @@ pub(super) fn drain_source_rows(
     db: &Arc<HeedDB>,
     capture: &mut DebugCapture,
 ) -> Result<DrainedSource, Box<dyn std::error::Error>> {
+    let mut rows: Vec<Vec<u8>> = Vec::new();
+    // Each retained row is a tight clone (cap == len), so no per-row 4 KiB is held
+    let push = |encoded: &[u8]| {
+        rows.push(encoded.to_vec());
+        Ok(())
+    };
+    let (compile, start, schema) = drain_source(query, bag, debug, graphs, db, capture, push)?;
+    Ok((rows, compile, start, schema))
+}
+
+/// [`drain_source_rows`] that hands each encoded row to `push` and keeps none.
+pub(super) fn drain_source(
+    query: &partiql_logical::LogicalPlan<partiql_logical::BindingsOp>,
+    bag: BagSource,
+    debug: &DebugFlags,
+    graphs: &GraphSettings,
+    db: &Arc<HeedDB>,
+    capture: &mut DebugCapture,
+    mut push: impl FnMut(&[u8]) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<Drained, Box<dyn std::error::Error>> {
     let compile_start = Instant::now();
     let (compiled, catalog_id) = build_compiled(query, debug, Some(Arc::clone(db)), capture)?;
     let compile_time = compile_start.elapsed();
@@ -196,9 +219,7 @@ pub(super) fn drain_source_rows(
         _ => None,
     };
 
-    let mut rows: Vec<Vec<u8>> = Vec::new();
-    // Reused warm across rows (serialize_row clears on entry); each retained row
-    // is a tight clone (cap == len), so no per-row 4 KiB is held.
+    // Reused warm across rows (serialize_row clears on entry)
     let mut scratch: Vec<u8> = Vec::with_capacity(4096);
     let write = GraphWrite {
         limits: graphs.limits,
@@ -212,20 +233,26 @@ pub(super) fn drain_source_rows(
                     r.map_err(|e| format!("Error: {}", StorageError::Execution(engine_error(&e))))?;
                 let codec_error = |e| format!("Error: {}", StorageError::Codec(format!("{e}")));
                 if let Some(slot) = bag_slot {
-                    let push = |encoded: &[u8]| rows.push(encoded.to_vec());
-                    if serialize_bag_elements(&row, slot, &write, &mut scratch, push)
-                        .map_err(codec_error)?
-                    {
+                    let mut pushed = Ok(());
+                    let push = |encoded: &[u8]| {
+                        if pushed.is_ok() {
+                            pushed = push(encoded);
+                        }
+                    };
+                    let is_bag = serialize_bag_elements(&row, slot, &write, &mut scratch, push)
+                        .map_err(codec_error)?;
+                    pushed?;
+                    if is_bag {
                         continue;
                     }
                 }
                 crate::row_codec::serialize_row(&row, &row_shape, &write, &mut scratch)
                     .map_err(codec_error)?;
-                rows.push(scratch.clone());
+                push(&scratch)?;
             }
         }
         Err(e) => return Err(format!("Execution setup error: {}", engine_error(&e)).into()),
     }
     let schema = crate::row_codec::take_schema();
-    Ok((rows, compile_time, exec_start, schema))
+    Ok((compile_time, exec_start, schema))
 }

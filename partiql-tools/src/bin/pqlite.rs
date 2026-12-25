@@ -392,6 +392,11 @@ fn print_help() {
     println!("  .exit         Exit the REPL (alias: .quit)");
     println!();
     println!("To run a query, type any PartiQL statement ending in ';' and press Enter.");
+    println!(
+        "Statements that write need a database file: CREATE TABLE t [AS (query)], INSERT INTO t,"
+    );
+    println!("UPDATE t SET a = 1 [WHERE ...], DELETE FROM t [WHERE ...], and CREATE and DROP");
+    println!("PROPERTY GRAPH. UPDATE and DELETE without WHERE change every row.");
     println!("Several ';'-separated statements in one entry run in order; the first");
     println!("failing statement stops the rest of that entry.");
     println!("Available table functions:");

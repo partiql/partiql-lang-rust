@@ -1719,20 +1719,16 @@ mod tests {
         assert_eq!(lookups(&session).0, 0);
     }
 
-    /// None of these parse. One that does must count its write
-    /// ([`HeedDB::table_writes`]) before it runs, or a kept graph stays after its rows change.
+    /// None of these parse. One that does must count its write (`HeedDB::count_write`) before it
+    /// runs, or a kept graph stays after its rows change.
     #[test]
-    fn no_statement_changes_or_removes_rows() {
+    fn no_other_statement_changes_or_removes_rows() {
         let (_dir, session) = open_people();
         for statement in [
             "DROP TABLE person",
             "DROP TABLE person RESTRICT",
             "DROP TABLE person CASCADE",
             "DROP TABLE IF EXISTS person",
-            "DELETE FROM person",
-            "DELETE FROM person AS p WHERE p.id = 1",
-            "UPDATE person AS p SET p.id = 3 WHERE p.id = 1",
-            "UPDATE person SET id = 3",
             "UPSERT INTO person SELECT * FROM << {'id': 1} >>",
             "REPLACE INTO person SELECT * FROM << {'id': 1} >>",
             "TRUNCATE TABLE person",
@@ -1748,6 +1744,134 @@ mod tests {
             rows(&session, "SELECT VALUE p.id FROM person AS p"),
             "<< 1, 2 >>"
         );
+    }
+
+    /// Each statement leaves as many rows as before it, or the same last row, so only the count of
+    /// writes tells the versions of the table apart.
+    #[test]
+    fn a_changed_or_deleted_row_builds_the_graph_again() {
+        let (dir, session) = open_people();
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        run(&session, "DELETE FROM knows").unwrap();
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        run(&session, "UPDATE person SET id = 7 WHERE id = 1").unwrap();
+        assert_eq!(rows(&session, IDS), "[ 2, 7 ]");
+        run(&session, "DELETE FROM person WHERE id = 7").unwrap();
+        assert_eq!(rows(&session, IDS), "[ 2 ]");
+        // The new row takes the id of the deleted one
+        run(&session, "DELETE FROM person WHERE id = 2").unwrap();
+        run(&session, "INSERT INTO person << {'id': 8} >>").unwrap();
+        assert_eq!(rows(&session, IDS), "[ 8 ]");
+        assert_eq!(lookups(&session).0, 0);
+
+        // A statement that changes no row, or fails, keeps the graph
+        run(&session, "UPDATE person SET id = 9 WHERE id = 1").unwrap();
+        run(&session, "DELETE FROM person WHERE id = 1").unwrap();
+        run(&session, "UPDATE person SET id.x = 9").unwrap_err();
+        assert_eq!(rows(&session, IDS), "[ 8 ]");
+        assert_eq!(lookups(&session).0, 1);
+
+        drop(session);
+        let path = dir.path().join("g.pqlite");
+        let session = PqliteSession::open(&path, DebugFlags::default()).unwrap();
+        assert_eq!(rows(&session, IDS), "[ 8 ]");
+    }
+
+    /// A graph whose rows break a rule fails until DELETE or UPDATE repairs them.
+    #[test]
+    fn deletes_and_updates_break_and_repair_a_graph() {
+        let (_dir, session) = open_people();
+        let edges = "SELECT * FROM (g MATCH -[e]->) AS m";
+        assert_eq!(run(&session, edges), Ok(1));
+        // An edge without its vertex
+        run(&session, "DELETE FROM person WHERE id = 2").unwrap();
+        assert!(run(&session, edges).unwrap_err().contains("22G0L"));
+        run(&session, "DELETE FROM knows WHERE dst = 2").unwrap();
+        assert_eq!(run(&session, edges), Ok(0));
+        // Two vertices with one key
+        run(&session, "INSERT INTO person << {'id': 1}, {'id': 3} >>").unwrap();
+        assert!(run(&session, edges)
+            .unwrap_err()
+            .contains("have the same KEY"));
+        let repair = "DELETE FROM person WHERE id = 1";
+        run(&session, repair).unwrap();
+        assert_eq!(rows(&session, IDS), "[ 3 ]");
+        // A key that is NULL
+        run(&session, "INSERT INTO person << {'id': NULL} >>").unwrap();
+        run(&session, IDS).unwrap_err();
+        run(&session, "UPDATE person SET id = 4 WHERE id IS NULL").unwrap();
+        assert_eq!(rows(&session, IDS), "[ 3, 4 ]");
+    }
+
+    /// A statement can read the graph whose tables it changes.
+    #[test]
+    fn a_delete_reads_the_graph_of_its_table() {
+        let (_dir, session) = open_people();
+        let isolated = "DELETE FROM knows WHERE dst IN \
+                        (SELECT VALUE v.id FROM GRAPH_TABLE (g MATCH ()->(b) COLUMNS (b.id AS id)) AS v)";
+        run(&session, isolated).unwrap();
+        assert_eq!(run(&session, "SELECT * FROM (g MATCH -[e]->) AS m"), Ok(0));
+        let swap = "UPDATE person SET id = (SELECT v.id FROM \
+                    GRAPH_TABLE (g MATCH (a) COLUMNS (a.id AS id)) AS v WHERE v.id <> person.id)";
+        run(&session, swap).unwrap();
+        assert_eq!(
+            rows(&session, "SELECT VALUE p.id FROM person AS p"),
+            "<< 2, 1 >>"
+        );
+    }
+
+    /// Stored graphs move inside their rows and tables, so their places name other graphs.
+    #[test]
+    fn a_stored_graph_is_read_again_after_its_row_changes() {
+        let (dir, session) = open();
+        let input = dir.path().join("g.ion");
+        let rows_of_graphs = "{id: 1, g: $graph::{nodes: [{id: a}], edges: []}} \
+             {id: 2, g: $graph::{nodes: [{id: a}, {id: b}], edges: [{id: e, ends: (a -> b)}]}}";
+        std::fs::write(&input, rows_of_graphs).unwrap();
+        let read = format!("SELECT * FROM read('{}') AS r", input.display());
+        run_each(&session, &[&format!("CREATE TABLE s AS ({read})")]);
+        let nodes = "SELECT r.id, COUNT(*) AS n FROM s AS r, (r.g MATCH (a)) AS m GROUP BY r.id";
+        let count = |id: &str| rows(&session, &format!("{nodes} HAVING r.id = {id}"));
+        assert_eq!(count("1"), "<< { 'id': 1, 'n': 1 } >>");
+        assert_eq!(count("2"), "<< { 'id': 2, 'n': 2 } >>");
+        // Each graph takes the place of the other
+        let other = "(SELECT o.g FROM s AS o WHERE o.id <> s.id)";
+        run(&session, &format!("UPDATE s SET g = {other}")).unwrap();
+        assert_eq!(count("1"), "<< { 'id': 1, 'n': 2 } >>");
+        assert_eq!(count("2"), "<< { 'id': 2, 'n': 1 } >>");
+        // Its bytes stay as they are when a change comes after it, or before it
+        run(&session, "UPDATE s SET id = 'longer', x = 1 WHERE id = 1").unwrap();
+        assert_eq!(count("'longer'"), "<< { 'id': 'longer', 'n': 2 } >>");
+        run(&session, "UPDATE s SET x = [g], g = MISSING WHERE id = 2").unwrap();
+        run(&session, "UPDATE s SET x[1] = 0, id = 3 WHERE id = 2").unwrap();
+        run(&session, "UPDATE s SET g = x[0] WHERE id = 3").unwrap();
+        run(&session, "DELETE FROM s WHERE id = 'longer'").unwrap();
+        assert_eq!(count("3"), "<< { 'id': 3, 'n': 1 } >>");
+    }
+
+    /// A write that this session does not make drops the stored graphs of its own table only.
+    #[test]
+    fn a_write_of_another_connection_keeps_the_stored_graphs_of_other_tables() {
+        let (dir, session) = open();
+        let input = dir.path().join("g.ion");
+        std::fs::write(&input, "{g: $graph::{nodes: [{id: a}], edges: []}}").unwrap();
+        for table in ["t", "u"] {
+            let read = format!("SELECT * FROM read('{}') AS r", input.display());
+            run_each(&session, &[&format!("CREATE TABLE {table} AS ({read})")]);
+        }
+        let read = |table: &str| {
+            let before = lookups(&session);
+            let nodes = format!("SELECT * FROM {table} AS r, (r.g MATCH (a)) AS m");
+            assert_eq!(run(&session, &nodes), Ok(1));
+            let after = lookups(&session);
+            (after.0 - before.0, after.1 - before.1)
+        };
+        assert_eq!([read("t"), read("u")], [(0, 1), (0, 1)]);
+        assert_eq!([read("t"), read("u")], [(1, 0), (1, 0)]);
+        // Past the session, as another process writes
+        let writer = db(&session).open_table_for_append("t").unwrap();
+        writer.commit().unwrap();
+        assert_eq!([read("t"), read("u")], [(0, 1), (1, 0)]);
     }
 
     /// The places that can read a clock, by file: a statement that reaches a new one may give
@@ -2079,6 +2203,74 @@ mod tests {
                 "{engine_error}"
             );
             assert_eq!(run(&session, MATCH_G), Err(engine_error));
+        }
+    }
+
+    /// Each session, on 1 and on 8 threads, gives the graph of the tables as they are after each
+    /// statement, over tables of several parts.
+    #[test]
+    fn updates_and_deletes_change_the_graph_on_any_number_of_threads() {
+        let (_dir, session) = open();
+        let on = |threads| PqliteSession {
+            db: session.db.clone(),
+            debug: DebugFlags::default(),
+            graphs: GraphSettings::default().with_build_threads(threads),
+        };
+        let sessions = [on(1), on(8)];
+        run_each(&session, &["CREATE TABLE v", "CREATE TABLE e"]);
+        let n = 20_000i64;
+        let append = |table: &str, row: &dyn Fn(i64) -> Vec<(&'static str, i64)>| {
+            let mut writer = db(&session).open_table_for_append(table).unwrap();
+            for i in 0..n {
+                writer.push_row(&row_of(row(i))).unwrap();
+            }
+            writer.commit().unwrap();
+        };
+        append("v", &|i| vec![("id", i), ("n", 1)]);
+        append("e", &|i| vec![("id", i), ("s", i), ("d", (i + 1) % n)]);
+        let create = "CREATE PROPERTY GRAPH g VERTEX TABLES (v KEY (id)) EDGE TABLES (e KEY (id) \
+                      SOURCE KEY (s) REFERENCES v (id) DESTINATION KEY (d) REFERENCES v (id))";
+        run_each(&session, &[create]);
+        let sums = "SELECT COUNT(*) AS c, SUM(r.n) AS n, SUM(r.d) AS d FROM GRAPH_TABLE (g \
+                    MATCH (a)-[e]->(b) COLUMNS (a.n AS n, e.d AS d)) AS r";
+        let all = n * (n - 1) / 2;
+        // Every tenth edge goes: 1,000 that start at an `n` of 2, and 1,000 at an `n` of 1
+        let kept = n - n / 10;
+        let tenths: i64 = (0..n).step_by(10).map(|i| i + 1).sum();
+        for (statement, count, n_sum, d_sum) in [
+            ("UPDATE v SET n = 2 WHERE id < 10000", n, n + 10_000, all),
+            (
+                "DELETE FROM e WHERE id % 10 = 0",
+                kept,
+                n + 7_000,
+                all - tenths,
+            ),
+            (
+                "DELETE FROM v WHERE id >= 20000",
+                kept,
+                n + 7_000,
+                all - tenths,
+            ),
+            ("UPDATE e SET d = 0 WHERE id >= 10000", kept, n + 7_000, {
+                (0..10_000).filter(|i| i % 10 != 0).map(|i| i + 1).sum()
+            }),
+        ] {
+            run(&session, statement).unwrap();
+            let expected = format!("<< {{ 'c': {count}, 'n': {n_sum}, 'd': {d_sum} }} >>");
+            for session in &sessions {
+                assert_eq!(rows(session, sums), expected, "{statement}");
+            }
+            let (by_rows, by_engine) = both_ways(&session, usize::MAX);
+            assert!(by_rows == Some(by_engine.unwrap()), "{statement}");
+        }
+        // A vertex that an edge needs is gone
+        run(&session, "DELETE FROM v WHERE id = 15001").unwrap();
+        let [one, eight] = sessions.each_ref().map(|s| run(s, sums).unwrap_err());
+        assert_eq!(one, eight);
+        assert!(one.contains("22G0L"), "{one}");
+        run(&session, "DELETE FROM e WHERE s = 15001").unwrap();
+        for session in &sessions {
+            assert!(rows(session, sums).contains(&format!("'c': {}", kept - 1)));
         }
     }
 

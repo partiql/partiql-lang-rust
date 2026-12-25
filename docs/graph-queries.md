@@ -569,7 +569,8 @@ of an earlier `FROM` item gains from it. The results, the errors and the work bu
 either way. The first node may have a label expression, as in `(a:Person WHERE a.id = 4)`: the path
 tests it on the nodes the index gives. A graph value keeps the indexes of at most 16 reads per
 mode, and frees them when the value is dropped. A read past that, or of a property name longer than
-1,024 bytes, scans.
+1,024 bytes, scans. All of this holds for the `(g MATCH ...)` form too. There a first node whose
+`WHERE` reads another variable or a whole payload also scans.
 
 Here the `GRAPH_TABLE` runs once per row of `t`, and from the second row on, its start comes from
 the index of `name`:

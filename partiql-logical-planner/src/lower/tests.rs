@@ -646,23 +646,123 @@ fn test_insert_inner_source_resolves_through_existing_path() {
 }
 
 #[test]
-fn test_legacy_lower_rejects_insert() {
+fn test_legacy_lower_rejects_dml() {
     // Same back-compat contract as the DDL arms: the legacy `lower` shim must
     // reject DML with the uniform error, not silently change its return type.
-    // INSERT is surfaced via `lower_statement`.
+    // DML is surfaced via `lower_statement`.
     let catalog = PartiqlCatalog::default().to_shared_catalog();
-    let parsed = partiql_parser::Parser::default()
-        .parse("INSERT INTO t SELECT a FROM foo")
-        .expect("Expect successful parse");
-    let planner = LogicalPlanner::new(&catalog);
-    let errs = planner
-        .lower(&parsed)
-        .expect_err("legacy lower() must reject INSERT")
-        .errors;
-    assert_matches!(
-        errs.as_slice(),
-        [AstTransformError::NotYetImplemented(msg)] if msg == "DML statement lowering"
-    );
+    for statement in [
+        "INSERT INTO t SELECT a FROM foo",
+        "DELETE FROM t",
+        "UPDATE t SET a = 1",
+    ] {
+        let parsed = partiql_parser::Parser::default()
+            .parse(statement)
+            .expect("Expect successful parse");
+        let planner = LogicalPlanner::new(&catalog);
+        let errs = planner
+            .lower(&parsed)
+            .expect_err("legacy lower() must reject DML")
+            .errors;
+        assert_matches!(
+            errs.as_slice(),
+            [AstTransformError::NotYetImplemented(msg)] if msg == "DML statement lowering"
+        );
+    }
+}
+
+/// The statement `sql` as the VM's planner lowers it, with a catalog that has the table `t`.
+fn lower_dml(sql: &str) -> std::result::Result<logical::LogicalStatement, String> {
+    let mut catalog = PartiqlCatalog::default();
+    let _ = catalog.add_type_entry(TypeEnvEntry::new("t", &[], PartiqlShape::Dynamic));
+    let catalog = catalog.to_shared_catalog();
+    let parsed = partiql_parser::Parser::default().parse(sql).expect("parse");
+    LogicalPlanner::with_var_resolution(&catalog, VarRefResolution::Static)
+        .lower_statement(&parsed.statements[0])
+        .map_err(|e| e.errors[0].to_string())
+}
+
+#[test]
+fn test_delete_reads_the_positions_of_its_rows() {
+    let statement = lower_dml("DELETE FROM T AS x WHERE x.a > 1").expect("lower");
+    let logical::LogicalStatement::Delete { table_name, query } = statement else {
+        panic!("{statement:?}");
+    };
+    assert_eq!(table_name, BindingsName::CaseInsensitive("T".into()));
+    let [BindingsOp::Scan(scan), BindingsOp::Filter(_), BindingsOp::ProjectValue(value), BindingsOp::Sink] =
+        query.operators().as_slice()
+    else {
+        panic!("{query:?}");
+    };
+    assert_eq!(scan.as_key, "x");
+    assert_eq!(scan.at_key.as_deref(), Some(logical::ROW_POSITION));
+    assert_matches!(&value.expr, ValueExpr::VarRef(BindingsName::CaseSensitive(name), VarRefType::Local)
+        if name == logical::ROW_POSITION);
+}
+
+#[test]
+fn test_update_reads_the_positions_and_the_values() {
+    let sql = "UPDATE t SET a = b, \"C\".d['E'][2].f = MISSING";
+    let statement = lower_dml(sql).expect("lower");
+    let logical::LogicalStatement::Update { targets, query, .. } = statement else {
+        panic!("{statement:?}");
+    };
+    let targets: Vec<String> = targets.iter().map(|t| t.to_string()).collect();
+    assert_eq!(targets, ["a", r#""C".d."E"[2].f"#]);
+    let columns: Vec<&str> = project_exprs(&query)
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert_eq!(columns, ["0", "1", "2"]);
+    // An unqualified name is an attribute of the row
+    assert_eq!(project_exprs(&query)[1].1, attr("t", "b"));
+}
+
+#[test]
+fn test_update_targets_may_not_overlap() {
+    for (targets, overlap) in [
+        ("a = 1, a = 2", true),
+        ("a = 1, A = 2", true),
+        ("a = 1, \"A\" = 2", true),
+        ("\"a\" = 1, \"A\" = 2", false),
+        ("a = 1, a.b = 2", true),
+        ("a[1].b = 1, a[1] = 2", true),
+        ("a[1] = 1, a[2] = 2", false),
+        ("a.b = 1, a.c = 2, b.b = 3", false),
+        ("a.b = 1, a['B'] = 2", true),
+    ] {
+        let lowered = lower_dml(&format!("UPDATE t SET {targets}"));
+        match overlap {
+            true => assert!(lowered.unwrap_err().contains("overlap"), "{targets}"),
+            false => assert!(lowered.is_ok(), "{targets}: {lowered:?}"),
+        }
+    }
+}
+
+#[test]
+fn test_dml_forms_that_are_refused() {
+    for (sql, error) in [
+        (
+            "DELETE FROM s.t",
+            "DELETE target other than a bare table name",
+        ),
+        (
+            "UPDATE s.t SET a = 1",
+            "UPDATE target other than a bare table name",
+        ),
+        (
+            "DELETE FROM t WHERE COUNT(*) > 1",
+            "cannot have an aggregate function",
+        ),
+        (
+            "UPDATE t SET a = MAX(b)",
+            "cannot have an aggregate function",
+        ),
+    ] {
+        let message = lower_dml(sql).expect_err(sql);
+        assert!(message.contains(error), "{sql}: {message}");
+    }
+    lower_dml("UPDATE t SET a = (SELECT MAX(x.b) AS m FROM t AS x)").expect("in a subquery");
 }
 
 #[test]
@@ -854,9 +954,59 @@ fn test_static_graph_pattern_predicate_sees_pattern_binding() {
     let plan = lower_static("SELECT x.n FROM (g MATCH (n WHERE n.a = 1)) AS x").expect("lower");
     let plan = format!("{plan:?}");
     assert!(
-        plan.contains(r#"Path(VarRef(CaseInsensitive("n"), Local), [Key(CaseInsensitive("a"))])"#),
+        plan.contains(
+            r#"Path(VarRef(CaseInsensitive("n"), GraphElement), [Key(CaseInsensitive("a"))])"#
+        ),
         "{plan}"
     );
+}
+
+// In the (g MATCH ...) form, the WHERE of an element pattern marks the property reads of its own
+// variable. The other references stay names, since an engine may test a WHERE in place that reads
+// only its own element.
+#[test]
+fn match_form_marks_the_reads_of_its_own_element() {
+    for resolution in [VarRefResolution::Static, VarRefResolution::Dynamic] {
+        let catalog = PartiqlCatalog::default().to_shared_catalog();
+        let elements = |pattern: &str| {
+            let query = format!("SELECT * FROM (g MATCH {pattern})");
+            let parsed = partiql_parser::Parser::default()
+                .parse(&query)
+                .expect("parse");
+            let plan = LogicalPlanner::with_var_resolution(&catalog, resolution)
+                .lower(&parsed)
+                .expect("lower");
+            format!("{plan:?}").matches("GraphElement)").count()
+        };
+        for (pattern, marked) in [
+            ("(a WHERE a.x = 1)", 1),
+            ("(a WHERE A.x = 1 AND a['y'] > 2)", 2),
+            ("(a) -[e WHERE e.x = 1]-> (b)", 1),
+            ("(a) (-[e WHERE e.x = 1]-> ()){1,3} (b)", 1),
+            ("(a) -> (b WHERE a.x = 1)", 0),
+            ("(a) -> (b WHERE a.x = b.x)", 1),
+            ("(a) -> (WHERE a.x = 1)", 0),
+            // The whole payload, and a read inside a subquery
+            ("(a WHERE a = 1)", 0),
+            (
+                "(a WHERE EXISTS (SELECT 1 FROM <<1>> AS t WHERE a.x = t))",
+                0,
+            ),
+            // A read inside another graph match, which has names of its own
+            ("(a WHERE EXISTS((g MATCH (b WHERE a.x = 1))))", 0),
+            (
+                "(a WHERE EXISTS((g MATCH (b WHERE b.x = 1))) AND a.x = 1)",
+                2,
+            ),
+            // A variable declared twice
+            ("(a WHERE a.x = 1) -> (a)", 1),
+            // A name that two variables have
+            (r#"("A") -> ("a" WHERE a.x = 1)"#, 0),
+            ("(a) -> (b) WHERE a.x = 1", 0),
+        ] {
+            assert_eq!(elements(pattern), marked, "{pattern}");
+        }
+    }
 }
 
 #[test]
