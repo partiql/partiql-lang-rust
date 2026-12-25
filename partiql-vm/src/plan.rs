@@ -452,6 +452,8 @@ pub struct PartiQLVM {
     /// The work of every graph match of one run, against one limit, as in `partiql-eval`.
     graph_work: Rc<GraphWork>,
     max_graph_bindings: usize,
+    /// [`ExecutionContext::with_match_elements`].
+    match_elements: bool,
     /// The first of the banks of graph matches (one each, for its rows), then of group
     /// aggregates (one each, for its lists).
     graph_banks: usize,
@@ -549,6 +551,7 @@ impl PartiQLVM {
             graph_frames: Vec::new(),
             graph_work: Rc::new(GraphWork::new(max_graph_bindings)),
             max_graph_bindings,
+            match_elements: exec_context.match_elements(),
             graph_banks,
             json_scratch: Vec::new(),
             json_clock: query_clock(exec_context)?,
@@ -712,6 +715,7 @@ impl PartiQLVM {
         self.table_functions = exec_context.table_functions().clone();
         self.max_graph_bindings = exec_context.max_graph_bindings();
         self.join_share = join_share(&self.compiled, exec_context);
+        self.match_elements = exec_context.match_elements();
         self.json_clock = query_clock(exec_context)?;
         self.json_limits = PathLimits::default().with_max_steps(exec_context.max_json_steps());
         self.bind_cursors(exec_context)?;

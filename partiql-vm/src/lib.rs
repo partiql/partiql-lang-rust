@@ -30,7 +30,7 @@ pub mod value;
 // Catalog Support
 pub use catalog::{
     CompilationCatalog, CompilationContext, ExecutionCatalog, ExecutionContext,
-    DEFAULT_MAX_JOIN_MEMORY,
+    DEFAULT_MAX_JOIN_MEMORY, MATCH_ELEMENTS,
 };
 
 // Compilation & Execution

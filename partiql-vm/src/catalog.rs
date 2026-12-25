@@ -331,6 +331,10 @@ impl Default for CompilationContext {
 /// The default of [`ExecutionContext::max_join_memory`]: 1 GiB (EXPERIMENTAL).
 pub const DEFAULT_MAX_JOIN_MEMORY: usize = 1 << 30;
 
+/// The attribute that [`ExecutionContext::with_match_elements`] adds to a match's row
+/// (EXPERIMENTAL). It starts with a NUL to stay clear of the names that queries use.
+pub const MATCH_ELEMENTS: &str = "\0elements";
+
 /// Registry that maps CatalogIds to ExecutionCatalog instances.
 ///
 /// Used during query execution to resolve CatalogIds (from ObjectIds in the compiled plan)
@@ -353,6 +357,7 @@ pub struct ExecutionContext {
     max_graph_bindings: usize,
     /// [`ExecutionContext::max_join_memory`].
     max_join_memory: usize,
+    match_elements: bool,
     /// The query clock, or `None` for the system clock when the query starts.
     now: Option<partiql_value::DateTime>,
     /// [`ExecutionContext::max_json_steps`].
@@ -367,6 +372,7 @@ impl ExecutionContext {
             table_functions: HashMap::new(),
             max_graph_bindings: partiql_graph::DEFAULT_MAX_GRAPH_BINDINGS,
             max_join_memory: DEFAULT_MAX_JOIN_MEMORY,
+            match_elements: false,
             now: None,
             max_json_steps: partiql_json::path::DEFAULT_MAX_JSON_STEPS,
         }
@@ -429,6 +435,27 @@ impl ExecutionContext {
     /// The most memory, in bytes, that the hash joins of one query may use to keep rows and keys (EXPERIMENTAL).
     pub fn max_join_memory(&self) -> usize {
         self.max_join_memory
+    }
+
+    /// The same context, where each row that a graph match gives has one more attribute,
+    /// [`MATCH_ELEMENTS`] (EXPERIMENTAL): the elements its paths are made of. It is a list with
+    /// one list for each path pattern, in the order the statement writes them, which is empty when
+    /// the row has no path for that pattern. Each holds the path's elements in path order: a node,
+    /// then an edge and a node for each step, with the ones that no variable names. A node is its
+    /// number among the graph's nodes, and an edge its number among the edges.
+    ///
+    /// It is for a tool that shows what a query matched. The matches and the work they charge
+    /// stay the same, but each row takes more memory. A match that only counts has no paths: a row
+    /// that stands for all the matches of one group has an empty list.
+    #[must_use]
+    pub fn with_match_elements(mut self) -> Self {
+        self.match_elements = true;
+        self
+    }
+
+    /// Whether [`ExecutionContext::with_match_elements`] is on.
+    pub(crate) fn match_elements(&self) -> bool {
+        self.match_elements
     }
 
     /// Register a table function by name.
