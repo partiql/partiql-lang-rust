@@ -404,8 +404,11 @@ impl ProvenWhere {
 }
 
 /// A test of whether the WHERE of each of `filters` is true at a node, or `None` when one of them has
-/// no proof in `proven`. The caller tests the label of the node pattern first. The test gives `None`
-/// for a node that breaks the proof.
+/// no proof in `proven`. The test gives `None` for a node that breaks the proof.
+///
+/// Unlike [`ProvenWhere::test`], it does not test the label of the node pattern, which would read
+/// each node once more. The caller must give it only nodes that the label admits: at any other node
+/// the answer may be wrong. A debug build checks this at every node.
 pub fn proven_where<'a, G: NodePayloads + ?Sized>(
     proven: &'a ProvenKernels,
     graph: &'a G,

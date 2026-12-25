@@ -977,6 +977,7 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
         let mut heads = vec![];
         let mut broken = false;
         let mut visit = |node: S::Node, admitted: bool| {
+            // The proof holds only at the nodes that the label admits.
             if admitted {
                 match test(node.to_u64()) {
                     Some(true) => heads.push(node),
@@ -1000,7 +1001,7 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
                 visit(node, self.label_matches(&spec.label, Elem::Node(node)))
             })
         });
-        if broken || done.is_err() {
+        if broken || done.is_err() || self.stopped.get().is_some() {
             return None;
         }
         MatchStats::add(&self.stats.nodes_tested, read);
@@ -1266,13 +1267,16 @@ mod tests {
         host
     }
 
+    /// The heads and counts of `(a:label WHERE ...)` over ten nodes labeled B, nothing, A and B, or A,
+    /// in turn. The WHERE is true for two nodes with label A.
     fn heads_of(
         host: &TestHost,
         label: LabelFilter<StringGraphTypes>,
     ) -> (Option<Vec<GNodeId>>, MatchStats) {
         let mut g = GraphBuilder::new();
         for i in 0..10 {
-            g = g.node(format!("n{i}"), ["A"], None);
+            let labels: &[&str] = [&["B"][..], &[], &["A", "B"], &["A"]][i % 4];
+            g = g.node(format!("n{i}"), labels.iter().copied(), None);
         }
         let g = g.build().expect("graph");
         let engine = SimpleGraphEngine::new(g.topology(), host);
@@ -1294,23 +1298,32 @@ mod tests {
     #[test]
     fn a_proven_where_gives_the_scan_at_every_limit() {
         let named = |l: &str| LabelFilter::Named(l.to_string());
+        let counts = |s: &MatchStats| [s.work.get(), s.nodes_tested.get(), s.paths.get()];
+        // Each label with how many of the ten nodes it admits.
+        let labels = [
+            (LabelFilter::Always, 10),
+            (named("A"), 4),
+            (named("None"), 0),
+            (LabelFilter::Never, 0),
+            (LabelFilter::AnyLabel, 7),
+            (LabelFilter::Negated(Box::new(named("A"))), 6),
+        ];
         for limit in (0..=53).chain([usize::MAX]) {
-            for label in [
-                LabelFilter::Always,
-                named("A"),
-                named("None"),
-                LabelFilter::Never,
-                LabelFilter::AnyLabel,
-                LabelFilter::Negated(Box::new(named("A"))),
-            ] {
-                let scanned = heads_of(&seeded_host(limit, false), label.clone());
-                let mut host = seeded_host(limit, false);
-                host.proven = true;
-                let proven = heads_of(&host, label);
-                assert_eq!(proven.0, scanned.0, "limit {limit}");
-                assert_eq!(proven.1.work.get(), scanned.1.work.get(), "limit {limit}");
-                assert_eq!(proven.1.nodes_tested.get(), scanned.1.nodes_tested.get());
-                assert_eq!(proven.1.paths.get(), scanned.1.paths.get());
+            for (label, admitted) in &labels {
+                // Node 6 has label A. A proof that it breaks is given up, and the scan runs.
+                for broken_at in [None, Some(6)] {
+                    let scanned = heads_of(&seeded_host(limit, false), label.clone());
+                    let mut host = seeded_host(limit, false);
+                    host.proven = true;
+                    host.broken_at = broken_at;
+                    let proven = heads_of(&host, label.clone());
+                    let what = format!("{label:?}, limit {limit}, broken at {broken_at:?}");
+                    assert_eq!(proven.0, scanned.0, "{what}");
+                    assert_eq!(counts(&proven.1), counts(&scanned.1), "{what}");
+                    if limit == usize::MAX && broken_at.is_none() {
+                        assert_eq!(host.proven_tests.get(), *admitted, "{what}");
+                    }
+                }
             }
         }
     }

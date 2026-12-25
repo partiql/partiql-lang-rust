@@ -98,7 +98,10 @@ pub trait GraphHost {
         &self,
         variable: &str,
         filters: &[FilterId],
-    ) -> Option<impl Fn(u64) -> Option<bool>> {
+    ) -> Option<impl Fn(u64) -> Option<bool>>
+    where
+        Self: Sized,
+    {
         let _ = (variable, filters);
         None::<fn(u64) -> Option<bool>>
     }
