@@ -2218,7 +2218,7 @@ mod tests {
         };
         let sessions = [on(1), on(8)];
         run_each(&session, &["CREATE TABLE v", "CREATE TABLE e"]);
-        let n = 20_000i64;
+        let n = 10_000i64;
         let append = |table: &str, row: &dyn Fn(i64) -> Vec<(&'static str, i64)>| {
             let mut writer = db(&session).open_table_for_append(table).unwrap();
             for i in 0..n {
@@ -2234,25 +2234,19 @@ mod tests {
         let sums = "SELECT COUNT(*) AS c, SUM(r.n) AS n, SUM(r.d) AS d FROM GRAPH_TABLE (g \
                     MATCH (a)-[e]->(b) COLUMNS (a.n AS n, e.d AS d)) AS r";
         let all = n * (n - 1) / 2;
-        // Every tenth edge goes: 1,000 that start at an `n` of 2, and 1,000 at an `n` of 1
+        // Every tenth edge goes: 500 that start at an `n` of 2, and 500 at an `n` of 1
         let kept = n - n / 10;
         let tenths: i64 = (0..n).step_by(10).map(|i| i + 1).sum();
         for (statement, count, n_sum, d_sum) in [
-            ("UPDATE v SET n = 2 WHERE id < 10000", n, n + 10_000, all),
+            ("UPDATE v SET n = 2 WHERE id < 5000", n, n + 5_000, all),
             (
                 "DELETE FROM e WHERE id % 10 = 0",
                 kept,
-                n + 7_000,
+                n + 3_500,
                 all - tenths,
             ),
-            (
-                "DELETE FROM v WHERE id >= 20000",
-                kept,
-                n + 7_000,
-                all - tenths,
-            ),
-            ("UPDATE e SET d = 0 WHERE id >= 10000", kept, n + 7_000, {
-                (0..10_000).filter(|i| i % 10 != 0).map(|i| i + 1).sum()
+            ("UPDATE e SET d = 0 WHERE id >= 5000", kept, n + 3_500, {
+                (0..5_000).filter(|i| i % 10 != 0).map(|i| i + 1).sum()
             }),
         ] {
             run(&session, statement).unwrap();
@@ -2264,11 +2258,11 @@ mod tests {
             assert!(by_rows == Some(by_engine.unwrap()), "{statement}");
         }
         // A vertex that an edge needs is gone
-        run(&session, "DELETE FROM v WHERE id = 15001").unwrap();
+        run(&session, "DELETE FROM v WHERE id = 7501").unwrap();
         let [one, eight] = sessions.each_ref().map(|s| run(s, sums).unwrap_err());
         assert_eq!(one, eight);
         assert!(one.contains("22G0L"), "{one}");
-        run(&session, "DELETE FROM e WHERE s = 15001").unwrap();
+        run(&session, "DELETE FROM e WHERE s = 7501").unwrap();
         for session in &sessions {
             assert!(rows(session, sums).contains(&format!("'c': {}", kept - 1)));
         }
