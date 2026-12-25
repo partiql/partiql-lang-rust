@@ -863,8 +863,8 @@ impl<'q> Emitter<'q> {
     /// one row), so an empty sorter jumps to `last` rather than `done`. A group's keys are
     /// those of its first record (`1` and `1.0` are one group).
     ///
-    /// Unless the query needs every row of a group (`group_steps`), SorterInsert makes a record only of a
-    /// group's first row, and steps the group's accumulators with each row, while there is room for groups.
+    /// Unless the query needs every row of a group (`group_steps`), SorterInsert may step a group's
+    /// accumulators with a row in place of making it a record.
     ///
     /// When the aggregates need no record after its row (`needs_no_records`), the sorter keeps none:
     /// ```text
@@ -925,6 +925,7 @@ impl<'q> Emitter<'q> {
                 sorter_id,
                 src_reg: agg.insert,
                 reg_count: agg.record_exprs.len() as u16,
+                key_reg: agg.eqg_keys,
                 weight,
                 group: group_steps(agg).map(Box::new),
             });
@@ -1049,6 +1050,7 @@ impl<'q> Emitter<'q> {
                 sorter_id,
                 src_reg: sort.insert,
                 reg_count: key_count + sort.payload.len() as u16,
+                key_reg: 0,
                 weight: None,
                 group: None,
             });
@@ -1203,6 +1205,7 @@ impl<'q> Emitter<'q> {
                     sorter_id,
                     src_reg: row,
                     reg_count: 1,
+                    key_reg: 0,
                     weight: None,
                     group: None,
                 });
@@ -1361,6 +1364,7 @@ impl<'q> Emitter<'q> {
                 sorter_id,
                 src_reg: record,
                 reg_count: row.len() as u16,
+                key_reg: 0,
                 weight: None,
                 group: None,
             });
@@ -1432,15 +1436,12 @@ fn group_steps(agg: &Aggregate) -> Option<GroupSteps> {
     if agg.group_as.is_some() || agg.aggs.iter().any(|a| a.distinct.is_some()) {
         return None;
     }
-    let steps = agg.aggs.iter().flat_map(|a| {
-        let input = a.input - agg.record + agg.insert;
-        a.steps
-            .iter()
-            .map(move |&(func, accum)| (func, accum, input))
+    let steps = agg.aggs.iter().zip(0..).flat_map(|(a, input)| {
+        let steps = a.steps.iter();
+        steps.map(move |&(func, accum)| (func, accum - agg.accums.start, input))
     });
     Some(GroupSteps {
-        key: agg.eqg_keys,
-        accums: agg.accums.clone(),
+        width: agg.accums.len() as u16,
         steps: steps.collect(),
     })
 }

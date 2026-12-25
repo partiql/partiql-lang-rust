@@ -68,7 +68,7 @@ fn rows_are_aggregated_as_the_records_are() {
             _ => Value::Missing,
         }
     };
-    let keys: Vec<Value> = (0..5_000).map(|_| key()).collect();
+    let keys: Vec<Value> = (0..20_000).map(|_| key()).collect();
     let mut value = || match below(6) {
         0 => Value::from(below(1_000) as i64),
         1 => Value::from(Decimal::new(below(1_000) as i64, 2)),
@@ -76,7 +76,7 @@ fn rows_are_aggregated_as_the_records_are() {
         3 => Value::Missing,
         _ => Value::from(below(1_000) as f64 / 7.0),
     };
-    let values: Vec<Value> = (0..5_000).map(|_| value()).collect();
+    let values: Vec<Value> = (0..20_000).map(|_| value()).collect();
     let mut kept = || match below(5) {
         0 => Value::from(below(100) as i64),
         1 => Value::from(List::from(vec![Value::from(format!("l{}", below(100)))])),
@@ -112,44 +112,48 @@ fn rows_are_aggregated_as_the_records_are() {
     );
 }
 
-/// When nearly every row is its own group, the rest of the rows are records. The groups that were read keep their
-/// totals, and take their later rows after them.
+/// Keys that repeat, then many that do not, then rows of all of them. The VM stops looking for a row's group on the way,
+/// and the groups it has keep their totals and take their later rows after them.
 #[test]
-fn groups_with_few_rows_are_aggregated_from_records() {
-    let groups = 17_000;
-    let row = |i: i64| {
-        // 7,919 is prime, so this is another order of the same keys
-        let k = i * 7_919 % groups;
+fn a_group_takes_rows_as_they_are_read_and_then_from_records() {
+    let few = (0..10_000).map(|i| i % 100);
+    let many = 0..20_000;
+    // 7,919 is prime, so this is another order of the same keys
+    let again = (0..20_000).map(|i| i * 7_919 % 20_000);
+    let row = |(i, k): (i64, i64)| {
         let v = match i % 3 {
             0 => Value::from(i),
             _ => Value::from(i as f64 / 7.0),
         };
         (Value::from(k), v, Value::from(format!("w{}", i % 1_000)))
     };
-    let rows: Vec<_> = (0..3 * groups).map(row).collect();
-    assert_same(
-        &rows,
-        false,
-        &format!("k, {AGGREGATES}"),
-        "GROUP BY t.k AS k",
-    );
+    let rows: Vec<_> = (0..).zip(few.chain(many).chain(again)).map(row).collect();
+    let query = format!("k, {AGGREGATES}");
+    assert_same(&rows, false, &query, "GROUP BY t.k AS k");
+    // Every key is new
+    assert_same(&rows[10_000..30_000], false, &query, "GROUP BY t.k AS k");
 }
 
-/// In strict mode the error is that of the first group in the order of the keys, and of its first bad row.
+/// In strict mode the error is that of the first group in the order of the keys, and of its first bad row, whether that
+/// is among the first rows or a later one.
 #[test]
 fn the_first_error_is_the_first_groups() {
     let row = |k: i64, v: Value| (Value::from(k), v, Value::from(0));
-    let rows = [
+    let bad = [
         row(3, Value::from("a string")),
-        row(1, Value::from(1)),
         row(2, Value::from(2)),
         row(2, Value::from(true)),
         row(2, Value::from(List::from(vec![]))),
         row(1, Value::from(1)),
     ];
-    let query = "k, COUNT(*) AS c, SUM(t.v) AS s";
-    assert_same(&rows, true, query, "GROUP BY t.k AS k");
-    assert_same(&rows, false, query, "GROUP BY t.k AS k");
-    // The groups before it are read first, and a query that asks for no more raises nothing
-    assert_same(&rows, true, query, "GROUP BY t.k AS k HAVING k < 2");
+    let good = |rows: i64| (0..rows).map(|i| row(i % 5, Value::from(i)));
+    let early: Vec<_> = bad.iter().cloned().chain(good(10_000)).collect();
+    let late: Vec<_> = good(10_000).chain(bad.iter().cloned()).collect();
+    for rows in [&bad[..], &early, &late] {
+        let query = "k, COUNT(*) AS c, SUM(t.v) AS s";
+        assert_same(rows, true, query, "GROUP BY t.k AS k");
+        assert_same(rows, false, query, "GROUP BY t.k AS k");
+        // The groups before it are read first, and a query that asks for no more raises nothing
+        assert_same(rows, true, query, "GROUP BY t.k AS k HAVING k < 2");
+    }
 }

@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- partiql-vm (EXPERIMENTAL): `GROUP BY` aggregates each row as it reads it, and keeps one record per group instead of one per row, unless it has `GROUP AS` or a `DISTINCT` aggregate. Results and their order are unchanged ([#PR](PRLINK)).
+- partiql-vm (EXPERIMENTAL): `GROUP BY` over many rows aggregates them as it reads them when enough keys repeat, so it no longer keeps every row. Results and their order are unchanged ([#PR](PRLINK)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): `SUM`, `AVG`, `MIN`, `MAX` and `COUNT` of a node's property over a graph match read it once per node, not once per match, when the graph's values allow it. Results are unchanged, and `used()` usually drops ([#1001](https://github.com/partiql/partiql-lang-rust/pull/1001)).
 - partiql-value (EXPERIMENTAL): a graph finds the edges of a node with one label without a hash lookup, and usually keeps less memory. Results and `used()` are unchanged ([#994](https://github.com/partiql/partiql-lang-rust/pull/994)).
 - pqlite (EXPERIMENTAL): a session keeps the property graphs it builds within `--graph-cache-bytes`, which counts the indexes that queries add too, and builds one again only when its tables or its definition change ([#993](https://github.com/partiql/partiql-lang-rust/pull/993), [#997](https://github.com/partiql/partiql-lang-rust/pull/997)).

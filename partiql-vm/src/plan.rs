@@ -9,8 +9,10 @@ use crate::catalog::ExecutionContext;
 use crate::compare::eqg_key;
 use crate::error::{EngineError, Result};
 use crate::expr::{Coercion, Inst, Program};
+use crate::groups::Stepping;
 use crate::hash_table::HashTable;
 use crate::json::SiteScratch;
+use crate::sorter::Sorter;
 use crate::source::RegisterWriter;
 use crate::source::{BorrowedSource, DataSourceImpl, InlineDataSource, ScanLayout};
 use crate::value::{value_ref_to_owned, variant, RegisterReader, Shape, ValueOwned, ValueRef};
@@ -428,7 +430,7 @@ pub struct PartiQLVM {
     /// Registered table functions, keyed by name.
     table_functions: HashMap<String, Arc<dyn crate::source::TableFunction>>,
     /// Sorters for GROUP BY (indexed by sorter_id from bytecode).
-    sorters: Vec<Option<crate::sorter::Sorter>>,
+    sorters: Vec<Option<Sorter>>,
     /// Hash tables for DISTINCT and the set operators (indexed by table id from bytecode).
     hash_tables: Vec<HashTable>,
     /// Whether each cursor's data source is open, so closing is idempotent.
@@ -493,11 +495,11 @@ impl PartiQLVM {
         for _ in 0..compiled.cursors.len() {
             banks.push(Arena::new(16384));
         }
-        let mut sorters: Vec<Option<crate::sorter::Sorter>> = Vec::new();
+        let mut sorters: Vec<Option<Sorter>> = Vec::new();
         for meta in compiled.sorter_metadata.iter() {
             let bank_id = banks.len();
             banks.push(Arena::new(16384));
-            sorters.push(Some(crate::sorter::Sorter::new(bank_id, meta.keys.clone())));
+            sorters.push(Some(Sorter::new(bank_id, meta.keys.clone())));
         }
         let mut hash_tables = Vec::with_capacity(compiled.hash_tables);
         for _ in 0..compiled.hash_tables {
@@ -1234,6 +1236,7 @@ impl<'vm> QueryIterator<'vm> {
                     sorter_id,
                     src_reg,
                     reg_count,
+                    key_reg,
                     weight,
                     group,
                 } => {
@@ -1265,8 +1268,8 @@ impl<'vm> QueryIterator<'vm> {
                         Some(ValueRef::I64(weight)) => weight,
                         _ => 1,
                     };
-                    if let Some(group) = group.as_ref().filter(|_| sorter.groups.has_room()) {
-                        let key = group.key as usize..group.key as usize + group_keys;
+                    if let Some(steps) = group.as_ref().filter(|_| sorter.aggregates_next()) {
+                        let key = *key_reg as usize..*key_reg as usize + group_keys;
                         for (reg, key) in (start..).zip(key.clone()) {
                             regs[key] = match eqg_key(regs[reg], &banks[1]) {
                                 Ok(key) => key,
@@ -1279,30 +1282,14 @@ impl<'vm> QueryIterator<'vm> {
                                 Err(e) => return Some(Err(e)),
                             };
                         }
-                        let accums = group.accums.start as usize..group.accums.end as usize;
-                        if let Some((index, new)) = sorter.join(&regs[key], accums.len()) {
-                            let strict = self.vm.compiled.mode == EvaluationMode::Strict;
-                            let groups = &mut sorter.groups;
-                            regs[accums.clone()].copy_from_slice(groups.accums(index));
-                            for &(func, accum, input) in &group.steps {
-                                let input = regs[input as usize];
-                                let accum = &mut regs[accum as usize..];
-                                if let Err(e) =
-                                    aggregate::step_times(func, accum, input, weight, strict)
-                                {
-                                    groups.fail(index, e);
-                                }
-                            }
-                            let kept = groups.accums_mut(index).iter_mut();
-                            for (kept, &value) in kept.zip(&regs[accums]) {
-                                // MIN and MAX may keep a value that lives only as long as its row
-                                if !same_storage(kept, &value) {
-                                    *kept = copy(value);
-                                }
-                            }
-                            if !new {
-                                continue;
-                            }
+                        let stepping = Stepping {
+                            steps,
+                            strict: self.vm.compiled.mode == EvaluationMode::Strict,
+                            copy,
+                        };
+                        let inputs = &regs[start + group_keys..start + count];
+                        if sorter.aggregate(&regs[key], (inputs, weight), &stepping) {
+                            continue;
                         }
                     }
                     sorter.set_weight(weight);
@@ -1337,14 +1324,13 @@ impl<'vm> QueryIterator<'vm> {
                 } => {
                     let sorter = self.vm.sorters.get_mut(*sorter_id as usize);
                     let sorter = sorter.and_then(Option::as_mut);
-                    let group = sorter.and_then(|s| Some((s.current_group()?, &mut s.groups)));
-                    if let Some((index, groups)) = group {
-                        if let Some(e) = groups.take_error(index) {
-                            return Some(Err(e));
+                    match sorter.and_then(Sorter::group_accums) {
+                        Some(Ok(kept)) => {
+                            regs[*accums as usize..][..kept.len()].copy_from_slice(kept);
+                            self.vm.ip = *target as usize;
                         }
-                        let kept = groups.accums(index);
-                        regs[*accums as usize..][..kept.len()].copy_from_slice(kept);
-                        self.vm.ip = *target as usize;
+                        Some(Err(e)) => return Some(Err(e)),
+                        None => {}
                     }
                 }
 
@@ -1795,22 +1781,6 @@ fn copy_key(key: &[ValueRef<'_>], bank: &Arena) -> Vec<ValueRef<'static>> {
             unsafe { std::mem::transmute::<ValueRef<'_>, ValueRef<'static>>(copied) }
         })
         .collect()
-}
-
-/// Whether two values are one: the same bytes or elements in the same place, not only equal ones. It is false for a value
-/// that is held in a register.
-fn same_storage(a: &ValueRef<'_>, b: &ValueRef<'_>) -> bool {
-    match (a, b) {
-        (ValueRef::Str(a), ValueRef::Str(b)) => std::ptr::eq(*a, *b),
-        (ValueRef::Bytes(a), ValueRef::Bytes(b)) | (ValueRef::Json(a), ValueRef::Json(b)) => {
-            std::ptr::eq(*a, *b)
-        }
-        (ValueRef::List(a), ValueRef::List(b)) | (ValueRef::Bag(a), ValueRef::Bag(b)) => {
-            std::ptr::eq(*a, *b)
-        }
-        (ValueRef::Tuple(a), ValueRef::Tuple(b)) => std::ptr::eq(*a, *b),
-        _ => false,
-    }
 }
 
 /// Copy a ValueRef's data into the given arena bank, returning a new ValueRef

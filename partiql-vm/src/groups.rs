@@ -1,170 +1,346 @@
-use crate::compare::{eqg_rows, EqgHasher};
+use crate::aggregate::{self, SUM_REGS};
+use crate::compare::{eqg_rows, eqg_rows_cmp, EqgHasher};
 use crate::error::EngineError;
+use crate::expr::{AggFunc, GroupSteps};
+use crate::sorter::Records;
 use crate::value::ValueRef;
 use rustc_hash::FxHashMap;
-use std::collections::hash_map::Entry;
 
-/// The most values the accumulators of a GROUP BY may take, counting a group as at least one. A value is 40 bytes on
-/// a 64-bit target, so this is about 40 MiB.
+/// A GROUP BY keeps its first rows as records, then looks at how many of them share a key.
+pub(crate) const FIRST_ROWS: usize = 8192;
+/// It hashes the keys of about one in this many of them.
+const SAMPLED: u64 = 4;
+/// It aggregates rows as they are read when at least this many rows of the sample repeat a key. That is about the
+/// number for 130,000 keys that are equally frequent. With fewer repeats, finding each row's group costs more than
+/// the records it saves.
+const REPEATS: usize = 16;
+/// When the first rows are in the order of their keys, the sort is nearly free, so a group needs this many rows instead.
+const SORTED_ROWS: usize = 4;
+/// It stops when the number of groups doubles and fewer than one row for this many groups repeated a key.
+const GROUPS_PER_REPEAT: usize = 16;
+/// The most groups it finds rows for. An entry is about 34 bytes at the least load, so this is about 18 MiB.
+const MAX_GROUPS: usize = 1 << 19;
+/// The most values in the accumulators, of 40 bytes each on a 64-bit target: 40 MiB.
 const MAX_VALUES: usize = 1 << 20;
+/// How many groups have their accumulators in one allocation.
+const BLOCK: usize = 256;
 
-/// After this many groups, a GROUP BY whose rows are nearly all their own group stops looking for repeats: fewer than
-/// one row in [`FEW_REPEATS`] joined a group that was there.
-const SAMPLE: usize = 1 << 14;
-const FEW_REPEATS: usize = 64;
+/// The state of a record that is the only row of its group so far.
+const ALONE: u32 = u32::MAX;
+/// The state of a record that was aggregated into its group's first one.
+const AGGREGATED: u32 = u32::MAX - 1;
 
-/// How many entries keep their memory from one run to the next.
-const KEPT: usize = 1024;
+#[derive(PartialEq, Clone, Copy)]
+enum Phase {
+    /// The first rows are being kept.
+    Waiting,
+    /// A row joins its group.
+    Open,
+    /// Every later row is a record.
+    Closed,
+}
 
 /// GROUP BY: the groups whose rows are aggregated as they are read. The first row of a group is a record of the
-/// sorter, at the same index as the group here, and a later row only steps the group's accumulators. Once this is
-/// full, it takes no more rows: each one is a record, which the stable sort puts after its group's first.
+/// sorter. A later one only steps the group's accumulators, which start at the second row. Once this is closed, each
+/// row is a record, which the stable sort puts after its group's first.
 pub(crate) struct Groups {
+    phase: Phase,
     hasher: EqgHasher,
-    /// The group with each hash of its key. When two keys have one hash, the later group has the next free one.
-    by_hash: FxHashMap<u64, usize>,
-    /// The accumulators of each group, one group after another, in the sorter's bank.
-    accums: Vec<ValueRef<'static>>,
+    /// The first record of the group with each hash of its key. When two keys have one hash, the later group has the
+    /// next free one.
+    by_hash: FxHashMap<u64, u32>,
+    /// The accumulators of each record's group, or `ALONE` or `AGGREGATED`, for the records until this closed.
+    states: Vec<u32>,
+    /// The accumulators, in blocks of [`BLOCK`] groups. They point into the sorter's bank.
+    accums: Vec<Vec<ValueRef<'static>>>,
     /// How many accumulators a group has.
     width: usize,
+    /// How many groups have accumulators.
     len: usize,
-    /// How many rows joined a group that was there.
-    repeats: usize,
-    full: bool,
     /// The first error of an aggregate in each group that has one.
-    errors: FxHashMap<usize, EngineError>,
+    errors: FxHashMap<u32, EngineError>,
+}
+
+/// A row's aggregate inputs, and how many rows it stands for.
+pub(crate) type Inputs<'r, 'a> = (&'r [ValueRef<'a>], i64);
+
+/// What stepping a group needs besides the row.
+pub(crate) struct Stepping<'s, C> {
+    pub steps: &'s GroupSteps,
+    pub strict: bool,
+    /// Copies a value into the sorter's bank.
+    pub copy: C,
 }
 
 impl Groups {
     pub fn new() -> Self {
         Groups {
+            phase: Phase::Waiting,
             hasher: EqgHasher::new(),
             by_hash: FxHashMap::default(),
+            states: Vec::new(),
             accums: Vec::new(),
             width: 0,
             len: 0,
-            repeats: 0,
-            full: false,
             errors: FxHashMap::default(),
         }
     }
 
-    /// Drop the groups of a previous run, and the memory of many groups.
+    /// Drop the groups of a previous run.
     pub fn reset(&mut self) {
-        self.by_hash.clear();
-        self.by_hash.shrink_to(KEPT);
-        self.accums.clear();
-        self.accums.shrink_to(KEPT);
-        self.len = 0;
-        self.repeats = 0;
-        self.full = false;
-        self.errors.clear();
+        if self.phase != Phase::Waiting {
+            let hasher = std::mem::replace(&mut self.hasher, EqgHasher::new());
+            *self = Groups {
+                hasher,
+                ..Groups::new()
+            };
+        }
     }
 
-    pub fn len(&self) -> usize {
-        self.len
+    pub fn is_waiting(&self) -> bool {
+        self.phase == Phase::Waiting
     }
 
-    /// Whether another row may join a group.
-    pub fn has_room(&self) -> bool {
-        !self.full
+    pub fn is_open(&self) -> bool {
+        self.phase == Phase::Open
     }
 
-    /// The group of a row whose `eqg` keys are `key`, with `width` accumulators, and whether it is new. None when
-    /// there is no room for a new one, and then for no later row either. `key_of` reads the key of a group.
-    pub fn join<'k>(
+    /// Start to aggregate rows, or decide not to, given the `len` records so far.
+    pub fn start<C: Fn(ValueRef<'_>) -> ValueRef<'static>>(
+        &mut self,
+        len: usize,
+        records: &Records<'_>,
+        stepping: &Stepping<'_, C>,
+    ) {
+        let opens = len == 0
+            || match rows_per_group_if_sorted(len, records) {
+                Some(rows) => rows >= SORTED_ROWS,
+                None => self.repeats_in_sample(len, records) >= REPEATS,
+            };
+        self.phase = match opens {
+            true => Phase::Open,
+            false => Phase::Closed,
+        };
+        for i in 0..len {
+            if self.is_open() && self.join(records.key(i), records.inputs(i), i, records, stepping)
+            {
+                self.states.push(AGGREGATED);
+            }
+        }
+    }
+
+    /// How many of a sample of the records repeat a key.
+    fn repeats_in_sample(&self, len: usize, records: &Records<'_>) -> usize {
+        // A bit mixer: a sample at a fixed distance could miss every repeat of keys that come in turns
+        let sampled = |i: &usize| {
+            let x = (*i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            ((x ^ (x >> 32)).wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 32).is_multiple_of(SAMPLED)
+        };
+        let mut hashes: Vec<u64> = (0..len)
+            .filter(sampled)
+            .map(|i| self.hasher.hash_row(records.key(i)))
+            .collect();
+        hashes.sort_unstable();
+        hashes.windows(2).filter(|pair| pair[0] == pair[1]).count()
+    }
+
+    /// Aggregate a row into its group if that has a record, and give whether it did. If not, the row is to be record
+    /// `next`, the group's first unless this closed.
+    pub fn join<C: Fn(ValueRef<'_>) -> ValueRef<'static>>(
         &mut self,
         key: &[ValueRef<'_>],
-        width: usize,
-        key_of: impl Fn(usize) -> &'k [ValueRef<'static>],
-    ) -> Option<(usize, bool)> {
-        let mut hash = self.hasher.hash_row(key);
-        let slot = loop {
-            match self.by_hash.entry(hash) {
-                Entry::Vacant(slot) => break slot,
-                Entry::Occupied(slot) if eqg_rows(key_of(*slot.get()), key) => {
-                    self.repeats += 1;
-                    return Some((*slot.get(), false));
-                }
-                Entry::Occupied(_) => hash = hash.wrapping_add(1),
-            }
+        row: Inputs<'_, '_>,
+        next: usize,
+        records: &Records<'_>,
+        stepping: &Stepping<'_, C>,
+    ) -> bool {
+        let Some(first) = self.find(key, next, records) else {
+            return false;
         };
-        if (self.len + 1) * width.max(1) > MAX_VALUES
-            || (self.len == SAMPLE && self.repeats < SAMPLE / FEW_REPEATS)
-        {
-            self.full = true;
+        if self.states[first] == ALONE {
+            self.states[first] = self.len as u32;
+            self.width = stepping.steps.width as usize;
+            if self.len.is_multiple_of(BLOCK) {
+                self.accums.push(Vec::with_capacity(BLOCK * self.width));
+            }
+            let block = &mut self.accums[self.len / BLOCK];
+            block.resize(block.len() + self.width, ValueRef::Missing);
+            self.len += 1;
+            self.step(self.states[first], records.inputs(first), stepping);
+        }
+        self.step(self.states[first], row, stepping);
+        true
+    }
+
+    /// The first record of the group of `key`. When there is none, the row is to be record `next`, the group's first,
+    /// unless this closed.
+    fn find(&mut self, key: &[ValueRef<'_>], next: usize, records: &Records<'_>) -> Option<usize> {
+        let mut hash = self.hasher.hash_row(key);
+        while let Some(&first) = self.by_hash.get(&hash) {
+            if eqg_rows(records.key(first as usize), key) {
+                return Some(first as usize);
+            }
+            hash = hash.wrapping_add(1);
+        }
+        let groups = self.by_hash.len();
+        let few_repeats = groups > FIRST_ROWS
+            && groups.is_power_of_two()
+            && self.len < groups / GROUPS_PER_REPEAT;
+        if groups == MAX_GROUPS || self.len * self.width.max(1) >= MAX_VALUES || few_repeats {
+            self.phase = Phase::Closed;
             self.by_hash = FxHashMap::default();
+        } else {
+            self.by_hash.insert(hash, next as u32);
+            self.states.push(ALONE);
+        }
+        None
+    }
+
+    fn step<C: Fn(ValueRef<'_>) -> ValueRef<'static>>(
+        &mut self,
+        state: u32,
+        (inputs, weight): Inputs<'_, '_>,
+        stepping: &Stepping<'_, C>,
+    ) {
+        let accums =
+            &mut self.accums[state as usize / BLOCK][state as usize % BLOCK * self.width..];
+        for &(func, accum, input) in &stepping.steps.steps {
+            let width = match func {
+                AggFunc::Sum | AggFunc::Avg => SUM_REGS,
+                _ => 1,
+            };
+            let kept = &mut accums[accum as usize..][..width];
+            let mut stepped = [ValueRef::Missing; SUM_REGS];
+            stepped[..width].copy_from_slice(kept);
+            let input = inputs[input as usize];
+            match aggregate::step_times(func, &mut stepped, input, weight, stepping.strict) {
+                Ok(()) => {
+                    for (kept, value) in kept.iter_mut().zip(stepped) {
+                        // MIN and MAX may keep a value that lives only as long as its row
+                        if !same_storage(kept, &value) {
+                            *kept = (stepping.copy)(value);
+                        }
+                    }
+                }
+                // Raised when the group's turn comes
+                Err(e) => {
+                    self.errors.entry(state).or_insert(e);
+                }
+            }
+        }
+    }
+
+    pub fn is_aggregated(&self, record: usize) -> bool {
+        self.states.get(record) == Some(&AGGREGATED)
+    }
+
+    /// The accumulators of the group whose first record is `record`, or their first error. None when the record is the
+    /// only row that was read into its group, or not the first.
+    pub fn accums(&mut self, record: usize) -> Option<Result<&[ValueRef<'static>], EngineError>> {
+        let state = *self.states.get(record)?;
+        if state == ALONE {
             return None;
         }
-        slot.insert(self.len);
-        self.width = width;
-        self.accums
-            .resize(self.accums.len() + width, ValueRef::Missing);
-        self.len += 1;
-        Some((self.len - 1, true))
+        if let Some(e) = self.errors.remove(&state) {
+            return Some(Err(e));
+        }
+        let block = &self.accums[state as usize / BLOCK];
+        Some(Ok(
+            &block[state as usize % BLOCK * self.width..][..self.width]
+        ))
     }
+}
 
-    pub fn accums(&self, group: usize) -> &[ValueRef<'static>] {
-        &self.accums[group * self.width..][..self.width]
-    }
+/// How many rows each group of the records has on average, if the records are in the order of their keys.
+fn rows_per_group_if_sorted(len: usize, records: &Records<'_>) -> Option<usize> {
+    let mut groups = 1;
+    let sorted = (1..len).all(|i| {
+        let cmp = eqg_rows_cmp(records.key(i - 1), records.key(i));
+        groups += usize::from(cmp.is_lt());
+        cmp.is_le()
+    });
+    sorted.then_some(len / groups)
+}
 
-    pub fn accums_mut(&mut self, group: usize) -> &mut [ValueRef<'static>] {
-        &mut self.accums[group * self.width..][..self.width]
-    }
-
-    /// Keep an aggregate's error until the group's turn to be read, unless the group has one.
-    pub fn fail(&mut self, group: usize, error: EngineError) {
-        self.errors.entry(group).or_insert(error);
-    }
-
-    pub fn take_error(&mut self, group: usize) -> Option<EngineError> {
-        self.errors.remove(&group)
+/// Whether two values are one: the same bytes or elements in the same place, not only equal ones. It is false for a
+/// value that is held in a register.
+fn same_storage(a: &ValueRef<'_>, b: &ValueRef<'_>) -> bool {
+    match (a, b) {
+        (ValueRef::Str(a), ValueRef::Str(b)) => std::ptr::eq(*a, *b),
+        (ValueRef::Bytes(a), ValueRef::Bytes(b)) | (ValueRef::Json(a), ValueRef::Json(b)) => {
+            std::ptr::eq(*a, *b)
+        }
+        (ValueRef::List(a), ValueRef::List(b)) | (ValueRef::Bag(a), ValueRef::Bag(b)) => {
+            std::ptr::eq(*a, *b)
+        }
+        (ValueRef::Tuple(a), ValueRef::Tuple(b)) => std::ptr::eq(*a, *b),
+        _ => false,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::SortKeys;
+    use crate::sorter::Sorter;
 
-    /// Adds a row of each key, and gives how many groups there were when one had no room.
-    fn fill(groups: &mut Groups, width: usize, keys: impl Iterator<Item = i64>) -> Option<usize> {
-        let mut seen: Vec<[ValueRef<'static>; 1]> = vec![];
+    /// Inserts a row for each key, which is its own input to SUM, and gives how many records there were.
+    fn insert(keys: impl Iterator<Item = i64>) -> usize {
+        let steps = GroupSteps {
+            width: 2,
+            steps: vec![(AggFunc::Sum, 0, 0)],
+        };
+        let copy = |value: ValueRef<'_>| match value {
+            ValueRef::I64(n) => ValueRef::I64(n),
+            _ => ValueRef::Missing,
+        };
+        let stepping = Stepping {
+            steps: &steps,
+            strict: false,
+            copy,
+        };
+        let mut sorter = Sorter::new(0, SortKeys::Group(1));
+        let mut records = 0;
         for key in keys {
-            let key = [ValueRef::I64(key)];
-            match groups.join(&key, width, |group| &seen[group]) {
-                Some((group, true)) => {
-                    assert_eq!(group, seen.len());
-                    seen.push(key);
+            let value = ValueRef::I64(key);
+            let next = sorter.aggregates_next();
+            if !next || !sorter.aggregate(&[value], (&[value], 1), &stepping) {
+                for _ in 0..3 {
+                    sorter.push(value);
                 }
-                Some((group, false)) => assert!(eqg_rows(&seen[group], &key)),
-                None => {
-                    assert!(!groups.has_room());
-                    return Some(seen.len());
-                }
+                sorter.end_record(2);
+                records += 1;
             }
         }
-        None
+        records
     }
 
     #[test]
-    fn groups_stop_when_few_rows_repeat() {
-        let mut groups = Groups::new();
-        let many = 0..2 * SAMPLE as i64;
-        assert_eq!(fill(&mut groups, 2, many.clone()), Some(SAMPLE));
-        groups.reset();
-        // Each key twice
-        assert_eq!(fill(&mut groups, 2, many.clone().map(|i| i / 2)), None);
-        groups.reset();
-        assert_eq!(fill(&mut groups, 2, many.map(|i| i % 10)), None);
-        assert_eq!(groups.len(), 10);
+    fn rows_are_aggregated_when_enough_keys_repeat() {
+        let first = FIRST_ROWS as i64;
+        let rows = 3 * first;
+        // The first rows are records, and later ones with the same keys are not
+        assert_eq!(insert((0..rows).map(|i| i % 10)), FIRST_ROWS);
+        assert_eq!(insert((0..rows).map(|i| i % (first / 2))), FIRST_ROWS);
+        assert_eq!(insert((0..rows).map(|i| i % first)), rows as usize);
+        assert_eq!(insert(0..rows), rows as usize);
+        // Sorted keys need more rows in a group
+        assert_eq!(insert((0..rows).map(|i| i / 2)), rows as usize);
+        assert!(insert((0..rows).map(|i| i / 5)) < rows as usize / 2);
     }
 
+    /// Few of the later rows repeat a key, so the groups close, and then even a key that has a record gets another.
     #[test]
-    fn groups_stop_at_the_most_values() {
-        let mut groups = Groups::new();
-        let width = MAX_VALUES / 100;
-        assert_eq!(fill(&mut groups, width, 0..200), Some(100));
-        groups.reset();
-        assert!(groups.accums.capacity() <= KEPT);
+    fn groups_close_when_few_later_rows_repeat() {
+        let first = FIRST_ROWS as i64;
+        let keys = || (0..first).map(|i| i % 10).chain(10..5 * first);
+        assert_eq!(
+            insert(keys().chain((0..100).map(|_| 1))),
+            keys().count() + 100
+        );
+        assert_eq!(
+            insert(keys().take(2 * FIRST_ROWS).chain((0..100).map(|_| 1))),
+            2 * FIRST_ROWS
+        );
     }
 }

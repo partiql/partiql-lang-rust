@@ -1,12 +1,42 @@
-use crate::compare::{comparison_refused, contains_json, eqg_cmp, eqg_rows};
+use crate::compare::{comparison_refused, contains_json, eqg_rows, eqg_rows_cmp};
 use crate::error::{EngineError, Result};
-use crate::groups::Groups;
+use crate::groups::{Groups, Inputs, Stepping, FIRST_ROWS};
 use crate::plan::{SortKeys, SortOrder};
 use crate::value::ValueRef;
 use std::cmp::Ordering;
 
 /// How many records a sorter keeps in one allocation.
 const BLOCK: usize = 1024;
+
+/// The records of a GROUP BY's sorter by insertion, while its groups change.
+pub(crate) struct Records<'s> {
+    blocks: &'s [Vec<ValueRef<'static>>],
+    width: usize,
+    keys: usize,
+    weights: &'s [i64],
+}
+
+impl Records<'_> {
+    /// The `eqg` keys of a record.
+    pub fn key(&self, index: usize) -> &[ValueRef<'static>] {
+        &record(self.blocks, self.width, index)[..self.keys]
+    }
+
+    /// The aggregate inputs of a record, which follow its keys as written, and its weight.
+    pub fn inputs(&self, index: usize) -> Inputs<'_, 'static> {
+        let fields = &record(self.blocks, self.width, index)[2 * self.keys..];
+        (fields, self.weights.get(index).copied().unwrap_or(1))
+    }
+}
+
+/// The values of the record inserted at `index`, each with `width` values.
+fn record<'s>(
+    blocks: &'s [Vec<ValueRef<'static>>],
+    width: usize,
+    index: usize,
+) -> &'s [ValueRef<'static>] {
+    &blocks[index / BLOCK][index % BLOCK * width..][..width]
+}
 
 /// Sort-based grouping and ordering structure. Accumulates records during the insert
 /// phase, sorts them by their key fields, then iterates in sorted order.
@@ -147,20 +177,46 @@ impl Sorter {
         self.weights.get(record).copied().unwrap_or(1)
     }
 
-    /// The group of the row to insert, and whether the row is its first, so that it needs a record: see
-    /// [`Groups::join`].
-    pub fn join(&mut self, key: &[ValueRef<'_>], width: usize) -> Option<(usize, bool)> {
-        let Sorter { blocks, groups, .. } = self;
-        let record = self.width;
-        groups.join(key, width, |group| {
-            &blocks[group / BLOCK][group % BLOCK * record..][..key.len()]
-        })
+    /// GROUP BY: whether to try [`Self::aggregate`] for the row to insert.
+    pub fn aggregates_next(&self) -> bool {
+        // Without keys every row is of one group
+        let first = self.len == FIRST_ROWS || self.group_key_fields() == 0;
+        self.groups.is_open() || (first && self.groups.is_waiting())
     }
 
-    /// The group that the current record is the first of, if its rows were aggregated as they were read.
-    pub fn current_group(&self) -> Option<usize> {
-        let record = self.inserted(self.position);
-        (record < self.groups.len()).then_some(record)
+    /// GROUP BY: aggregate the row to insert, with the `eqg` keys `key`, into its group if that has a record. Gives
+    /// whether it did: if not, the row needs a record.
+    pub fn aggregate<C: Fn(ValueRef<'_>) -> ValueRef<'static>>(
+        &mut self,
+        key: &[ValueRef<'_>],
+        row: Inputs<'_, '_>,
+        stepping: &Stepping<'_, C>,
+    ) -> bool {
+        let records = Records {
+            blocks: &self.blocks,
+            width: self.width,
+            keys: key.len(),
+            weights: &self.weights,
+        };
+        let groups = &mut self.groups;
+        if groups.is_waiting() {
+            groups.start(self.len, &records, stepping);
+        }
+        groups.is_open() && groups.join(key, row, self.len, &records, stepping)
+    }
+
+    /// The accumulators of the group that the current record starts, or their first error, if its rows were aggregated
+    /// as they were read.
+    pub fn group_accums(&mut self) -> Option<Result<&[ValueRef<'static>]>> {
+        self.groups.accums(self.inserted(self.position))
+    }
+
+    /// How many records there are to read: a row that was aggregated into a record before it is none.
+    fn read_len(&self) -> usize {
+        match self.order.len() {
+            0 => self.len,
+            len => len,
+        }
     }
 
     /// Which record is at `position`, in sorted order once sorted.
@@ -176,7 +232,7 @@ impl Sorter {
 
     /// The values of the record inserted at `index`: its `eqg` keys, then its fields.
     fn record(&self, index: usize) -> &[ValueRef<'static>] {
-        &self.blocks[index / BLOCK][index % BLOCK * self.width..][..self.width]
+        record(&self.blocks, self.width, index)
     }
 
     /// Sort all records by their key fields. The sort is stable: records with equal keys
@@ -194,24 +250,19 @@ impl Sorter {
         }
         let mut order: Vec<usize> = match &self.keys {
             SortKeys::Group(0) => Vec::new(),
-            _ => (0..self.len).collect(),
+            _ => (0..self.len)
+                .filter(|&record| !self.groups.is_aggregated(record))
+                .collect(),
         };
         match &self.keys {
             // One group, in insertion order
             SortKeys::Group(0) => self.group_starts = vec![0],
             SortKeys::Group(keys) => {
                 let key = |record: usize| &self.record(record)[..*keys];
-                order.sort_by(|&a, &b| {
-                    key(a)
-                        .iter()
-                        .zip(key(b))
-                        .map(|(x, y)| eqg_cmp(x, y))
-                        .find(|cmp| cmp.is_ne())
-                        .unwrap_or(Ordering::Equal)
-                });
+                order.sort_by(|&a, &b| eqg_rows_cmp(key(a), key(b)));
                 // Equal keys are now adjacent: a group starts wherever they change, which is at every record when
                 // each is the first of its group
-                let distinct = self.groups.len() == self.len;
+                let distinct = self.groups.is_open();
                 self.group_starts = (0..order.len())
                     .filter(|&i| i == 0 || distinct || !eqg_rows(key(order[i - 1]), key(order[i])))
                     .collect();
@@ -242,12 +293,12 @@ impl Sorter {
 
     /// Every record's fields, in insertion order unless sorted since.
     pub fn records(&self) -> impl Iterator<Item = &[ValueRef<'static>]> {
-        (0..self.len).map(|position| self.fields(position))
+        (0..self.read_len()).map(|position| self.fields(position))
     }
 
     /// Get the current record's fields. Returns None if positioned past end.
     pub fn current(&self) -> Option<&[ValueRef<'static>]> {
-        (self.position < self.len).then(|| self.fields(self.position))
+        (self.position < self.read_len()).then(|| self.fields(self.position))
     }
 
     /// Whether the current record starts a group: it is the first, or its GROUP BY keys are
@@ -259,7 +310,7 @@ impl Sorter {
     /// Field `field` of each record of the group that just ended, in input order: the group
     /// that ends before the current record (or at the end, once the sorter is exhausted).
     pub fn group_field(&self, field: usize) -> Vec<ValueRef<'static>> {
-        let end = self.position.min(self.len);
+        let end = self.position.min(self.read_len());
         // The last group to start before `end`
         let start = match self.group_starts.partition_point(|&start| start < end) {
             0 => return vec![],
@@ -276,7 +327,7 @@ impl Sorter {
         if self.group_starts.get(self.started) == Some(&self.position) {
             self.started += 1;
         }
-        self.position < self.len
+        self.position < self.read_len()
     }
 }
 

@@ -18,7 +18,6 @@ use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 use std::fmt::{self, Write};
 use std::mem::replace;
-use std::ops::Range;
 
 #[derive(Clone, Debug)]
 pub enum Expr {
@@ -642,12 +641,14 @@ pub enum Inst {
 
     /// Copy registers `src_reg..src_reg+reg_count` from the row bank into the
     /// sorter's persistent bank, appending a new record. It stands for as many rows as register `weight`
-    /// holds, or for one when that is no integer. With `group`, a row whose group has a record is
-    /// aggregated into it instead, as long as there is room.
+    /// holds, or for one when that is no integer. With `group`, a
+    /// row may be aggregated into the record of its group instead (see `Groups`), with its `eqg`
+    /// keys in registers from `key_reg`.
     SorterInsert {
         sorter_id: u16,
         src_reg: u16,
         reg_count: u16,
+        key_reg: u16,
         weight: Option<u16>,
         group: Option<Box<GroupSteps>>,
     },
@@ -946,11 +947,9 @@ pub enum Coercion {
 /// How `SorterInsert` aggregates a row into its group.
 #[derive(Debug, Clone)]
 pub struct GroupSteps {
-    /// The first register for the row's `eqg` keys.
-    pub key: u16,
-    /// The registers that a group's accumulators are stepped in.
-    pub accums: Range<u16>,
-    /// Each step's function, its first accumulator register and its input register.
+    /// How many accumulators a group has.
+    pub width: u16,
+    /// Each step's function, its first accumulator and its input, counted from the row's first aggregate input.
     pub steps: Vec<(AggFunc, u16, u16)>,
 }
 
