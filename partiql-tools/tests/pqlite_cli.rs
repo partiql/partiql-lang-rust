@@ -2676,6 +2676,7 @@ fn a_closed_pipe_is_no_error() {
     let query = "SELECT * FROM mem(1000000, 2)";
     // Commands of the shell that write more than a pipe holds
     let tables = ".tables\n".repeat(5000);
+    let help = ".help\n".repeat(200);
     let exec = |format| vec!["exec", "--db", "t.pqlite", "--format", format, query];
     for (args, stdin) in [
         (exec("text"), ""),
@@ -2685,6 +2686,7 @@ fn a_closed_pipe_is_no_error() {
         (vec!["exec", query], ""),
         (vec!["open", "t.pqlite"], query),
         (vec!["open", "t.pqlite"], &tables),
+        (vec!["open", "t.pqlite"], &help),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut child = Command::new(PQLITE)
