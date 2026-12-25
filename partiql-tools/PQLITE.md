@@ -408,6 +408,14 @@ to any other table keeps the graph. These graphs are built for every statement:
   looks for the word alone.
 - One whose tables have graph values in the rows it reads.
 
+The first query of a graph waits for the build. The build reads the rows on several threads if each
+element table is a table by name, its properties are its own columns, and its keys are INTEGER or
+STRING. `--graph-build-threads N` sets how many, 1 to 64. The default is one for each core and at
+most 8, and 1 uses no other thread. A program that uses pqlite as a library builds on one thread
+unless it calls `GraphSettings::with_build_threads`. The number changes no result, error or charge.
+With an element subquery, an expression as a property, or a key of another type, the engine runs a
+query for each element table on one thread, which is slower.
+
 The rows must make a graph, and an error names the graph, the table and the row, not its data:
 
 | SQLSTATE | The row |
@@ -616,6 +624,7 @@ partiql-tools/
 │   │   ├── bootstrap.rs        # schema versioning, _tables self-registration
 │   │   ├── engine_error.rs     # the text of an engine error, with how to raise the match limit
 │   │   ├── exec.rs             # dispatch, exec_ctas, exec_create_table
+│   │   ├── graph_rows.rs       # building a property graph from stored rows, on several threads
 │   │   ├── planner.rs          # compilation catalog, drain_source_rows
 │   │   ├── property_graph.rs   # CREATE PROPERTY GRAPH storage, and building graphs from tables
 │   │   ├── render.rs           # text / ion output formatting (both query rows and outcomes)
