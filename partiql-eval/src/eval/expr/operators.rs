@@ -651,10 +651,6 @@ impl BindEvalExpr for EvalFnInRows {
                     return Null;
                 };
                 // The operands are decoded already, but not the values in them
-                let with_json = |value: Cow<'_, Value>| {
-                    let json = value.contains_json();
-                    (value, json)
-                };
                 let one = [with_json(Cow::Borrowed(lhs))];
                 let elements: Vec<_> = match lhs {
                     Value::List(elements) => elements.iter().map(lowered).map(with_json).collect(),
@@ -691,6 +687,12 @@ impl BindEvalExpr for EvalFnInRows {
 /// `value`, with a variant decoded as the value it holds.
 fn lowered(value: &Value) -> Cow<'_, Value> {
     value.lower().unwrap_or(Cow::Borrowed(value))
+}
+
+/// `value`, with whether it holds a value of type JSON.
+fn with_json(value: Cow<'_, Value>) -> (Cow<'_, Value>, bool) {
+    let json = value.contains_json();
+    (value, json)
 }
 
 /// Whether the values of a row equal `expected` one by one: true, false, or NULL if that is
