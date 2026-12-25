@@ -12,7 +12,7 @@ use crate::compare::eqg_key;
 use crate::error::{EngineError, Result};
 use crate::expr::Inst;
 use crate::hash_join::{
-    equals_nothing, BatchSite, JoinCode, JoinSite, OuterRow, Question, Sides, State, Use, NO_ROW,
+    equals_nothing, BatchSite, JoinSite, OuterRow, Question, Sides, State, Use, NO_ROW,
 };
 use crate::value::ValueRef;
 use std::mem;
@@ -30,13 +30,9 @@ impl QueryIterator<'_> {
     /// Run `inst` if it only jumps, or passes an outer row on. It is apart from [`Self::join_inst`], as it needs no
     /// stack frame.
     #[inline(never)]
-    pub(super) fn pass_row(
-        &mut self,
-        inst: &Inst,
-        sites: &JoinCode,
-        regs: &mut [ValueRef<'static>],
-    ) -> bool {
+    pub(super) fn pass_row(&mut self, inst: &Inst, regs: &mut [ValueRef<'static>]) -> bool {
         let vm = &mut *self.vm;
+        let sites = &vm.compiled.program.joins;
         match *inst {
             Inst::JoinProbe { join } => {
                 let few = vm.joins[join as usize].few();
@@ -78,10 +74,10 @@ impl QueryIterator<'_> {
     pub(super) fn join_inst(
         &mut self,
         inst: &Inst,
-        sites: &JoinCode,
         regs: &mut [ValueRef<'static>],
     ) -> Option<Result<Exit>> {
         let vm = &mut *self.vm;
+        let sites = &vm.compiled.program.joins;
         let room = vm.join_share;
         match *inst {
             Inst::JoinProbe { join } => self.join_probe(regs, join),

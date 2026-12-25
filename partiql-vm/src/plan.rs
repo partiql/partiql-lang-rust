@@ -829,6 +829,91 @@ impl<'vm> QueryIterator<'vm> {
         Some(Err(error))
     }
 
+    /// `SorterInsert`: put a row in a sorter, or aggregate it into its group.
+    // Keep this out of line. Inlined, it takes registers from the dispatch loop, which slows every query.
+    #[inline(never)]
+    fn sorter_insert<'a>(
+        &mut self,
+        inst: &Inst,
+        regs: &mut [ValueRef<'a>],
+        banks: &'a [Arena],
+    ) -> Result<()> {
+        let Inst::SorterInsert {
+            sorter_id,
+            src_reg,
+            reg_count,
+            key_reg,
+            weight,
+            group,
+        } = inst
+        else {
+            return Ok(());
+        };
+        let sorter = match self.vm.sorters.get_mut(*sorter_id as usize) {
+            Some(Some(s)) => s,
+            _ => {
+                return Err(EngineError::IllegalState(format!(
+                    "sorter {} not bound",
+                    sorter_id
+                )))
+            }
+        };
+        let bank = &banks[sorter.bank_id];
+        let start = *src_reg as usize;
+        let count = *reg_count as usize;
+        let (group_keys, order_keys, decoded) = (
+            sorter.group_key_fields(),
+            sorter.order_key_fields(),
+            sorter.decoded_fields(),
+        );
+        // Safety: sorter bank outlives the sorter records.
+        // Same contract as the VM's register/arena relationship.
+        let copy = |value: ValueRef<'_>| unsafe {
+            std::mem::transmute::<ValueRef<'_>, ValueRef<'static>>(copy_value_ref_to_bank(
+                value, bank,
+            ))
+        };
+        let weight = match weight.map(|reg| regs[reg as usize]) {
+            Some(ValueRef::I64(weight)) => weight,
+            _ => 1,
+        };
+        let steps = group.as_ref().filter(|_| sorter.aggregates_next());
+        let has_keys = steps.is_some();
+        if let Some(steps) = steps {
+            let stepping = Stepping {
+                steps,
+                strict: self.vm.compiled.mode == EvaluationMode::Strict,
+                copy,
+            };
+            let row = start..start + count;
+            if aggregate_row(sorter, &stepping, weight, regs, row, *key_reg, banks)? {
+                return Ok(());
+            }
+        }
+        sorter.set_weight(weight);
+        let row = &regs[start..start + count];
+        // A GROUP BY key is grouped by its `eqg` key (made in scratch, then copied)
+        for (i, reg) in row[..group_keys].iter().enumerate() {
+            let key = match has_keys {
+                true => regs[*key_reg as usize + i],
+                false => eqg_key(*reg, &banks[1])?,
+            };
+            sorter.push(copy(key));
+        }
+        for (i, reg) in row.iter().enumerate() {
+            // An ORDER BY key has its variants decoded however nested, and another
+            // value read as one its own; the VM has no type for some
+            let value = match (i < order_keys, i < decoded) {
+                (true, _) => variant::lower_deep(*reg, &banks[1])?,
+                (false, true) => variant::lower(*reg, &banks[1])?,
+                (false, false) => *reg,
+            };
+            sorter.push(copy(value));
+        }
+        sorter.end_record(count);
+        Ok(())
+    }
+
     /// Run the bytecode from the current IP until `EmitRow` or `Halt`, or, in a `nested` run
     /// of a routine, until its `GraphYield`, `BatchYield` or `BatchEnd`. A nested run must not emit a row.
     pub(super) fn dispatch(
@@ -1087,13 +1172,13 @@ impl<'vm> QueryIterator<'vm> {
                 Inst::GraphYield if nested => return Some(Ok(Exit::Yield)),
 
                 // === Hash Join Instructions ===
-                // Not inline: with more code here, the pointer to the program no longer has a register
+                // Not inline, as `sorter_insert` is not: they take registers from this loop
                 Inst::JoinProbe { .. }
                 | Inst::JumpIfJoining { .. }
                 | Inst::RowJoinPass { .. }
                 | Inst::BatchNext { .. }
                 | Inst::BatchYield { .. }
-                    if self.pass_row(inst, &program.joins, as_static(regs)) => {}
+                    if self.pass_row(inst, as_static(regs)) => {}
 
                 Inst::JoinProbe { .. }
                 | Inst::JoinKey { .. }
@@ -1105,7 +1190,7 @@ impl<'vm> QueryIterator<'vm> {
                 | Inst::BatchNext { .. }
                 | Inst::BatchYield { .. }
                 | Inst::BatchEnd { .. } => {
-                    if let Some(exit) = self.join_inst(inst, &program.joins, as_static(regs)) {
+                    if let Some(exit) = self.join_inst(inst, as_static(regs)) {
                         return Some(exit);
                     }
                 }
@@ -1301,84 +1386,10 @@ impl<'vm> QueryIterator<'vm> {
                 }
 
                 // === Sorter Instructions ===
-                Inst::SorterInsert {
-                    sorter_id,
-                    src_reg,
-                    reg_count,
-                    key_reg,
-                    weight,
-                    group,
-                } => {
-                    let sorter = match self.vm.sorters.get_mut(*sorter_id as usize) {
-                        Some(Some(s)) => s,
-                        _ => {
-                            return Some(Err(EngineError::IllegalState(format!(
-                                "sorter {} not bound",
-                                sorter_id
-                            ))))
-                        }
-                    };
-                    let bank = &banks[sorter.bank_id];
-                    let start = *src_reg as usize;
-                    let count = *reg_count as usize;
-                    let (group_keys, order_keys, decoded) = (
-                        sorter.group_key_fields(),
-                        sorter.order_key_fields(),
-                        sorter.decoded_fields(),
-                    );
-                    // Safety: sorter bank outlives the sorter records.
-                    // Same contract as the VM's register/arena relationship.
-                    let copy = |value: ValueRef<'_>| unsafe {
-                        std::mem::transmute::<ValueRef<'_>, ValueRef<'static>>(
-                            copy_value_ref_to_bank(value, bank),
-                        )
-                    };
-                    let weight = match weight.map(|reg| regs[reg as usize]) {
-                        Some(ValueRef::I64(weight)) => weight,
-                        _ => 1,
-                    };
-                    let steps = group.as_ref().filter(|_| sorter.aggregates_next());
-                    let has_keys = steps.is_some();
-                    if let Some(steps) = steps {
-                        let stepping = Stepping {
-                            steps,
-                            strict: self.vm.compiled.mode == EvaluationMode::Strict,
-                            copy,
-                        };
-                        let row = start..start + count;
-                        match aggregate_row(sorter, &stepping, weight, regs, row, *key_reg, banks) {
-                            Ok(true) => continue,
-                            Ok(false) => {}
-                            Err(e) => return Some(Err(e)),
-                        }
+                Inst::SorterInsert { .. } => {
+                    if let Err(e) = self.sorter_insert(inst, regs, banks) {
+                        return Some(Err(e));
                     }
-                    sorter.set_weight(weight);
-                    let row = &regs[start..start + count];
-                    // A GROUP BY key is grouped by its `eqg` key (made in scratch, then copied)
-                    for (i, reg) in row[..group_keys].iter().enumerate() {
-                        let key = match has_keys {
-                            true => Ok(regs[*key_reg as usize + i]),
-                            false => eqg_key(*reg, &banks[1]),
-                        };
-                        match key {
-                            Ok(key) => sorter.push(copy(key)),
-                            Err(e) => return Some(Err(e)),
-                        }
-                    }
-                    for (i, reg) in row.iter().enumerate() {
-                        // An ORDER BY key has its variants decoded however nested, and another
-                        // value read as one its own; the VM has no type for some
-                        let value = match (i < order_keys, i < decoded) {
-                            (true, _) => variant::lower_deep(*reg, &banks[1]),
-                            (false, true) => variant::lower(*reg, &banks[1]),
-                            (false, false) => Ok(*reg),
-                        };
-                        match value {
-                            Ok(value) => sorter.push(copy(value)),
-                            Err(e) => return Some(Err(e)),
-                        }
-                    }
-                    sorter.end_record(count);
                 }
 
                 Inst::SorterGroupAccums {
@@ -1850,9 +1861,7 @@ pub(crate) fn copy_static(value: ValueRef<'_>, bank: &Arena) -> ValueRef<'static
 
 /// GROUP BY: make the `eqg` keys of the row in registers `row` in those from `key_reg`, and aggregate the row into its
 /// group if that has a record. Gives whether it did.
-// Keep this out of line. Inlined, its locals enlarge the frame of the dispatch loop, which slows every query, also one
-// without a GROUP BY.
-#[inline(never)]
+#[inline]
 fn aggregate_row<'a, C: Fn(ValueRef<'_>) -> ValueRef<'static>>(
     sorter: &mut Sorter,
     stepping: &Stepping<'_, C>,
