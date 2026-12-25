@@ -2675,7 +2675,7 @@ fn rows_print_as_json_and_csv() {
 fn a_closed_pipe_is_no_error() {
     let query = "SELECT * FROM mem(1000000, 2)";
     // Commands of the shell that write more than a pipe holds
-    let helps = ".help\n".repeat(200);
+    let tables = ".tables\n".repeat(5000);
     let exec = |format| vec!["exec", "--db", "t.pqlite", "--format", format, query];
     for (args, stdin) in [
         (exec("text"), ""),
@@ -2684,7 +2684,7 @@ fn a_closed_pipe_is_no_error() {
         (exec("csv"), ""),
         (vec!["exec", query], ""),
         (vec!["open", "t.pqlite"], query),
-        (vec!["open", "t.pqlite"], &helps),
+        (vec!["open", "t.pqlite"], &tables),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut child = Command::new(PQLITE)
