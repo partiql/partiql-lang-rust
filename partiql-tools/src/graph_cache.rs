@@ -27,8 +27,9 @@
 //! (`used()`) is the same with and without the cache; see [`crate::row_codec::GraphRead`] and
 //! [`BuildCost`].
 
+use crate::change_log::Followed;
 use crate::session::graph_rows::Elements;
-use crate::storage::TableVersion;
+use crate::storage::{HeedDB, TableVersion};
 use partiql_vm::value::VmGraph;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -129,11 +130,80 @@ pub struct BuildCost {
     pub needed: usize,
 }
 
-/// What it takes to extend a property graph with rows added to its tables.
+/// The sizes of a table's rows, in bytes.
+#[derive(Debug)]
+pub(crate) struct RowSizes {
+    bytes: usize,
+    /// How many rows have each small size.
+    small: Vec<u32>,
+    /// How many have each other size. The rows of `n` different sizes take `n * n / 2` bytes or
+    /// more, so there are few.
+    large: BTreeMap<usize, u32>,
+}
+
+impl RowSizes {
+    /// The sizes in [`Self::small`] are lower.
+    const LARGE: usize = 1024;
+
+    pub(crate) fn add(&mut self, size: usize) {
+        self.bytes += size;
+        if size >= Self::LARGE {
+            *self.large.entry(size).or_default() += 1;
+            return;
+        }
+        self.small[size] += 1;
+    }
+
+    /// Takes a row off. `None` if there is none of that size.
+    pub(crate) fn remove(&mut self, size: usize) -> Option<()> {
+        let rows = match size < Self::LARGE {
+            true => self.small.get_mut(size)?,
+            false => self.large.get_mut(&size)?,
+        };
+        *rows = rows.checked_sub(1)?;
+        if size >= Self::LARGE && *rows == 0 {
+            self.large.remove(&size);
+        }
+        self.bytes -= size;
+        Some(())
+    }
+
+    /// The bytes of all rows.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The bytes of the largest row, 0 if there is none.
+    pub(crate) fn largest(&self) -> usize {
+        let large = self.large.last_key_value().map(|(size, _)| *size);
+        let small = || self.small.iter().rposition(|rows| *rows > 0);
+        large.or_else(small).unwrap_or(0)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        // A map's nodes are half full or more
+        let large = 2 * self.large.len() * size_of::<(usize, u32)>();
+        large + size_of_val(&*self.small)
+    }
+}
+
+impl FromIterator<usize> for RowSizes {
+    fn from_iter<T: IntoIterator<Item = usize>>(sizes: T) -> Self {
+        let mut all = RowSizes {
+            bytes: 0,
+            small: vec![0; Self::LARGE],
+            large: BTreeMap::new(),
+        };
+        sizes.into_iter().for_each(|size| all.add(size));
+        all
+    }
+}
+
+/// What it takes to update a property graph after changes to the rows of its tables.
 #[derive(Debug)]
 pub(crate) struct Parts {
-    /// The bytes of each table of [`GraphSource::tables`], and of its largest row.
-    pub(crate) sizes: Vec<(usize, usize)>,
+    /// For each table of [`GraphSource::tables`].
+    pub(crate) sizes: Vec<RowSizes>,
     /// The elements of each vertex table and then of each edge table.
     pub(crate) elements: Vec<Elements>,
 }
@@ -141,7 +211,13 @@ pub(crate) struct Parts {
 impl Parts {
     /// The memory it takes.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.elements.iter().map(Elements::heap_bytes).sum()
+        let sizes: usize = self.sizes.iter().map(RowSizes::heap_bytes).sum();
+        sizes
+            + self
+                .elements
+                .iter()
+                .map(Elements::heap_bytes)
+                .sum::<usize>()
     }
 }
 
@@ -158,7 +234,7 @@ pub struct BuiltGraph {
 }
 
 impl BuiltGraph {
-    /// Forgets the ids that the next extension would use, which can be made again from the graph.
+    /// Forgets the ids that the next update would use, which can be made again from the graph.
     pub(crate) fn forget_ids(&mut self) {
         if let Some(parts) = &mut self.parts {
             self.bytes -= parts.heap_bytes();
@@ -222,6 +298,8 @@ struct Inner {
     /// The property graphs that were too large for the cap, by database and name: the size to tell,
     /// and whether it is still to be told.
     too_large: HashMap<(u64, Arc<str>), (usize, bool)>,
+    /// What the noted changes of each database count at, see [`GraphCache::keep_changes`].
+    changes: HashMap<u64, usize>,
 }
 
 impl Inner {
@@ -479,9 +557,45 @@ impl GraphCache {
         self.lock().drop_where(|key| matches!(key, Key::Stored(_)));
     }
 
+    /// Has `db` note the changes that the graphs here need for their next update, and no others, and
+    /// counts their memory, which is part of the cap. They are all forgotten if they do not fit
+    /// beside the graphs. A session calls this after each statement that writes or builds a graph.
+    pub(crate) fn keep_changes(&self, db: &HeedDB) {
+        let mut tables: HashMap<String, u64> = HashMap::new();
+        let mut rows = 0u64;
+        let mut inner = self.lock();
+        for (key, entry) in &inner.entries {
+            let (Key::Built { db: of, .. }, Kept::Built(built)) = (key, &entry.kept) else {
+                continue;
+            };
+            if *of != db.id() || built.parts.is_none() {
+                continue;
+            }
+            for (table, version) in &built.source.tables {
+                rows = rows.saturating_add(version.rows());
+                let oldest = tables.entry(table.clone()).or_insert(u64::MAX);
+                *oldest = (*oldest).min(version.writes());
+            }
+        }
+        let before = inner.changes.remove(&db.id()).unwrap_or(0);
+        inner.bytes -= before;
+        db.follow_changes(Followed {
+            tables,
+            rows: usize::try_from(rows).unwrap_or(usize::MAX),
+            bytes: self.cap.saturating_sub(inner.bytes),
+        });
+        let bytes = db.log_bytes();
+        if bytes > 0 {
+            inner.changes.insert(db.id(), bytes);
+            inner.bytes += bytes;
+        }
+    }
+
     /// Drops every graph of database `db`, as when it closes.
     pub fn drop_db(&self, db: u64) {
         let mut inner = self.lock();
+        let changes = inner.changes.remove(&db).unwrap_or(0);
+        inner.bytes -= changes;
         inner.writes.retain(|(of, _), _| *of != db);
         inner.too_large.retain(|(of, _), _| *of != db);
         inner.drop_where(|key| match key {
@@ -559,6 +673,18 @@ impl GraphCache {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn row_sizes_follow_the_rows() {
+        let mut sizes: RowSizes = [3, 5000, 5000, 1023, 1024].into_iter().collect();
+        assert_eq!((sizes.bytes(), sizes.largest()), (12050, 5000));
+        for (size, largest) in [(5000, 5000), (5000, 1024), (1024, 1023), (1023, 3), (3, 0)] {
+            assert!(sizes.remove(size).is_some());
+            assert_eq!(sizes.largest(), largest);
+            assert!(sizes.remove(4999).is_none() && sizes.remove(4).is_none());
+        }
+        assert!(sizes.bytes() == 0 && sizes.remove(3).is_none());
+    }
+
     use super::*;
     use crate::storage::{HeedDB, TABLES_DB};
     use partiql_graph::seed::{SeedIndexes, SeedKey, SeedRead, SeedValue};

@@ -383,11 +383,6 @@ impl RowBlock {
         Ok(())
     }
 
-    /// The bytes of all its rows.
-    pub(crate) fn bytes(&self) -> usize {
-        self.bytes.len()
-    }
-
     /// The number of its rows.
     pub(crate) fn len(&self) -> usize {
         self.offsets.len()
@@ -401,9 +396,9 @@ impl RowBlock {
             .map(|row| &self.bytes[row.start as usize..row.end as usize])
     }
 
-    /// The bytes of its largest row.
-    pub(crate) fn largest_row(&self) -> Option<usize> {
-        self.offsets.iter().map(ExactSizeIterator::len).max()
+    /// The bytes of each row.
+    pub(crate) fn row_sizes(&self) -> impl Iterator<Item = usize> + '_ {
+        self.offsets.iter().map(ExactSizeIterator::len)
     }
 
     /// Every row of the user table `table`, as `rtxn` sees it.
@@ -415,22 +410,36 @@ impl RowBlock {
         table: &str,
         admit: impl FnMut(usize) -> Result<(), E>,
     ) -> Result<RowBlock, E> {
-        Self::copy_after(db, rtxn, table, None, admit)
+        let (block, _) = Self::copy_changes(db, rtxn, table, [], None, admit)?;
+        Ok(block)
     }
 
-    /// As [`Self::copy_table`], but only the rows whose keys come after `last`.
-    pub(crate) fn copy_after<E: From<StorageError>>(
+    /// As [`Self::copy_table`], but only the rows with the keys `changed`, which are in order, and
+    /// then those whose keys come after `last`. Also returns whether each of `changed` is there.
+    pub(crate) fn copy_changes<E: From<StorageError>>(
         db: &HeedDB,
         rtxn: &heed::RoTxn<'_>,
         table: &str,
-        last: Option<&[u8]>,
+        changed: impl IntoIterator<Item = u64>,
+        last: Option<u64>,
         mut admit: impl FnMut(usize) -> Result<(), E>,
-    ) -> Result<RowBlock, E> {
+    ) -> Result<(RowBlock, Vec<bool>), E> {
         let mut block = RowBlock {
             writes: db.table_writes(rtxn, table)?,
             ..RowBlock::default()
         };
         let rows = db.open_table(rtxn, table)?;
+        let mut there = Vec::new();
+        for key in changed {
+            let key = key.to_be_bytes();
+            let row = rows.get(rtxn, &key).map_err(StorageError::Heed)?;
+            if let Some(value) = row {
+                admit(value.len())?;
+                block.push(table, &key, value)?;
+            }
+            there.push(row.is_some());
+        }
+        let last = last.map(u64::to_be_bytes);
         let mut add = |row: heed::Result<(&[u8], &[u8])>| {
             let (key, value) = row.map_err(StorageError::Heed)?;
             admit(value.len())?;
@@ -443,11 +452,11 @@ impl RowBlock {
                 .map_err(StorageError::Heed)?
                 .try_for_each(&mut add)?,
             Some(last) => rows
-                .range(rtxn, &(Bound::Excluded(last), Bound::Unbounded))
+                .range(rtxn, &(Bound::Excluded(&last[..]), Bound::Unbounded))
                 .map_err(StorageError::Heed)?
                 .try_for_each(&mut add)?,
         }
-        Ok(block)
+        Ok((block, there))
     }
 }
 
