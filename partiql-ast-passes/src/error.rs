@@ -56,6 +56,14 @@ pub enum AstTransformError {
     #[error("{0}")]
     InvalidPropertyGraph(String),
 
+    /// Indicates an aggregate, such as `SUM(x)`, where SQL allows none: in `FROM`, `ON`, `WHERE`, `GROUP BY`,
+    /// `LIMIT` or the argument of another aggregate.
+    #[error(
+        "{0} is an aggregate, which can only be in the SELECT, HAVING or ORDER BY of a SELECT query, \
+         and not in another aggregate"
+    )]
+    AggregateNotAllowed(String),
+
     /// Indicates that a `HAVING` clause was provided without a `GROUP BY`
     #[error("HAVING clause provided without GROUP BY")]
     HavingWithoutGroupBy,

@@ -1160,10 +1160,7 @@ fn test_static_set_op_order_by_reads_the_set_result() {
 #[test]
 fn test_aggregate_arguments_resolve_before_group_by() {
     // `c` is also the GROUP BY key, but each aggregate reads the input row's `e.c`, whether
-    // it is in SELECT, HAVING or ORDER BY. This also exercises the `debug_assert!` in
-    // `lower_call_agg`: lowering an aggregate in any of these three clauses without a
-    // pre-GROUP-BY scope would panic here in debug builds rather than silently rebinding
-    // the argument to the group key.
+    // it is in SELECT, HAVING or ORDER BY.
     let plan = lower_static(
         "SELECT c, SUM(c) AS s FROM t AS e GROUP BY c HAVING MAX(c) > 1 ORDER BY MIN(c)",
     )
@@ -1179,6 +1176,38 @@ fn test_aggregate_arguments_resolve_before_group_by() {
     assert_eq!(group_by.aggregate_exprs.len(), 3);
     for agg in &group_by.aggregate_exprs {
         assert_eq!(agg.expr, attr("e", "c"), "{agg:?}");
+    }
+}
+
+#[test]
+fn test_an_aggregate_outside_select_having_and_order_by_is_an_error() {
+    for query in [
+        "SELECT t.a FROM t WHERE SUM(t.b) = 1",
+        "SELECT t.a FROM t JOIN u ON SUM(t.b) = u.b",
+        "SELECT 1 AS x FROM t GROUP BY SUM(t.b)",
+        "SELECT SUM(MAX(t.b)) FROM t",
+        "SELECT t.a FROM t LIMIT SUM(1)",
+        "SELECT x FROM SUM(1) AS x",
+        "SUM(1)",
+        // The WHERE of a subquery takes none of the outer query's either
+        "SELECT t.a FROM t GROUP BY t.a HAVING EXISTS (SELECT u.b FROM u WHERE u.b = SUM(t.b))",
+    ] {
+        let errors = lower_static(query).expect_err(query).errors;
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [AstTransformError::AggregateNotAllowed(_)]
+            ),
+            "{query}: {errors:?}"
+        );
+    }
+    for query in [
+        "SELECT t.a FROM t WHERE t.b = (SELECT MAX(u.b) FROM u WHERE u.a = t.a)",
+        "SELECT t.a FROM t JOIN u ON t.b = (SELECT MAX(v.b) FROM v)",
+        "SELECT t.a, SUM(t.b) FROM t GROUP BY t.a HAVING MAX(t.b) > 2 ORDER BY MIN(t.b)",
+        "SELECT t.a FROM t WHERE COLL_SUM(<<1, 2>>) = 3",
+    ] {
+        lower_static(query).expect(query);
     }
 }
 
