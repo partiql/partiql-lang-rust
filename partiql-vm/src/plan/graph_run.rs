@@ -947,6 +947,20 @@ impl GraphHost for VmHost<'_, '_, '_> {
         Some(true)
     }
 
+    fn proven_where(
+        &self,
+        variable: &str,
+        filters: &[FilterId],
+    ) -> Option<impl Fn(u64) -> Option<bool>> {
+        let FrameGraph::Value(graph) = self.graph else {
+            return None;
+        };
+        if self.failed.get() || !filters.iter().all(|id| self.keeps(*id, variable)) {
+            return None;
+        }
+        kernel::proven_where(&self.proven, &**graph, filters)
+    }
+
     fn seed(&self, variable: &str, filter: FilterId) -> Option<Vec<u64>> {
         let FrameGraph::Value(graph) = self.graph else {
             return None;

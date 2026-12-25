@@ -311,6 +311,9 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
         if let Some(heads) = self.seeded_heads(binder, spec) {
             return heads;
         }
+        if let Some(heads) = self.proven_heads(binder, spec) {
+            return heads;
+        }
         let mut found = Heads::default();
         // The nodes of one label come from the store's list of them, when it keeps one. They
         // have the label, so only the WHERE is left to test.
@@ -948,6 +951,90 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
         Ok(heads)
     }
 
+    /// The heads of a scan whose WHERE the host has proven ([`GraphHost::proven_where`]), with the
+    /// results, counts and work of the scan in [`GraphExpand::heads`], charged once. `None`, with
+    /// nothing done, when the host has no proof or when the work might pass the limit, so that the
+    /// scan runs and stops where it always does.
+    fn proven_heads(
+        &self,
+        binder: &BindSpec<StoreTypes<S>>,
+        spec: &NodeFilter<StoreTypes<S>>,
+    ) -> Option<Result<Vec<S::Node>, Stop>> {
+        let ValueFilter::Filter(exprs) = &spec.filter else {
+            return None;
+        };
+        // The scan reads the store inside its callback.
+        if !S::REENTRANT {
+            return None;
+        }
+        let resolver = self.binder.borrow();
+        let test = self.host.proven_where(resolver.resolve(&binder.0), exprs)?;
+        let (read, admitted) = self.scan_size(&spec.label)?;
+        let per_where = self.where_units();
+        let most = admitted.checked_mul(per_where.checked_add(1)?)?;
+        if !self.fits(read.checked_add(most)?) {
+            return None;
+        }
+        let mut heads = vec![];
+        let mut broken = false;
+        let mut visit = |node: S::Node, admitted: bool| {
+            // The proof holds only at the nodes that the label admits.
+            if admitted {
+                match test(node.to_u64()) {
+                    Some(true) => heads.push(node),
+                    Some(false) => {}
+                    None => {
+                        broken = true;
+                        return ControlFlow::Break(());
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        };
+        let listed = match spec.label {
+            LabelFilter::Named(label) => self
+                .store
+                .for_each_labeled_node(label, |node| visit(node, true)),
+            _ => None,
+        };
+        let done = listed.unwrap_or_else(|| {
+            self.store.for_each_node(|node| {
+                visit(node, self.label_matches(&spec.label, Elem::Node(node)))
+            })
+        });
+        if broken || done.is_err() || self.stopped.get().is_some() {
+            return None;
+        }
+        MatchStats::add(&self.stats.nodes_tested, read);
+        MatchStats::add(&self.stats.paths, heads.len());
+        Some(
+            self.charge(read + admitted * per_where + heads.len())
+                .map(|()| heads),
+        )
+    }
+
+    /// How many nodes the scan of `label` reads, and how many of them the label admits. `None` when
+    /// the store has no counts by label, or fails.
+    fn scan_size(&self, label: &LabelFilter<StoreTypes<S>>) -> Option<(usize, usize)> {
+        if let LabelFilter::Always = label {
+            return Some((self.node_count(), self.node_count()));
+        }
+        let admitted = self.nodes_admitted(label)?;
+        let list = match label {
+            LabelFilter::Named(l) => self
+                .store
+                .for_each_labeled_node(*l, |_| ControlFlow::Break(())),
+            _ => None,
+        };
+        let read = match list {
+            None => self.node_count(),
+            Some(Ok(())) => admitted,
+            // The scan reads the list again, and reports the error.
+            Some(Err(_)) => return None,
+        };
+        Some((read, admitted))
+    }
+
     #[inline]
     fn node_matches(
         &self,
@@ -1064,29 +1151,11 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
         // left to test.
         // The host has an index only for a graph value, which always counts its nodes by label, so
         // the counts are not asked for before the index.
-        let (read, admitted, found) = match &spec.label {
-            LabelFilter::Always => (nodes, nodes, found),
-            label => {
-                let admitted = self.nodes_admitted(label)?;
-                let list = match label {
-                    LabelFilter::Named(l) => self
-                        .store
-                        .for_each_labeled_node(*l, |_| ControlFlow::Break(())),
-                    _ => None,
-                };
-                let read = match list {
-                    None => nodes,
-                    Some(Ok(())) => admitted,
-                    // The scan reads the list again, and reports the error.
-                    Some(Err(_)) => return None,
-                };
-                let mut found = found;
-                found.retain(|n| {
-                    S::Node::from_u64(*n).is_some_and(|n| self.label_matches(label, Elem::Node(n)))
-                });
-                (read, admitted, found)
-            }
-        };
+        let (read, admitted) = self.scan_size(&spec.label)?;
+        let mut found = found;
+        found.retain(|n| {
+            S::Node::from_u64(*n).is_some_and(|n| self.label_matches(&spec.label, Elem::Node(n)))
+        });
         MatchStats::add(&self.stats.nodes_tested, read);
         let others = admitted
             .saturating_sub(found.len())
@@ -1199,13 +1268,16 @@ mod tests {
         host
     }
 
+    /// The heads and counts of `(a:label WHERE ...)` over ten nodes labeled B, nothing, A and B, or A,
+    /// in turn. The WHERE is true for two nodes with label A.
     fn heads_of(
         host: &TestHost,
         label: LabelFilter<StringGraphTypes>,
     ) -> (Option<Vec<GNodeId>>, MatchStats) {
         let mut g = GraphBuilder::new();
         for i in 0..10 {
-            g = g.node(format!("n{i}"), ["A"], None);
+            let labels: &[&str] = [&["B"][..], &[], &["A", "B"], &["A"]][i % 4];
+            g = g.node(format!("n{i}"), labels.iter().copied(), None);
         }
         let g = g.build().expect("graph");
         let engine = SimpleGraphEngine::new(g.topology(), host);
@@ -1222,6 +1294,39 @@ mod tests {
             .ok()
             .filter(|_| engine.stop_error().is_none());
         (heads, engine.stats.clone())
+    }
+
+    #[test]
+    fn a_proven_where_gives_the_scan_at_every_limit() {
+        let named = |l: &str| LabelFilter::Named(l.to_string());
+        let counts = |s: &MatchStats| [s.work.get(), s.nodes_tested.get(), s.paths.get()];
+        // Each label with how many of the ten nodes it admits.
+        let labels = [
+            (LabelFilter::Always, 10),
+            (named("A"), 4),
+            (named("None"), 0),
+            (LabelFilter::Never, 0),
+            (LabelFilter::AnyLabel, 7),
+            (LabelFilter::Negated(Box::new(named("A"))), 6),
+        ];
+        for limit in (0..=53).chain([usize::MAX]) {
+            for (label, admitted) in &labels {
+                // Node 6 has label A. A proof that it breaks is given up, and the scan runs.
+                for broken_at in [None, Some(6)] {
+                    let scanned = heads_of(&seeded_host(limit, false), label.clone());
+                    let mut host = seeded_host(limit, false);
+                    host.proven = true;
+                    host.broken_at = broken_at;
+                    let proven = heads_of(&host, label.clone());
+                    let what = format!("{label:?}, limit {limit}, broken at {broken_at:?}");
+                    assert_eq!(proven.0, scanned.0, "{what}");
+                    assert_eq!(counts(&proven.1), counts(&scanned.1), "{what}");
+                    if limit == usize::MAX && broken_at.is_none() {
+                        assert_eq!(host.proven_tests.get(), *admitted, "{what}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
