@@ -637,6 +637,8 @@ pub enum Inst {
     /// register before reading it again.
     SorterReset {
         sorter_id: u16,
+        /// ORDER BY with a LIMIT: how many rows are read out of the sorter at the most.
+        top: Option<TopRows>,
     },
 
     /// Copy registers `src_reg..src_reg+reg_count` from the row bank into the
@@ -942,6 +944,13 @@ pub enum Coercion {
     /// An operand of OUTER UNION, INTERSECT or EXCEPT (RFC-0007): NULL and MISSING are no
     /// rows, and any other value that is no collection is its one row.
     SetOp,
+}
+
+/// How many rows LIMIT and OFFSET take, once the counter of LIMIT was decremented for the first one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TopRows {
+    pub counter_reg: u16,
+    pub skip_reg: Option<u16>,
 }
 
 /// How `SorterInsert` aggregates a row into its group.

@@ -2,6 +2,7 @@ use crate::compare::{comparison_refused, contains_json, eqg_rows, eqg_rows_cmp};
 use crate::error::{EngineError, Result};
 use crate::groups::{Groups, Inputs, Stepping, FIRST_ROWS};
 use crate::plan::{SortKeys, SortOrder};
+use crate::top_n::{present, TopN};
 use crate::value::ValueRef;
 use std::cmp::Ordering;
 
@@ -68,6 +69,8 @@ pub(crate) struct Sorter {
     /// GROUP BY: how many rows each record stands for, by insertion. It ends after the last record that stands for more
     /// than one, so it is empty when none does, and the records are no wider for it.
     weights: Vec<i64>,
+    /// ORDER BY with a LIMIT: which records may be dropped.
+    top: Option<TopN>,
     /// ORDER BY: whether any record has a key that holds a value of type JSON.
     json_keys: bool,
     /// Aggregation without the sorter's records: the first error of an aggregate, raised after the last row, as an
@@ -89,6 +92,7 @@ impl Sorter {
             started: 0,
             groups: Groups::new(),
             weights: Vec::new(),
+            top: None,
             json_keys: false,
             agg_error: None,
         }
@@ -106,6 +110,7 @@ impl Sorter {
         self.started = 0;
         self.groups.reset();
         self.weights.clear();
+        self.top = None;
         self.json_keys = false;
         self.agg_error = None;
     }
@@ -154,6 +159,9 @@ impl Sorter {
                 || self.record(self.len)[..orders.len()]
                     .iter()
                     .any(contains_json);
+            if let Some(top) = self.top.as_mut().filter(|_| self.json_keys) {
+                top.stop();
+            }
         }
         self.len += 1;
         debug_assert_eq!(
@@ -162,6 +170,63 @@ impl Sorter {
         );
         if self.len.is_multiple_of(BLOCK) {
             self.blocks.push(Vec::with_capacity(BLOCK * self.width));
+        }
+        if self.top.as_ref().is_some_and(|top| top.is_full(self.len)) {
+            self.trim();
+        }
+    }
+
+    /// ORDER BY: only the first `rows` of the sorted records are read.
+    pub fn keep_top(&mut self, rows: usize) {
+        self.top = Some(TopN::new(rows));
+    }
+
+    /// Whether to try [`Self::drop_row`] for the row to insert.
+    pub fn drops_rows(&self) -> bool {
+        self.top
+            .as_ref()
+            .is_some_and(|top| top.trimmed && top.drops())
+    }
+
+    /// Drop the row to insert, with these sort keys, if enough records sort before it. A row sorts after the records
+    /// that it ties with, since the sort is stable. Gives whether it did.
+    pub fn drop_row(
+        &mut self,
+        keys: &[ValueRef<'_>],
+        copy: impl Fn(ValueRef<'_>) -> ValueRef<'static>,
+    ) -> bool {
+        let (SortKeys::Order(orders), Some(top)) = (&self.keys, &mut self.top) else {
+            return false;
+        };
+        let worst = record(&self.blocks, self.width, top.keep - 1);
+        compare_keys(orders, keys, worst).is_ge() && top.drop_record(keys, copy)
+    }
+
+    /// Keep the best records only, in order, so that later ones that tie with them still sort after them.
+    fn trim(&mut self) {
+        let (SortKeys::Order(orders), Some(top)) = (&self.keys, &mut self.top) else {
+            return;
+        };
+        let record = |index: usize| record(&self.blocks, self.width, index);
+        let mut order: Vec<usize> = (0..self.len).collect();
+        order.sort_by(|&a, &b| compare_keys(orders, record(a), record(b)));
+        let (best, worst) = order.split_at(top.keep);
+        let mut dropped = worst.iter().map(|&i| &record(i)[..orders.len()]);
+        top.trimmed = dropped.all(|keys| top.drop_record(keys, |value| value));
+        if !top.trimmed {
+            return;
+        }
+        let best: Vec<_> = best.iter().flat_map(|&i| record(i)).copied().collect();
+        self.blocks.truncate(1);
+        self.blocks[0].clear();
+        self.len = 0;
+        for record in best.chunks_exact(self.width) {
+            let last = self.blocks.len() - 1;
+            self.blocks[last].extend_from_slice(record);
+            self.len += 1;
+            if self.len.is_multiple_of(BLOCK) {
+                self.blocks.push(Vec::with_capacity(BLOCK * self.width));
+            }
         }
     }
 
@@ -270,20 +335,17 @@ impl Sorter {
                     .collect();
             }
             SortKeys::Order(orders) => {
-                order.sort_by(|&a, &b| {
-                    orders
-                        .iter()
-                        .zip(self.record(a).iter().zip(self.record(b)))
-                        .map(|(order, (x, y))| order.compare(x, y))
-                        .find(|cmp| cmp.is_ne())
-                        .unwrap_or(Ordering::Equal)
-                });
-                if self.json_keys
-                    && order
-                        .windows(2)
-                        .any(|w| compares_json(orders, self.record(w[0]), self.record(w[1])))
-                {
-                    return Err(comparison_refused());
+                order.sort_by(|&a, &b| compare_keys(orders, self.record(a), self.record(b)));
+                if self.json_keys {
+                    let dropped: Vec<_> = self.top.iter().flat_map(TopN::dropped).collect();
+                    let kept = order.iter().map(|&i| self.record(i));
+                    let mut keys: Vec<_> = kept.chain(dropped.iter().map(Vec::as_slice)).collect();
+                    if !dropped.is_empty() {
+                        keys.sort_by(|a, b| compare_keys(orders, a, b));
+                    }
+                    if keys.windows(2).any(|w| compares_json(orders, w[0], w[1])) {
+                        return Err(comparison_refused());
+                    }
                 }
             }
         }
@@ -333,6 +395,16 @@ impl Sorter {
     }
 }
 
+/// Compares two records by their leading fields, the sort keys.
+fn compare_keys(orders: &[SortOrder], a: &[ValueRef<'_>], b: &[ValueRef<'_>]) -> Ordering {
+    orders
+        .iter()
+        .zip(a.iter().zip(b))
+        .map(|(order, (x, y))| order.compare(x, y))
+        .find(|cmp| cmp.is_ne())
+        .unwrap_or(Ordering::Equal)
+}
+
 /// Whether ordering a pair of adjacent records compares two keys that are not NULL or MISSING, one holding JSON.
 fn compares_json(orders: &[SortOrder], a: &[ValueRef<'_>], b: &[ValueRef<'_>]) -> bool {
     for (order, (x, y)) in orders.iter().zip(a.iter().zip(b)) {
@@ -344,11 +416,6 @@ fn compares_json(orders: &[SortOrder], a: &[ValueRef<'_>], b: &[ValueRef<'_>]) -
         }
     }
     false
-}
-
-/// Whether a sort key is a value, not NULL or MISSING, which ORDER BY compares.
-fn present(value: &ValueRef<'_>) -> bool {
-    !matches!(value, ValueRef::Missing | ValueRef::Null)
 }
 
 #[cfg(test)]

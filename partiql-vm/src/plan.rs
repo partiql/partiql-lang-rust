@@ -1270,6 +1270,18 @@ impl<'vm> QueryIterator<'vm> {
                     };
                     let steps = group.as_ref().filter(|_| sorter.aggregates_next());
                     let has_keys = steps.is_some();
+                    if sorter.drops_rows() {
+                        let keys = start..start + order_keys;
+                        for reg in &mut regs[keys.clone()] {
+                            *reg = match variant::lower_deep(*reg, &banks[1]) {
+                                Ok(value) => value,
+                                Err(e) => return Some(Err(e)),
+                            };
+                        }
+                        if sorter.drop_row(&regs[keys], copy) {
+                            continue;
+                        }
+                    }
                     if let Some(steps) = steps {
                         let key = *key_reg as usize..*key_reg as usize + group_keys;
                         for (reg, key) in (start..).zip(key.clone()) {
@@ -1346,10 +1358,19 @@ impl<'vm> QueryIterator<'vm> {
                     regs[*dst as usize] = ValueRef::I64(weight);
                 }
 
-                Inst::SorterReset { sorter_id } => {
+                Inst::SorterReset { sorter_id, top } => {
                     match self.vm.sorters.get_mut(*sorter_id as usize) {
                         Some(Some(s)) => {
                             s.reset();
+                            let count = |reg: u16| match regs[reg as usize] {
+                                ValueRef::I64(n) => usize::try_from(n).unwrap_or(usize::MAX),
+                                _ => usize::MAX,
+                            };
+                            if let Some(top) = top {
+                                let skipped = top.skip_reg.map_or(0, count);
+                                let rows = count(top.counter_reg).saturating_add(1);
+                                s.keep_top(rows.saturating_add(skipped));
+                            }
                             banks[s.bank_id].reset();
                         }
                         _ => {

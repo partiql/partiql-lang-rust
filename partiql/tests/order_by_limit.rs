@@ -1,0 +1,142 @@
+//! ORDER BY with a LIMIT keeps few rows in the VM. It gives the rows of the whole sort, in the same order where they tie,
+//! and the same errors.
+
+use partiql_value::{Bag, List, Tuple, Value};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use rust_decimal::Decimal;
+
+#[allow(dead_code)]
+mod vm_runner;
+
+/// The rows of `query` over `table`, and how it ended.
+fn run(table: &Value, strict: bool, query: &str) -> (Vec<String>, Result<(), String>) {
+    let mut rows = vec![];
+    let (outcome, _) = vm_runner::run_vm_rows(table, strict, 1_000, query, &mut |row| {
+        rows.push(format!("{row:?}"));
+    });
+    (rows, outcome.map(|_| ()))
+}
+
+/// Checks `ORDER BY` with several counts of LIMIT and OFFSET. Gives whether the whole sort is an error.
+#[track_caller]
+fn assert_same(table: &Value, strict: bool, order_by: &str) -> bool {
+    let query = format!("SELECT VALUE t FROM g AS t ORDER BY {order_by}");
+    let (all, ended) = run(table, strict, &query);
+    for (limit, offset) in [(1, 0), (2, 1), (10, 0), (7, 30), (100, 0), (5_000, 3)] {
+        let limited = format!("{query} LIMIT {limit} OFFSET {offset}");
+        let (rows, limited_ended) = run(table, strict, &limited);
+        assert_eq!(limited_ended, ended, "{limited}, strict {strict}");
+        let expected: Vec<_> = all.iter().skip(offset).take(limit).collect();
+        assert!(
+            rows.iter().eq(expected.iter().copied()),
+            "{limited}, strict {strict}: {rows:?}, not {expected:?}"
+        );
+    }
+    ended.is_err()
+}
+
+/// Rows with a number `n` of their own, keys `a`, `b` and `c`, and rarely the text of a JSON value in `j`.
+fn table(rng: &mut StdRng, rows: i64, json: bool) -> Value {
+    let kinds = rng.random_range(1..=8);
+    let values = [2, 10, 1_000][rng.random_range(0..3)];
+    let mut row = |n: i64| {
+        let mut row = Tuple::from([("n", Value::from(n))]);
+        for name in ["a", "b", "c"] {
+            let v = rng.random_range(0..values);
+            let value = match rng.random_range(0..kinds) {
+                0 | 1 => Value::from(v),
+                2 => Value::Null,
+                3 => Value::from(Decimal::new(v * 10, 1)),
+                4 => Value::from(format!("s{v}")),
+                5 => Value::from(v as f64),
+                6 => Value::from(List::from(vec![Value::from(v), Value::Null])),
+                _ => Value::from(v % 2 == 0),
+            };
+            row.insert(name, value);
+        }
+        let j = match json && rng.random_range(0..rows) == 0 {
+            true => Value::from("1"),
+            false => Value::Null,
+        };
+        row.insert("j", j);
+        Value::from(row)
+    };
+    Value::from(Bag::from((0..rows).map(&mut row).collect::<Vec<_>>()))
+}
+
+#[test]
+fn a_limit_gives_the_first_rows_of_the_whole_sort() {
+    let mut rng = StdRng::seed_from_u64(0x70B);
+    for i in 0..60 {
+        let rows = [0, 1, 40, 700][i % 4];
+        let table = table(&mut rng, rows, false);
+        for order_by in [
+            "t.a",
+            "t.a DESC",
+            "t.a DESC NULLS LAST, t.b",
+            "t.a, t.b DESC, t.c NULLS FIRST",
+        ] {
+            for strict in [false, true] {
+                assert!(!assert_same(&table, strict, order_by));
+            }
+        }
+    }
+}
+
+/// Rows that come in the order that drops none, in the order that drops all, and all in one tie.
+#[test]
+fn rows_in_order_and_ties() {
+    let table = |key: &dyn Fn(i64) -> i64| {
+        let row = |n: i64| Value::from(Tuple::from([("n", n), ("a", key(n))]));
+        Value::from(Bag::from((0..20_000).map(row).collect::<Vec<_>>()))
+    };
+    for key in [&(|n| n) as &dyn Fn(i64) -> i64, &|n| -n, &|_| 1, &|n| n % 7] {
+        for order_by in ["t.a", "t.a DESC", "t.a, t.n DESC", "t.n % 3, t.a"] {
+            assert_same(&table(key), false, order_by);
+        }
+    }
+}
+
+/// A sort refuses to compare a value of type JSON, also with a row that LIMIT does not take. Where nothing is compared
+/// with it, there is no error.
+#[test]
+fn a_comparison_that_the_whole_sort_refuses_is_refused() {
+    let mut rng = StdRng::seed_from_u64(0x750);
+    let (mut refused, mut taken) = ([0; 3], [0; 3]);
+    for i in 0..240 {
+        let table = table(&mut rng, [30, 300][i % 2], true);
+        let json = |key: &str| format!("COALESCE(JSON(t.j), t.{key})");
+        for (keys, order_by) in [
+            json("a"),
+            format!("t.a, {}", json("b")),
+            format!("t.a DESC, {} NULLS FIRST, t.c", json("b")),
+        ]
+        .iter()
+        .enumerate()
+        {
+            for strict in [false, true] {
+                match assert_same(&table, strict, order_by) {
+                    true => refused[keys] += 1,
+                    false => taken[keys] += 1,
+                }
+            }
+        }
+    }
+    assert!(
+        refused.iter().chain(&taken).all(|&n| n > 20),
+        "{refused:?} {taken:?}"
+    );
+}
+
+/// NULL and MISSING are compared with nothing, so a value of type JSON beside only those is no error.
+#[test]
+fn a_json_key_beside_absent_ones_is_no_error() {
+    let row = |n: i64, j: Value| Value::from(Tuple::from([("n", Value::from(n)), ("j", j)]));
+    let nulls = (0..100).map(|n| row(n, Value::Null));
+    let rows: Vec<_> = nulls.chain([row(100, Value::from("[1]"))]).collect();
+    let table = Value::from(Bag::from(rows));
+    for order_by in ["JSON(t.j)", "JSON(t.j) DESC", "1, JSON(t.j) NULLS LAST"] {
+        assert!(!assert_same(&table, false, order_by), "{order_by}");
+    }
+}

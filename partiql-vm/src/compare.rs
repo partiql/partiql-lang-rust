@@ -118,7 +118,7 @@ pub(crate) fn eqg_key<'a>(value: ValueRef<'a>, arena: &'a Arena) -> Result<Value
 }
 
 /// A value that is its own key: neither a collection, a variant, nor a value of type JSON, which `eqg_key` refuses.
-fn is_key_scalar(value: &ValueRef<'_>) -> bool {
+pub(crate) fn is_key_scalar(value: &ValueRef<'_>) -> bool {
     !matches!(
         value,
         ValueRef::List(_)

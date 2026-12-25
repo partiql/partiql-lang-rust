@@ -81,6 +81,11 @@ impl HashTable {
         true
     }
 
+    /// Every key, in no order.
+    pub fn keys(&self) -> impl Iterator<Item = &[ValueRef<'static>]> {
+        self.entries.values().flatten().map(|e| e.key.as_slice())
+    }
+
     /// Count `key` once less, if the table holds it. Returns whether it did.
     pub fn take(&mut self, key: &[ValueRef<'_>]) -> bool {
         let Some(entries) = self.entries.get_mut(&self.hasher.hash_row(key)) else {
