@@ -168,6 +168,7 @@ pub struct GraphRead {
     cache: Option<std::sync::Arc<crate::graph_cache::GraphCache>>,
     /// [`GraphCache::now`](crate::graph_cache::GraphCache::now) before the statement used it.
     start: u64,
+    build_threads: usize,
 }
 
 /// The statement has ended, so the indexes that its queries added to the kept graphs count now.
@@ -209,7 +210,20 @@ impl GraphRead {
             state: std::sync::Mutex::default(),
             cache: None,
             start: 0,
+            build_threads: 1,
         }
+    }
+
+    /// The same, building property graphs on at most `threads` threads, which
+    /// [`GraphSettings`](crate::session::GraphSettings) has bounded. It is 1 otherwise.
+    pub(crate) fn with_build_threads(mut self, threads: usize) -> Self {
+        self.build_threads = threads;
+        self
+    }
+
+    /// The most threads that build a property graph.
+    pub(crate) fn build_threads(&self) -> usize {
+        self.build_threads
     }
 
     /// The same, finding and keeping decoded graphs in `cache`.
@@ -440,15 +454,16 @@ pub(crate) fn serialize_bag_elements(
     if view.get_type() != ValueType::Bag {
         return Ok(false);
     }
-    // `step_in` errors on an empty bag, which has no rows
-    let mut has_element = view.step_in().is_ok();
+    let unreadable = |e| SerializeError::Unsupported(format!("cannot read a bag: {e}"));
+    let mut has_element = view.container_size().map_err(unreadable)? > 0;
+    if has_element {
+        view.step_in().map_err(unreadable)?;
+    }
     while has_element {
         buf.clear();
         write_value_from_view(&mut view, None, 0, graphs, buf)?;
         push(buf);
-        has_element = view
-            .advance()
-            .map_err(|e| SerializeError::Unsupported(format!("bag advance: {e}")))?;
+        has_element = view.advance().map_err(unreadable)?;
     }
     Ok(true)
 }
@@ -1102,8 +1117,7 @@ pub unsafe fn deserialize_row_into(
     Ok(())
 }
 
-/// A decoded scalar value. `Str`/`Bytes` carry arena-lifetime borrows
-/// laundered from the source buffer.
+/// A decoded scalar value. `Str`/`Bytes` borrow from the source buffer.
 pub(crate) enum Scalar<'a> {
     Null,
     Missing,
@@ -1120,11 +1134,7 @@ pub(crate) enum Scalar<'a> {
     Json(JsonItem),
 }
 
-/// Decode the payload for a single scalar `tag`, advancing `cursor`. The
-/// single source of truth for scalar reads shared by the register-root path
-/// (`decode_top_scalar_into`) and the `ValueWriter` frame path
-/// (`decode_tagged_into`): the two must decode byte-identically forever, so
-/// the reads live here once. An unknown scalar tag yields `UnknownTag`.
+/// [`decode_scalar`] for a value that is written into the engine's arena.
 ///
 /// # Safety
 ///
@@ -1132,11 +1142,42 @@ pub(crate) enum Scalar<'a> {
 /// lifetime. See [`deserialize_row_into`]'s `# Safety` block: `bytes` must
 /// outlive every arena reset that touches the register the value is written
 /// into.
+#[inline]
 pub(crate) unsafe fn decode_scalar_payload<'a>(
     tag: u8,
     bytes: &[u8],
     cursor: &mut usize,
 ) -> Result<Scalar<'a>, DeserializeError> {
+    Ok(match decode_scalar(tag, bytes, cursor)? {
+        // Safety: see `deserialize_row_into`'s # Safety block.
+        Scalar::Str(s) => Scalar::Str(unsafe { extend_to_arena_lifetime(s) }),
+        // Safety: see `deserialize_row_into`'s # Safety block.
+        Scalar::Bytes(b) => Scalar::Bytes(unsafe { extend_bytes_to_arena_lifetime(b) }),
+        Scalar::Null => Scalar::Null,
+        Scalar::Missing => Scalar::Missing,
+        Scalar::Bool(v) => Scalar::Bool(v),
+        Scalar::I64(v) => Scalar::I64(v),
+        Scalar::F64(v) => Scalar::F64(v),
+        Scalar::Decimal(v) => Scalar::Decimal(v),
+        Scalar::Date(v) => Scalar::Date(v),
+        Scalar::Time(v) => Scalar::Time(v),
+        Scalar::Timestamp(v) => Scalar::Timestamp(v),
+        Scalar::Json(v) => Scalar::Json(v),
+    })
+}
+
+/// Decode the payload for a single scalar `tag`, advancing `cursor`. The
+/// single source of truth for scalar reads, shared by the register-root path
+/// (`decode_top_scalar_into`), the `ValueWriter` frame path
+/// (`decode_tagged_into`) and the rows of a property graph: they must decode
+/// byte-identically forever, so the reads live here once. An unknown scalar
+/// tag yields `UnknownTag`.
+#[inline]
+pub(crate) fn decode_scalar<'b>(
+    tag: u8,
+    bytes: &'b [u8],
+    cursor: &mut usize,
+) -> Result<Scalar<'b>, DeserializeError> {
     let scalar = match tag {
         TAG_NULL => Scalar::Null,
         TAG_MISSING => Scalar::Missing,
@@ -1165,20 +1206,14 @@ pub(crate) unsafe fn decode_scalar_payload<'a>(
             if len > MAX_STRING_LEN {
                 return Err(DeserializeError::StringTooLong(len));
             }
-            let s = take_str(bytes, cursor, len)?;
-            // Safety: see `deserialize_row_into`'s # Safety block.
-            let s_ext: &'a str = unsafe { extend_to_arena_lifetime(s) };
-            Scalar::Str(s_ext)
+            Scalar::Str(take_str(bytes, cursor, len)?)
         }
         TAG_BYTES => {
             let len = u32::from_le_bytes(take_array::<4>(bytes, cursor)?);
             if len > MAX_BYTES_LEN {
                 return Err(DeserializeError::BytesTooLong(len));
             }
-            let slice = take_bytes(bytes, cursor, len)?;
-            // Safety: see `deserialize_row_into`'s # Safety block.
-            let b_ext: &'a [u8] = unsafe { extend_bytes_to_arena_lifetime(slice) };
-            Scalar::Bytes(b_ext)
+            Scalar::Bytes(take_bytes(bytes, cursor, len)?)
         }
         TAG_DATE => {
             let days = i32::from_le_bytes(take_array::<4>(bytes, cursor)?);

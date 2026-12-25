@@ -50,6 +50,10 @@ heed = { version = "0.20", default-features = false }
 # `highlight` compiles partiql-parser's lexer sources; keep these in step with it.
 logos = "0.15"
 thiserror = "1.0"
+# Ctrl-C in the REPL. Matches crossterm's own dependency, below reedline.
+signal-hook = { version = "0.3", default-features = false }
+# The closest name to a misspelled one. clap uses it too.
+strsim = "0.11"
 # Matches reedline's own dependency, which it does not re-export.
 nu-ansi-term = "0.50"
 reedline = "0.48.0"

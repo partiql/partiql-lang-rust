@@ -17,6 +17,7 @@ use partiql_vm::value::VmGraph;
 use partiql_vm::{CompilationCatalog, EngineError, ExecutionCatalog};
 use smallvec::SmallVec;
 
+use crate::interrupt;
 use crate::row_codec::{deserialize_row_into, DeserializeError, GraphRead, RowOrigin};
 use crate::storage::{is_system_table, HeedDB, StorageError};
 
@@ -382,6 +383,17 @@ impl RowBlock {
         self.bytes.len()
     }
 
+    /// The number of its rows.
+    pub(crate) fn len(&self) -> usize {
+        self.offsets.len()
+    }
+
+    /// The encoded rows at the positions `rows`.
+    pub(crate) fn rows(&self, rows: std::ops::Range<usize>) -> impl Iterator<Item = &[u8]> {
+        let offsets = self.offsets.get(rows).unwrap_or_default();
+        (offsets.iter()).map(|row| &self.bytes[row.start as usize..row.end as usize])
+    }
+
     /// The bytes of its largest row.
     pub(crate) fn largest_row(&self) -> Option<usize> {
         self.offsets.iter().map(ExactSizeIterator::len).max()
@@ -413,6 +425,11 @@ impl RowBlock {
 /// The bytes of a table snapshot's row that cost one more unit of graph work each time an element
 /// table's query reads it.
 const READ_BYTES_PER_UNIT: usize = 4096;
+
+/// The units of graph work that each read of the snapshot row `row` costs.
+pub(crate) fn read_units(row: &[u8]) -> usize {
+    1 + row.len() / READ_BYTES_PER_UNIT
+}
 
 /// The text of the error for a snapshot row past the statement's graph work budget.
 pub(crate) const OVER_BUDGET: &str = "the graph work limit was reached";
@@ -468,6 +485,7 @@ impl DataSource for HeedTableSource {
     }
 
     fn next_row(&mut self, writer: &mut RegisterWriter<'_, '_>) -> EvalResult<bool> {
+        interrupt::check()?;
         if self.pos >= self.rows.block().offsets.len() {
             if self.exhausted {
                 return Ok(false);
@@ -483,9 +501,7 @@ impl DataSource for HeedTableSource {
         let row = &block.bytes[r.start as usize..r.end as usize];
         // Each read of a snapshot's row charges the statement, a join's repeated reads included,
         // so a stored definition's queries cannot run for long on a small budget
-        if matches!(self.rows, Rows::Snapshot(_))
-            && !self.graphs.charge_hit(1 + row.len() / READ_BYTES_PER_UNIT)
-        {
+        if matches!(self.rows, Rows::Snapshot(_)) && !self.graphs.charge_hit(read_units(row)) {
             return Err(EngineError::ReaderError(OVER_BUDGET.to_string()));
         }
         // Safety: `row`'s string/bytes leaves are laundered into the arena, so
@@ -620,6 +636,12 @@ impl SnapshotCatalog {
             tables: Arc::new(tables),
             scans: HashMap::new(),
         })
+    }
+
+    /// The rows of the table with the canonical name `table`.
+    pub(crate) fn rows(&self, table: &str) -> Option<&RowBlock> {
+        let (name, rows) = self.tables.get(&hash_to_entry_id(table))?;
+        (name == table).then_some(&**rows)
     }
 }
 

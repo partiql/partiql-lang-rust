@@ -169,7 +169,7 @@
     FROM << 0 >> d
     WHERE false AND `{{ bad` IS NULL
   ''',
-  expect: { error: "InvalidIon" }
+  expect: { error: "invalid Ion literal" }
 }
 
 // An operator drops annotations, but a result keeps a nested annotated value as written
