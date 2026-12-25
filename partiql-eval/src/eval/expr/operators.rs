@@ -614,6 +614,65 @@ impl BindEvalExpr for EvalFnCardinality {
     }
 }
 
+/// `row IN rows`, whose right side is a SQL `SELECT` of several columns or of `*`: true if the
+/// values of a row equal those of the left side one by one, else NULL if that is unknown for some
+/// row, else false (SQL:2023 part 2, 8.4 SR 5 and 8.9 GR 2).
+///
+/// SQL refuses a left side with another number of values from their static types, which PartiQL
+/// may not know. Such a row is not equal, as in PartiQL Kotlin.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct EvalFnInRows {}
+
+impl BindEvalExpr for EvalFnInRows {
+    fn bind<const STRICT: bool>(
+        self,
+        args: Vec<Box<dyn EvalExpr>>,
+    ) -> Result<Box<dyn EvalExpr>, BindError> {
+        EvalExprWrapper::create_checked::<{ STRICT }, 2, InArgChecker<STRICT>>(
+            BinaryValueExpr::default(),
+            [PartiqlShape::Dynamic, PartiqlShape::Dynamic],
+            args,
+            |lhs, rows, ctx| {
+                let wrap = EqualityValue::<false, false, Value>;
+                let mut found = Boolean(false);
+                for row in rows.sequence_iter().into_iter().flatten() {
+                    let values: Vec<&Value> = match row {
+                        Value::Tuple(tuple) => tuple.values().collect(),
+                        Value::List(list) => list.iter().collect(),
+                        _ => continue,
+                    };
+                    let expected: Vec<&Value> = match (values.len(), lhs.sequence_iter()) {
+                        (1, _) => vec![lhs],
+                        (_, Some(elements)) => elements.collect(),
+                        (_, None) => continue,
+                    };
+                    if values.is_empty() || values.len() != expected.len() {
+                        continue;
+                    }
+                    let mut equal = Boolean(true);
+                    for (a, b) in expected.into_iter().zip(values) {
+                        if a.is_absent() || b.is_absent() {
+                            equal = Null;
+                        } else if a.contains_json() || b.contains_json() {
+                            refuse_json(ctx, feature::COMPARISON);
+                            return Missing;
+                        } else if NullableEq::eq(&wrap(a), &wrap(b)) != Boolean(true) {
+                            equal = Boolean(false);
+                            break;
+                        }
+                    }
+                    match equal {
+                        Boolean(true) => return equal,
+                        Null => found = Null,
+                        _ => {}
+                    }
+                }
+                found
+            },
+        )
+    }
+}
+
 /// Represents PartiQL's `COLL_TO_SCALAR` coercion (spec §9.1): a collection consisting of a
 /// single tuple with a single attribute coerces to that attribute's value; every other input
 /// (empty, multiple elements, an element that is not a single-attribute tuple, or a non-collection)

@@ -474,7 +474,9 @@ pub(super) fn known_type(expr: &ValueExpr) -> Option<Known> {
         | ValueExpr::OverlapsExpr(_)
         | ValueExpr::PatternMatchExpr(_)
         | ValueExpr::UnExpr(UnaryOp::Not, _) => Known::Other("BOOL"),
-        ValueExpr::Call(call) if call.name == CallName::Exists => Known::Other("BOOL"),
+        ValueExpr::Call(call) if matches!(call.name, CallName::Exists | CallName::InRows) => {
+            Known::Other("BOOL")
+        }
         ValueExpr::BinaryExpr(op, lhs, rhs) => match op {
             BinaryOp::And
             | BinaryOp::Or

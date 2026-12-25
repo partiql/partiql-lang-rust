@@ -8,12 +8,12 @@ use crate::eval::evaluable::{
 use crate::eval::expr::{
     is_cast_target, BindError, BindEvalExpr, ChainOperand, EvalBagExpr, EvalBetweenExpr,
     EvalCastExpr, EvalChain, EvalCollFn, EvalDynamicLookup, EvalExpr, EvalExtractFn, EvalFnAbs,
-    EvalFnBaseTableExpr, EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnOverlay,
-    EvalFnPosition, EvalFnSubstring, EvalGraphElementCall, EvalGraphGroup, EvalGraphMatch,
-    EvalIsTypeExpr, EvalJsonOp, EvalJsonParse, EvalLikeMatch, EvalLikeNonStringNonLiteralMatch,
-    EvalListExpr, EvalLitExpr, EvalOpBinary, EvalOpUnary, EvalOverlapsExpr, EvalPath,
-    EvalPathLength, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn, EvalTupleExpr, EvalVarRef,
-    JsonOpKind,
+    EvalFnBaseTableExpr, EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnInRows,
+    EvalFnOverlay, EvalFnPosition, EvalFnSubstring, EvalGraphElementCall, EvalGraphGroup,
+    EvalGraphMatch, EvalIsTypeExpr, EvalJsonOp, EvalJsonParse, EvalLikeMatch,
+    EvalLikeNonStringNonLiteralMatch, EvalListExpr, EvalLitExpr, EvalOpBinary, EvalOpUnary,
+    EvalOverlapsExpr, EvalPath, EvalPathLength, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn,
+    EvalTupleExpr, EvalVarRef, JsonOpKind,
 };
 use crate::eval::graph::kernel::KernelHint;
 use crate::eval::graph::plan::FilterId;
@@ -1112,6 +1112,7 @@ impl<'c> EvaluatorPlanner<'c> {
                 "coll_to_scalar",
                 EvalFnCollToScalar {}.bind::<{ STRICT }>(args),
             ),
+            CallName::InRows => ("in rows", EvalFnInRows {}.bind::<{ STRICT }>(args)),
             CallName::ExtractYear => ("extract year", EvalExtractFn::Year.bind::<{ STRICT }>(args)),
             CallName::ExtractMonth => (
                 "extract month",

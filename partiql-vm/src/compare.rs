@@ -171,6 +171,59 @@ pub(crate) fn eq<'a>(a: ValueRef<'a>, b: ValueRef<'a>, scratch: &'a Arena) -> Re
     EqOperand::new(a, scratch)?.eq(b, scratch)
 }
 
+/// `row IN rows`, where `rows` is a SQL `SELECT` of several columns or of `*`: true if the values
+/// of one of its rows `=` those of `row` one by one, else NULL if that is unknown for some row,
+/// else false (SQL:2023 part 2, 8.4 SR 5 and 8.9 GR 2).
+///
+/// SQL refuses a left side with another number of values from their static types, which PartiQL
+/// may not know. Such a row is not equal, as in PartiQL Kotlin.
+pub(crate) fn in_rows<'a>(
+    row: ValueRef<'a>,
+    rows: ValueRef<'a>,
+    scratch: &'a Arena,
+) -> Result<ValueRef<'a>> {
+    let (ValueRef::Bag(rows) | ValueRef::List(rows)) = rows else {
+        return Ok(ValueRef::Null);
+    };
+    let one = [row];
+    let elements = match &row {
+        ValueRef::List(elements) | ValueRef::Bag(elements) => *elements,
+        _ => &[],
+    };
+    let mut found = ValueRef::Bool(false);
+    for &other in rows {
+        let values = match variant::lower(other, scratch)? {
+            ValueRef::Tuple(tuple) => tuple.fields.iter().map(|f| f.value).collect(),
+            ValueRef::List(values) => values.to_vec(),
+            _ => continue,
+        };
+        let expected = match values.len() {
+            1 => &one[..],
+            _ => elements,
+        };
+        if values.is_empty() || values.len() != expected.len() {
+            continue;
+        }
+        let mut equal = ValueRef::Bool(true);
+        for (&a, b) in expected.iter().zip(values) {
+            match eq(a, b, scratch)? {
+                ValueRef::Bool(true) => {}
+                ValueRef::Bool(false) => {
+                    equal = ValueRef::Bool(false);
+                    break;
+                }
+                _ => equal = ValueRef::Null,
+            }
+        }
+        match equal {
+            ValueRef::Bool(true) => return Ok(equal),
+            ValueRef::Null => found = ValueRef::Null,
+            _ => {}
+        }
+    }
+    Ok(found)
+}
+
 /// The left side of `=`, decoded and (for a collection or tuple) keyed once, to compare with
 /// many values (`IN`).
 pub(crate) struct EqOperand<'a> {
