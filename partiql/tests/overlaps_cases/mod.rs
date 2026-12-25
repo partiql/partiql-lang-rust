@@ -23,18 +23,13 @@ pub const DATES: Cases = &[
         "(DATE '2023-01-01', DATE '2023-01-31') OVERLAPS (DATE '2023-01-31', DATE '2023-02-01')",
         "false",
     ),
-    // A month after January 31st is the last day of February, which `[Feb 28, ...]` touches
-    // only in a leap year.
+    // A month after January 29th is February 29th, which only a leap year has.
     (
-        "(DATE '2023-01-31', INTERVAL '1' MONTH) OVERLAPS (DATE '2023-02-28', DATE '2023-03-01')",
-        "false",
-    ),
-    (
-        "(DATE '2024-01-31', INTERVAL '1' MONTH) OVERLAPS (DATE '2024-02-28', DATE '2024-03-01')",
+        "(DATE '2024-01-29', INTERVAL '1' MONTH) OVERLAPS (DATE '2024-02-28', DATE '2024-03-01')",
         "true",
     ),
     (
-        "(DATE '2023-03-31', INTERVAL '-1-1' YEAR TO MONTH) OVERLAPS (DATE '2022-02-28', DATE '2022-03-01')",
+        "(DATE '2023-03-28', INTERVAL '-1-1' YEAR TO MONTH) OVERLAPS (DATE '2022-02-28', DATE '2022-03-01')",
         "true",
     ),
     // A date plus a day-time interval adds its whole days: 47 hours is one day.
@@ -100,7 +95,7 @@ pub const TIMES: Cases = &[
         "false",
     ),
     (
-        "(TIMESTAMP '2023-01-31 12:00:00', INTERVAL '1' MONTH) OVERLAPS (TIMESTAMP '2023-02-28 11:59:59', TIMESTAMP '2023-02-28 12:00:00')",
+        "(TIMESTAMP '2023-01-28 12:00:00', INTERVAL '1' MONTH) OVERLAPS (TIMESTAMP '2023-02-28 11:59:59', TIMESTAMP '2023-02-28 12:00:00')",
         "true",
     ),
     (
@@ -182,6 +177,20 @@ pub const DATA_ERRORS: Cases = &[
     ),
     (
         "<<INTERVAL '1' DAY, INTERVAL '2' DAY>> OVERLAPS (DATE '2023-01-01', NULL)",
+        "MISSING",
+    ),
+    // The end is `D1 + I1` (8.14 GR 3 b), which has no value where the month does not have the day
+    // (6.42 GR 6 b).
+    (
+        "(DATE '2023-01-31', INTERVAL '1' MONTH) OVERLAPS (DATE '2023-02-28', DATE '2023-03-01')",
+        "MISSING",
+    ),
+    (
+        "(DATE '2023-03-31', INTERVAL '-1-1' YEAR TO MONTH) OVERLAPS (DATE '2022-02-28', DATE '2022-03-01')",
+        "MISSING",
+    ),
+    (
+        "(TIMESTAMP '2023-01-31 12:00:00', INTERVAL '1' MONTH) OVERLAPS (TIMESTAMP '2023-02-28 11:59:59', TIMESTAMP '2023-02-28 12:00:00')",
         "MISSING",
     ),
     // Out of range: past the year 9999.

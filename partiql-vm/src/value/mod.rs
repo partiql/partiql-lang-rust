@@ -12,7 +12,7 @@ mod internal;
 pub(crate) mod variant;
 
 // Public exports
-pub(crate) use datetime::{days_in_month, DatetimeKey};
+pub(crate) use datetime::DatetimeKey;
 pub use datetime::{Date, Offset, Time, Timestamp, MAX_PRECISION};
 pub(crate) use graph::{from_value, ElemField, GraphRef};
 pub use graph::{GraphHandle, GraphPayloads, VmGraph};

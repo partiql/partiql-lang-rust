@@ -384,7 +384,7 @@ fn is_leap(year: i32) -> bool {
 }
 
 /// The number of days of `month` (1 to 12) in `year`.
-pub(crate) fn days_in_month(year: i32, month: u8) -> u8 {
+fn days_in_month(year: i32, month: u8) -> u8 {
     match month {
         2 if is_leap(year) => 29,
         2 => 28,

@@ -1101,7 +1101,6 @@ fn arithmetic_on_a_value_that_is_not_a_number() {
             assert_eq!(run(expr, mode), Ok(want), "{expr} ({mode:?})");
         }
         for expr in [
-            "DATE '2024-01-02' + INTERVAL '1' DAY",
             "INTERVAL '2' DAY / 0",
             "INTERVAL '2' DAY * 2",
             "-(INTERVAL '2' DAY)",

@@ -15,21 +15,15 @@
 //!   OR (S1 = S2 AND (T1 <> T2 OR T1 = T2))` in three-valued logic.
 //!   With equal starts the first two disjuncts are false, so the periods overlap when both ends
 //!   are known, and the result is unknown when either is.
-//! - Two known values compare only when they are of one datetime type (a date, a time or a
-//!   timestamp, each with a time zone or each without); any other pair is a data error.
+//! - Two known values compare only when they are both dates, both times or both timestamps, with a
+//!   time zone or without; any other pair is a data error.
 
 use crate::arena::Arena;
 use crate::compare::datetime_order;
-use crate::value::{days_in_month, variant, Date, Time, Timestamp, ValueRef, MAX_PRECISION};
-use partiql_value::{Interval, IntervalKind};
+use crate::datetime_math::plus;
+use crate::value::{variant, ValueRef};
+use partiql_value::Interval;
 use std::cmp::Ordering;
-
-const NANOS_PER_DAY: i128 = 86_400_000_000_000;
-const MICROS_PER_DAY: i64 = 86_400_000_000;
-/// The last year of the legacy evaluator's dates (partiql-value's `DateTime`, whose `time` dates
-/// reach the years -9999 to 9999), to which a sum is held so that both evaluators agree on which
-/// periods are out of range.
-const MAX_YEAR: i32 = 9999;
 
 /// A period's value: unknown (NULL or MISSING), a datetime, or (as its second value) an
 /// interval.
@@ -166,67 +160,6 @@ fn compare(a: Point<'_>, b: Point<'_>) -> Result<Option<Ordering>, String> {
     })
 }
 
-/// `datetime + interval`, as the legacy evaluator's `Interval::add_to`, in the VM's
-/// microseconds (an interval's nanoseconds below a microsecond are dropped, toward the earlier
-/// instant); `None` when the sum is undefined or out of range. The range is the legacy
-/// evaluator's, the years -9999 to 9999, though the VM's datetimes reach further, so that the
-/// two evaluators agree on which periods are out of range.
-fn plus<'a>(datetime: ValueRef<'a>, interval: Interval) -> Option<ValueRef<'a>> {
-    let sum = plus_unbounded(datetime, interval)?;
-    let year = match sum {
-        ValueRef::Date(d) => d.ymd().0,
-        ValueRef::Timestamp(ts) => ts.local().0.ymd().0,
-        // A time of day has no year: it wraps around midnight.
-        ValueRef::Time(_) => return Some(sum),
-        // `plus_unbounded` makes only datetimes.
-        _ => return None,
-    };
-    (-MAX_YEAR..=MAX_YEAR).contains(&year).then_some(sum)
-}
-
-fn plus_unbounded<'a>(datetime: ValueRef<'a>, interval: Interval) -> Option<ValueRef<'a>> {
-    let micros = |nanos: i128| i64::try_from(nanos.div_euclid(1_000)).ok();
-    match (datetime, interval.kind()) {
-        (ValueRef::Date(d), IntervalKind::YearMonth) => {
-            add_months(d, interval.total_months()?).map(ValueRef::Date)
-        }
-        (ValueRef::Date(d), IntervalKind::DayTime) => {
-            let days = i32::try_from(interval.total_nanos()? / NANOS_PER_DAY).ok()?;
-            Date::from_days(d.days().checked_add(days)?).map(ValueRef::Date)
-        }
-        (ValueRef::Time(t), IntervalKind::DayTime) => {
-            let delta = micros(interval.total_nanos()?.rem_euclid(NANOS_PER_DAY))?;
-            let of_day = (t.micros() + delta).rem_euclid(MICROS_PER_DAY);
-            Time::from_parts(of_day, t.offset(), MAX_PRECISION).map(ValueRef::Time)
-        }
-        (ValueRef::Timestamp(ts), IntervalKind::YearMonth) => {
-            let (date, time) = ts.local();
-            let date = add_months(date, interval.total_months()?)?;
-            Timestamp::from_local(date, time, ts.offset(), ts.precision()).map(ValueRef::Timestamp)
-        }
-        (ValueRef::Timestamp(ts), IntervalKind::DayTime) => {
-            let at = ts.micros().checked_add(micros(interval.total_nanos()?)?)?;
-            // The sum may have any microseconds, so it takes all six digits; a year-month sum
-            // keeps the timestamp's own, as its time of day is unchanged.
-            Timestamp::from_parts(at, ts.offset(), MAX_PRECISION).map(ValueRef::Timestamp)
-        }
-        _ => None,
-    }
-}
-
-/// The date `months` months after `d`, its day made the month's last where the month is
-/// shorter.
-fn add_months(d: Date, months: i64) -> Option<Date> {
-    let (year, month, day) = d.ymd();
-    let index = i64::from(year)
-        .checked_mul(12)?
-        .checked_add(i64::from(month) - 1)?
-        .checked_add(months)?;
-    let year = i32::try_from(index.div_euclid(12)).ok()?;
-    let month = (index.rem_euclid(12) + 1) as u8;
-    Date::from_ymd(year, month, day.min(days_in_month(year, month)))
-}
-
 fn and(a: Option<bool>, b: Option<bool>) -> Option<bool> {
     match (a, b) {
         (Some(false), _) | (_, Some(false)) => Some(false),
@@ -250,80 +183,14 @@ fn not(a: Option<bool>) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::value::Offset;
+    use crate::value::{Date, Offset, Time};
 
     fn date(y: i32, m: u8, d: u8) -> ValueRef<'static> {
         ValueRef::Date(Date::from_ymd(y, m, d).unwrap())
     }
 
     fn days(n: i128) -> ValueRef<'static> {
-        ValueRef::Interval(Interval::from_nanos(n * NANOS_PER_DAY).unwrap())
-    }
-
-    #[test]
-    fn plus_follows_the_legacy_evaluator() {
-        let months = |n| Interval::from_months(n);
-        let d = |y, m, day| Date::from_ymd(y, m, day).unwrap();
-        assert_eq!(add_months(d(2023, 1, 31), 1), Some(d(2023, 2, 28)));
-        assert_eq!(add_months(d(2024, 1, 31), 1), Some(d(2024, 2, 29)));
-        assert_eq!(add_months(d(2023, 3, 31), -1), Some(d(2023, 2, 28)));
-        assert_eq!(add_months(d(2023, 1, 15), -13), Some(d(2021, 12, 15)));
-        assert_eq!(add_months(d(2023, 1, 1), i64::MAX), None);
-        let date_of = |v: Option<ValueRef<'_>>| match v {
-            Some(ValueRef::Date(d)) => Some(d),
-            _ => None,
-        };
-        assert_eq!(
-            date_of(plus(date(2023, 1, 31), months(1))),
-            Some(d(2023, 2, 28))
-        );
-        // Whole days, toward zero
-        let hours = |h: i128| Interval::from_nanos(h * 3_600_000_000_000).unwrap();
-        assert_eq!(
-            date_of(plus(date(2023, 1, 31), hours(36))),
-            Some(d(2023, 2, 1))
-        );
-        assert_eq!(
-            date_of(plus(date(2023, 1, 31), hours(-36))),
-            Some(d(2023, 1, 30))
-        );
-        // A time wraps and takes no months
-        let t = Time::from_hms_micro(23, 0, 0, 0, Offset::NONE, 0).unwrap();
-        match plus(ValueRef::Time(t), hours(2)) {
-            Some(ValueRef::Time(t)) => assert_eq!(t.hms_micro(), (1, 0, 0, 0)),
-            other => panic!("{other:?}"),
-        }
-        assert!(plus(ValueRef::Time(t), months(1)).is_none());
-        // A timestamp keeps its offset
-        let ts = Timestamp::from_local(
-            d(2023, 1, 31),
-            Time::from_hms_micro(23, 0, 0, 0, Offset::minutes(-300).unwrap(), 0).unwrap(),
-            Offset::minutes(-300).unwrap(),
-            0,
-        )
-        .unwrap();
-        match plus(ValueRef::Timestamp(ts), hours(2)) {
-            Some(ValueRef::Timestamp(t)) => {
-                assert_eq!(t.offset(), ts.offset());
-                let (date, time) = t.local();
-                assert_eq!((date, time.hms_micro()), (d(2023, 2, 1), (1, 0, 0, 0)));
-            }
-            other => panic!("{other:?}"),
-        }
-        let most = Interval::from_nanos(i128::from(i64::MAX) * 1_000_000_000).unwrap();
-        assert!(plus(date(2023, 1, 1), most).is_none());
-        // Past the legacy evaluator's last year, though a VM date holds it
-        assert!(plus(
-            date(9999, 12, 31),
-            Interval::from_nanos(NANOS_PER_DAY).unwrap()
-        )
-        .is_none());
-        assert!(plus(date(9999, 12, 1), months(1)).is_none());
-        assert!(plus(
-            date(-9999, 1, 1),
-            Interval::from_nanos(-NANOS_PER_DAY).unwrap()
-        )
-        .is_none());
+        ValueRef::Interval(Interval::from_nanos(n * 86_400_000_000_000).unwrap())
     }
 
     #[test]

@@ -11,8 +11,8 @@ use crate::eval::EvalContext;
 use partiql_json::feature;
 
 use partiql_types::{
-    type_bool, type_dynamic, type_numeric, PartiqlNoIdShapeBuilder, PartiqlShape,
-    ShapeBuilderExtensions,
+    type_bool, type_datetime, type_dynamic, type_numeric, IntervalQualifier, IntervalType,
+    PartiqlNoIdShapeBuilder, PartiqlShape, ShapeBuilderExtensions, Static,
 };
 use partiql_value::Value::{Boolean, Missing, Null};
 use partiql_value::{
@@ -165,6 +165,42 @@ impl BindEvalExpr for EvalOpUnary {
             }
         }
     }
+}
+
+/// `lhs + rhs`: of two numbers, two intervals, or a datetime and an interval in either order; or
+/// why it has no value.
+fn add(lhs: &Value, rhs: &Value) -> Result<Value, String> {
+    use Value::{DateTime, Interval};
+    let sum = match (lhs, rhs) {
+        (Interval(l), Interval(r)) => l.checked_add(r).map(Value::from),
+        (DateTime(d), Interval(i)) | (Interval(i), DateTime(d)) => i.add_to(d).map(Value::from),
+        (DateTime(_) | Interval(_), _) | (_, DateTime(_) | Interval(_)) => None,
+        _ => return Ok(lhs + rhs),
+    };
+    sum.ok_or_else(|| no_result(lhs, "+", rhs))
+}
+
+/// `lhs - rhs`: of two numbers, two intervals, or a datetime and an interval; or why it has no
+/// value.
+fn subtract(lhs: &Value, rhs: &Value) -> Result<Value, String> {
+    use Value::{DateTime, Interval};
+    let difference = match (lhs, rhs) {
+        (DateTime(_) | Interval(_), Interval(i)) => i
+            .checked_neg()
+            .and_then(|negative| add(lhs, &Value::from(negative)).ok()),
+        // TODO: the difference of two datetimes is an interval (SQL:2023 part 2, 6.44 GR 7)
+        (DateTime(_) | Interval(_), _) | (_, DateTime(_) | Interval(_)) => None,
+        _ => return Ok(lhs - rhs),
+    };
+    difference.ok_or_else(|| no_result(lhs, "-", rhs))
+}
+
+fn no_result(lhs: &Value, operator: &str, rhs: &Value) -> String {
+    format!(
+        "{} {operator} {} is undefined or out of range",
+        value_type_name(lhs),
+        value_type_name(rhs)
+    )
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -339,6 +375,33 @@ impl BindEvalExpr for EvalOpBinary {
             }};
         }
 
+        // As `math`, over datetimes and intervals too
+        macro_rules! math_or_datetime {
+            ($f:expr) => {{
+                let interval = IntervalType::new(IntervalQualifier::DayToSecond, 2, 6);
+                let types = [
+                    type_numeric!(&mut bld),
+                    type_datetime!(bld),
+                    // Any interval satisfies it, of either kind
+                    bld.new_static(Static::Interval(interval)),
+                ]
+                .into_any_of(&mut bld);
+                EvalExprWrapper::create_checked::<{ STRICT }, 2, MathCheck<STRICT>>(
+                    BinaryValueExpr::default(),
+                    [types.clone(), types],
+                    args,
+                    |lhs: &Value, rhs: &Value, ctx: &dyn EvalContext| {
+                        $f(lhs, rhs).unwrap_or_else(|why| {
+                            if STRICT {
+                                ctx.add_error(EvaluationError::IllegalState(why));
+                            }
+                            Missing
+                        })
+                    },
+                )
+            }};
+        }
+
         match self {
             EvalOpBinary::And { skip: true } => logical!(AndCheck<true>, BinaryAnd::and),
             EvalOpBinary::And { skip: false } => logical!(AndCheck<false>, BinaryAnd::and),
@@ -353,8 +416,8 @@ impl BindEvalExpr for EvalOpBinary {
             EvalOpBinary::Gteq => comparison!(NullableOrd::gteq),
             EvalOpBinary::Lt => comparison!(NullableOrd::lt),
             EvalOpBinary::Lteq => comparison!(NullableOrd::lteq),
-            EvalOpBinary::Add => math!(|lhs, rhs| lhs + rhs),
-            EvalOpBinary::Sub => math!(|lhs, rhs| lhs - rhs),
+            EvalOpBinary::Add => math_or_datetime!(add),
+            EvalOpBinary::Sub => math_or_datetime!(subtract),
             EvalOpBinary::Mul => math!(|lhs, rhs| lhs * rhs),
             EvalOpBinary::Div => math!(|lhs, rhs| lhs / rhs),
             EvalOpBinary::Mod => math!(|lhs, rhs| lhs % rhs),
