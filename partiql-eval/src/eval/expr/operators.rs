@@ -25,7 +25,7 @@ use std::fmt::{Debug, Formatter};
 use std::marker::PhantomData;
 
 use partiql_value::datum::{
-    Datum, DatumCategory, DatumCategoryRef, RefTupleView, SequenceDatum, TupleDatum,
+    Datum, DatumCategory, DatumCategoryRef, DatumLower, RefTupleView, SequenceDatum, TupleDatum,
 };
 use std::ops::ControlFlow;
 
@@ -401,23 +401,25 @@ impl BindEvalExpr for EvalOpBinary {
                                 Some(_) => Null,
                             },
                             Some(mut iter) => {
-                                // Each element is compared with `lhs` as `=` compares them: a NULL or MISSING
+                                // Each element, decoded, is compared with `lhs` as `=` compares them: a NULL or MISSING
                                 // element is skipped, and a compared pair that holds a value of type JSON is
                                 // refused, as RFC 0107 doesn't specify how JSON compares.
                                 let lhs_json = lhs.contains_json();
-                                let ret = iter.try_fold(Boolean(false), |accum, elem| match elem {
-                                    // found null/missing; return `Null` if `lhs` is not subsequently found
-                                    Null | Missing => ControlFlow::Continue(Null),
-                                    x if lhs_json || x.contains_json() => {
-                                        refuse_json(ctx, feature::COMPARISON);
-                                        ControlFlow::Break(Missing)
+                                let ret = iter.try_fold(Boolean(false), |accum, elem| {
+                                    match &*elem.lower().unwrap_or(Cow::Borrowed(elem)) {
+                                        // found null/missing; return `Null` if `lhs` is not subsequently found
+                                        Null | Missing => ControlFlow::Continue(Null),
+                                        x if lhs_json || x.contains_json() => {
+                                            refuse_json(ctx, feature::COMPARISON);
+                                            ControlFlow::Break(Missing)
+                                        }
+                                        // found it, short circuit and immediately return `true`
+                                        x if equal(x, lhs) == Boolean(true) => {
+                                            ControlFlow::Break(Boolean(true))
+                                        }
+                                        // something else; carry forward knowledge of previous null/missing and keep looking
+                                        _ => ControlFlow::Continue(accum),
                                     }
-                                    // found it, short circuit and immediately return `true`
-                                    x if equal(x, lhs) == Boolean(true) => {
-                                        ControlFlow::Break(Boolean(true))
-                                    }
-                                    // something else; carry forward knowledge of previous null/missing and keep looking
-                                    _ => ControlFlow::Continue(accum),
                                 });
                                 match ret {
                                     ControlFlow::Continue(v) => v,

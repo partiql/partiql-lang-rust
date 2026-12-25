@@ -135,7 +135,8 @@ fn not_in_no_rows_keeps_every_row() {
 
 /// `x IN c` compares as `=` does, so `a IN <<b>>` is `a = b`, except that a comparison with MISSING
 /// counts as unknown. Left out are the pairs for which the engines' `=` differ: a NULL against a
-/// MISSING in a collection, and a number with a float that is only close to it.
+/// MISSING in a collection, an Ion number in a collection, which partiql-eval does not decode, and a number
+/// with a float that is only close to it.
 #[test]
 fn in_compares_as_the_equality_operator_does() {
     const VALUES: &[&str] = &[
@@ -149,11 +150,11 @@ fn in_compares_as_the_equality_operator_does() {
         "true",
         "'1'",
         "NULL",
+        "`null`",
         "MISSING",
         "[]",
         "[1]",
         "[1.0]",
-        "[`1e0`]",
         "[`nan`]",
         "[NULL]",
         "[[1], {'a': 1}]",
