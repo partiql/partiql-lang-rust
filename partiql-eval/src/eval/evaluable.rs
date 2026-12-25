@@ -553,6 +553,13 @@ impl AggregateFunction for AggregateExpression {
     }
 
     #[inline]
+    fn next_repeated(&self, input_value: &Value, times: i64, state: &mut Option<Value>) {
+        if input_value.is_present() {
+            self.func.next_repeated(input_value, times, state);
+        }
+    }
+
+    #[inline]
     fn finalize(&self, state: Option<Value>) -> Result<Value, EvaluationError> {
         match state {
             // An input the aggregate doesn't take
@@ -581,6 +588,12 @@ pub trait AggregateFunction: Debug {
     }
     /// Provides the next value for the given `group`.
     fn next_value(&self, input_value: &Value, state: &mut Option<Value>);
+    /// Provides the same value `times` times for the given `group`.
+    fn next_repeated(&self, input_value: &Value, times: i64, state: &mut Option<Value>) {
+        for _ in 0..times {
+            self.next_value(input_value, state);
+        }
+    }
     /// Returns the result of the aggregation function for a given `group`.
     fn finalize(&self, state: Option<Value>) -> Result<Value, EvaluationError>;
 }
@@ -630,6 +643,34 @@ pub(crate) fn add_to_total(total: &mut Value, input: &Value) {
     *total = sum.unwrap_or_else(|_| Value::from(list![]));
 }
 
+/// Adds `input` to `total` as [`add_to_total`] does `times` times. The total of integers is exact, so the order of the
+/// inputs doesn't change it, and one product gives it.
+fn add_repeated(total: &mut Value, input: &Value, times: i64) {
+    let sum = match &*total {
+        Value::Integer(sum) => Some(i128::from(*sum)),
+        total => wide_total(total),
+    };
+    if let (Some(sum), Value::Integer(i)) = (sum, input) {
+        let product = i128::from(*i) * i128::from(times);
+        *total = match sum.checked_add(product) {
+            Some(exact) => integer_total(exact),
+            None => Value::from(list![]),
+        };
+        return;
+    }
+    for _ in 0..times {
+        add_to_total(total, input);
+    }
+}
+
+/// Adds `more` to `count`. A count out of range is the state that [`finish_total`] makes an error.
+fn add_count(count: &mut Value, more: i64) {
+    match count {
+        Value::Integer(n) if n.checked_add(more).is_some() => *n += more,
+        _ => *count = Value::from(list![]),
+    }
+}
+
 /// The result of SUM from the state that [`add_to_total`] left.
 pub(crate) fn finish_total(total: &Value) -> Result<Value, EvaluationError> {
     match wide_total(total) {
@@ -641,6 +682,7 @@ pub(crate) fn finish_total(total: &Value) -> Result<Value, EvaluationError> {
 
 /// The result of AVG from the state that [`add_to_total`] left. The average of integers is a decimal.
 pub(crate) fn average(total: &Value, count: &Value) -> Result<Value, EvaluationError> {
+    let count = &finish_total(count)?;
     Ok(match finish_total(total)? {
         Value::Integer(n) => &Value::from(Decimal::from(n)) / count,
         total => &total / count,
@@ -713,6 +755,21 @@ impl AggregateFunction for Avg {
         };
     }
 
+    fn next_repeated(&self, input_value: &Value, times: i64, state: &mut Option<Value>) {
+        if times < 1 {
+            return;
+        }
+        self.next_value(input_value, state);
+        if let Some(Value::List(list)) = state {
+            if let Some(count) = list.get_mut(0) {
+                add_count(count, times - 1);
+            }
+            if let Some(total) = list.get_mut(1) {
+                add_repeated(total, input_value, times - 1);
+            }
+        }
+    }
+
     fn finalize(&self, state: Option<Value>) -> Result<Value, EvaluationError> {
         match state {
             None => Ok(Null),
@@ -736,18 +793,19 @@ impl AggregateFunction for Avg {
 pub(crate) struct Count {}
 
 impl AggregateFunction for Count {
-    fn next_value(&self, _: &Value, state: &mut Option<Value>) {
+    fn next_value(&self, input_value: &Value, state: &mut Option<Value>) {
+        self.next_repeated(input_value, 1, state);
+    }
+
+    fn next_repeated(&self, _: &Value, times: i64, state: &mut Option<Value>) {
         match state {
-            None => *state = Some(Value::from(1)),
-            Some(Value::Integer(i)) => {
-                *i += 1;
-            }
-            _ => unreachable!(),
-        };
+            None => *state = Some(Value::from(times)),
+            Some(count) => add_count(count, times),
+        }
     }
 
     fn finalize(&self, state: Option<Value>) -> Result<Value, EvaluationError> {
-        Ok(state.unwrap_or_else(|| Value::from(0)))
+        state.map_or(Ok(Value::from(0)), |count| finish_total(&count))
     }
 }
 
@@ -765,6 +823,10 @@ impl AggregateFunction for Max {
                 }
             }
         };
+    }
+
+    fn next_repeated(&self, input_value: &Value, _: i64, state: &mut Option<Value>) {
+        self.next_value(input_value, state);
     }
 
     fn finalize(&self, state: Option<Value>) -> Result<Value, EvaluationError> {
@@ -788,6 +850,10 @@ impl AggregateFunction for Min {
         };
     }
 
+    fn next_repeated(&self, input_value: &Value, _: i64, state: &mut Option<Value>) {
+        self.next_value(input_value, state);
+    }
+
     fn finalize(&self, state: Option<Value>) -> Result<Value, EvaluationError> {
         Ok(state.unwrap_or(Null))
     }
@@ -803,6 +869,16 @@ impl AggregateFunction for Sum {
             None => *state = Some(input_value.clone()),
             Some(total) => add_to_total(total, input_value),
         };
+    }
+
+    fn next_repeated(&self, input_value: &Value, times: i64, state: &mut Option<Value>) {
+        if times < 1 {
+            return;
+        }
+        self.next_value(input_value, state);
+        if let Some(total) = state {
+            add_repeated(total, input_value, times - 1);
+        }
     }
 
     fn finalize(&self, state: Option<Value>) -> Result<Value, EvaluationError> {
@@ -876,6 +952,9 @@ pub(crate) struct EvalGroupBy {
     pub(crate) aggs: Vec<AggregateExpression>,
     pub(crate) distinct_aggs: Vec<AggregateExpression>,
     pub(crate) group_as_alias: Option<String>,
+    /// How many input rows a row stands for, when a graph match gives one row for many. Each of
+    /// `aggs` takes its input that many times.
+    pub(crate) weight: Option<Box<dyn EvalExpr>>,
 }
 
 // TODO: a key that is a bare number uses `Value`'s derived equality, so `1` and `1e0` are two
@@ -910,7 +989,14 @@ impl EvalGroupBy {
             aggs,
             distinct_aggs,
             group_as_alias,
+            weight: None,
         }
+    }
+
+    /// The operator, where `weight` is how many input rows a row stands for.
+    pub(crate) fn with_weight(mut self, weight: Option<Box<dyn EvalExpr>>) -> Self {
+        self.weight = weight;
+        self
     }
 
     #[inline]
@@ -961,6 +1047,13 @@ impl Evaluable for EvalGroupBy {
                     if refuse_json_rows(group_key.iter(), ctx) {
                         return Missing;
                     }
+                    let weight = match &self.weight {
+                        Some(weight) => match weight.evaluate(&v_as_tuple, ctx).as_ref() {
+                            Value::Integer(n) => *n,
+                            _ => 1,
+                        },
+                        None => 1,
+                    };
                     let CombinedState(state, distinct_state, group_as) =
                         grouped.entry(group_key).or_insert_with(|| combined.clone());
 
@@ -981,7 +1074,10 @@ impl Evaluable for EvalGroupBy {
                             return Missing;
                         }
                         if !agg_expr.refuses(evaluated.as_ref(), state, ctx) {
-                            agg_expr.next_value(evaluated.as_ref(), state);
+                            match weight {
+                                1 => agg_expr.next_value(evaluated.as_ref(), state),
+                                n => agg_expr.next_repeated(evaluated.as_ref(), n, state),
+                            }
                         }
                     }
 

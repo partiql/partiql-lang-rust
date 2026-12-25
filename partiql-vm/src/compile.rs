@@ -889,7 +889,7 @@ impl<'q> Emitter<'q> {
                     e.emit_expr(expr, dst)?;
                 }
                 for group_agg in &agg.aggs {
-                    e.emit_agg_steps(group_agg, Some(sorter_id));
+                    e.emit_agg_steps(group_agg, agg.weight, Some(sorter_id));
                 }
                 Ok(())
             })?;
@@ -960,7 +960,7 @@ impl<'q> Emitter<'q> {
                 });
                 self.asm.jump_if_not_true(distinct.new, skip);
             }
-            self.emit_agg_steps(group_agg, None);
+            self.emit_agg_steps(group_agg, agg.weight, None);
             self.asm.bind(skip);
         }
         self.asm.load_const(agg.has_data, ValueOwned::Bool(true))?;
@@ -977,12 +977,13 @@ impl<'q> Emitter<'q> {
         Ok(())
     }
 
-    fn emit_agg_steps(&mut self, agg: &GroupAgg, sorter_id: Option<u16>) {
+    fn emit_agg_steps(&mut self, agg: &GroupAgg, weight: Option<SlotId>, sorter_id: Option<u16>) {
         for &(func, accum_reg) in &agg.steps {
             self.asm.push(Inst::AggStep {
                 func,
                 accum_reg,
                 input_reg: agg.input,
+                weight_reg: weight,
                 sorter_id,
             });
         }

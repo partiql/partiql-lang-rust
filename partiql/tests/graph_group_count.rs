@@ -1,4 +1,4 @@
-//! A `GROUP BY` that counts a graph match's rows by one element of each row. The matcher groups
+//! A `GROUP BY` over a graph match that reads one element of each row. The matcher groups
 //! the matches by that element while it matches, and the `GROUP BY` then groups one row per
 //! element. These tests check, over random graphs, that each engine gives what it gives when it
 //! builds a row per match, and that both engines do the same work.
@@ -72,8 +72,11 @@ fn payload(rng: &mut StdRng) -> Option<Value> {
 }
 
 /// A random graph of up to 6 nodes and 14 edges, so most have self-loops and parallel edges, with
-/// up to two labels on each element.
-fn random_graph(rng: &mut StdRng) -> Value {
+/// up to two labels on each element. Each node's payload is what `payload` gives for its labels.
+fn random_graph(
+    rng: &mut StdRng,
+    node_payload: &mut dyn FnMut(&mut StdRng, &[&str]) -> Option<Value>,
+) -> Value {
     fn some<'l>(rng: &mut StdRng, labels: [&'l str; 2]) -> Vec<&'l str> {
         labels
             .into_iter()
@@ -83,7 +86,8 @@ fn random_graph(rng: &mut StdRng) -> Value {
     let mut g = GraphBuilder::new();
     let nodes = rng.random_range(1..=6);
     for i in 0..nodes {
-        let (labels, payload) = (some(rng, ["A", "B"]), payload(rng));
+        let labels = some(rng, ["A", "B"]);
+        let payload = node_payload(rng, &labels);
         g = g.node(format!("n{i}"), labels, payload);
     }
     for i in 0..rng.random_range(0..=14) {
@@ -197,7 +201,7 @@ fn check(graph: &Value, strict: bool, grouped: &str, reference: &str) {
 fn grouping_by_an_element_first_gives_the_same_groups() {
     let mut rng = StdRng::seed_from_u64(0x6A06);
     for _ in 0..40 {
-        let graph = random_graph(&mut rng);
+        let graph = random_graph(&mut rng, &mut |rng, _| payload(rng));
         for pattern in PATTERNS {
             for (columns, keys) in KEYS {
                 let query = |columns: &str| {
@@ -209,8 +213,10 @@ fn grouping_by_an_element_first_gives_the_same_groups() {
                 let grouped = query(columns);
                 let reference = query(&format!("{columns}, ELEMENT_ID(a) || '' AS reference"));
                 check(&graph, false, &grouped, &reference);
-                // In strict mode, only a key that cannot fail is grouped first.
-                if columns.contains(".k") || keys.contains(".z") || keys.contains("[0]") {
+                // In strict mode, a key is grouped first when it cannot fail, or is a property of
+                // a node that every node may have.
+                let fails = ["e.k", ".w AS unread"].iter().any(|c| columns.contains(c));
+                if fails || keys.contains(".z") || keys.contains("[0]") {
                     assert!(!is_grouped(&grouped, true), "{grouped}");
                 } else {
                     check(&graph, true, &grouped, &reference);
@@ -225,12 +231,135 @@ fn grouping_by_an_element_first_gives_the_same_groups() {
                 let query = |from: &str| {
                     format!("SELECT x, COUNT(*) AS n FROM (g MATCH {pattern}) AS m{from} GROUP BY {keys}")
                 };
-                let grouped = query("");
-                assert!(!is_grouped(&grouped, true), "{grouped}");
-                check(&graph, false, &grouped, &query(", <<1>> AS u"));
+                let (grouped, reference) = (query(""), query(", <<1>> AS u"));
+                check(&graph, false, &grouped, &reference);
+                match keys {
+                    "m.a.k AS x" => check(&graph, true, &grouped, &reference),
+                    _ => assert!(!is_grouped(&grouped, true), "{grouped}"),
+                }
             }
         }
     }
+}
+
+/// What a property holds at the nodes with one label.
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Int,
+    /// Integers whose totals do not fit an INTEGER.
+    Large,
+    Str,
+    Decimal,
+    Float,
+    /// Any of the above, NULL, or no property.
+    Mixed,
+}
+
+const KINDS: [Kind; 6] = [
+    Kind::Int,
+    Kind::Large,
+    Kind::Str,
+    Kind::Decimal,
+    Kind::Float,
+    Kind::Mixed,
+];
+
+impl Kind {
+    fn value(self, rng: &mut StdRng) -> Option<Value> {
+        let at = rng.random_range(0..4);
+        Some(match self {
+            Kind::Int => Value::from([-3, 0, 1, 7][at]),
+            Kind::Large => Value::from([i64::MAX, i64::MAX - 1, i64::MIN, 5][at]),
+            Kind::Str => Value::from(["", "a", "b", "10"][at]),
+            // Zero, which a sum may drop with its scale, and other scales.
+            Kind::Decimal => Value::from(
+                [(0, 2), (5, 0), (125, 2), (-10, 1)].map(|(n, scale)| Decimal::new(n, scale))[at],
+            ),
+            Kind::Float => Value::from([0.1, 0.7, 1e300, -2.0][at]),
+            Kind::Mixed => match rng.random_range(0..=KINDS.len()) {
+                0 => return None,
+                1 => Value::Null,
+                i => return KINDS[i - 2].value(rng),
+            },
+        })
+    }
+}
+
+/// Every aggregate gives the value, of the same type and scale, and the error that it gives over a
+/// row per match, whatever the property holds, and whether or not every node has the same kind.
+#[test]
+fn aggregates_of_an_element_first_give_the_same_values() {
+    let mut rng = StdRng::seed_from_u64(0xA66);
+    let mut kinds = vec![];
+    for a in KINDS {
+        kinds.extend(KINDS.map(|b| (a, b)));
+    }
+    let mut grouped_work = 0;
+    for (a, b) in kinds {
+        let graph = random_graph(&mut rng, &mut |rng, labels| {
+            let kind = match labels.contains(&"A") {
+                true => a,
+                false => b,
+            };
+            let mut payload = Tuple::from([("k", Value::from(rng.random_range(0..2)))]);
+            if let Some(v) = kind.value(rng) {
+                payload.insert("v", v);
+            }
+            Some(Value::from(payload))
+        });
+        for pattern in [
+            "(a) -[e]-> (b)",
+            "(a:A) -[e]- (b)",
+            "(a:A|B) -[]-> (b:B) -[]- (c)",
+            "(a) -[]- (b:A) -[]-> (c:B)",
+            "(b WHERE b.v > 1) -[]- (a)",
+            "TRAIL (a) -[]- (b) -[]- (c)",
+        ] {
+            for aggregates in [
+                "SUM(V) AS s, AVG(V) AS a, COUNT(*) AS n",
+                "MIN(V) AS s, MAX(V) AS a, COUNT(V) AS n",
+                "COUNT(V) AS n, SUM(V) AS s, MAX(V) AS m",
+            ] {
+                for node in ["a", "b"] {
+                    for (key, by) in [("x", " GROUP BY K AS x"), ("1 AS x", "")] {
+                        let query = |from: &str, k: &str, v: &str| {
+                            let aggregates = aggregates.replace('V', v);
+                            let by = by.replace('K', k);
+                            format!("SELECT {key}, {aggregates} FROM {from}{by}")
+                        };
+                        let table = |more: &str| {
+                            let from = format!(
+                                "GRAPH_TABLE (g MATCH {pattern} COLUMNS ({node}.v AS v, \
+                                 {node}.k AS k{more})) AS r"
+                            );
+                            query(&from, "r.k", "r.v")
+                        };
+                        let whole = |more: &str| {
+                            let from = format!("(g MATCH {pattern}) AS m{more}");
+                            query(&from, &format!("m.{node}.k"), &format!("m.{node}.v"))
+                        };
+                        let (table, whole) = (
+                            [table(""), table(", ELEMENT_ID(a) || '' AS reference")],
+                            [whole(""), whole(", <<1>> AS u")],
+                        );
+                        for strict in [false, true] {
+                            for [grouped, reference] in [&table, &whole] {
+                                // A key that no aggregate reads must not fail in strict mode.
+                                if strict && by.is_empty() && grouped.contains("COLUMNS") {
+                                    assert!(!is_grouped(grouped, strict), "{grouped}");
+                                    continue;
+                                }
+                                check(&graph, strict, grouped, reference);
+                                let work = |query| vm(&graph, strict, usize::MAX, query).1;
+                                grouped_work += usize::from(work(grouped) < work(reference));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(grouped_work > 100, "{grouped_work} queries were grouped");
 }
 
 /// Both engines count the matches without building them: the work is less than one unit per match.
@@ -298,6 +427,12 @@ fn other_queries_build_a_row_per_match() {
         format!("SELECT x, COUNT(*) AS n FROM {two} GROUP BY r.x AS x, r.y AS y"),
         format!("SELECT x, COUNT(r.y) AS n FROM {two} GROUP BY r.x AS x"),
         format!("SELECT x, SUM(r.y) AS n FROM {two} GROUP BY r.x AS x"),
+        format!("SELECT x, SUM(r.x + 1) AS n FROM {two} GROUP BY r.x AS x"),
+        format!("SELECT x, SUM(DISTINCT r.x) AS n FROM {two} GROUP BY r.x AS x"),
+        format!("SELECT x, EVERY(r.x) AS n FROM {two} GROUP BY r.x AS x"),
+        format!("SELECT x, COUNT(NULL) AS n FROM {two} GROUP BY r.x AS x"),
+        format!("SELECT x, SUM(r.x) AS n FROM {} GROUP BY r.x AS x", from("e.k AS x")),
+        format!("SELECT x, MIN(r.x) AS n FROM {} GROUP BY r.x AS x", from("7 AS x, a.k AS y")),
         format!("SELECT x, COUNT(DISTINCT 1) AS n FROM {two} GROUP BY r.x AS x"),
         format!("SELECT x, COUNT(*) AS n FROM {two} GROUP BY r.x + 1 AS x"),
         format!("SELECT x, COUNT(*) AS n FROM {two} GROUP BY 1 AS x"),

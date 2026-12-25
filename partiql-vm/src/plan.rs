@@ -1477,6 +1477,7 @@ impl<'vm> QueryIterator<'vm> {
                     func,
                     accum_reg,
                     input_reg,
+                    weight_reg,
                     sorter_id,
                 } => {
                     let mut input = regs[*input_reg as usize];
@@ -1489,8 +1490,15 @@ impl<'vm> QueryIterator<'vm> {
                         regs[*input_reg as usize] = input;
                     }
                     let strict = self.vm.compiled.mode == EvaluationMode::Strict;
+                    let weight = weight_reg.map(|reg| regs[reg as usize]);
                     let accum = &mut regs[*accum_reg as usize..];
-                    match (aggregate::step(*func, accum, input, strict), sorter_id) {
+                    let stepped = match weight {
+                        Some(ValueRef::I64(times)) => {
+                            aggregate::step_repeated(*func, accum, input, times, strict)
+                        }
+                        _ => aggregate::step(*func, accum, input, strict),
+                    };
+                    match (stepped, sorter_id) {
                         (Ok(()), _) => {}
                         (Err(e), None) => return Some(Err(e)),
                         (Err(e), Some(sorter_id)) => {
