@@ -2930,6 +2930,7 @@ mod tests {
                 least = cost.copies.iter().sum::<usize>() + cost.needed.max(cost.units);
                 true
             });
+        let before = EXTENDED.get();
         for budget in least - 5..least + 40 {
             let (_dir, session) = open_mixed();
             let small = with_budget(&session, budget);
@@ -2947,6 +2948,7 @@ mod tests {
                 "{budget}"
             );
         }
+        assert!(EXTENDED.get() > before);
     }
 
     /// Random batches of statements: rows added to every table, some of them wrong and then taken

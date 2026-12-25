@@ -569,7 +569,8 @@ These graphs are built for every statement:
   statement ends, so a statement can go past the limit while it runs. Then a graph that does not fit
   with its own indexes goes, and the least recently used graphs go until the others fit. If a graph
   fits only without its indexes, the queries that add them build it again and again. Raise
-  `--graph-cache-bytes` to avoid that. The REPL names such a graph once, with a value that keeps it.
+  `--graph-cache-bytes` to avoid that. The REPL and a script on stdin name such a graph once, with a
+  value that keeps it.
 - One whose definition has the word `TIMESTAMP` anywhere: as a type, in `CAST(... AS TIMESTAMP)`,
   in a literal such as `TIMESTAMP '2024-01-31 10:00:00'`, or in a name or a string. Only
   `JSON_VALUE(... RETURNING TIMESTAMP)` reads the clock, for the date it gives a TIME, but pqlite
@@ -683,8 +684,9 @@ pqlite> SELECT r.name FROM GRAPH_TABLE (lineage
   picture starts from the nodes that the last query matched, or from a sample. Click a node to see
   its properties and add up to 100 of its neighbors, until the page has 400 nodes.
 - After a write the page draws the graph again if its tables have at most 250,000 rows, or if
-  the write only added rows and the session kept the graph. Otherwise `.graph` does, and so does the
-  next query on the graph if its graph is kept.
+  the write only added rows and the session kept the graph. It then reads all rows only if the new
+  ones do not fit, such as a key that is there twice. Otherwise `.graph` draws it again, and so does
+  the next query on the graph if its graph is kept.
 - The terminal never waits for the page. The page keeps the graph in memory until it shows another.
 
 The page only reads, and it is only for this computer. pqlite listens on 127.0.0.1, on a port that

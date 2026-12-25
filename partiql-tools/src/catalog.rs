@@ -431,14 +431,21 @@ impl RowBlock {
             ..RowBlock::default()
         };
         let rows = db.open_table(rtxn, table)?;
-        let after = (
-            last.map_or(Bound::Unbounded, Bound::Excluded),
-            Bound::Unbounded,
-        );
-        for row in rows.range(rtxn, &after).map_err(StorageError::Heed)? {
+        let mut add = |row: heed::Result<(&[u8], &[u8])>| {
             let (key, value) = row.map_err(StorageError::Heed)?;
             admit(value.len())?;
-            block.push(table, key, value)?;
+            block.push(table, key, value).map_err(E::from)
+        };
+        match last {
+            // A range takes more work for each row
+            None => rows
+                .iter(rtxn)
+                .map_err(StorageError::Heed)?
+                .try_for_each(&mut add)?,
+            Some(last) => rows
+                .range(rtxn, &(Bound::Excluded(last), Bound::Unbounded))
+                .map_err(StorageError::Heed)?
+                .try_for_each(&mut add)?,
         }
         Ok(block)
     }

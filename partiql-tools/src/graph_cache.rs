@@ -208,17 +208,21 @@ struct Inner {
     bytes: usize,
     hits: u64,
     misses: u64,
-    /// The property graphs that were too large for the cap, by database and name, with the size
-    /// that is still to be told.
-    too_large: HashMap<(u64, Arc<str>), Option<usize>>,
+    /// The property graphs that were too large for the cap, by database and name: the size to tell,
+    /// and whether it is still to be told.
+    too_large: HashMap<(u64, Arc<str>), (usize, bool)>,
 }
 
 impl Inner {
-    /// Notes that the graph at `key` takes `size`, which is over the cap.
+    /// Notes that the graph at `key` takes `size`, which is over the cap. It is told again once it
+    /// has grown by more than a quarter, the room that the caller leaves.
     fn note_too_large(&mut self, key: &Key, size: usize) {
         if let Key::Built { db, name } = key {
             let place = (*db, Arc::clone(name));
-            self.too_large.entry(place).or_insert(Some(size));
+            let last = self.too_large.entry(place).or_default();
+            if size > last.0.saturating_add(last.0 / 4) {
+                *last = (size, true);
+            }
         }
     }
 
@@ -452,8 +456,10 @@ impl GraphCache {
 
     /// Drops the property graph `name` of database `db`, as after its DROP.
     pub fn drop_built(&self, db: u64, name: &str) {
-        let name = Arc::from(name);
-        self.lock().remove(&Key::Built { db, name });
+        let name: Arc<str> = Arc::from(name);
+        let mut inner = self.lock();
+        inner.too_large.remove(&(db, Arc::clone(&name)));
+        inner.remove(&Key::Built { db, name });
     }
 
     /// Drops every stored graph, as after a commit. A property graph stays: the next statement
@@ -505,11 +511,14 @@ impl GraphCache {
     }
 
     /// The property graphs that this could not keep because one alone is larger than the cap, with
-    /// the memory it takes. It gives each graph once, however often a statement builds it.
+    /// the memory it takes. It gives each graph once, however often a statement builds it, and again
+    /// after a DROP or once it is much larger.
     pub fn take_too_large(&self) -> Vec<(Arc<str>, usize)> {
         let mut inner = self.lock();
         let graphs = inner.too_large.iter_mut();
-        let new = graphs.filter_map(|((_, name), size)| Some((Arc::clone(name), size.take()?)));
+        let new = graphs.filter_map(|((_, name), (size, untold))| {
+            std::mem::take(untold).then(|| (Arc::clone(name), *size))
+        });
         let mut new: Vec<_> = new.collect();
         new.sort_unstable();
         new

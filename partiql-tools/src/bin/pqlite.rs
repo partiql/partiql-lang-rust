@@ -1148,6 +1148,17 @@ mod tests {
         assert!(twice.ends_with(note), "{twice}");
         assert_eq!(twice.matches("Note").count(), 1, "{twice}");
         assert!(!entry_in(&mut small, query).1.contains("Note"));
+        // Again once it has grown a lot, and for another graph of the name
+        let rows: Vec<String> = (2..20).map(|id| format!("{{'id': {id}}}")).collect();
+        let grow = format!("INSERT INTO t << {} >>; {query}", rows.join(", "));
+        let again = format!(
+            "DROP PROPERTY GRAPH g RESTRICT; {} {query}",
+            &create[create.rfind("CREATE").unwrap()..]
+        );
+        for script in [grow, again] {
+            assert_eq!(entry_in(&mut small, &script).1.matches("Note").count(), 1);
+            assert!(!entry_in(&mut small, query).1.contains("Note"));
+        }
         // A limit of 0 asks for this
         for bytes in [0, 100_000_000] {
             let mut session = with_cache(bytes);
