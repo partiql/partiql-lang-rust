@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- partiql-graph, partiql-eval, partiql-vm (EXPERIMENTAL): a path `WHERE` that compares properties is tested as soon as its variables are bound, and fixed-length paths are matched without storing the shorter ones. `used()` can drop ([#1030](https://github.com/partiql/partiql-lang-rust/pull/1030)).
+- partiql-graph, partiql-eval, partiql-vm (EXPERIMENTAL): a path `WHERE` that compares properties is tested as soon as its variables are bound, and fixed-length paths are matched without storing the shorter ones. The work a query is charged can drop ([#1030](https://github.com/partiql/partiql-lang-rust/pull/1030)).
 - partiql-vm (EXPERIMENTAL): `LEFT`, `INNER` and `RIGHT JOIN` with an equality in the `ON`, and `IN` over a subquery, use a hash join, so one side is read a few times, not once per row ([#1024](https://github.com/partiql/partiql-lang-rust/pull/1024)).
 - partiql-vm (EXPERIMENTAL): `GROUP BY` over many rows aggregates them as it reads them when enough keys repeat, so it no longer keeps every row. Results and their order are unchanged ([#1012](https://github.com/partiql/partiql-lang-rust/pull/1012)).
 - *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm: `_1`, `_2`, ... name the SELECT items that have no name, and items with a name no longer count: `SELECT a, COUNT(*)` gives `a` and `_1`, where it gave `a` and `_2` ([#1020](https://github.com/partiql/partiql-lang-rust/pull/1020)).
@@ -172,6 +172,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-eval: an `EvalContext` that wraps another must pass on the new `EvalContext::session_binding` ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
 
 ### Added
+- partiql-graph (EXPERIMENTAL): `GraphHost::property` lets a host give a property for a comparison in a path `WHERE`, `ValueFilter::Compare`. The default gives none ([#1030](https://github.com/partiql/partiql-lang-rust/pull/1030)).
 - pqlite (EXPERIMENTAL): `read()` reads CSV and TSV files. Each column gets one type from all of its values, and a second argument has the options ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022)).
 - pqlite (EXPERIMENTAL): `exec --format json` writes JSON Lines and `--format csv` writes CSV. A closed output pipe ends pqlite quietly ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022)).
 - pqlite (EXPERIMENTAL): `.tables`, `.schema` and `.graphs` show what is in a database. A script stops at a REPL command that fails. A terminal shows a control character as `�` ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022)).

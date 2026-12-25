@@ -1321,7 +1321,7 @@ is tested as soon as the last variable that the `WHERE` reads is bound. A path t
 its last step costs one kept path, and nothing for the paths it would have become. Every other
 path costs what it costs when the `WHERE` is evaluated at the end. From the first path where a
 comparison may raise an error, or reads a value other than an integer, a string or `NULL`, the
-`WHERE` is evaluated at the end instead. When the next node of a step is already bound, as the last
+`WHERE` is evaluated at the end for the paths not rejected before their last step. When the next node of a step is already bound, as the last
 `a` in `(a) -[:E]-> (b) -[:E]-> (a)`, the step may read the edges at either node. It reads those of
 the bound node, for one unit and one for each edge, only when that is less than reading the others.
 So such a query never needs a larger budget than matching whole paths first. The results, their

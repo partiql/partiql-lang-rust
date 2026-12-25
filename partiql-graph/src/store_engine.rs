@@ -371,7 +371,7 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
             let again = |other: S::Node| adjacent == Adjacent::In && out && other == *from;
             if no_where {
                 let first = steps.len();
-                self.read_steps(*from, adjacent, label, None, steps)?;
+                self.read_steps(*from, adjacent, label, None, 0, steps)?;
                 // The store gives only the edges with `label`.
                 let edge_tested = label.is_some() || matches!(triple.e.label, LabelFilter::Always);
                 let node_tested = matches!(triple.rhs.label, LabelFilter::Always);
@@ -482,24 +482,16 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
         match back() {
             Some((near, cost)) => {
                 self.charge(STEP_COUNT_COST)?;
-                self.read_steps(*to, there, label, Some(*from), steps)?;
+                self.read_steps(*to, there, label, Some(*from), 0, steps)?;
                 if ordered && steps.len() - first > 1 {
                     // Several edges between the two nodes: the steps at `from` give their order.
                     // With this charge, the cost is that of reading only those.
                     self.charge(near - cost)?;
                     steps.truncate(first);
-                    let read = self
-                        .store
-                        .for_each_neighbor(*from, here, label, |edge, other| {
-                            if other == *to {
-                                steps.push((edge, other));
-                            }
-                            ControlFlow::Continue(())
-                        });
-                    read.map_err(|e| self.store_failed(e))?;
+                    self.read_steps(*from, here, label, Some(*to), near, steps)?;
                 }
             }
-            None => self.read_steps(*from, here, label, Some(*to), steps)?,
+            None => self.read_steps(*from, here, label, Some(*to), 0, steps)?,
         }
         for step in &mut steps[first..] {
             step.1 = *to;
@@ -1003,7 +995,8 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
 
     /// Appends to `steps` the steps at `node` in slot `adjacent` whose edge has `label`, only
     /// those to `to` when given. It charges one unit for each step the store gives, in one
-    /// charge, which stops at the unit where charging each of them would.
+    /// charge, which stops at the unit where charging each of them would. The first `paid` steps
+    /// were charged before.
     #[inline]
     fn read_steps(
         &self,
@@ -1011,12 +1004,13 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
         adjacent: Adjacent,
         label: Option<S::Label>,
         to: Option<S::Node>,
+        paid: usize,
         steps: &mut Vec<(S::Edge, S::Node)>,
     ) -> Result<(), Stop> {
         let room = match self.limit {
             // A total past `usize::MAX` stays within this limit.
             usize::MAX => usize::MAX,
-            limit => limit.saturating_sub(self.used()),
+            limit => limit.saturating_sub(self.used()).saturating_add(paid),
         };
         let mut count = 0usize;
         let read = self
@@ -1033,7 +1027,9 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
             });
         if count > 0 {
             MatchStats::add(&self.stats.steps_read, count);
-            self.charge(count.saturating_mul(STEP_READ_COST))?;
+        }
+        if count > paid {
+            self.charge((count - paid).saturating_mul(STEP_READ_COST))?;
         }
         read.map_err(|e| self.store_failed(e))
     }

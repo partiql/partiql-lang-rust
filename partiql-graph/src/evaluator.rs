@@ -773,9 +773,9 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         };
 
         // A counted series of one or two steps from every node, with no variable repeated, no
-        // path mode to check and no WHERE, is counted from the graph's counts of its edges, or per middle
-        // node, when the engine can, with no head scanned and no path kept. It charges the work
-        // it does, not the work of matching.
+        // path mode to check and no WHERE, is counted from the graph's counts of its edges, or
+        // per middle node, when the engine can, with no head scanned and no path kept. It charges
+        // the work it does, not the work of matching.
         if let Some(count) = count.as_deref_mut() {
             if grouped.is_none()
                 && path_mode == PathMode::Walk
@@ -832,8 +832,9 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// A WHERE that compares properties ([`ValueFilter::Compare`]) is tested as soon as its last
     /// variable is bound. A path it rejects before its last step charges what keeping it
     /// charges, and nothing for the paths it would have become. From the first path whose
-    /// comparisons may record an error on, the whole paths are kept, and the WHERE is evaluated
-    /// on them at the end, as any other WHERE is. So it records the same errors in the same
+    /// comparisons may record an error on, every path not rejected before its last step is kept
+    /// whole, and the WHERE is evaluated on those at the end, as any other WHERE is. A path that
+    /// is rejected early records no error. So the WHERE records the same errors in the same
     /// order, and `used()` never passes what evaluating it at the end charges.
     fn extend_series(
         &self,
@@ -1672,9 +1673,11 @@ pub(crate) mod count_tests {
                     _ => MIXED_NODES * TWO_STEP_COUNT_COST,
                 };
                 assert_eq!(counted_stats.work.get(), work, "{matcher:?}");
-            } else {
+            } else if matches!(matcher, PathPatternMatch::Match(m) if m.binders.0 == m.binders.2) {
                 // A count needs no order of the steps back to a bound node, so it may read less.
                 assert!(counted_stats.work.get() <= stats.work.get(), "{matcher:?}");
+            } else {
+                assert_eq!(counted_stats.work.get(), stats.work.get(), "{matcher:?}");
             }
         }
     }
