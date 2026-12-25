@@ -365,6 +365,11 @@ A write to any other table keeps the graph. These graphs are built for every sta
   looks for the word alone.
 - One whose tables have graph values in the rows it reads.
 
+The first query of a graph waits for the build. The build reads the rows on up to 8 threads if each
+element table is a table by name, its properties are its own columns, and its keys are INTEGER or
+STRING. With an element subquery, an expression as a property, or a key of another type, the engine
+runs a query for each element table on one thread, which takes several times as long.
+
 The rows must make a graph, and an error names the graph, the table and the row, not its data:
 
 | SQLSTATE | The row |
@@ -531,6 +536,7 @@ partiql-tools/
 │   │   ├── bootstrap.rs        # schema versioning, _tables self-registration
 │   │   ├── engine_error.rs     # the text of an engine error, with how to raise the match limit
 │   │   ├── exec.rs             # dispatch, exec_ctas, exec_create_table
+│   │   ├── graph_rows.rs       # building a property graph from stored rows, on several threads
 │   │   ├── planner.rs          # compilation catalog, drain_source_rows
 │   │   ├── property_graph.rs   # CREATE PROPERTY GRAPH storage, and building graphs from tables
 │   │   ├── render.rs           # text / ion output formatting (both query rows and outcomes)

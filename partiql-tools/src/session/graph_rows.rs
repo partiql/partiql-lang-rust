@@ -468,8 +468,8 @@ fn write_key(
 }
 
 impl Plain<'_> {
-    /// The elements of the rows `rows`, whose ids start with `start`. `vertices` has the graph's vertices, for an edge table.
-    /// `spend` takes units of the statement's work, and returns whether it has them.
+    /// The elements of the rows `rows`, whose ids start with `start`. For an edge table,
+    /// `vertices` has the graph's vertices. `spend` takes units of the statement's work, and returns whether it has them.
     fn part(
         &self,
         rows: Range<usize>,
