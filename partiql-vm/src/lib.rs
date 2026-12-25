@@ -22,6 +22,7 @@ mod plan;
 mod row_join;
 #[allow(dead_code)]
 mod sorter;
+mod top_n;
 
 // Reader Contract (for custom data sources)
 pub mod source;

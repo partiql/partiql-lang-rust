@@ -395,7 +395,9 @@ impl RowBlock {
     /// The encoded rows at the positions `rows`.
     pub(crate) fn rows(&self, rows: std::ops::Range<usize>) -> impl Iterator<Item = &[u8]> {
         let offsets = self.offsets.get(rows).unwrap_or_default();
-        (offsets.iter()).map(|row| &self.bytes[row.start as usize..row.end as usize])
+        offsets
+            .iter()
+            .map(|row| &self.bytes[row.start as usize..row.end as usize])
     }
 
     /// The bytes of its largest row.
