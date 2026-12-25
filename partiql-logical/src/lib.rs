@@ -686,7 +686,7 @@ impl ValueExpr {
             | ValueExpr::IsTypeExpr(_)
             | ValueExpr::Json(JsonExpr::Exists(_)) => true,
             ValueExpr::CastExpr(cast) => cast.as_type == Type::BooleanType,
-            ValueExpr::Call(call) => call.name == CallName::Exists,
+            ValueExpr::Call(call) => matches!(call.name, CallName::Exists | CallName::InRows),
             // Listed one by one, so that a function added later is not taken for a predicate
             ValueExpr::GraphElementCall(call) => matches!(
                 call.func,
@@ -1344,6 +1344,16 @@ pub enum CallName {
     Mod,
     Cardinality,
     CollToScalar,
+    /// `row IN rows`, where `rows` is a SQL `SELECT` of several columns or of `*`. Each of its
+    /// rows is a list or a tuple of the columns' values, which are compared one by one with those
+    /// of `row`. A list has one value per column, which is MISSING if the row lacks it. A tuple, of
+    /// `*`, has the attributes that the row has, in the order that the row stores them: `*` names no
+    /// columns, and a tuple has no order of its own.
+    ///
+    /// A `row` is a list. A bag has no order, so it equals no row of several columns, and neither does
+    /// a `row` with another number of values than the columns. SQL refuses such a
+    /// query from its static types, which PartiQL does not have.
+    InRows,
     ExtractYear,
     ExtractMonth,
     ExtractDay,
