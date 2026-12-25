@@ -170,7 +170,7 @@ fn run(query: &str) -> Vec<String> {
     try_run(query, EvaluationMode::Permissive).expect("rows")
 }
 
-fn compile(query: &str, mode: EvaluationMode) -> (CompiledPlan, CatalogId) {
+pub(super) fn compile(query: &str, mode: EvaluationMode) -> (CompiledPlan, CatalogId) {
     let mut catalog = PartiqlCatalog::default();
     let mut shapes = PartiqlShapeBuilder::default();
     let open = shapes.new_struct(StructType::new(

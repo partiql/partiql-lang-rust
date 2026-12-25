@@ -360,7 +360,7 @@ pub(crate) enum Order {
     /// Values that are ordered: numbers by value exactly whatever their type, strings by code
     /// point, booleans (false first), blobs by byte, dates, times and timestamps (with a time
     /// zone, as instants: in UTC) of the same kind, and two lists, bags or tuples by their `eqg`
-    /// keys, so that `<=` is `<` or `=` however nested (NULL and MISSING apart, NaN equal to
+    /// keys, so that `<=` is `<` or `=` however nested (NULL equal to MISSING, NaN equal to
     /// NaN and before every other number).
     Ordered(Ordering),
     /// A NaN: no order holds.
@@ -427,14 +427,28 @@ pub(crate) fn number_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Option<Option<Or
 
 /// `eqg` as a total order of keys (`eqg_key`): the order GROUP BY sorts its keys in, equal
 /// exactly when the values are `eqg` (a time or timestamp with a time zone is equal to one at
-/// the same instant, whatever their offsets, and to none without one). Unlike `=`, NULL equals NULL and MISSING equals MISSING
-/// (but not each other); numbers are equal by value whatever their type (`1`, `1.0` and
-/// `1e0`), and NaN equals NaN; a tuple's attributes and a bag's elements compare in any order.
+/// the same instant, whatever their offsets, and to none without one). Unlike `=`, NULL and
+/// MISSING equal themselves and each other; numbers are equal by value whatever their type (`1`,
+/// `1.0` and `1e0`), and NaN equals NaN; a tuple's attributes and a bag's elements compare in any
+/// order.
+///
+/// The PartiQL specification (7.1.1) says that NULL is `eqg` to NULL and MISSING to MISSING, and
+/// nothing about NULL and MISSING. This follows PartiQL Kotlin 1.9.0, whose `Datum.comparator` has
+/// them as equivalent (`distinguishNullMissing` is false): they are one value for `=` between
+/// collections, `IN`, GROUP BY, DISTINCT and the set operations. GROUP BY, DISTINCT and UNION keep
+/// the first of them, and INTERSECT the right side's. An attribute that is MISSING is absent, so
+/// `{'a': NULL}` does not equal `{}`. The conformance test
+/// `equalListDifferentTypesWithNullMissingEquivalenceTrue` expects this of `=`, with a TODO that
+/// finds no support for it in the specification.
+///
+/// Two others differ. partiql-eval's `=` agrees, but its GROUP BY, DISTINCT and set operations keep
+/// `[NULL]` and `[MISSING]` apart (`partiql_value`'s `canonical`). PartiQL Kotlin turns a MISSING
+/// that is itself an element of an operand of INTERSECT, EXCEPT or an ALL form into NULL; here it
+/// stays MISSING.
+///
+/// See `null_and_missing_in_a_collection_are_one_value` in `partiql-vm/tests/vm_tests.rs`.
 pub(crate) fn eqg_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Ordering {
     match (a, b) {
-        (ValueRef::Missing, ValueRef::Missing) | (ValueRef::Null, ValueRef::Null) => {
-            Ordering::Equal
-        }
         (ValueRef::Bool(a), ValueRef::Bool(b)) => a.cmp(b),
         (ValueRef::Str(a), ValueRef::Str(b)) => a.cmp(b),
         (ValueRef::Bytes(a), ValueRef::Bytes(b)) => a.cmp(b),
@@ -461,7 +475,8 @@ pub(crate) fn eqg_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Ordering {
         (ValueRef::Json(a), ValueRef::Json(b)) => json_cmp(a, b),
         _ => match (Number::of(a), Number::of(b)) {
             (Some(a), Some(b)) => a.cmp(b),
-            _ => eqg_rank(a).cmp(&eqg_rank(b)),
+            // NULL and MISSING share a rank
+            _ => type_rank(a).cmp(&type_rank(b)),
         },
     }
 }
@@ -531,8 +546,7 @@ impl EqgHasher {
 
 fn write_key(key: &ValueRef<'_>, state: &mut impl Hasher) {
     match key {
-        ValueRef::Missing => state.write_u8(0),
-        ValueRef::Null => state.write_u8(1),
+        ValueRef::Missing | ValueRef::Null => state.write_u8(1),
         ValueRef::Bool(b) => {
             state.write_u8(2);
             b.hash(state);
@@ -652,7 +666,7 @@ fn sorted_fields<'a>(tuple: &TupleRef<'a>, canon: Cmp<'_>) -> Vec<(&'a str, Valu
     fields
 }
 
-/// The rank of a non-NULL value's type in PartiQL's order. Numbers share a rank.
+/// The rank of a value's type in PartiQL's order. Numbers share a rank, and so do NULL and MISSING.
 fn type_rank(v: &ValueRef<'_>) -> u8 {
     match v {
         ValueRef::Missing | ValueRef::Null => 0,
@@ -674,14 +688,6 @@ fn type_rank(v: &ValueRef<'_>) -> u8 {
         ValueRef::Variant(_, _) => 13,
         // Last, as in `partiql_value`
         ValueRef::Json(_) => 14,
-    }
-}
-
-/// The rank of a value's type under `eqg`: as in `type_rank`, but MISSING and NULL apart.
-fn eqg_rank(v: &ValueRef<'_>) -> u8 {
-    match v {
-        ValueRef::Missing => 0,
-        other => type_rank(other) + 1,
     }
 }
 
@@ -1175,6 +1181,88 @@ mod tests {
         }
     }
 
+    /// Over random values: `eqg` is equality of a form written without it, and equal keys hash alike.
+    #[test]
+    fn random_keys_compare_and_hash_alike() {
+        /// A value, and its form: numbers by value, no MISSING attributes, bags and tuples sorted.
+        fn random<'a>(
+            below: &mut impl FnMut(usize) -> usize,
+            depth: usize,
+            arena: &'a Arena,
+        ) -> (ValueRef<'a>, String) {
+            let kinds = if depth == 0 { 10 } else { 16 };
+            let (value, form) = match below(kinds) {
+                0 | 1 => (ValueRef::Null, "absent"),
+                2 | 3 => (ValueRef::Missing, "absent"),
+                4 => (ValueRef::F64(f64::NAN), "nan"),
+                5 => (ValueRef::I64(1), "1"),
+                6 => (ValueRef::F64(1.0), "1"),
+                7 => (dec("1.00"), "1"),
+                8 => (ValueRef::F64(0.5), "0.5"),
+                9 => (dec("0.50"), "0.5"),
+                kind => {
+                    let items: Vec<_> = (0..below(4))
+                        .map(|_| random(below, depth - 1, arena))
+                        .collect();
+                    let values: Vec<_> = items.iter().map(|(value, _)| *value).collect();
+                    let mut forms: Vec<_> = items.iter().map(|(_, form)| form.clone()).collect();
+                    let (value, name) = match kind {
+                        10 | 11 => (ValueRef::List(arena.alloc_slice(&values)), "list"),
+                        12 | 13 => (ValueRef::Bag(arena.alloc_slice(&values)), "bag"),
+                        _ => {
+                            let names: Vec<_> =
+                                items.iter().map(|_| ["a", "b"][below(2)]).collect();
+                            let field = |(&name, &value)| TupleField { name, value };
+                            let fields: Vec<_> = names.iter().zip(&values).map(field).collect();
+                            forms = (names.iter().zip(&items))
+                                .filter(|(_, (value, _))| !matches!(value, ValueRef::Missing))
+                                .map(|(name, (_, form))| format!("{name}: {form}"))
+                                .collect();
+                            let fields = arena.alloc_slice(&fields);
+                            let tuple = arena.alloc_tuple_ref(TupleRef { fields });
+                            (ValueRef::Tuple(tuple), "tuple")
+                        }
+                    };
+                    if name != "list" {
+                        forms.sort();
+                    }
+                    return (value, format!("{name}({})", forms.join(", ")));
+                }
+            };
+            (value, form.to_string())
+        }
+
+        let arena = Arena::default();
+        let mut state = 7u64;
+        let mut below = |n: usize| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize % n
+        };
+        let hasher = EqgHasher::new();
+        let keys: Vec<_> = (0..600)
+            .map(|_| {
+                let (value, form) = random(&mut below, 3, &arena);
+                let key = eqg_key(value, &arena).unwrap();
+                (key, hasher.hash(&key), form)
+            })
+            .collect();
+        let mut equal = 0;
+        for (i, (a, a_hash, a_form)) in keys.iter().enumerate() {
+            for (b, b_hash, b_form) in &keys[..i] {
+                let order = eqg_cmp(a, b);
+                assert_eq!(order.is_eq(), a_form == b_form, "{a:?} and {b:?}");
+                assert_eq!(order, eqg_cmp(b, a).reverse(), "{a:?} and {b:?}");
+                if order.is_eq() {
+                    assert_eq!(a_hash, b_hash, "{a:?} and {b:?}");
+                    equal += usize::from(a_form.contains('('));
+                }
+            }
+        }
+        assert!(equal > 500, "{equal} pairs of equal collections");
+    }
+
     /// A hash join looks a value up by its key's hash, so it must not miss a value
     /// that `=` finds, nor find another.
     #[test]
@@ -1223,7 +1311,7 @@ mod tests {
     }
 
     #[test]
-    fn eqg_tells_values_apart_as_the_spec_does() {
+    fn eqg_tells_values_apart() {
         let arena = Arena::default();
         let same = |a: ValueRef<'_>, b: ValueRef<'_>| assert!(eqg(&a, &b), "{a:?} eqg {b:?}");
         let apart = |a: ValueRef<'_>, b: ValueRef<'_>| assert!(!eqg(&a, &b), "{a:?} vs {b:?}");
@@ -1235,7 +1323,7 @@ mod tests {
         same(ValueRef::F64(-0.0), ValueRef::I64(0));
         same(ValueRef::Null, ValueRef::Null);
         same(ValueRef::Missing, ValueRef::Missing);
-        apart(ValueRef::Null, ValueRef::Missing);
+        same(ValueRef::Null, ValueRef::Missing);
         apart(ValueRef::F64(0.1), dec("0.1"));
         apart(ValueRef::I64(1), ValueRef::Str("1"));
         apart(ValueRef::Bool(true), ValueRef::I64(1));
@@ -1261,7 +1349,8 @@ mod tests {
             ValueRef::Interval(Interval::from_nanos(0).unwrap()),
         );
         apart(list(&[hours(1), hours(2)]), list(&[hours(2), hours(1)]));
-        apart(list(&[ValueRef::Null]), list(&[ValueRef::Missing]));
+        same(list(&[ValueRef::Null]), list(&[ValueRef::Missing]));
+        apart(list(&[ValueRef::Null]), list(&[]));
         // An Ion value is the value it holds, its annotations dropped; one the VM has no type
         // for is its Ion value, however written
         let ion = |text: &'static str| ValueRef::Variant(text.as_bytes(), "Ion");
@@ -1328,9 +1417,6 @@ mod tests {
         ];
         let arena = Arena::default();
         let kept = distinct(&items, &arena).unwrap();
-        assert_eq!(
-            format!("{kept:?}"),
-            r#"[I64(2), F64(1.0), Null, Missing, Str("a")]"#
-        );
+        assert_eq!(format!("{kept:?}"), r#"[I64(2), F64(1.0), Null, Str("a")]"#);
     }
 }
