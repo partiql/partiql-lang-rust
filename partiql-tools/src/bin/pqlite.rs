@@ -65,9 +65,9 @@ struct Cli {
     max_graph_bindings: usize,
 
     /// The most work the graph matches of one statement may do together, at most
-    /// --max-query-budget, or 1000000 if that is higher. Raise it when a query's graph matching reaches its work limit. The memory
-    /// a query may use grows with the limit, to about 200 bytes per unit; see PQLITE.md. In the
-    /// REPL, `.match-work N` changes it.
+    /// --max-query-budget, or 1000000 if that is higher. Raise it when a query's graph matching
+    /// reaches its work limit. The memory a query may use grows with the limit, to about 190 bytes
+    /// per unit; see PQLITE.md. In the REPL, `.match-work N` changes it.
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_MATCH_WORK)]
     max_match_work: usize,
 
@@ -636,7 +636,7 @@ mod tests {
     }
 
     /// `.match-work` shows the graph match limit; `.match-work N` sets it for the entries that
-    /// follow, up to the cap, and refuses a number above it or no number.
+    /// follow, up to the cap. A number above it, a word that is no number and two numbers are errors.
     #[test]
     fn match_work_meta_command_sets_the_limit_up_to_the_cap() {
         let mut session = PqliteSession::open_without_db(DebugFlags::default());
@@ -651,7 +651,7 @@ mod tests {
         assert!(
             err.contains(
                 "graph matching reached its work limit (--max-match-work 1) at path pattern 1 of 1. \
-                 Raise it, up to --max-query-budget, with --max-match-work N"
+                 Raise it with --max-match-work N"
             ),
             "{err}"
         );

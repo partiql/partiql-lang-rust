@@ -145,6 +145,7 @@ A single statement prints only the `Total Timing:` line.
 ```
 .help
 .budget [N]   show the graph work budget per statement, or set it up to --max-query-budget
+.match-work [N]   show the graph match limit per statement, or set it up to its cap
 .quit    (alias .exit)
 ```
 
@@ -210,8 +211,8 @@ statement may do 1,000,000 units of work, about one per node or edge it reads or
 Past that, the query fails with `the query's graph matching reached its work limit
 (--max-match-work N)`. This limit is apart from `--max-graph-bindings` below. To raise it, pass
 `--max-match-work N`, or enter `.match-work N` in the REPL for the statements that follow.
-`.match-work` shows it. It may be raised to `--max-query-budget`, 536,870,912 by default. A
-`--max-query-budget` below 1,000,000 does not lower what it may be set to, which stays 1,000,000:
+`.match-work` shows it. The cap of this limit is `--max-query-budget` (536,870,912 by
+default), or 1,000,000 if that is higher:
 
 ```
 pqlite open --max-match-work 10000000 my.pqlite

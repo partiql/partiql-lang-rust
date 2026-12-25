@@ -20,8 +20,8 @@ pub(super) fn engine_error(error: &EngineError) -> String {
     };
     format!(
         "the query's graph matching reached its work limit (--max-match-work {limit}) {place}. \
-         Raise it, up to --max-query-budget, with --max-match-work N, or with .match-work N in \
-         the REPL"
+         Raise it with --max-match-work N, or with .match-work N in the REPL. To go past its cap, \
+         raise --max-query-budget too"
     )
 }
 
@@ -49,8 +49,8 @@ mod tests {
                 engine_error(&EngineError::Graph(error)),
                 format!(
                     "the query's graph matching reached its work limit (--max-match-work 7) \
-                     {place}. Raise it, up to --max-query-budget, with --max-match-work N, or \
-                     with .match-work N in the REPL"
+                     {place}. Raise it with --max-match-work N, or with .match-work N in the \
+                     REPL. To go past its cap, raise --max-query-budget too"
                 )
             );
         }
