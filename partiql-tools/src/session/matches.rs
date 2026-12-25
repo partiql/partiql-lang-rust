@@ -1212,7 +1212,7 @@ mod tests {
             assert_eq!((found.edges.len(), found.behind), (4, true), "{query}");
         }
         let numbered = "SELECT _1.x FROM (SELECT r.b.id AS x FROM (g MATCH (a)-[]->(b)) AS r), \
-                        << 1 >> AS o WHERE _1.x = 'c'";
+                        << {'x': 'c'} >> AS _1 WHERE _1.x = 'c'";
         assert!(matches(&session, numbered).unwrap().behind);
         let one = format!("SELECT t.x {from} WHERE t.x = 'c' ORDER BY t.x");
         assert!(!matches(&session, &one).unwrap().behind);
