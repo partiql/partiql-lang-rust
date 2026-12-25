@@ -19,11 +19,12 @@ use smallvec::SmallVec;
 
 use crate::interrupt;
 use crate::row_codec::{deserialize_row_into, DeserializeError, GraphRead, RowOrigin};
+use crate::snapshot::{Snapshot, SnapshotTable};
 use crate::storage::{is_system_table, HeedDB, StorageError};
 
 type EvalResult<T> = std::result::Result<T, EngineError>;
 
-/// Rows fetched per read transaction.
+/// Rows copied from the database at a time.
 const CHUNK_ROWS: usize = 64;
 
 /// Table identifiers are hashed to a `u64` EntryId at `get_table` time; the
@@ -34,12 +35,12 @@ const CHUNK_ROWS: usize = 64;
 /// the per-query `prepare_error` stash surfaces it through `create()` — the
 /// colliding table is NOT silently hidden.
 pub struct HeedCompilationCatalog {
-    db: Arc<HeedDB>,
+    snapshot: Arc<Snapshot>,
 }
 
 impl HeedCompilationCatalog {
-    pub fn new(db: Arc<HeedDB>) -> Self {
-        Self { db }
+    pub fn new(snapshot: Arc<Snapshot>) -> Self {
+        Self { snapshot }
     }
 }
 
@@ -50,9 +51,9 @@ impl CompilationCatalog for HeedCompilationCatalog {
             return None;
         }
         let canonical = canonical_name(&path[0])?;
-        let metadata: Arc<dyn DataSourceMetadata> = if table_exists(&self.db, &canonical) {
+        let metadata: Arc<dyn DataSourceMetadata> = if table_exists(&self.snapshot, &canonical) {
             Arc::new(HeedTableMetadata)
-        } else if property_graph_exists(&self.db, &canonical) {
+        } else if property_graph_exists(&self.snapshot, &canonical) {
             Arc::new(PropertyGraphMetadata)
         } else {
             return None;
@@ -135,13 +136,14 @@ impl DataSource for PropertyGraphSource {
 }
 
 pub struct HeedExecutionCatalog {
-    db: Arc<HeedDB>,
+    snapshot: Arc<Snapshot>,
     /// The statement's stored-graph budget, the graphs it has charged and the session's cache of
     /// decoded graphs, which every scan shares.
     graphs: Arc<GraphRead>,
     property_graphs: PropertyGraphs,
     scans: HashMap<ScanId, EntryId>,
-    entry_to_name: HashMap<EntryId, String>,
+    /// The tables that the scans read, by entry id.
+    tables: HashMap<EntryId, (String, SnapshotTable)>,
     /// `prepare` returns `()`, so storage errors during index rebuild must be
     /// stashed and surfaced from the next `create()` call.
     prepare_error: Option<String>,
@@ -149,13 +151,13 @@ pub struct HeedExecutionCatalog {
 
 impl HeedExecutionCatalog {
     /// A catalog whose scans read stored graphs through `graphs`.
-    pub fn new(db: Arc<HeedDB>, graphs: Arc<GraphRead>) -> Self {
+    pub fn new(snapshot: Arc<Snapshot>, graphs: Arc<GraphRead>) -> Self {
         Self {
-            db,
+            snapshot,
             graphs,
             property_graphs: PropertyGraphs::new(),
             scans: HashMap::new(),
-            entry_to_name: HashMap::new(),
+            tables: HashMap::new(),
             prepare_error: None,
         }
     }
@@ -166,17 +168,23 @@ impl HeedExecutionCatalog {
         self
     }
 
-    fn rebuild_entry_index(&mut self) -> Result<(), StorageError> {
-        self.entry_to_name.clear();
-        let rtxn = self.db.read_txn()?;
-        let tables = self.db.list_table_names(&rtxn)?;
-        for name in tables {
-            let entry_id = hash_to_entry_id(&name);
-            if let Some(existing) = self.entry_to_name.insert(entry_id, name.clone()) {
+    /// Opens every table that `scans` read. No table is opened later.
+    fn open_tables(&mut self, scans: &CatalogScans) -> Result<(), StorageError> {
+        self.tables.clear();
+        let mut names: HashMap<EntryId, String> = HashMap::new();
+        let listed = self.snapshot.db().list_table_names(&self.snapshot.txn())?;
+        for name in listed {
+            if let Some(existing) = names.insert(hash_to_entry_id(&name), name.clone()) {
                 return Err(StorageError::HashCollision {
                     existing,
                     new: name,
                 });
+            }
+        }
+        for (_, entry_id, _) in scans.iter() {
+            if let Some(name) = names.remove(&entry_id) {
+                let table = self.snapshot.table(&name)?;
+                self.tables.insert(entry_id, (name, table));
             }
         }
         Ok(())
@@ -187,14 +195,12 @@ impl ExecutionCatalog for HeedExecutionCatalog {
     fn prepare(&mut self, scans: &CatalogScans) {
         self.scans.clear();
         self.prepare_error = None;
-        if let Err(e) = self.rebuild_entry_index() {
-            self.prepare_error = Some(format!("catalog index rebuild failed: {e}"));
+        if let Err(e) = self.open_tables(scans) {
+            self.prepare_error = Some(format!("the tables could not be opened: {e}"));
             return;
         }
         for (scan_id, entry_id, _layout) in scans.iter() {
-            if self.entry_to_name.contains_key(&entry_id)
-                || self.property_graphs.contains_key(&entry_id)
-            {
+            if self.tables.contains_key(&entry_id) || self.property_graphs.contains_key(&entry_id) {
                 self.scans.insert(scan_id, entry_id);
             }
         }
@@ -216,16 +222,16 @@ impl ExecutionCatalog for HeedExecutionCatalog {
                 Arc::clone(&self.graphs),
             )));
         }
-        let name = self.entry_to_name.get(&entry_id).ok_or_else(|| {
+        let (name, table) = self.tables.get(&entry_id).ok_or_else(|| {
             EngineError::IllegalState(format!(
                 "entry_id {:?} missing from index; prepare() must run first",
                 entry_id
             ))
         })?;
 
-        let rows = Rows::Chunk(RowBlock::default());
+        let rows = Rows::Chunk(RowBlock::default(), table.clone());
         Ok(Box::new(HeedTableSource::new(
-            &self.db,
+            self.snapshot.db(),
             &self.graphs,
             name,
             rows,
@@ -244,42 +250,40 @@ pub(crate) fn canonical_name(name: &BindingsName<'_>) -> Option<String> {
     }
 }
 
-/// Whether `db` has a table named `canonical`.
-fn table_exists(db: &HeedDB, canonical: &str) -> bool {
-    // Scope the read txn to the lookup
-    db.read_txn()
-        .is_ok_and(|rtxn| db.open_table(&rtxn, canonical).is_ok())
+/// Whether `snapshot` has a table named `canonical`.
+fn table_exists(snapshot: &Snapshot, canonical: &str) -> bool {
+    let db = snapshot.db();
+    db.open_table(&snapshot.txn(), canonical).is_ok()
 }
 
-/// Whether `db` has a property graph named `canonical`.
-fn property_graph_exists(db: &HeedDB, canonical: &str) -> bool {
-    db.read_txn().is_ok_and(|rtxn| {
-        db.property_graph_row(&rtxn, canonical)
-            .is_ok_and(|row| row.is_some())
-    })
+/// Whether `snapshot` has a property graph named `canonical`.
+fn property_graph_exists(snapshot: &Snapshot, canonical: &str) -> bool {
+    let db = snapshot.db();
+    db.property_graph_row(&snapshot.txn(), canonical)
+        .is_ok_and(|row| row.is_some())
 }
 
 /// The planner's catalog: the table functions of `functions`, and the tables and property
-/// graphs of `db`, looked up when the planner resolves a name, so that it plans a table's name as the table
-/// (`COLL_COUNT(t)` in a query with FROM) rather than as an attribute of a FROM binding.
+/// graphs of a snapshot, looked up when the planner resolves a name, so that it plans a table's name
+/// as the table (`COLL_COUNT(t)` in a query with FROM) rather than as an attribute of a FROM binding.
 #[derive(Debug)]
 pub struct HeedPlannerCatalog {
     functions: PartiqlSharedCatalog,
     /// The catalog `functions` has, which the tables share.
     catalog_id: CatalogId,
-    db: Option<Arc<HeedDB>>,
+    snapshot: Option<Arc<Snapshot>>,
 }
 
 impl HeedPlannerCatalog {
     pub fn new(
         functions: PartiqlSharedCatalog,
         catalog_id: CatalogId,
-        db: Option<Arc<HeedDB>>,
+        snapshot: Option<Arc<Snapshot>>,
     ) -> Self {
         Self {
             functions,
             catalog_id,
-            db,
+            snapshot,
         }
     }
 }
@@ -306,9 +310,9 @@ impl ReadOnlyCatalog for HeedPlannerCatalog {
     /// The table `name` names, as the VM's catalog resolves it: a quoted name as written, a
     /// bare name folded to lowercase.
     fn resolve_binding_type(&self, name: &BindingsName<'_>) -> Option<TypeEntry> {
-        let db = self.db.as_ref()?;
+        let snapshot = self.snapshot.as_ref()?;
         let canonical = canonical_name(name)?;
-        if !table_exists(db, &canonical) {
+        if !table_exists(snapshot, &canonical) {
             return None;
         }
         let id = ObjectId::new(self.catalog_id, hash_to_entry_id(&canonical));
@@ -316,8 +320,8 @@ impl ReadOnlyCatalog for HeedPlannerCatalog {
     }
 
     fn is_property_graph(&self, name: &BindingsName<'_>) -> bool {
-        match (&self.db, canonical_name(name)) {
-            (Some(db), Some(canonical)) => property_graph_exists(db, &canonical),
+        match (&self.snapshot, canonical_name(name)) {
+            (Some(snapshot), Some(canonical)) => property_graph_exists(snapshot, &canonical),
             _ => false,
         }
     }
@@ -391,7 +395,9 @@ impl RowBlock {
     /// The encoded rows at the positions `rows`.
     pub(crate) fn rows(&self, rows: std::ops::Range<usize>) -> impl Iterator<Item = &[u8]> {
         let offsets = self.offsets.get(rows).unwrap_or_default();
-        (offsets.iter()).map(|row| &self.bytes[row.start as usize..row.end as usize])
+        offsets
+            .iter()
+            .map(|row| &self.bytes[row.start as usize..row.end as usize])
     }
 
     /// The bytes of its largest row.
@@ -436,24 +442,24 @@ pub(crate) const OVER_BUDGET: &str = "the graph work limit was reached";
 
 /// The rows a [`HeedTableSource`] has at hand.
 enum Rows {
-    /// Its own buffer, refilled a chunk at a time from the live table.
-    Chunk(RowBlock),
-    /// The whole table as one snapshot had it. It is never refilled.
-    Snapshot(Arc<RowBlock>),
+    /// Its own buffer, refilled a chunk at a time from the statement's snapshot.
+    Chunk(RowBlock, SnapshotTable),
+    /// A copy of the whole table, made from the statement's snapshot. It is never refilled.
+    Whole(Arc<RowBlock>),
 }
 
 impl Rows {
     fn block(&self) -> &RowBlock {
         match self {
-            Rows::Chunk(block) => block,
-            Rows::Snapshot(block) => block,
+            Rows::Chunk(block, _) => block,
+            Rows::Whole(block) => block,
         }
     }
 }
 
-/// Streams a table one CHUNK_ROWS-sized buffer at a time, or a snapshot of it. `resume_after` is
+/// Streams a table one CHUNK_ROWS-sized buffer at a time, or a copy of all of it. `resume_after` is
 /// a keyset cursor (the real last key, not a counter) so chunk boundaries stay
-/// correct across the gaps a future DELETE would leave.
+/// correct across the gaps that a DELETE leaves.
 pub(crate) struct HeedTableSource {
     db: Arc<HeedDB>,
     graphs: Arc<GraphRead>,
@@ -471,12 +477,12 @@ impl DataSource for HeedTableSource {
     fn open(&mut self) -> EvalResult<()> {
         // Reset for a fresh scan (VM lifecycle: open once, next_row until false, close once).
         self.exhausted = match &mut self.rows {
-            Rows::Chunk(block) => {
+            Rows::Chunk(block, _) => {
                 block.clear();
                 false
             }
             // Its one block is all there is
-            Rows::Snapshot(_) => true,
+            Rows::Whole(_) => true,
         };
         self.pos = 0;
         self.resume_after = None;
@@ -499,9 +505,9 @@ impl DataSource for HeedTableSource {
         let block = self.rows.block();
         let r = block.offsets[self.pos].clone();
         let row = &block.bytes[r.start as usize..r.end as usize];
-        // Each read of a snapshot's row charges the statement, a join's repeated reads included,
+        // Each read of a copied row charges the statement, a join's repeated reads included,
         // so a stored definition's queries cannot run for long on a small budget
-        if matches!(self.rows, Rows::Snapshot(_)) && !self.graphs.charge_hit(read_units(row)) {
+        if matches!(self.rows, Rows::Whole(_)) && !self.graphs.charge_hit(read_units(row)) {
             return Err(EngineError::ReaderError(OVER_BUDGET.to_string()));
         }
         // Safety: `row`'s string/bytes leaves are laundered into the arena, so
@@ -509,7 +515,7 @@ impl DataSource for HeedTableSource {
         // UntilNext` guarantees the engine won't hold a row past the next
         // `next_row` call (later consumers deep-copy), and a chunk is only
         // refilled in load_next_chunk on a subsequent `next_row` — so no live
-        // borrow aliases the buffer at refill. A snapshot's block is never
+        // borrow aliases the buffer at refill. A copy's block is never
         // refilled, and `self` keeps it alive as it keeps a chunk. See
         // deserialize_row_into's # Safety block.
         let origin = block.row_ids.get(self.pos).map(|&row| RowOrigin {
@@ -548,56 +554,29 @@ impl HeedTableSource {
         }
     }
 
-    /// Fetch up to CHUNK_ROWS rows via one read txn and a sequential range scan
-    /// (leaf-page walk, not point-gets), packing them into the reused buffer.
-    /// Resumes strictly after the last key read (keyset pagination) so gaps from
-    /// future DELETEs never cause skipped or double-read rows.
+    /// Copies the next CHUNK_ROWS rows after the last key read into the reused buffer, so no row
+    /// borrows from the database.
     fn load_next_chunk(&mut self) -> Result<(), StorageError> {
-        let Rows::Chunk(block) = &mut self.rows else {
+        let Rows::Chunk(block, table) = &mut self.rows else {
             self.exhausted = true;
             return Ok(());
         };
-        let rtxn = self.db.read_txn()?;
-        // Per-chunk _tables membership re-open is interim cost; a cached catalog
-        // handle is deferred to the streaming/handle work.
-        let tbl = self.db.open_table(&rtxn, &self.table)?;
-
         block.clear();
-        block.writes = self.db.table_writes(&rtxn, &self.table)?;
+        block.writes = table.writes();
         self.pos = 0;
 
-        // Range lower bound: strictly after the last key of the previous chunk,
-        // or unbounded for the first chunk.
-        let range: (std::ops::Bound<&[u8]>, std::ops::Bound<&[u8]>) = match &self.resume_after {
-            Some(k) => (
-                std::ops::Bound::Excluded(&k[..]),
-                std::ops::Bound::Unbounded,
-            ),
-            None => (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded),
-        };
-
-        let mut count = 0usize;
-        let mut last_key: SmallVec<[u8; 8]> = SmallVec::new(); // reused; inline for u64 keys
-        for result in tbl.range(&rtxn, &range).map_err(StorageError::Heed)? {
-            let (k, v) = result.map_err(StorageError::Heed)?;
-            block.push(&self.table, k, v)?;
+        let name = &self.table;
+        let mut last_key: SmallVec<[u8; 8]> = SmallVec::new(); // inline for u64 keys
+        let count = table.read_after(self.resume_after.as_deref(), CHUNK_ROWS, |key, value| {
             last_key.clear();
-            last_key.extend_from_slice(k);
-            count += 1;
-            if count == CHUNK_ROWS {
-                break;
-            }
-        }
-        // txn drops at end of scope; the packed buffer is owned and outlives it.
-        drop(rtxn);
-
+            last_key.extend_from_slice(key);
+            block.push(name, key, value)
+        })?;
         if count > 0 {
             self.resume_after = Some(last_key);
         }
-        // A short chunk means the range is drained — no further chunks.
-        if count < CHUNK_ROWS {
-            self.exhausted = true;
-        }
+        // A short chunk means that no rows are left
+        self.exhausted = count < CHUNK_ROWS;
         Ok(())
     }
 }
@@ -667,7 +646,7 @@ impl ExecutionCatalog for SnapshotCatalog {
         let (name, block) = entry.and_then(|id| self.tables.get(id)).ok_or_else(|| {
             EngineError::IllegalState("a scan of a table that is not in the snapshot".to_string())
         })?;
-        let rows = Rows::Snapshot(Arc::clone(block));
+        let rows = Rows::Whole(Arc::clone(block));
         Ok(Box::new(HeedTableSource::new(
             &self.db,
             &self.graphs,
@@ -712,7 +691,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cat.pqlite");
         let db = Arc::new(HeedDB::open(&path).unwrap());
-        let cat = HeedCompilationCatalog::new(db);
+        let cat = HeedCompilationCatalog::new(Snapshot::new(&db).unwrap());
         let bindings = [BindingsName::CaseInsensitive(std::borrow::Cow::Borrowed(
             "nope",
         ))];
@@ -728,7 +707,10 @@ mod tests {
             graphs: Arc::default(),
             table: table.to_string(),
             table_key: Arc::from(table),
-            rows: Rows::Chunk(RowBlock::default()),
+            rows: Rows::Chunk(
+                RowBlock::default(),
+                Snapshot::new(db).unwrap().table(table).unwrap(),
+            ),
             pos: 0,
             resume_after: None,
             exhausted: false,
@@ -973,7 +955,7 @@ mod tests {
         w.push_row(&[crate::row_codec::TAG_NULL]).unwrap();
         w.commit().unwrap();
 
-        let cat = HeedCompilationCatalog::new(Arc::clone(&db));
+        let cat = HeedCompilationCatalog::new(Snapshot::new(&db).unwrap());
         let bindings = [BindingsName::CaseInsensitive(std::borrow::Cow::Borrowed(
             "widgets",
         ))];

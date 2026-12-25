@@ -488,7 +488,6 @@ fn query_clock(exec_context: &ExecutionContext) -> Result<Option<partiql_value::
 fn join_share(compiled: &CompiledPlan, exec_context: &ExecutionContext) -> usize {
     let code = &compiled.program.joins;
     let parts = code.joins.len() + code.batches.len() + code.row_joins.len();
-    // A join of rows has a batch too, so its share is less than the `usize::MAX` that stands for no more row numbers
     exec_context.max_join_memory() / parts.max(1)
 }
 

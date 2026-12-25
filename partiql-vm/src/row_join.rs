@@ -28,6 +28,12 @@ const LINK_COST: usize = 2 * size_of::<Link>();
 /// small in the unit tests, so that they get there.
 const MOST_NUMBERS: usize = if cfg!(test) { 100 } else { u32::MAX as usize };
 
+/// The number of the next row or link, after `count` of them. The caller stops at [`MOST_NUMBERS`].
+fn next_number(count: usize) -> u32 {
+    debug_assert!(count < MOST_NUMBERS, "no numbers left");
+    count as u32
+}
+
 /// One join of a FROM clause.
 #[derive(Debug, Clone)]
 pub(crate) struct RowJoinSite {
@@ -112,9 +118,6 @@ impl RowJoin {
 
     fn used(&self) -> usize {
         let links = self.by_key.links.len() + self.matches.links.len() + self.nulls.len();
-        if self.rows.len().max(links).max(self.asked.len()) >= MOST_NUMBERS {
-            return usize::MAX;
-        }
         self.keys
             .used()
             .saturating_add(self.rows.used())
@@ -134,8 +137,11 @@ impl RowJoin {
         if equals_nothing(&key) && !site.nulls_go_on {
             return Ok(());
         }
-        debug_assert!(self.rows.len() < MOST_NUMBERS, "a run stops before this");
-        let row = self.rows.len() as u32;
+        if self.rows.len() >= MOST_NUMBERS {
+            self.full = true;
+            return Ok(());
+        }
+        let row = next_number(self.rows.len());
         match self.running {
             Use::Rows => return Ok(()),
             Use::Build => {
@@ -151,24 +157,33 @@ impl RowJoin {
             }
             Use::Mark => {
                 let before = self.matches.links.len();
-                if is_null {
-                    for (at, asked) in self.asked.iter().enumerate() {
-                        if let Question::Keys(_) = asked {
-                            self.matches.add(at, row);
-                        }
+                // One row can match every row of the batch, so each link needs the check
+                let mut add = |at: usize| {
+                    let has_number = self.matches.links.len() < MOST_NUMBERS;
+                    if has_number {
+                        self.matches.add(at, row);
                     }
+                    has_number
+                };
+                let mut all = true;
+                if is_null {
+                    let wants = |asked: &Question<_>| matches!(asked, Question::Keys(_));
+                    let mut asked = self.asked.iter().enumerate();
+                    all = asked.all(|(at, asked)| !wants(asked) || add(at));
                 } else {
                     if let Some(at) = self.keys.find(key, scratch)? {
                         let mut next = self.by_key.first(at as usize);
-                        while let Some(link) = next {
+                        while let (true, Some(link)) = (all, next) {
                             let Link { item, after } = self.by_key.links[link as usize];
-                            self.matches.add(item as usize, row);
+                            all = add(item as usize);
                             next = after;
                         }
                     }
-                    for &at in &self.nulls {
-                        self.matches.add(at as usize, row);
-                    }
+                    all = all && self.nulls.iter().all(|&at| add(at as usize));
+                }
+                if !all {
+                    self.full = true;
+                    return Ok(());
                 }
                 if self.matches.links.len() == before {
                     return Ok(());
@@ -186,10 +201,11 @@ impl RowJoin {
         room: usize,
         scratch: &Arena,
     ) -> bool {
-        let row = self.asked.len() as u32;
-        if row > 0 && self.used() > room {
+        let count = self.asked.len();
+        if count >= MOST_NUMBERS || (count > 0 && self.used() > room) {
             return false;
         }
+        let row = next_number(count);
         self.asked.push(match question {
             Question::Keys(Wanted::Key(key)) => match self.keys.insert(key, usize::MAX, scratch) {
                 Ok(Some(at)) => {
@@ -332,7 +348,7 @@ impl Lists {
     }
 
     fn add(&mut self, list: usize, item: u32) {
-        let at = self.links.len() as u32;
+        let at = next_number(self.links.len());
         self.links.push(Link { item, after: None });
         if self.ends.len() <= list {
             self.ends.resize(list + 1, None);

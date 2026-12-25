@@ -164,7 +164,10 @@ mod tests {
     fn a_join_without_row_numbers_left_runs_in_batches() {
         let table = |rows: i64, key: fn(i64) -> i64| {
             let rows: Vec<_> = (0..rows)
-                .map(|i| format!("{{'n': {i}, 'a': {}}}", key(i)))
+                .map(|i| match i % 5 {
+                    0 => format!("{{'n': {i}, 'a': NULL}}"),
+                    _ => format!("{{'n': {i}, 'a': {}}}", key(i)),
+                })
                 .collect();
             format!("<<{}>>", rows.join(", "))
         };
@@ -178,8 +181,6 @@ mod tests {
                 );
                 let (compiled, _) = compile(&query, EvaluationMode::Permissive);
                 let is_hash_join = !compiled.program.joins.row_joins.is_empty();
-                // So a share of the memory limit is never `usize::MAX`
-                assert!(!is_hash_join || !compiled.program.joins.batches.is_empty());
                 let context = ExecutionContext::new().with_max_join_memory(usize::MAX);
                 let mut vm = PartiQLVM::new(compiled, &context).expect("VM");
                 let shape = vm.shape().row_shape().clone();
@@ -191,9 +192,15 @@ mod tests {
                 }
                 (is_hash_join, out)
             };
-            let (is_hash_join, rows) = run("r.a = t.a");
-            assert!(is_hash_join);
-            assert_eq!((false, rows), run("r.a <= t.a AND r.a >= t.a"));
+            // With a condition after it, a row with a NULL key gets a link for each row of the batch
+            for after in ["", " AND r.n >= 0"] {
+                let (is_hash_join, rows) = run(&format!("r.a = t.a{after}"));
+                assert!(is_hash_join);
+                assert_eq!(
+                    (false, rows),
+                    run(&format!("r.a <= t.a AND r.a >= t.a{after}"))
+                );
+            }
         }
     }
 }

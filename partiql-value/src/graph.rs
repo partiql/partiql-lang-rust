@@ -1,9 +1,12 @@
 use crate::{BindingsName, Value};
+use hashbrown::hash_table::Entry;
+use hashbrown::HashTable;
 use partiql_graph_store::{Elem, ElemKey, GraphStoreHandle};
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
+use std::hash::{BuildHasher, RandomState};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
@@ -14,6 +17,7 @@ pub use partiql_graph_store::{Adjacent, EdgeDirection};
 pub use store::property_value;
 pub use tables::{ElementIds, TopologyBuilder};
 pub use topology::GraphTopology;
+use topology::{offset, Elements};
 
 mod canonical;
 mod index;
@@ -442,21 +446,77 @@ pub enum GraphBuildError {
     PayloadCountMismatch { elements: usize, payloads: usize },
 }
 
+/// The nodes or the edges of a [`GraphBuilder`], in the order they were added.
+///
+/// An offset past `u32::MAX` is kept as `u32::MAX`. The build checks the lengths before it uses
+/// what the offsets point to, so such a graph is only ever an error.
 #[derive(Debug)]
-struct PendingNode<P> {
-    id: String,
-    labels: Vec<String>,
-    payload: Option<P>,
+struct Pending<P> {
+    /// The ids, one after another.
+    ids: String,
+    /// Where each id starts in `ids`, and the end of the last.
+    id_offsets: Vec<u32>,
+    /// The labels as given, as positions in [`GraphBuilder::label_names`].
+    labels: Vec<GLabelId>,
+    /// Where the labels of each element start in `labels`, and the end of the last.
+    label_offsets: Vec<u32>,
+    payloads: Vec<Option<P>>,
 }
 
+impl<P> Pending<P> {
+    fn new() -> Self {
+        Pending {
+            ids: String::new(),
+            id_offsets: vec![0],
+            labels: vec![],
+            label_offsets: vec![0],
+            payloads: vec![],
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.payloads.len()
+    }
+
+    fn id(&self, at: usize) -> &str {
+        let offset = |at: usize| self.id_offsets.get(at).map_or(0, |end| *end as usize);
+        self.ids.get(offset(at)..offset(at + 1)).unwrap_or_default()
+    }
+
+    /// Adds an element with these labels.
+    fn push(&mut self, id: &str, labels: impl IntoIterator<Item = GLabelId>, payload: Option<P>) {
+        self.ids.push_str(id);
+        self.id_offsets.push(offset(self.ids.len()));
+        self.labels.extend(labels);
+        self.label_offsets.push(offset(self.labels.len()));
+        self.payloads.push(payload);
+    }
+
+    /// Adds every element of `other`.
+    fn append(&mut self, mut other: Self) {
+        let after = |offsets: &mut Vec<u32>, more: Vec<u32>, start: usize| {
+            offsets.reserve_exact(more.len() - 1);
+            offsets.extend(more[1..].iter().map(|end| offset(start + *end as usize)));
+        };
+        after(&mut self.id_offsets, other.id_offsets, self.ids.len());
+        self.ids.reserve_exact(other.ids.len());
+        self.ids.push_str(&other.ids);
+        drop(other.ids);
+        let start = self.labels.len();
+        after(&mut self.label_offsets, other.label_offsets, start);
+        self.labels.reserve_exact(other.labels.len());
+        self.labels.append(&mut other.labels);
+        self.payloads.reserve_exact(other.payloads.len());
+        self.payloads.append(&mut other.payloads);
+    }
+}
+
+/// An end of an edge that was added before its node.
 #[derive(Debug)]
-struct PendingEdge<P> {
-    id: String,
-    from: String,
-    to: String,
-    labels: Vec<String>,
-    payload: Option<P>,
-    direction: EdgeDirection,
+struct OpenEnd {
+    edge: usize,
+    is_from: bool,
+    node: String,
 }
 
 /// Builds a graph with payloads of type `P`: a [`SimpleGraph`] for `Value` payloads, or a
@@ -465,6 +525,9 @@ struct PendingEdge<P> {
 /// [`GraphBuilder::node`] and [`GraphBuilder::edge`] only record elements; the build checks
 /// them, so edges may be added before their endpoints. Elements keep the order in which they
 /// were added. The build makes the adjacency index once.
+///
+/// The builder keeps the ids in one buffer, each label name once, and the ends of an edge as
+/// numbers. An edge takes the least memory when its nodes are added first.
 ///
 /// ```
 /// use partiql_value::{EdgeDirection, GElemRef, GNodeId, GraphBuilder, Value};
@@ -480,8 +543,19 @@ struct PendingEdge<P> {
 /// ```
 #[derive(Debug)]
 pub struct GraphBuilder<P = Value> {
-    nodes: Vec<PendingNode<P>>,
-    edges: Vec<PendingEdge<P>>,
+    nodes: Pending<P>,
+    edges: Pending<P>,
+    /// The ends of each edge. One that is in `open_ends` holds node 0 until the build.
+    ends: Vec<EdgeEnds>,
+    /// The ends whose nodes were not there yet, in the order they were added.
+    open_ends: Vec<OpenEnd>,
+    /// Every label name, with its position in the order the names were first given.
+    label_names: HashMap<String, GLabelId>,
+    /// The position of each node, found by the node's id.
+    positions: HashTable<u32>,
+    hasher: RandomState,
+    /// The first id that a second node was given.
+    duplicate_node: Option<String>,
 }
 
 impl Default for GraphBuilder<Value> {
@@ -518,9 +592,35 @@ impl<P> GraphBuilder<P> {
     #[must_use]
     pub fn with_payload_type() -> Self {
         GraphBuilder {
-            nodes: vec![],
-            edges: vec![],
+            nodes: Pending::new(),
+            edges: Pending::new(),
+            ends: vec![],
+            open_ends: vec![],
+            label_names: HashMap::new(),
+            positions: HashTable::new(),
+            hasher: RandomState::new(),
+            duplicate_node: None,
         }
+    }
+
+    /// The position of `label` among the names, where a new name goes last.
+    fn label(names: &mut HashMap<String, GLabelId>, label: impl Into<String>) -> GLabelId {
+        let label = label.into();
+        match names.get(&label) {
+            Some(at) => *at,
+            None => {
+                let at = GLabelId(offset(names.len()));
+                names.insert(label, at);
+                at
+            }
+        }
+    }
+
+    /// The node with id `id`, if it is added.
+    fn node_at(&self, id: &str) -> Option<GNodeId> {
+        let same = |at: &u32| self.nodes.id(*at as usize) == id;
+        let at = self.positions.find(self.hasher.hash_one(id), same)?;
+        Some(GNodeId(*at))
     }
 
     /// Adds a node.
@@ -530,11 +630,25 @@ impl<P> GraphBuilder<P> {
         I: IntoIterator<Item = L>,
         L: Into<String>,
     {
-        self.nodes.push(PendingNode {
-            id: id.into(),
-            labels: labels.into_iter().map(Into::into).collect(),
-            payload,
-        });
+        let id = id.into();
+        let names = &mut self.label_names;
+        let labels = labels.into_iter().map(|label| Self::label(names, label));
+        self.nodes.push(&id, labels, payload);
+        let at = offset(self.nodes.len() - 1);
+        let (nodes, hasher) = (&self.nodes, &self.hasher);
+        let entry = self.positions.entry(
+            hasher.hash_one(id.as_str()),
+            |other| nodes.id(*other as usize) == id,
+            |other| hasher.hash_one(nodes.id(*other as usize)),
+        );
+        match entry {
+            Entry::Vacant(entry) => {
+                entry.insert(at);
+            }
+            Entry::Occupied(_) => {
+                self.duplicate_node.get_or_insert(id);
+            }
+        }
         self
     }
 
@@ -554,14 +668,26 @@ impl<P> GraphBuilder<P> {
         I: IntoIterator<Item = L>,
         L: Into<String>,
     {
-        self.edges.push(PendingEdge {
-            id: id.into(),
-            from: from.into(),
-            to: to.into(),
-            labels: labels.into_iter().map(Into::into).collect(),
-            payload,
+        let mut end = |node: String, is_from| {
+            self.node_at(&node).unwrap_or_else(|| {
+                let edge = self.edges.len();
+                self.open_ends.push(OpenEnd {
+                    edge,
+                    is_from,
+                    node,
+                });
+                GNodeId(0)
+            })
+        };
+        let (from, to) = (end(from.into(), true), end(to.into(), false));
+        self.ends.push(EdgeEnds {
+            from,
+            to,
             direction,
         });
+        let names = &mut self.label_names;
+        let labels = labels.into_iter().map(|label| Self::label(names, label));
+        self.edges.push(&id.into(), labels, payload);
         self
     }
 
@@ -579,7 +705,7 @@ impl<P> GraphBuilder<P> {
     /// can reach it.
     #[allow(clippy::type_complexity)]
     pub(crate) fn build_within(
-        self,
+        mut self,
         limit: u64,
     ) -> Result<(Arc<GraphTopology>, Box<[Option<P>]>), GraphBuildError> {
         let check = |what: &'static str, count: u64| {
@@ -590,77 +716,119 @@ impl<P> GraphBuilder<P> {
             }
         };
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
-        let elements = count(self.nodes.len()).saturating_add(count(self.edges.len()));
-        check("elements", elements)?;
-        let id_bytes = (self.nodes.iter().map(|n| n.id.len()))
-            .chain(self.edges.iter().map(|e| e.id.len()))
-            .fold(0u64, |sum, len| sum.saturating_add(count(len)));
-        check("bytes of element ids", id_bytes)?;
+        check("elements", count(self.nodes.len() + self.edges.len()))?;
+        let id_bytes = self.nodes.ids.len() + self.edges.ids.len();
+        check("bytes of element ids", count(id_bytes))?;
+        if let Some(id) = self.duplicate_node.take() {
+            return Err(GraphBuildError::DuplicateId(id));
+        }
+        self.check_edge_ids()?;
+        for OpenEnd {
+            edge,
+            is_from,
+            node,
+        } in std::mem::take(&mut self.open_ends)
+        {
+            let Some(at) = self.node_at(&node) else {
+                let edge = self.edges.id(edge).to_string();
+                return Err(GraphBuildError::UnknownEndpoint { edge, node });
+            };
+            let ends = &mut self.ends[edge];
+            *(if is_from {
+                &mut ends.from
+            } else {
+                &mut ends.to
+            }) = at;
+        }
+        let GraphBuilder {
+            nodes: mut elements,
+            edges,
+            ends,
+            label_names,
+            positions,
+            ..
+        } = self;
+        drop(positions);
 
-        // Node position for node ids, `None` for edge ids.
-        let mut ids: HashMap<&str, Option<u32>> =
-            HashMap::with_capacity(self.nodes.len() + self.edges.len());
-        for (idx, node) in self.nodes.iter().enumerate() {
-            // `elements` is within `limit`, which is at most `u32::MAX`.
-            let idx = u32::try_from(idx).unwrap_or(u32::MAX);
-            if ids.insert(&node.id, Some(idx)).is_some() {
-                return Err(GraphBuildError::DuplicateId(node.id.clone()));
-            }
-        }
-        for edge in &self.edges {
-            if ids.insert(&edge.id, None).is_some() {
-                return Err(GraphBuildError::DuplicateId(edge.id.clone()));
-            }
-        }
-        let endpoint = |edge: &PendingEdge<P>, node: &str| match ids.get(node) {
-            Some(Some(idx)) => Ok(GNodeId(*idx)),
-            _ => Err(GraphBuildError::UnknownEndpoint {
-                edge: edge.id.clone(),
-                node: node.to_string(),
-            }),
-        };
-        let mut ends = Vec::with_capacity(self.edges.len());
-        for edge in &self.edges {
-            ends.push(EdgeEnds {
-                from: endpoint(edge, &edge.from)?,
-                to: endpoint(edge, &edge.to)?,
-                direction: edge.direction,
+        // Labels are counted as given, before an element's duplicate labels are dropped. That
+        // can only overcount, so a graph within the limits always fits.
+        let entries = ends.iter().map(index::entries);
+        check("adjacency entries", entries.clone().sum())?;
+        let labeled = entries
+            .zip(edges.label_offsets.windows(2))
+            .fold(0u64, |sum, (n, of_edge)| {
+                sum.saturating_add(n * u64::from(of_edge[1] - of_edge[0]))
             });
-        }
-        drop(ids);
-
-        // Labels are counted as given, before the topology drops an element's duplicate
-        // labels. That can only overcount, so a graph within the limits always fits.
-        let (entries, labeled) =
-            ends.iter()
-                .zip(&self.edges)
-                .fold((0u64, 0u64), |(entries, labeled), (ends, edge)| {
-                    let n = index::entries(ends);
-                    let labels = count(edge.labels.len());
-                    (
-                        entries.saturating_add(n),
-                        labeled.saturating_add(n.saturating_mul(labels)),
-                    )
-                });
-        check("adjacency entries", entries)?;
+        // Each label of an edge has an entry or two. Offsets that did not fit count too few.
+        let labeled = labeled.max(count(edges.labels.len()));
         check("labeled adjacency entries", labeled)?;
-        let elem_labels = (self.nodes.iter().map(|n| n.labels.len()))
-            .chain(self.edges.iter().map(|e| e.labels.len()))
-            .fold(0u64, |sum, len| sum.saturating_add(count(len)));
-        check("element labels", elem_labels)?;
+        let labels = elements.labels.len() + edges.labels.len();
+        check("element labels", count(labels))?;
 
-        let mut payloads = Vec::with_capacity(self.nodes.len() + self.edges.len());
-        let mut elems = Vec::with_capacity(self.nodes.len() + self.edges.len());
-        for n in self.nodes {
-            payloads.push(n.payload);
-            elems.push((n.id, n.labels));
+        elements.append(edges);
+        let Pending {
+            ids,
+            id_offsets,
+            labels: mut elem_labels,
+            label_offsets: mut elem_label_offsets,
+            payloads,
+        } = elements;
+        // From the order in which the names were given to the order of the names
+        let mut names: Vec<(String, GLabelId)> = label_names.into_iter().collect();
+        names.sort_unstable();
+        let mut sorted = vec![GLabelId(0); names.len()];
+        for (at, (_, given)) in names.iter().enumerate() {
+            sorted[given.index()] = GLabelId(offset(at));
         }
-        for e in self.edges {
-            payloads.push(e.payload);
-            elems.push((e.id, e.labels));
+        let names: Vec<String> = names.into_iter().map(|(name, _)| name).collect();
+        // Each element's labels, sorted and distinct, moved up to where the last ones end
+        let (mut start, mut kept) = (0, 0);
+        for end in &mut elem_label_offsets[1..] {
+            let of_elem = start..*end as usize;
+            for label in &mut elem_labels[of_elem.clone()] {
+                *label = sorted[label.index()];
+            }
+            elem_labels[of_elem.clone()].sort_unstable();
+            start = of_elem.end;
+            let first = kept;
+            for at in of_elem {
+                if kept == first || elem_labels[kept - 1] != elem_labels[at] {
+                    elem_labels[kept] = elem_labels[at];
+                    kept += 1;
+                }
+            }
+            *end = offset(kept);
         }
-        let topology = GraphTopology::build(elems, ends, limit)?;
+        elem_labels.truncate(kept);
+        let elements = Elements {
+            ids,
+            id_offsets,
+            elem_label_offsets,
+            elem_labels,
+            ends,
+        };
+        let topology = GraphTopology::assemble(&names, elements, limit)?;
         Ok((Arc::new(topology), payloads.into_boxed_slice()))
+    }
+
+    /// Checks that no edge has the id of a node or of another edge.
+    fn check_edge_ids(&self) -> Result<(), GraphBuildError> {
+        let mut edges: HashTable<u32> = HashTable::with_capacity(self.edges.len());
+        for at in 0..self.edges.len() {
+            let id = self.edges.id(at);
+            let entry = edges.entry(
+                self.hasher.hash_one(id),
+                |other| self.edges.id(*other as usize) == id,
+                |other| self.hasher.hash_one(self.edges.id(*other as usize)),
+            );
+            match entry {
+                Entry::Vacant(entry) if self.node_at(id).is_none() => {
+                    entry.insert(offset(at));
+                }
+                _ => return Err(GraphBuildError::DuplicateId(id.to_string())),
+            }
+        }
+        Ok(())
     }
 }
 

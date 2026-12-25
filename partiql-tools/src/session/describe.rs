@@ -11,6 +11,7 @@ use crate::session::property_graph;
 use crate::session::suggest;
 use crate::session::value::row_to_value;
 use crate::session::{Commands, PqliteSession, RunOutcome};
+use crate::snapshot::Snapshot;
 use crate::storage::is_system_table;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -133,7 +134,8 @@ impl PqliteSession {
             let key = quoted.map_or_else(|| name.to_lowercase(), |n| n.replace("\"\"", "\""));
             tables.retain(|(table, _)| *table == key);
             if tables.is_empty() {
-                let hint = suggest::table_or_graph(self.db.as_deref(), &key);
+                let snapshot = self.db.as_ref().and_then(|db| Snapshot::new(db).ok());
+                let hint = suggest::table_or_graph(snapshot.as_deref(), &key);
                 return Err(format!("there is no table {name}{hint}").into());
             }
         } else if tables.is_empty() {
