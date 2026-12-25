@@ -92,7 +92,7 @@ pqlite open [--no-color] <db>                 # REPL against <db>
 pqlite open <db> < script.sql                 # run a script of statements and REPL commands
 pqlite graph [--no-open] <db> [<name>]        # REPL, with a property graph in the browser
 pqlite exec [--db <path>] [--format text|ion|json|csv|none] "<stmt>[; <stmt>...]"
-pqlite exec [--db <path>] --file script.sql   # run the statements in a file
+pqlite exec [--db <path>] --file script.sql   # run the statements in a file, no REPL commands
 pqlite --max-db-size 200G open <db>           # let the file grow past 64 GiB
 pqlite --version
 pqlite --debug ast,plan,program ...           # or --debug all (alias '*')
@@ -124,7 +124,7 @@ In the REPL an entry runs once it ends with `;`, so a script can span several li
   keeps the session open.
 - When stdin is not a terminal, `pqlite open` runs it as a script and exits, with 1 at the first
   failure. A REPL command such as `.match-work 5000000` goes on a line of its own, after a `;`.
-  `.graph` works only in the REPL.
+  `.graph` works only in the REPL. `Statement N` counts from the last REPL command.
 
 **Output formats** (`exec --format`)
 
@@ -497,6 +497,14 @@ to any other table keeps the graph. These graphs are built for every statement:
   looks for the word alone.
 - One whose tables have graph values in the rows it reads.
 
+The first query of a graph waits for the build. The build reads the rows on several threads if each
+element table is a table by name, its properties are its own columns, and its keys are INTEGER or
+STRING. `--graph-build-threads N` sets how many, 1 to 64. The default is one for each core and at
+most 8, and 1 uses no other thread. A program that uses pqlite as a library builds on one thread
+unless it calls `GraphSettings::with_build_threads`. The number changes no result, error or charge.
+With an element subquery, an expression as a property, or a key of another type, the engine runs a
+query for each element table on one thread, which is slower.
+
 The rows must make a graph, and an error names the graph, the table and the row, not its data:
 
 | SQLSTATE | The row |
@@ -691,10 +699,11 @@ the writes, so it can keep using a graph from before the change. Close it first.
 
 **Size of a database**
 
-A database file grows as it is used, up to `--max-db-size`: 64 GiB by default on 64-bit Unix,
-such as macOS and Linux, and 1 GiB elsewhere. pqlite reserves this much address space, not disk space or memory. A
-write that would pass the limit, or that fills the disk, fails as a whole, and the rows from before
-stay. The size is not stored in the file, so give the option each time, as in
+A database file grows as it is used, up to `--max-db-size`: 1 GiB by default, and 64 GiB on 64-bit
+Unix, such as macOS and Linux. On 64-bit Unix, pqlite reserves this much address space, not disk
+space or memory. On other systems the file may take the whole size at once. A write that would
+pass the limit, or that fills the disk, fails as a whole, and the rows from before stay. The size is
+not stored in the file, so give the option each time, as in
 `pqlite --max-db-size 200G open big.pqlite`. A file larger than the limit still opens for reading.
 A session can use at most 512 tables, the system tables and the tables it dropped
 included. The file can hold more: open it again to use others.
@@ -719,6 +728,7 @@ partiql-tools/
 │   │   ├── bootstrap.rs        # schema versioning, _tables self-registration
 │   │   ├── engine_error.rs     # the text of an engine error, with how to raise the match limit
 │   │   ├── exec.rs             # dispatch, exec_ctas, exec_create_table
+│   │   ├── graph_rows.rs       # building a property graph from stored rows, on several threads
 │   │   ├── planner.rs          # compilation catalog, drain_source_rows
 │   │   ├── property_graph.rs   # CREATE PROPERTY GRAPH storage, and building graphs from tables
 │   │   ├── render.rs           # text / ion output formatting (both query rows and outcomes)

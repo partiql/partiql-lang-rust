@@ -10,10 +10,11 @@ use partiql_tools::row_codec::{
     DEFAULT_MAX_QUERY_BUDGET, DEFAULT_STORED_GRAPH_BINDINGS,
 };
 use partiql_tools::session::{
-    closest, flush_debug, normalize_query, parse_script, render_outcome_ion, render_outcome_text,
-    render_query_csv, render_query_ion, render_query_json, render_query_text,
+    closest, default_build_threads, flush_debug, normalize_query, parse_script, render_outcome_ion,
+    render_outcome_text, render_query_csv, render_query_ion, render_query_json, render_query_text,
     render_statement_timing, render_total_timing, script_entries, DebugFlags, GraphSettings,
     OutputFormat, PqliteSession, RunOutcome, Script, StatementTiming, DEFAULT_MAX_MATCH_WORK,
+    MAX_GRAPH_BUILD_THREADS,
 };
 use partiql_tools::storage::DEFAULT_MAX_DB_BYTES;
 use partiql_tools::viewer::{Ran, Viewer};
@@ -84,11 +85,18 @@ struct Cli {
     #[arg(long, global = true, value_name = "BYTES", default_value_t = DEFAULT_GRAPH_CACHE_BYTES)]
     graph_cache_bytes: usize,
 
-    /// The most bytes the database file may grow to, or a number with K, M, G or T. The file only
-    /// takes the space it uses. Lower it where a process may reserve little memory address space.
+    /// The most bytes the database file may grow to, or a number with K, M, G or T. On 64-bit
+    /// Unix, the file only takes the space it uses. Lower it where a process may reserve little memory address space.
     #[arg(long, global = true, value_name = "SIZE", default_value = DEFAULT_MAX_DB_SIZE,
           value_parser = parse_size)]
     max_db_size: usize,
+
+    /// The most threads that build a property graph from its tables: 1 to 64, by default one for
+    /// each core and at most 8. 1 starts no other thread. It changes no result.
+    #[arg(long, global = true, value_name = "N", hide_default_value = true,
+        default_value_t = default_build_threads() as u8,
+        value_parser = clap::value_parser!(u8).range(1..=MAX_GRAPH_BUILD_THREADS as i64))]
+    graph_build_threads: u8,
 
     #[command(subcommand)]
     command: CliCommand,
@@ -135,7 +143,9 @@ impl Cli {
         settings
             .set_max_match_work(self.max_match_work)
             .map_err(|e| format!("Error: --max-match-work: {e}"))?;
-        Ok(settings.with_graph_cache_bytes(self.graph_cache_bytes))
+        Ok(settings
+            .with_graph_cache_bytes(self.graph_cache_bytes)
+            .with_build_threads(self.graph_build_threads.into()))
     }
 }
 
@@ -187,7 +197,8 @@ enum CliCommand {
         /// The PartiQL statement(s) to run, e.g. "SELECT * FROM t; SELECT COUNT(*) FROM t".
         #[arg(value_hint = ValueHint::Other, required_unless_present = "file")]
         query: Option<String>,
-        /// Run the statements in this file instead.
+        /// Run the statements in this file instead. For a script with REPL commands such as
+        /// `.match-work`, use `pqlite open <DB> < FILE`.
         #[arg(short, long, value_hint = ValueHint::FilePath, conflicts_with = "query")]
         file: Option<std::path::PathBuf>,
         /// Path to the database file. Omit for db-free queries.
@@ -851,6 +862,19 @@ fn handle_entry(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> EntryOutcome {
+    handle_entry_at(0, session, viewer, buffer, stdout, stderr)
+}
+
+/// [`handle_entry`] for an entry with `lines` lines of a script before it, which a syntax error
+/// counts.
+fn handle_entry_at(
+    lines: usize,
+    session: &mut PqliteSession,
+    viewer: &mut Option<Viewer>,
+    buffer: &str,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> EntryOutcome {
     let trimmed = buffer.trim();
     let trimmed = undotted_command(trimmed).unwrap_or(trimmed);
     if trimmed.starts_with('.') {
@@ -866,9 +890,15 @@ fn handle_entry(
         return EntryOutcome::Continue;
     }
 
-    let script = match parse_script(trimmed, session.debug_flags()) {
+    // With what comes before it, so that an error counts its line from the start
+    let script = match parse_script(buffer.trim_end(), session.debug_flags()) {
         Ok(script) => script,
         Err(e) => {
+            // Only the entry that fails is parsed at its place, since the script stops there
+            let placed = "\n".repeat(lines) + buffer.trim_end();
+            let e = parse_script(&placed, &DebugFlags::default())
+                .err()
+                .unwrap_or(e);
             let _ = writeln!(stderr, "{e}");
             return EntryOutcome::Failed;
         }
@@ -922,12 +952,15 @@ fn run_stdin(session: &mut PqliteSession) -> bool {
         return false;
     }
     let (mut stdout, mut stderr) = outputs();
+    let mut lines = 0;
     for entry in script_entries(&script, is_command_line) {
         if entry.split_whitespace().next() == Some(".graph") {
             eprintln!("Error: .graph works only in the REPL, not in a script");
             return false;
         }
-        match handle_entry(session, &mut None, entry, &mut stdout, &mut stderr) {
+        let outcome = handle_entry_at(lines, session, &mut None, entry, &mut stdout, &mut stderr);
+        lines += entry.matches('\n').count();
+        match outcome {
             EntryOutcome::Continue => {}
             EntryOutcome::Failed => return false,
             EntryOutcome::Quit => break,
@@ -1124,10 +1157,10 @@ mod tests {
         assert!(complete("help") && !complete("SELECT help") && !complete("SELECT 1 AS\nexit"));
         // A query that reads a table named exit
         let mut err = Vec::new();
-        let outcome = handle_entry(&mut session, &mut None, "exit;", &mut Vec::new(), &mut err);
+        let outcome = handle_entry(&mut session, &mut None, "EXIT;", &mut Vec::new(), &mut err);
         assert!(matches!(outcome, EntryOutcome::Failed));
         let err = String::from_utf8(err).unwrap();
-        assert!(err.contains("the command is .exit"), "{err}");
+        assert!(err.contains("The command is .exit"), "{err}");
     }
 
     #[test]
@@ -1155,9 +1188,9 @@ mod tests {
                 to: vec![],
                 terminal,
             };
-            write!(
+            writeln!(
                 out,
-                "{{ '{}': '{}' }},\n",
+                "{{ '{}': '{}' }},",
                 "a\x1b[2J", "\u{e9}\t\r\u{9b}\u{202e}\u{2066}"
             )
             .unwrap();
