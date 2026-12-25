@@ -6,8 +6,10 @@
 
 mod bootstrap;
 mod debug;
+mod describe;
 mod engine_error;
 mod exec;
+mod export;
 mod graph_rows;
 mod ion_output;
 mod json_text;
@@ -31,6 +33,7 @@ use partiql_graph::DEFAULT_MAX_GRAPH_BINDINGS;
 
 pub use crate::session::debug::DebugFlags;
 pub use crate::session::exec::{QueryFooter, QueryHandle, RunOutcome};
+pub use crate::session::export::{render_query_csv, render_query_json};
 pub use crate::session::matches::{Matches, NoMatches, QueryAgain};
 pub use crate::session::naming::normalize_query;
 pub use crate::session::outcome::{DebugCapture, OutputFormat, StatementOutcome, StatementTiming};
@@ -40,6 +43,7 @@ pub use crate::session::render::{
     render_statement_timing, render_total_timing,
 };
 pub use crate::session::script::{parse_script, script_entries, Script};
+pub use crate::session::suggest::closest;
 
 /// The unit of work `PqliteSession::run` dispatches on. Rendering choices
 /// (output format, timing footer, etc.) are the caller's — session only cares

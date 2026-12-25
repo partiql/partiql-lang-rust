@@ -42,12 +42,13 @@ pub fn reset() {
     }
 }
 
+/// The text of the error of [`check`].
+pub(crate) const INTERRUPTED: &str = "interrupted. The statement changed nothing";
+
 /// An error if Ctrl-C asked the running statement to stop.
 pub(crate) fn check() -> Result<(), EngineError> {
     match requested() {
-        true => Err(EngineError::ReaderError(
-            "interrupted. The statement changed nothing".to_string(),
-        )),
+        true => Err(EngineError::ReaderError(INTERRUPTED.to_string())),
         false => Ok(()),
     }
 }

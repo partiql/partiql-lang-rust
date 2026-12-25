@@ -605,6 +605,9 @@ pub enum Token<'input> {
     Cascade,
     Default,
     Are,
+    // The words of `DROP TABLE IF EXISTS`, in the same way.
+    If,
+    Exists,
     // The words of `DELETE FROM` and `UPDATE ... SET` (SQL:2023 §14.9, §14.14). They lex as
     // identifiers too, and [`crate::lexer::KeywordJoinLexer`] turns them into tokens only in those
     // statements.

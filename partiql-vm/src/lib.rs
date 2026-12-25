@@ -12,6 +12,7 @@ mod error;
 mod expr;
 mod field_resolver;
 mod graph_match;
+mod groups;
 mod hash_join;
 mod hash_table;
 mod json;
