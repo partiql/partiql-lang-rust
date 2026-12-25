@@ -201,7 +201,7 @@
   sql: '''
     UPDATE deep SET n = COUNT(id)
   ''',
-  expect: { error: "the WHERE and SET of an UPDATE cannot have an aggregate function" }
+  expect: { error: "is not allowed in the SET of an UPDATE" }
 }
 
 {
