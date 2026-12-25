@@ -62,7 +62,11 @@ fn rows_are_aggregated_as_the_records_are() {
             1 => Value::from(n as f64),
             2 => Value::from(Decimal::new(n * 10, 1)),
             3 => Value::from(format!("k{n}")),
-            4 => Value::from(List::from(vec![Value::from(n % 3), Value::Null])),
+            // A NULL and a MISSING in a list are one value
+            4 => {
+                let absent = [Value::Null, Value::Missing][n as usize % 2].clone();
+                Value::from(List::from(vec![Value::from(n % 3), absent]))
+            }
             5 => Value::from(tuple![("x", n % 3), ("y", 1.0)]),
             6 => Value::Null,
             _ => Value::Missing,

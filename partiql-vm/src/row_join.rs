@@ -21,6 +21,10 @@ use crate::value::ValueRef;
 /// What a link costs: a vector allocates ahead.
 const LINK_COST: usize = 2 * size_of::<Link>();
 
+/// How many rows, and how many links, a join numbers with a `u32`. A run stops there as if they had no room. It is
+/// small in the unit tests, so that they get there.
+const MOST_NUMBERS: usize = if cfg!(test) { 100 } else { u32::MAX as usize };
+
 /// One join of a FROM clause.
 #[derive(Debug, Clone)]
 pub(crate) struct RowJoinSite {
@@ -104,8 +108,7 @@ impl RowJoin {
 
     fn used(&self) -> usize {
         let links = self.by_key.links.len() + self.matches.links.len() + self.nulls.len();
-        // Rows and links are numbered with a `u32`
-        if self.rows.len().max(links) >= u32::MAX as usize {
+        if self.rows.len().max(links).max(self.asked.len()) >= MOST_NUMBERS {
             return usize::MAX;
         }
         self.keys
@@ -127,6 +130,7 @@ impl RowJoin {
         if equals_nothing(&key) && !site.nulls_go_on {
             return Ok(());
         }
+        debug_assert!(self.rows.len() < MOST_NUMBERS, "a run stops before this");
         let row = self.rows.len() as u32;
         match self.running {
             Use::Rows => return Ok(()),
