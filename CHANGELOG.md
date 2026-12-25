@@ -166,9 +166,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-eval: an `EvalContext` that wraps another must pass on the new `EvalContext::session_binding` ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
 
 ### Added
-- pqlite (EXPERIMENTAL): `read()` reads CSV and TSV files. Each column gets one type from all of its values, and a second argument has the options ([#PRB](https://github.com/partiql/partiql-lang-rust/pull/PRB)).
-- pqlite (EXPERIMENTAL): `exec --format json` writes JSON Lines and `--format csv` writes CSV ([#PRB](https://github.com/partiql/partiql-lang-rust/pull/PRB)).
-- pqlite (EXPERIMENTAL): `.tables`, `.schema` and `.graphs` show what is in a database. A script stops at a REPL command that fails ([#PRB](https://github.com/partiql/partiql-lang-rust/pull/PRB)).
+- pqlite (EXPERIMENTAL): `read()` reads CSV and TSV files. Each column gets one type from all of its values, and a second argument has the options ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022)).
+- pqlite (EXPERIMENTAL): `exec --format json` writes JSON Lines and `--format csv` writes CSV ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022)).
+- pqlite (EXPERIMENTAL): `.tables`, `.schema` and `.graphs` show what is in a database. A script stops at a REPL command that fails ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022)).
 - pqlite (EXPERIMENTAL): `exec --file script.sql` runs the statements in a file, and `pqlite open db < script.sql` runs a script and exits, where it ran nothing. `help`, `exit` and `quit` work without a dot ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
 - partiql-logical: `CallName::InRows` is `IN` over a SQL `SELECT` of several columns or of `*` ([#1011](https://github.com/partiql/partiql-lang-rust/pull/1011)).
 - partiql-tools (EXPERIMENTAL): `GraphSettings::build_threads`, `default_build_threads` and `MAX_GRAPH_BUILD_THREADS`, for the threads that build a property graph ([#1013](https://github.com/partiql/partiql-lang-rust/pull/1013)).
