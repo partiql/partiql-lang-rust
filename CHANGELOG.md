@@ -8,9 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-vm (EXPERIMENTAL): the compiler's error for a name that nothing binds is `unresolved variable x`, without the scope's debug form ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
 - pqlite (EXPERIMENTAL): a database may grow to 64 GiB on 64-bit Unix, set with `--max-db-size`, and a session can use 512 tables. The limits were 1 GiB and 128 ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
 - pqlite (EXPERIMENTAL): Ctrl-C in the REPL stops the statement that runs, not pqlite, and undoes what it wrote ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
 - pqlite (EXPERIMENTAL): errors print plain text, not a Rust debug form, and suggest the closest table, property graph or function for a misspelled one ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
+- pqlite (EXPERIMENTAL): the first query of a property graph is faster when the graph's keys are INTEGER or STRING columns. `--graph-build-threads`, or `GraphSettings::with_build_threads` in a library, sets how many threads build it. Results and `used()` are unchanged ([#1013](https://github.com/partiql/partiql-lang-rust/pull/1013)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): `(g MATCH ...)` finds the start of a path in an index and tests an element's `WHERE` in place, as `GRAPH_TABLE` does. `used()` is unchanged ([#1009](https://github.com/partiql/partiql-lang-rust/pull/1009)).
 - pqlite, partiql-graph (EXPERIMENTAL): building a property graph copies each id and property once, and takes less memory ([#1008](https://github.com/partiql/partiql-lang-rust/pull/1008)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): `SUM`, `AVG`, `MIN`, `MAX` and `COUNT` of a node's property over a graph match read it once per node, not once per match, when the graph's values allow it. Results are unchanged, and `used()` usually drops ([#1001](https://github.com/partiql/partiql-lang-rust/pull/1001)).
@@ -165,6 +167,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - pqlite (EXPERIMENTAL): `exec --format json` writes JSON Lines and `--format csv` writes CSV ([#PRB](https://github.com/partiql/partiql-lang-rust/pull/PRB)).
 - pqlite (EXPERIMENTAL): `.tables`, `.schema` and `.graphs` show what is in a database. A script stops at a REPL command that fails ([#PRB](https://github.com/partiql/partiql-lang-rust/pull/PRB)).
 - pqlite (EXPERIMENTAL): `exec --file script.sql` runs the statements in a file, and `pqlite open db < script.sql` runs a script and exits, where it ran nothing. `help`, `exit` and `quit` work without a dot ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
+- partiql-tools (EXPERIMENTAL): `GraphSettings::build_threads`, `default_build_threads` and `MAX_GRAPH_BUILD_THREADS`, for the threads that build a property graph ([#1013](https://github.com/partiql/partiql-lang-rust/pull/1013)).
+- partiql-vm, partiql-value (EXPERIMENTAL): `VmGraph::try_from_payloads` takes `PayloadValue`s, and `TopologyBuilder` takes many `ElementIds` at once and has `reserve` and `edge_id` ([#1013](https://github.com/partiql/partiql-lang-rust/pull/1013)).
+- partiql-graph (EXPERIMENTAL): `materialize` has `ElementId`, `ElementCost` and `has_distinct_aliases`, for a builder that makes the ids and charges that `Materializer` makes ([#1013](https://github.com/partiql/partiql-lang-rust/pull/1013)).
 - pqlite (EXPERIMENTAL): `pqlite graph DB`, or `.graph` in the REPL, shows a property graph in the browser and lights up the nodes and edges that each query matched. The page is on 127.0.0.1 only and never writes ([#1006](https://github.com/partiql/partiql-lang-rust/pull/1006)).
 - partiql-vm (EXPERIMENTAL): `ExecutionContext::with_match_elements` and `MATCH_ELEMENTS` give each row of a graph match the elements of its paths, and `VmGraph::with_payload` reads an element's properties ([#1006](https://github.com/partiql/partiql-lang-rust/pull/1006)).
 - pqlite (EXPERIMENTAL): `UPDATE t [AS a] SET path = expr, ... [WHERE cond]` and `DELETE FROM t [AS a] [WHERE cond]` change and remove rows. The first one that changes a row stamps the file with schema version 6 ([#1007](https://github.com/partiql/partiql-lang-rust/pull/1007)).
@@ -307,12 +312,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - partiql-logical-planner, pqlite (EXPERIMENTAL): `INSERT INTO t (SELECT a FROM u ORDER BY a)` stores one row per result. The parentheses made it store one array ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
+- pqlite (EXPERIMENTAL): a write that fills the database or the disk says so, and the earlier rows stay ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
 - pqlite (EXPERIMENTAL): opening a file that is not a database says so, and leaves no lock file next to it ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
 - partiql-vm (EXPERIMENTAL): `ValueView::container_size` takes lists and bags, not only tuples ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
-- pqlite (EXPERIMENTAL): `INSERT INTO t` stores one row per element when its source is a bag, such as `<< 1, 2 >>` or a table's name. It stored the bag as one row ([#1000](https://github.com/partiql/partiql-lang-rust/pull/1000)).
+- partiql-graph (EXPERIMENTAL): `Materializer::finish` refuses a definition with two element tables of one alias, which could give two elements one id ([#1013](https://github.com/partiql/partiql-lang-rust/pull/1013)).
+- *BREAKING* partiql-eval, partiql-vm (EXPERIMENTAL): `ORDER BY x` sorts by the SELECT alias `x`, whatever its expression, even where a FROM variable or GROUP BY key has that name. In partiql-eval, the alias also wins over an attribute `x` inside a larger key, such as `x + 0` ([#999](https://github.com/partiql/partiql-lang-rust/pull/999)).
+- *BREAKING* partiql-logical-planner: `ORDER BY` keys that repeat large SELECT expressions now fail with a planning error past a size limit ([#999](https://github.com/partiql/partiql-lang-rust/pull/999)).
 - pqlite: a write checks in its own transaction that no newer pqlite stamped the file meanwhile. ([#1014](https://github.com/partiql/partiql-lang-rust/pull/1014)).
 - partiql-eval: in the `(g MATCH ...)` form, `a.id` in the `WHERE` of a node or edge `a` with no payload reads the element, as in `GRAPH_TABLE`. It read a global table named `a` if there was one ([#1009](https://github.com/partiql/partiql-lang-rust/pull/1009)).
 - partiql-vm (EXPERIMENTAL), partiql-eval: an alias hides the table's name. In `SELECT (SELECT o.id FROM t AS o WHERE o.id <> t.id) FROM t`, the inner `t` read the wrong row or no row ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
+- pqlite: `INSERT INTO t` stores one row per element when its source is a bag, such as `<< 1, 2 >>` or a table's name. It stored the bag as one row ([#1000](https://github.com/partiql/partiql-lang-rust/pull/1000)).
 - partiql-vm (EXPERIMENTAL): an aggregation without `GROUP BY` whose sorter is not bound is an error, where it skipped the aggregate's error ([#985](https://github.com/partiql/partiql-lang-rust/pull/985)).
 - partiql-eval: SUM, AVG, ANY and EVERY of a value they don't take, such as `SUM(<<'a'>>)`, is MISSING, or an error in strict mode, as in partiql-vm. It could return the value itself ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - partiql-vm (EXPERIMENTAL): arithmetic on a value of the wrong type, such as `'a' + 1`, is MISSING in permissive mode, where it was an error. `+'a'`, which gave `'a'`, is MISSING, or an error in strict mode ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).

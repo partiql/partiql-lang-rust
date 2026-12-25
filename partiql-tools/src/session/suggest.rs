@@ -52,8 +52,9 @@ pub(super) fn function(name: &str) -> String {
 
 /// The same for a table or property graph of `db`. A database that cannot be read gives nothing.
 pub(super) fn table_or_graph(db: Option<&HeedDB>, name: &str) -> String {
-    if ["exit", "help", "quit"].contains(&name) {
-        return format!(". In the REPL, the command is .{name}");
+    let command = name.to_lowercase();
+    if ["exit", "help", "quit"].contains(&command.as_str()) {
+        return format!(". The command is .{command}");
     }
     let names = db.and_then(|db| {
         let txn = db.read_txn().ok()?;

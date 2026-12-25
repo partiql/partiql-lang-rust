@@ -406,7 +406,9 @@ mod tests {
     /// The labeled steps are not kept twice when they are the steps, and only then.
     #[test]
     fn labeled_steps_are_shared_when_they_are_the_steps() {
-        let build = |edges: &[(&str, &[&str])]| {
+        /// The target and the labels of an edge.
+        type Edge = (&'static str, &'static [&'static str]);
+        let build = |edges: &[Edge]| {
             let mut g = GraphBuilder::new()
                 .node("a", ["N"], None)
                 .node("b", ["N"], None);
@@ -416,7 +418,7 @@ mod tests {
             }
             g.build().expect("a graph")
         };
-        let cases: [(&[(&str, &[&str])], bool); 8] = [
+        let cases: [(&[Edge], bool); 8] = [
             (&[("b", &["X"]), ("b", &["X"])], true),
             (&[("b", &["X"]), ("b", &["Y"])], true),
             (&[("b", &["Y"]), ("b", &["X"])], false),

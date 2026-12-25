@@ -1207,3 +1207,38 @@ fn csv_columns_by_name() {
     assert!(ok, "stderr: {stderr}");
     assert_eq!(stdout, "<<\n  { 'id': 2, 'boss': 1 }\n>>\n");
 }
+
+/// Processes that build one graph from one file at the same time, on any number of threads, all
+/// get it right.
+#[test]
+fn processes_build_a_property_graph_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("build.pqlite");
+    let db = db.to_str().unwrap();
+    let mut input = String::new();
+    for i in 0..20_000 {
+        input += &format!("{{\"id\": {i}, \"next\": {}}}\n", (i + 1) % 20_000);
+    }
+    let setup = "CREATE TABLE t AS (SELECT * FROM stdin() AS t); \
+                 CREATE PROPERTY GRAPH g VERTEX TABLES (t KEY (id)) EDGE TABLES (t AS e KEY (id) \
+                 SOURCE KEY (id) REFERENCES t (id) DESTINATION KEY (next) REFERENCES t (id))";
+    let (ok, _, err) = run_ion_with_stdin(&["--db", db], setup, input.as_bytes());
+    assert!(ok, "{err}");
+
+    let query = "SELECT VALUE COUNT(*) FROM (g MATCH (a)-[e]->(b)) AS m";
+    let run = |threads: &str| {
+        let args = ["--db", db, "--graph-build-threads", threads];
+        run_ion_with_stdin(&args, query, b"")
+    };
+    std::thread::scope(|scope| {
+        let all = ["1", "2", "8", "8"].map(|threads| scope.spawn(move || run(threads)));
+        for process in all {
+            let (ok, out, err) = process.join().unwrap();
+            assert!(ok && out.contains("20000"), "{out} {err}");
+        }
+    });
+    for refused in ["0", "65"] {
+        let (ok, _, err) = run(refused);
+        assert!(!ok && err.contains("1..=64"), "{err}");
+    }
+}

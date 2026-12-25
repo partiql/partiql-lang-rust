@@ -20,6 +20,19 @@ fn run(session: &PqliteSession, query: &str) -> Result<u64, String> {
     }
 }
 
+/// The error of `query`, which a Ctrl-C has to stop.
+fn interrupted(session: &PqliteSession, query: &str) -> String {
+    let error = run(session, query).expect_err(query);
+    assert!(error.contains("interrupted"), "{error}");
+    assert!(interrupt::requested());
+    interrupt::reset();
+    error
+}
+
+fn ctrl_c() {
+    signal_hook::low_level::raise(signal_hook::consts::SIGINT).unwrap();
+}
+
 #[test]
 fn ctrl_c_undoes_the_running_write_and_keeps_the_session() {
     let dir = tempfile::tempdir().unwrap();
@@ -38,15 +51,12 @@ fn ctrl_c_undoes_the_running_write_and_keeps_the_session() {
         "SELECT COUNT(*) FROM mem(1000000000000, 1)",
         "SELECT COUNT(*) FROM t AS a, t AS b, mem(1000000, 1) AS c, t AS d, mem(1000000, 1) AS e",
     ] {
-        let ctrl_c = std::thread::spawn(|| {
+        let later = std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(100));
-            signal_hook::low_level::raise(signal_hook::consts::SIGINT).unwrap();
+            ctrl_c();
         });
-        let error = run(&session, endless).expect_err(endless);
-        ctrl_c.join().unwrap();
-        assert!(error.contains("interrupted"), "{error}");
-        assert!(interrupt::requested());
-        interrupt::reset();
+        interrupted(&session, endless);
+        later.join().unwrap();
 
         assert_eq!(run(&session, "SELECT * FROM t"), Ok(3), "after {endless}");
         // It would wait forever if a write transaction were still open
@@ -56,4 +66,13 @@ fn ctrl_c_undoes_the_running_write_and_keeps_the_session() {
         let tables = run(&session, "SELECT * FROM _tables");
         assert_eq!(tables, Ok(3), "_tables, t and w, after {endless}");
     }
+
+    // The build of a graph starts after the Ctrl-C, so this does not depend on its speed
+    let graph = "CREATE PROPERTY GRAPH g VERTEX TABLES (t KEY (a) PROPERTIES (a))";
+    run(&session, graph).unwrap();
+    let first = "SELECT r.a FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.a AS a)) AS r";
+    ctrl_c();
+    let error = interrupted(&session, first);
+    assert!(!error.contains("cannot be read"), "{error}");
+    assert_eq!(run(&session, first), Ok(3));
 }

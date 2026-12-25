@@ -2369,8 +2369,8 @@ fn errors_say_what_to_change() {
         ),
         (
             "help",
-            "Error: 'help' is not a table, property graph or variable here. In the REPL, the \
-             command is .help\n",
+            "Error: 'help' is not a table, property graph or variable here. The command \
+             is .help\n",
         ),
         (
             "SELECT * FROM read('nope.json')",
@@ -2484,10 +2484,24 @@ fn scripts_run_from_a_file_and_from_stdin() {
     let script = "SELECT VALUE a FROM t; -- both\n-- a limit\n.match-work 7\nexit\nnot a query";
     let (code, out, err) = run_in(dir.path(), &open, script);
     assert_eq!(code, Some(0), "{err}");
-    assert!(out.contains("graph match limit: 7 "), "{out}");
+    assert!(
+        out.starts_with("<<") && out.contains("graph match limit: 7 "),
+        "{out}"
+    );
     let (code, out, err) = run_in(dir.path(), &open, "SELECT * FROM ghost;\n.budget\n");
     assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
     assert!(err.contains("Table 'ghost' not found"), "{err}");
+    // A line number is the script's, not the entry's
+    let (code, _, err) = run_in(dir.path(), &open, "\n.budget\n\nSELECT 1 FROM;\n");
+    assert_eq!(code, Some(1));
+    assert!(err.starts_with("Parse error: line 4, column 14"), "{err}");
+    // The lines before an entry cost it nothing, so many short lines run fast
+    let script = ".budget 5\n".repeat(200_000) + "SELECT 1 FROM;";
+    let (_, _, err) = run_in(dir.path(), &open, &script);
+    assert!(
+        err.starts_with("Parse error: line 200001, column 14"),
+        "{err}"
+    );
     // A setting that does not take effect stops the script too, before a query runs without it
     for bad in [
         ".budget abc",
