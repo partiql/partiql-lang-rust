@@ -854,9 +854,51 @@ fn test_static_graph_pattern_predicate_sees_pattern_binding() {
     let plan = lower_static("SELECT x.n FROM (g MATCH (n WHERE n.a = 1)) AS x").expect("lower");
     let plan = format!("{plan:?}");
     assert!(
-        plan.contains(r#"Path(VarRef(CaseInsensitive("n"), Local), [Key(CaseInsensitive("a"))])"#),
+        plan.contains(
+            r#"Path(VarRef(CaseInsensitive("n"), GraphElement), [Key(CaseInsensitive("a"))])"#
+        ),
         "{plan}"
     );
+}
+
+// In the (g MATCH ...) form, the WHERE of an element pattern marks the property reads of its own
+// variable. The other references stay names, since an engine may test a WHERE in place that reads
+// only its own element.
+#[test]
+fn match_form_marks_the_reads_of_its_own_element() {
+    for resolution in [VarRefResolution::Static, VarRefResolution::Dynamic] {
+        let catalog = PartiqlCatalog::default().to_shared_catalog();
+        let elements = |pattern: &str| {
+            let query = format!("SELECT * FROM (g MATCH {pattern})");
+            let parsed = partiql_parser::Parser::default()
+                .parse(&query)
+                .expect("parse");
+            let plan = LogicalPlanner::with_var_resolution(&catalog, resolution)
+                .lower(&parsed)
+                .expect("lower");
+            format!("{plan:?}").matches("GraphElement)").count()
+        };
+        for (pattern, marked) in [
+            ("(a WHERE a.x = 1)", 1),
+            ("(a WHERE A.x = 1 AND a['y'] > 2)", 2),
+            ("(a) -[e WHERE e.x = 1]-> (b)", 1),
+            ("(a) (-[e WHERE e.x = 1]-> ()){1,3} (b)", 1),
+            ("(a) -> (b WHERE a.x = 1)", 0),
+            ("(a) -> (b WHERE a.x = b.x)", 1),
+            ("(a) -> (WHERE a.x = 1)", 0),
+            // The whole payload, and a read inside a subquery
+            ("(a WHERE a = 1)", 0),
+            (
+                "(a WHERE EXISTS (SELECT 1 FROM <<1>> AS t WHERE a.x = t))",
+                0,
+            ),
+            // A name that two variables have
+            (r#"("A") -> ("a" WHERE a.x = 1)"#, 0),
+            ("(a) -> (b) WHERE a.x = 1", 0),
+        ] {
+            assert_eq!(elements(pattern), marked, "{pattern}");
+        }
+    }
 }
 
 #[test]
