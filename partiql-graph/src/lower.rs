@@ -575,8 +575,9 @@ pub struct GroupedScan {
     /// adds [`MatchGroup::matches`] to each row.
     pub scan: BindingsOp,
     /// The number of matches that a row stands for, or one when it gives no integer, as for a value
-    /// that is no graph, which is scanned as one row. The `GROUP BY` runs as it is written, but each
-    /// aggregate takes its input this many times.
+    /// that is no graph, which is scanned as one row. It is at least one. The `GROUP BY` runs as it
+    /// is written, but each aggregate takes its input this many times. That must be one step of work,
+    /// since a row can stand for billions of matches.
     pub weight: ValueExpr,
     /// The element that the scan gives one row for, and where each row has its number of matches.
     pub match_group: MatchGroup,
