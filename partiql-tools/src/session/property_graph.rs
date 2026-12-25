@@ -1920,12 +1920,13 @@ mod tests {
         run(&session, "DROP TABLE person").unwrap_err();
         run(&session, "DROP TABLE IF EXISTS person").unwrap();
         // `h` still reads its table
-        for statement in [
-            "DROP TABLE names",
-            "DROP TABLE IF EXISTS names",
-            "DROP TABLE IF EXISTS h",
+        for (statement, why) in [
+            ("DROP TABLE names", "property graph \"h\" reads"),
+            ("DROP TABLE IF EXISTS names", "property graph \"h\" reads"),
+            ("DROP TABLE IF EXISTS h", "\"h\" is a property graph"),
         ] {
-            run(&session, statement).unwrap_err();
+            let error = run(&session, statement).unwrap_err();
+            assert!(error.contains(why), "{statement}: {error}");
         }
 
         // A definition that cannot be read may read any table
@@ -1934,6 +1935,8 @@ mod tests {
         let error = run(&session, "DROP TABLE unread").unwrap_err();
         assert!(error.contains("\"bad\" may read \"unread\""), "{error}");
         run(&session, "DROP TABLE IF EXISTS nothing").unwrap();
+        let error = run(&session, "DROP TABLE nothing").unwrap_err();
+        assert!(error.contains("table not found"), "{error}");
         run_each(
             &session,
             &["DROP PROPERTY GRAPH bad RESTRICT", "DROP TABLE unread"],

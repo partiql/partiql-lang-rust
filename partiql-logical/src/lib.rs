@@ -536,7 +536,7 @@ pub enum LogicalStatement {
     /// table, such as a property graph.
     DropTable {
         table_name: BindingsName<'static>,
-        /// Whether a table that does not exist is no error.
+        /// `IF EXISTS`: a table that does not exist is not an error, and nothing changes.
         if_exists: bool,
     },
 }

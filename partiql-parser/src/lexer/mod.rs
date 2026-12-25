@@ -539,7 +539,7 @@ where
                     .peek_word(1)
                     .is_some_and(|w| w.eq_ignore_ascii_case("exists"))
                     .then_some(Token::If),
-                Some(DdlPrev::If) => Some(Token::Exists),
+                Some(DdlPrev::If) => is("exists").then_some(Token::Exists),
                 // The name of what is dropped
                 Some(DdlPrev::Graph | DdlPrev::Table) => None,
                 Some(_) if is("restrict") => Some(Token::Restrict),

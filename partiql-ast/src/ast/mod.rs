@@ -96,7 +96,7 @@ pub struct CreateTable {
 pub struct DropTable {
     #[visit(skip)]
     pub table_name: SymbolPrimitive,
-    /// Whether a table that does not exist is no error.
+    /// `IF EXISTS`: a table that does not exist is not an error, and nothing changes.
     #[visit(skip)]
     pub if_exists: bool,
     /// `None` when the statement has neither word, which means `RESTRICT`. SQL:2023 requires one.

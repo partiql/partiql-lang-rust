@@ -2281,6 +2281,27 @@ fn format_none_still_runs_write_statements() {
 }
 
 #[test]
+fn drop_table_says_what_it_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("d.pqlite");
+    let query =
+        "CREATE TABLE \"My t\"; DROP TABLE IF EXISTS \"My t\"; DROP TABLE IF EXISTS \"My t\"";
+    let (ok, _, stderr) = run_exec(query, Some(&db));
+    assert!(ok, "{stderr}");
+    let said: Vec<_> = stderr.lines().filter(|l| l.contains("My t")).collect();
+    let expected = [
+        "Created table \"My t\"",
+        "Dropped table \"My t\"",
+        "Table \"My t\" does not exist, so nothing was dropped",
+    ];
+    assert_eq!(said, expected);
+    let (ok, stdout, stderr) = run_exec_with(query, Some(&db), Some("ion"), None);
+    assert!(ok, "{stderr}");
+    let last: Vec<_> = stdout.lines().skip(1).collect();
+    assert_eq!(last, ["{dropped_table: \"My t\"}", "{dropped_table: null}"]);
+}
+
+#[test]
 fn ion_multi_statement_emits_one_envelope_per_statement() {
     use ion_rs::element::Element;
     let (ok, stdout, stderr) = run_exec_with(
