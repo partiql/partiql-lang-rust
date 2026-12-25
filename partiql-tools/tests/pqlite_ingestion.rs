@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use partiql_tools::session::{Commands, DebugFlags, PqliteSession, RunOutcome};
@@ -857,7 +858,7 @@ fn a_commit_by_another_process_drops_cached_graphs() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("shared.pqlite");
     let session = PqliteSession::open(&path, DebugFlags::default()).unwrap();
-    let cache = std::sync::Arc::clone(session.graph_settings().graph_cache());
+    let cache = Arc::clone(session.graph_settings().graph_cache());
     rows_in(&session, "CREATE TABLE t");
     let (ok, _, err) = run_ion_with_stdin(
         &["--db", path.to_str().unwrap()],
@@ -918,4 +919,42 @@ fn graphs_from_rows_match_laterally() {
     assert!(ok, "stderr: {stderr}");
     // Three nodes, and the non-graph `5` scanned as one row of MISSING
     assert_eq!(stdout.trim(), "{rows: $bag::[4]}");
+}
+
+/// A property graph kept by a session is built again after another process commits to one of its
+/// tables, or makes the graph again, and is kept when that process writes to another table.
+#[test]
+fn a_commit_by_another_process_builds_a_property_graph_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared.pqlite");
+    let session = PqliteSession::open(&path, DebugFlags::default()).unwrap();
+    let cache = Arc::clone(session.graph_settings().graph_cache());
+    let other_process = |statement: &str| {
+        let (ok, _, err) = run_ion_with_stdin(&["--db", path.to_str().unwrap()], statement, b"");
+        assert!(ok, "{err}");
+    };
+    rows_in(
+        &session,
+        "CREATE TABLE t AS (SELECT * FROM << {'id': 1} >>)",
+    );
+    rows_in(&session, "CREATE TABLE u");
+    rows_in(
+        &session,
+        "CREATE PROPERTY GRAPH g VERTEX TABLES (t KEY (id))",
+    );
+    let nodes = "SELECT * FROM (g MATCH (a)) AS m";
+
+    assert_eq!(rows_in(&session, nodes), 1);
+    other_process("INSERT INTO u SELECT * FROM << {'id': 1} >>");
+    assert_eq!(rows_in(&session, nodes), 1);
+    assert_eq!(cache.hits_and_misses(), (1, 1));
+
+    other_process("INSERT INTO t SELECT * FROM << {'id': 2} >>");
+    assert_eq!(rows_in(&session, nodes), 2);
+    assert_eq!(cache.hits_and_misses(), (1, 2));
+
+    other_process("DROP PROPERTY GRAPH g RESTRICT");
+    other_process("CREATE PROPERTY GRAPH g VERTEX TABLES (u KEY (id))");
+    assert_eq!(rows_in(&session, nodes), 1);
+    assert_eq!(cache.hits_and_misses(), (1, 3));
 }
