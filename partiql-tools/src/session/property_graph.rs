@@ -1933,11 +1933,10 @@ mod tests {
                 "{vertices} LABEL a PROPERTIES ALL COLUMNS EXCEPT (id, k, i) LABEL b PROPERTIES \
                  (id AS i, x)) {edges})"
             ),
-            format!(
-                "VERTEX TABLES (v AS \"V \"\"1\" KEY (id), v AS w KEY (k)) EDGE TABLES (v AS e \
+            "VERTEX TABLES (v AS \"V \"\"1\" KEY (id), v AS w KEY (k)) EDGE TABLES (v AS e \
                  KEY (id) SOURCE KEY (k) REFERENCES w (k) DESTINATION KEY (id) REFERENCES \
                  \"V \"\"1\" (id))"
-            ),
+                .to_string(),
         ] {
             let (_dir, session) = open();
             run_each(&session, MIXED_ROWS);
