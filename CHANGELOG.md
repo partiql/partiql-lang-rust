@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-eval, partiql-vm (EXPERIMENTAL): a scalar `SELECT` subquery without rows is NULL, as in SQL, where it was MISSING ([#1019](https://github.com/partiql/partiql-lang-rust/pull/1019)).
 - partiql-vm (EXPERIMENTAL): the compiler's error for a name that nothing binds is `unresolved variable x`, without the scope's debug form ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
 - pqlite (EXPERIMENTAL): a database may grow to 64 GiB on 64-bit Unix, set with `--max-db-size`, and a session can use 512 tables. The limits were 1 GiB and 128 ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
 - pqlite (EXPERIMENTAL): Ctrl-C in the REPL stops the statement that runs, not pqlite, and undoes what it wrote ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
