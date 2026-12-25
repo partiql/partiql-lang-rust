@@ -132,3 +132,56 @@ fn not_in_no_rows_keeps_every_row() {
     // The collection depends on the row.
     assert_eq!(ids("k > t.id", "NOT IN"), bag![1, 2].into());
 }
+
+/// `x IN c` compares as `=` does, so `a IN <<b>>` is `a = b`, except that a comparison with MISSING
+/// counts as unknown. Left out are the pairs for which the engines' `=` differ: NaN, a NULL against a
+/// MISSING in a collection, and a number with a float that is only close to it.
+#[test]
+fn in_compares_as_the_equality_operator_does() {
+    const VALUES: &[&str] = &[
+        "1",
+        "1.0",
+        "1.00",
+        "`1e0`",
+        "2",
+        "0.1",
+        "true",
+        "'1'",
+        "NULL",
+        "MISSING",
+        "[]",
+        "[1]",
+        "[1.0]",
+        "[`1e0`]",
+        "[NULL]",
+        "[[1], {'a': 1}]",
+        "[[1.0], {'a': 1.0}]",
+        "<<1, 2>>",
+        "<<2.0, 1.0>>",
+        "<<NULL>>",
+        "{'a': 1}",
+        "{'a': 1.0}",
+        "{'a': NULL}",
+        "{'a': [NULL]}",
+    ];
+    for a in VALUES {
+        let row = |op: &str| -> Vec<Value> {
+            let q = VALUES.iter().map(|b| match op {
+                "=" => format!("CASE WHEN ({a} = {b}) IS NULL THEN NULL ELSE {a} = {b} END"),
+                _ => format!("{a} IN <<{b}>>"),
+            });
+            match of_row(&format!("[{}]", q.collect::<Vec<_>>().join(", "))) {
+                Value::List(l) => l.iter().cloned().collect(),
+                other => panic!("{a}: {other:?}"),
+            }
+        };
+        for ((b, equal), found) in VALUES.iter().zip(row("=")).zip(row("IN")) {
+            assert_eq!(found, equal, "{a} IN <<{b}>>");
+        }
+    }
+    // A match after a value that is not equal, and one after an unknown.
+    assert_eq!(of_row("1.0 IN (2, 1)"), Value::from(true));
+    assert_eq!(of_row("1.0 IN (NULL, 1)"), Value::from(true));
+    assert_eq!(of_row("1.0 NOT IN (NULL, 1)"), Value::from(false));
+    assert_eq!(of_row("1.0 IN (NULL, 2)"), Value::Null);
+}

@@ -395,6 +395,7 @@ impl BindEvalExpr for EvalOpBinary {
                                 // element is skipped, and a compared pair that holds a value of type JSON is
                                 // refused, as RFC 0107 doesn't specify how JSON compares.
                                 let lhs_json = lhs.contains_json();
+                                let wrap = EqualityValue::<false, false, Value>;
                                 let ret = iter.try_fold(Boolean(false), |accum, elem| match elem {
                                     // found null/missing; return `Null` if `lhs` is not subsequently found
                                     Null | Missing => ControlFlow::Continue(Null),
@@ -403,7 +404,9 @@ impl BindEvalExpr for EvalOpBinary {
                                         ControlFlow::Break(Missing)
                                     }
                                     // found it, short circuit and immediately return `true`
-                                    x if x == lhs => ControlFlow::Break(Boolean(true)),
+                                    x if NullableEq::eq(&wrap(x), &wrap(lhs)) == Boolean(true) => {
+                                        ControlFlow::Break(Boolean(true))
+                                    }
                                     // something else; carry forward knowledge of previous null/missing and keep looking
                                     _ => ControlFlow::Continue(accum),
                                 });
