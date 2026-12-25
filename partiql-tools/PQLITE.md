@@ -279,16 +279,17 @@ does not make the file readable by an older pqlite again. An older pqlite that a
 file open when the stamp happens still fails on each row with a graph it cannot read (`stored
 graph is corrupt: it has 70000 nodes; the limit is 65536`).
 
-pqlite keeps decoded stored graphs between statements, so a graph read again is not decoded
-again. `--graph-cache-bytes` caps the memory they keep (default 1,073,741,824, 1 GiB; 0 keeps
-none), and the least recently used go first. A graph counts as whichever is larger of 9 bytes per
-byte in its row and 48 bytes per unit, an estimate from the measured decode: a 1M-edge graph
-of small tuple payloads counts about 490 MB. A graph larger than the cap is not kept. A kept
-graph is known by its database, table, row, place in the row and the commit its read saw, so any
-commit, by this pqlite or another process, makes every kept graph unreachable; this pqlite also
-drops them when it commits. If commits keep landing while a scan opens, its rows are read
-without a known commit and are not kept. A kept graph charges the units its decode charged, so
-the budget and the point a query fails at are the same with or without it.
+pqlite keeps decoded stored graphs between statements, so a graph read again is not decoded again.
+`--graph-cache-bytes` caps the memory they keep (default 1,073,741,824, 1 GiB; 0 keeps none), and
+the least recently used go first. The cap also covers the property graphs that pqlite keeps, see
+below. A stored graph counts as whichever is larger of 9 bytes per byte in its row and 48 bytes per
+unit, an estimate from the measured decode: a 1M-edge graph of small tuple payloads counts about 490
+MB. A graph larger than the cap is not kept. A kept stored graph is known by its database, table,
+row, place in the row and the commit its read saw, so any commit, by this pqlite or another process,
+makes every kept stored graph unreachable; this pqlite also drops them when it commits rows. If
+commits keep landing while a scan opens, its rows are read without a known commit and are not kept.
+A kept graph charges the units its decode charged, so the budget and the point a query fails at are
+the same with or without it.
 
 `--format ion` writes a graph back in the `$graph::` shape, which reads back equal. Text output
 prints a graph in its debug form, as `Simple(SimpleGraph { ... })`, so use `--format ion` to
@@ -319,10 +320,24 @@ element table can also be a query, `(SELECT ...) AS v KEY (id)`. A definition re
 It cannot call `read()`, `exec()`, `curl()`, `stdin()` or `mem()`, match a graph or name a system
 table. A table and a property graph cannot share a name.
 
-pqlite stores the definition, not the graph. Each statement that names the graph builds it from
-the rows its tables have then, before the statement runs. The property graphs of one statement
-all see one snapshot of the tables. A table that the statement also reads directly is read later,
-so it can have rows that another process added in between.
+pqlite stores the definition, not the graph. A statement that names the graph matches the graph
+that its tables' rows make at that time, and has it before the statement runs. The property graphs
+of one statement all see one snapshot of the tables. A table that the statement also reads directly
+is read later, so it can have rows that another process added in between.
+
+A session keeps the graphs it builds, so in the REPL the second query of a graph costs only its
+match. Each statement checks a kept graph in its own snapshot. It builds the graph again if the
+definition is another one, or if a table that the definition reads, in a subquery too, has another
+number of rows or another last row id. Rows are only ever appended, so nothing else can change them.
+A write to any other table keeps the graph, and it does not matter which process wrote. These graphs
+are built for every statement:
+
+- One that is larger than `--graph-cache-bytes`. A kept property graph counts as 192 bytes per unit
+  its build charged and 64 per label of each vertex and edge. That is at or above what each measured
+  shape takes, and about twice what one with a few numbers per row takes.
+- One whose definition has the word `TIMESTAMP` anywhere, since `JSON_VALUE(... RETURNING TIMESTAMP)`
+  gives a TIME today's date.
+- One whose tables have graph values in the rows it reads.
 
 The rows must make a graph, and an error names the graph, the table and the row, not its data:
 
@@ -360,15 +375,15 @@ CREATE PROPERTY GRAPH social ...
 Building charges the statement's `--max-graph-bindings`, together with its stored graphs: two units
 per vertex and edge, one per property value, nested values included, one per started 64 bytes of
 each table read, one per row and per 4 KiB of it each time an element table's query reads it, one
-per attribute that `EXCEPT` leaves out, and one per full 64 bytes of an element's text. Nothing is
-kept between statements, so each statement pays for its own build. A build holds a copy of each
-table it reads in memory. The largest row a definition's expressions could build, by a rough
-estimate from its text and its tables' largest row, must fit 64 bytes for each unit left. The
-estimate leaves out some functions, such as a `JSON_QUERY` whose path repeats a subscript many
-times. The budget does not bound the time or memory that property expressions and element table
-queries use beyond that and the rows they read from tables. For example, a query can join a row's
-nested lists with each other and sort the result. Read `_property_graphs` before you use a graph in
-a file from someone you do not trust.
+per attribute that `EXCEPT` leaves out, and one per full 64 bytes of an element's text. A kept graph
+charges what its build charged, once per statement, so a statement fails at the same budget with or
+without it. A build holds a copy of each table it reads in memory. The largest row a definition's
+expressions could build, by a rough estimate from its text and its tables' largest row, must fit 64
+bytes for each unit left. The estimate leaves out some functions, such as a `JSON_QUERY` whose path
+repeats a subscript many times. The budget does not bound the time or memory that property
+expressions and element table queries use beyond that and the rows they read from tables. For
+example, a query can join a row's nested lists with each other and sort the result. Read
+`_property_graphs` before you use a graph in a file from someone you do not trust.
 
 A definition has at most 1,024 element tables, and each of those at most 1,024 labels, key columns,
 and properties and `EXCEPT` columns of all its labels together. It may nest at most 128 levels.

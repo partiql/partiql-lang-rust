@@ -64,19 +64,20 @@ struct Cli {
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_STORED_GRAPH_BINDINGS)]
     max_graph_bindings: usize,
 
-    /// The most the graph work budget may be raised to, by `--max-graph-bindings` or by `.budget N`
-    /// in the REPL, and the graph match limit, by `--max-match-work` or by `.match-work N`.
-    #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_QUERY_BUDGET)]
-    max_query_budget: usize,
-
     /// The most work the graph matches of one statement may do together, at most
     /// --max-query-budget. Raise it when a query's graph matching reaches its work limit. A higher
     /// limit lets a query use more memory, see PQLITE.md. In the REPL, `.match-work N` changes it.
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_MATCH_WORK)]
     max_match_work: usize,
 
-    /// The most memory, in bytes, that decoded stored graphs may keep between statements, so a
-    /// graph read again is not decoded again. 0 keeps none. A commit drops them.
+    /// The most the graph work budget may be raised to, by `--max-graph-bindings` or by `.budget N`
+    /// in the REPL, and the graph match limit, by `--max-match-work` or by `.match-work N`.
+    #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_QUERY_BUDGET)]
+    max_query_budget: usize,
+
+    /// The most memory, in bytes, that decoded stored graphs and property graphs may keep between
+    /// statements, so a graph read again is not decoded or built again. 0 keeps none. A commit
+    /// drops the stored graphs. A property graph is built again when its tables change.
     #[arg(long, global = true, value_name = "BYTES", default_value_t = DEFAULT_GRAPH_CACHE_BYTES)]
     graph_cache_bytes: usize,
 

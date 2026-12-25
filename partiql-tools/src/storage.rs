@@ -43,6 +43,20 @@ type RowKey = heed::types::Bytes;
 
 type RowDb = heed::Database<RowKey, heed::types::Bytes>;
 
+/// Which rows a table has in one snapshot. Two snapshots of one open database that give a table the
+/// same version hold the same rows of it, whichever process wrote them.
+///
+/// This holds because rows are only ever appended, each under the key after the last: a committed
+/// row never changes or goes, and no table is dropped. A write that rolls back frees its row ids
+/// for the next one, but no snapshot ever has its rows. A way to change or remove rows, such as
+/// UPDATE, DELETE or DROP TABLE, breaks this: it must change the version too, for example with a
+/// counter stored for each table. The test `rows_are_only_appended` lists the ways to write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableVersion {
+    rows: u64,
+    last_key: Option<Vec<u8>>,
+}
+
 /// Drop without `commit` rolls back. `key_buf` is reused across pushes.
 pub struct TableWriter<'env> {
     wtxn: heed::RwTxn<'env>,
@@ -507,6 +521,20 @@ impl HeedDB {
             .ok_or_else(|| StorageError::TableMissing(name.to_string()))
     }
 
+    /// The version of the table `name` in the snapshot of `txn`, which must be a read transaction:
+    /// a write transaction also sees its own rows, and those can still roll back.
+    pub fn table_version(
+        &self,
+        txn: &heed::RoTxn<'_>,
+        name: &str,
+    ) -> Result<TableVersion, StorageError> {
+        let table = self.open_table(txn, name)?;
+        Ok(TableVersion {
+            rows: table.len(txn)?,
+            last_key: table.last(txn)?.map(|(key, _)| key.to_vec()),
+        })
+    }
+
     /// Enumerate every table name in `_tables`, in lexicographic key order.
     /// A fresh DB whose catalog the bootstrap has not created yields an empty
     /// list.
@@ -601,6 +629,18 @@ impl HeedDB {
             .unwrap();
         let tables = self.tables_ro(&wtxn).unwrap().expect("_tables must exist");
         tables.put(&mut wtxn, name, &row).unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    /// Remove every row of `table` and write `rows` to it, as if it was dropped and made again.
+    #[cfg(test)]
+    pub fn replace_table_for_tests(&self, table: &str, rows: &[&[u8]]) {
+        let mut wtxn = self.env.write_txn().unwrap();
+        let db: RowDb = self.env.open_database(&wtxn, Some(table)).unwrap().unwrap();
+        db.clear(&mut wtxn).unwrap();
+        for (id, row) in (0u64..).zip(rows) {
+            db.put(&mut wtxn, &id.to_be_bytes()[..], row).unwrap();
+        }
         wtxn.commit().unwrap();
     }
 
@@ -1154,5 +1194,69 @@ mod tests {
             normalize_db_path(Path::new("/tmp/foo.pqlite")),
             Path::new("/tmp/foo.pqlite")
         );
+    }
+
+    /// Every write of this file, by the function that has it. Only `create_table` and
+    /// `open_table_for_append` give a writer of a table's rows, and that writer only appends. A new
+    /// one that changes or removes rows must change [`TableVersion`] too.
+    #[test]
+    fn rows_are_only_appended() {
+        let source = include_str!("storage.rs");
+        let (source, _) = source
+            .split_once("#[cfg(any(test, feature = \"test-support\"))]")
+            .expect("the test support comes after the code");
+        let mut function = "";
+        let mut writes = vec![];
+        for line in source.lines().map(str::trim) {
+            let name = line.strip_prefix("pub ").unwrap_or(line);
+            if let Some(name) = name.strip_prefix("fn ") {
+                function = name.split(['(', '<']).next().unwrap_or(name);
+            }
+            let write = ["write_txn()", ".put", ".delete", ".clear(", "_mut("];
+            if write.iter().any(|w| line.contains(w)) && !line.starts_with("//") {
+                writes.push(function);
+            }
+        }
+        writes.dedup();
+        assert_eq!(
+            writes,
+            [
+                "push_row",
+                "open",
+                "create_table",
+                "create_property_graph",
+                "drop_property_graph",
+                "open_table_for_append",
+                "set_schema_version",
+            ]
+        );
+    }
+
+    /// The version changes with each committed append, and not with a write that rolls back.
+    #[test]
+    fn a_table_version_follows_committed_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_bootstrapped(&dir.path().join("t.pqlite"));
+        let version = |name: &str| db.table_version(&db.read_txn().unwrap(), name).unwrap();
+        for name in ["t", "u"] {
+            let writer = db.create_table(name, &tables_value(name)).unwrap();
+            writer.commit().unwrap();
+        }
+        let empty = version("t");
+        let append = || {
+            let mut writer = db.open_table_for_append("t").unwrap();
+            writer.push_row(&[1]).unwrap();
+            writer
+        };
+        drop(append());
+        assert_eq!(version("t"), empty);
+        append().commit().unwrap();
+        let one = version("t");
+        assert_ne!(one, empty);
+        assert_eq!(version("u"), empty);
+        append().commit().unwrap();
+        assert_ne!(version("t"), one);
+        let missing = db.table_version(&db.read_txn().unwrap(), "missing");
+        assert!(matches!(missing, Err(StorageError::TableMissing(_))));
     }
 }

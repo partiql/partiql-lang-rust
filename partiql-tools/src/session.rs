@@ -52,7 +52,7 @@ use crate::storage::HeedDB;
 pub const DEFAULT_MAX_MATCH_WORK: usize = DEFAULT_MAX_GRAPH_BINDINGS;
 
 /// A session's stored-graph settings: the caps a graph must fit when it is stored, the graph
-/// work budget, and the cache of decoded graphs that the session's statements share.
+/// work budget, and the cache of graphs that the session's statements share.
 ///
 /// The budget follows the rule for graph stores: pqlite declares a default budget and a hard
 /// cap, and a statement's budget may be lowered, or raised up to the cap.
@@ -63,11 +63,12 @@ pub struct GraphSettings {
     /// The graph work budget (`--max-graph-bindings`), at most `max_query_budget`. Decoding a
     /// stored graph charges one unit per node, edge and payload value, and must fit it.
     max_graph_bindings: usize,
-    /// The most the budget may be raised to (`--max-query-budget`).
-    max_query_budget: usize,
     /// The most work the graph matches of one statement may do together (`--max-match-work`).
     max_match_work: usize,
-    /// Decoded stored graphs, kept between statements (`--graph-cache-bytes`).
+    /// The most the budget may be raised to (`--max-query-budget`).
+    max_query_budget: usize,
+    /// Decoded stored graphs and built property graphs, kept between statements
+    /// (`--graph-cache-bytes`).
     cache: Arc<GraphCache>,
 }
 
@@ -95,23 +96,23 @@ impl GraphSettings {
         self.max_graph_bindings
     }
 
-    /// The most the budget may be raised to.
-    pub fn max_query_budget(&self) -> usize {
-        self.max_query_budget
-    }
-
     /// The most work the graph matches of one statement may do together.
     pub fn max_match_work(&self) -> usize {
         self.max_match_work
     }
 
-    /// The settings with a cache of decoded graphs that keeps at most `bytes` (0 keeps none).
+    /// The most the budget may be raised to.
+    pub fn max_query_budget(&self) -> usize {
+        self.max_query_budget
+    }
+
+    /// The settings with a cache of graphs that keeps at most `bytes` (0 keeps none).
     pub fn with_graph_cache_bytes(mut self, bytes: usize) -> Self {
         self.cache = Arc::new(GraphCache::new(bytes));
         self
     }
 
-    /// The cache of decoded graphs.
+    /// The cache of decoded stored graphs and built property graphs.
     pub fn graph_cache(&self) -> &Arc<GraphCache> {
         &self.cache
     }
