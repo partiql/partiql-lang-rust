@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-vm (EXPERIMENTAL): `COLUMNS (a.name)`, and a `WHERE` that is not tested in place, read one property of an element where they built its whole payload. Results and `used()` are unchanged.
 - partiql-graph, partiql-eval, partiql-vm (EXPERIMENTAL): a path `WHERE` that compares properties is tested as soon as its variables are bound, and fixed-length paths are matched without storing the shorter ones. `used()` can drop.
 - partiql-vm (EXPERIMENTAL): the compiler's error for a name that nothing binds is `unresolved variable x`, without the scope's debug form ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
 - pqlite (EXPERIMENTAL): a database may grow to 64 GiB on 64-bit Unix, set with `--max-db-size`, and a session can use 512 tables. The limits were 1 GiB and 128 ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
