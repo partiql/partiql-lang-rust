@@ -337,6 +337,9 @@ fn match_statement_outcome(outcome: &StatementOutcome, expect: &Element) -> Resu
         StatementOutcome::DropPropertyGraph { canonical_key, .. } => {
             match_name(expect_struct, "dropped_property_graph", canonical_key)
         }
+        StatementOutcome::DropTable { canonical_key, .. } => {
+            match_name(expect_struct, "dropped_table", canonical_key)
+        }
     }
 }
 

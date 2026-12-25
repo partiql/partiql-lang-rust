@@ -98,8 +98,10 @@ where
 /// - `DEFAULT` joins before `LABEL`, and `ARE` between `PROPERTIES` and `ALL`;
 /// - `RESTRICT` and `CASCADE` join after the graph name of a `DROP`.
 ///
-/// `DELETE` joins as the first word of a statement before `FROM`, and `UPDATE` before a name. The
-/// first `SET` of an `UPDATE` that is not where the table's name or an alias after `AS` goes joins.
+/// `DROP` joins as the first word of a statement before `TABLE` too, and `RESTRICT` and `CASCADE`
+/// after the table's name. `DELETE` joins as the first word of a statement before `FROM`, and
+/// `UPDATE` before a name. The first `SET` of an `UPDATE` that is not where the table's name or an
+/// alias after `AS` goes joins.
 ///
 /// For `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` (SQL:2023 §6.40) it joins an
 /// unquoted `json` and the `(` after it into [`Token::JsonParen`], so `json`, `format`,
@@ -333,6 +335,8 @@ enum DdlPrev {
     Source,
     Destination,
     Graph,
+    /// `TABLE`, before the name of a table to drop.
+    Table,
     Properties,
     /// `UPDATE`, before the table's name.
     Update,
@@ -350,6 +354,7 @@ impl DdlPrev {
             Token::Source => DdlPrev::Source,
             Token::Destination(_) => DdlPrev::Destination,
             Token::Graph => DdlPrev::Graph,
+            Token::Table => DdlPrev::Table,
             Token::Properties(_) => DdlPrev::Properties,
             Token::Update => DdlPrev::Update,
             _ => DdlPrev::Other,
@@ -375,7 +380,7 @@ impl DdlPrev {
 }
 
 /// Where the lexer is in a statement, for the words that are keywords only in
-/// `CREATE PROPERTY GRAPH`, `DROP PROPERTY GRAPH`, `DELETE FROM` and `UPDATE`.
+/// `CREATE PROPERTY GRAPH`, `DROP PROPERTY GRAPH`, `DROP TABLE`, `DELETE FROM` and `UPDATE`.
 #[derive(Debug)]
 struct DdlContext {
     /// Whether the next token starts a statement.
@@ -475,7 +480,7 @@ where
     }
 
     /// At the start of a statement, enters DDL mode for `CREATE PROPERTY GRAPH`,
-    /// `DROP PROPERTY GRAPH`, `DELETE FROM` and `UPDATE` with a name.
+    /// `DROP PROPERTY GRAPH`, `DROP TABLE`, `DELETE FROM` and `UPDATE` with a name.
     fn begin_statement(&mut self) {
         if self.peek(0).is_none() {
             return;
@@ -490,6 +495,10 @@ where
         let name = |t: &Token<'_>| matches!(t, Token::UnquotedIdent(_) | Token::QuotedIdent(_));
         if first("update", word) && self.peek_is(1, name) {
             self.ddl.mode = Some(DdlMode::Update);
+            return;
+        }
+        if first("drop", word) && self.peek_is(1, |t| matches!(t, Token::Table)) {
+            self.ddl.mode = Some(DdlMode::Drop);
             return;
         }
         let property_graph = self.peek_is(1, |t| matches!(t, Token::Property(_)))
@@ -520,17 +529,13 @@ where
                 Some(DdlPrev::Update | DdlPrev::As) => None,
                 Some(_) => is("set").then_some(Token::Set),
             },
-            (DdlMode::Drop, 0) => {
-                if prev.is_none() && is("drop") {
-                    Some(Token::Drop)
-                } else if prev != Some(DdlPrev::Graph) && is("restrict") {
-                    Some(Token::Restrict)
-                } else if prev != Some(DdlPrev::Graph) && is("cascade") {
-                    Some(Token::Cascade)
-                } else {
-                    None
-                }
-            }
+            (DdlMode::Drop, 0) => match prev {
+                None => is("drop").then_some(Token::Drop),
+                // The name of what is dropped
+                Some(DdlPrev::Graph | DdlPrev::Table) => None,
+                Some(_) if is("restrict") => Some(Token::Restrict),
+                Some(_) => is("cascade").then_some(Token::Cascade),
+            },
             (DdlMode::Create, 1) => {
                 if is("key") && self.peek_is(1, |t| matches!(t, Token::OpenParen)) {
                     match prev {
