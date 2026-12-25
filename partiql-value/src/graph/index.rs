@@ -352,6 +352,16 @@ mod tests {
                         "{node:?} {dir:?} {label:?}"
                     );
                 }
+                // A label of the nodes that no edge has.
+                let of_nodes = t.label_id("N").expect("a label");
+                assert_eq!(t.index().labeled_steps(node, dir, of_nodes), []);
+            }
+        }
+        // Nodes that the graph does not have, the first of them right after its last.
+        let label = t.label_id("V").expect("a label");
+        for node in [4, 99, u32::MAX] {
+            for dir in ADJACENT {
+                assert_eq!(t.index().labeled_steps(GNodeId(node), dir, label), []);
             }
         }
     }

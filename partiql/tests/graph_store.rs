@@ -524,9 +524,10 @@ fn a_counted_last_step_stops_for_the_first_reason_it_meets() {
         for (calls, before) in (0..).zip(&before) {
             for limit in [0, 1, SPOKES / 2, SPOKES, SPOKES + 50, work - 1, work] {
                 let error = run(calls, limit).0.expect_err("an error");
-                let reason = match *before > limit {
-                    true => "passed its limit",
-                    false => "the graph store failed",
+                let reason = if *before > limit {
+                    "passed its limit"
+                } else {
+                    "the graph store failed"
                 };
                 let at = format!("VM {vm}, {calls} calls, limit {limit}");
                 assert!(error.contains(reason), "{at}: {error}");

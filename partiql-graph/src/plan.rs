@@ -137,7 +137,11 @@ pub struct TripleStepMatch<GT: GraphTypes> {
 impl<GT: GraphTypes> TripleStepMatch<GT> {
     /// Whether extending a path by this step evaluates no WHERE: none on its edge, its
     /// right-hand node or the triple. Its left-hand node ends the path already, so it was tested
-    /// before. An engine that expands the step must evaluate no other WHERE.
+    /// before.
+    ///
+    /// `GraphEvaluator` relies on it to count the steps after this one early. The `expand` of an
+    /// engine must evaluate no other WHERE: a budget error could then come before an error that
+    /// that WHERE records.
     pub fn has_no_where(&self) -> bool {
         let triple = &self.spec.triple;
         [&self.filter, &triple.e.filter, &triple.rhs.filter]
