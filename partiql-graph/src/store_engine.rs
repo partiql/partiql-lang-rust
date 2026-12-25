@@ -12,7 +12,6 @@ use crate::result::{GraphElement, PathPatternNodes, Triple};
 use crate::stats::{product_exceeds, MatchStats, StopReason};
 use crate::store_types::StoreTypes;
 use crate::string_graph::StringGraphTypes;
-use crate::types::GraphTypes;
 use crate::work::GraphWork;
 use indexmap::IndexSet;
 use lasso::Rodeo;
@@ -291,20 +290,6 @@ fn no_where_but_node<S: GraphStore>(step: &TripleStepMatch<StoreTypes<S>>) -> bo
         .all(|f| matches!(f, ValueFilter::Always))
 }
 
-/// Whether [`GraphExpand::expand`] evaluates no WHERE for `step`: none on its edge, its
-/// right-hand node or the triple. It leaves out the label tests, which evaluate nothing. Keep it
-/// in step with the tests `expand` runs on each step it reads.
-pub(crate) fn no_where<GT: GraphTypes>(step: &TripleStepMatch<GT>) -> bool {
-    let TripleStepMatch {
-        spec: TripleStepFilter { triple, .. },
-        filter,
-        ..
-    } = step;
-    [filter, &triple.e.filter, &triple.rhs.filter]
-        .into_iter()
-        .all(|f| matches!(f, ValueFilter::Always))
-}
-
 impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_, S, H> {
     fn heads(&self, spec: &NodeMatch<StoreTypes<S>>) -> Result<Vec<S::Node>, Stop> {
         let NodeMatch { binder, spec } = spec;
@@ -371,7 +356,7 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
                     e: edge,
                     rhs: other,
                 };
-                // `no_where` lists the WHEREs of these tests; keep the two in step.
+                // `has_no_where` lists the WHEREs of these tests; keep the two in step.
                 if self.edge_matches(&binders.1, &triple.e, &edge)
                     && self.node_matches(&binders.2, &triple.rhs, &other)
                     && self.triple_value_matches(binders, filter, &candidate)
@@ -529,7 +514,7 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
         // As in `count_two_steps`, the left-hand node is tested only as the head.
         if !matches!(head.spec.label, LabelFilter::Always)
             || !matches!(head.spec.filter, ValueFilter::Always)
-            || !no_where(step)
+            || !step.has_no_where()
             || !matches!(triple.rhs.label, LabelFilter::Always)
         {
             return None;
@@ -563,7 +548,7 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
         if !matches!(head.spec.label, LabelFilter::Always)
             || !matches!(head.spec.filter, ValueFilter::Always)
             || !no_where_but_node(first)
-            || !no_where(second)
+            || !second.has_no_where()
             || !matches!(second.spec.triple.rhs.label, LabelFilter::Always)
         {
             return None;
@@ -679,7 +664,7 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
             spec: TripleStepFilter { dir, triple },
             ..
         } = step;
-        if !no_where(step) || !matches!(triple.rhs.label, LabelFilter::Always) {
+        if !step.has_no_where() || !matches!(triple.rhs.label, LabelFilter::Always) {
             return None;
         }
         // One direction, so `expand` skips no directed self-loop.
@@ -1309,7 +1294,8 @@ mod tests {
             (LabelFilter::AnyLabel, 7),
             (LabelFilter::Negated(Box::new(named("A"))), 6),
         ];
-        for limit in (0..=53).chain([usize::MAX]) {
+        // The most a scan here costs is 10 tests, 10 WHEREs of 2 units and 2 kept nodes: 32 units.
+        for limit in (0..=33).chain([usize::MAX]) {
             for (label, admitted) in &labels {
                 // Node 6 has label A. A proof that it breaks is given up, and the scan runs.
                 for broken_at in [None, Some(6)] {

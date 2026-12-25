@@ -373,6 +373,9 @@ fn a_store_failure_is_an_error_at_every_call() {
         // This one counts its matches per element in strict mode too.
         "SELECT i, COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (x) -[:Knows]-> (y) COLUMNS (ELEMENT_ID(x) AS i)) AS r GROUP BY r.i AS i"
             .to_string(),
+        // This one counts its last step as soon as a path reaches it.
+        "SELECT i, COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (x) -[:Knows]-> (y) -[:Knows]-> (z) COLUMNS (ELEMENT_ID(x) AS i)) AS r GROUP BY r.i AS i"
+            .to_string(),
         "SELECT VALUE r FROM (g MATCH ANY SHORTEST (x WHERE x.name = 'Ann') -[e]->+ (y WHERE y.name = 'Cy')) AS r".to_string(),
     ];
     // A store that keeps no counts or lists by label has its nodes read instead, and one with no
@@ -474,6 +477,63 @@ fn a_degree_is_charged_for_the_edges_it_reads() {
     assert_eq!(read, kept);
     assert!(each_edge > one_each, "{each_edge} and {one_each}");
     over_budget(store().with_degrees(), each_edge - 1, text);
+}
+
+/// A grouped count of two steps charges the last step of a path before it reads the edges of the
+/// next path. So a query whose budget is too small and whose store fails may stop for either
+/// reason, but it never gives rows.
+#[test]
+fn a_counted_last_step_stops_for_the_first_reason_it_meets() {
+    /// The edges that the store reads for the degree of the hub, more than all other work.
+    const SPOKES: usize = 100;
+    const TEXT: &str = "SELECT i, COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (a:Source) -[:Feeds]-> (h) -[:Spoke]-> (s) COLUMNS (ELEMENT_ID(a) AS i)) AS r GROUP BY r.i AS i";
+    let hub = || {
+        let mut store = ShardedTestStore::new(3).node("hub", &[], &[]);
+        for i in 0..SPOKES {
+            store = store.node(&format!("s{i}"), &[], &[]);
+            store = store.edge("hub", "Spoke", &format!("s{i}"));
+        }
+        for source in ["i0", "i1"] {
+            store = store.node(source, &["Source"], &[]);
+            store = store.edge(source, "Feeds", "hub");
+        }
+        store.with_label_lists().with_degrees()
+    };
+    let (rows, work) = both(&handle(hub()), true, usize::MAX, TEXT);
+    assert!(rows.is_ok(), "{rows:?}");
+    for vm in [false, true] {
+        let run = |calls, limit| {
+            let graph = handle(hub().failing_after(calls));
+            if vm {
+                let run = vm_runner::run_vm(&graph, true, limit, TEXT);
+                return (run.result, run.used);
+            }
+            eval(&graph, true, limit, TEXT)
+        };
+        // The work before each call that can fail.
+        let before: Vec<usize> = (0..)
+            .map(|calls| run(calls, usize::MAX))
+            .take_while(|(result, _)| result.is_err())
+            .map(|(_, used)| used)
+            .collect();
+        // Between the two degrees, the store reads the edges of the second source. Were both
+        // sources extended first, the second degree would be the only call there.
+        let between = SPOKES..2 * SPOKES;
+        let between = before.iter().filter(|used| between.contains(used)).count();
+        assert!(between > 1, "VM {vm}: {before:?}");
+        for (calls, before) in (0..).zip(&before) {
+            for limit in [0, 1, SPOKES / 2, SPOKES, SPOKES + 50, work - 1, work] {
+                let error = run(calls, limit).0.expect_err("an error");
+                let reason = if *before > limit {
+                    "passed its limit"
+                } else {
+                    "the graph store failed"
+                };
+                let at = format!("VM {vm}, {calls} calls, limit {limit}");
+                assert!(error.contains(reason), "{at}: {error}");
+            }
+        }
+    }
 }
 
 /// A graph with an edge from each of `nodes` nodes to each, itself too, which computes its edges.
