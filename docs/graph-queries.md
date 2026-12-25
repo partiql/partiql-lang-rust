@@ -1244,8 +1244,8 @@ the query's graph matching passed its limit of 40 units of work (max_graph_bindi
 
 `partiql-vm` spends less for an `EXISTS` or `IN` whose subquery's `WHERE` has an equality with the
 outer row, and for a `LEFT`, `INNER` or `RIGHT JOIN` with an equality in its `ON`: it reads the inner
-side a few times and keeps its keys or rows. Such a query can finish on the VM
-where it reaches the limit on `partiql-eval`.
+side a few times and keeps its keys or rows. A graph match in an `EXISTS` is matched once if its keys
+fit in memory. Such a query can finish on the VM where it reaches the limit on `partiql-eval`.
 
 A query whose only aggregates are `COUNT(*)` or `COUNT` of a literal that is not `NULL` or
 `MISSING`, over a single `GRAPH_TABLE` `FROM` item with no `AT`, no outer `WHERE`, no `GROUP BY`
@@ -1293,6 +1293,10 @@ every one. `COUNT` allows any value in `Permissive` mode. In `Strict` mode, a pr
 a `COUNT` reads needs what `MIN` and `MAX` need. The graph value keeps the result of this check, as
 described below for a `WHERE`. Over any other graph, a graph store or an edge's property, such a
 query reads each match. Either way the results and errors are the same, and only the work differs.
+
+`partiql-vm` does the same for a graph match in an `EXISTS` that reads one element of each match
+through properties, operators and literals, such as `EXISTS (SELECT 1 FROM GRAPH_TABLE (g MATCH
+(a)-[:E]->(b) COLUMNS (b.id AS id)) AS r WHERE r.id = t.id)`. It then has one row per element.
 
 In any match, a node `WHERE` that reads only its own variable and literals is evaluated once
 per node. It may use comparison, arithmetic, logical and string operators, `BETWEEN`,
