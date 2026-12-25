@@ -9,18 +9,20 @@ use rustc_hash::FxHashSet;
 
 use super::infer_alias;
 
-/// The numbers `N` of the names `_N` in a statement. Case and leading zeros make no difference, so a
-/// quoted name can take a number that it does not need.
+/// The numbers `N` of the names `_N` in a statement. Leading zeros make no difference, so `_01` takes
+/// a number that it does not need.
 #[derive(Default)]
 pub(super) struct NumberedNames {
     /// Names that the statement binds.
     pub bound: FxHashSet<u32>,
-    /// Names that it reads.
+    /// Names that it reads, and the attributes in its paths: they only cost a number.
     pub read: FxHashSet<u32>,
 }
 
 fn number(name: &SymbolPrimitive) -> Option<u32> {
-    name.value.strip_prefix('_')?.parse().ok()
+    let digits = name.value.strip_prefix('_')?;
+    let is_number = digits.bytes().all(|b| b.is_ascii_digit());
+    is_number.then(|| digits.parse().ok())?
 }
 
 impl NumberedNames {

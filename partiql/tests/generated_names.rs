@@ -19,11 +19,11 @@ fn check(query: &str, expected: &str) {
         (false, EvaluationMode::Permissive),
         (true, EvaluationMode::Strict),
     ] {
-        let eval = eval_query(query, mode).map(|e| e.result).ok();
+        let eval = eval_query(query, mode)
+            .unwrap_or_else(|e| panic!("partiql-eval, strict: {strict}, for `{query}`: {e:?}"));
         let vm = run_vm(&Value::Missing, strict, usize::MAX, query);
         assert_eq!(
-            eval.as_ref(),
-            Some(&value.result),
+            eval.result, value.result,
             "partiql-eval, strict: {strict}, for `{query}`"
         );
         assert_eq!(
@@ -75,6 +75,15 @@ fn unnamed_from_item() {
         "<< {'o': 3} >>",
     );
     check("SELECT * FROM << 1, 2 >>", "<< {'_1': 1}, {'_1': 2} >>");
+    // `SELECT *` names a value `_1` itself, also when the statement reads a `_1`.
+    check(
+        "SELECT * FROM << 1 >> WHERE {'_1': 2}._1 = 2",
+        "<< {'_1': 1} >>",
+    );
+    check(
+        "SELECT * FROM << 1 >> WHERE 5 IN (SELECT _1 FROM << {'_1': 5} >> AS u)",
+        "<< {'_1': 1} >>",
+    );
 }
 
 /// ORDER BY reads the SELECT item `_1`, not the row.

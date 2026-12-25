@@ -326,7 +326,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
-- *BREAKING* partiql-logical-planner: the names `_1`, `_2`, ... that it generates no longer replace a name of the query. `GROUP BY t.c * 10, t._1` gave both keys the value of `_1`, and the column `_1` of a FROM item without a name was the whole row. A query can no longer read a FROM item by such a name ([#1036](https://github.com/partiql/partiql-lang-rust/pull/1036)).
+- *BREAKING* partiql-logical-planner: a query can no longer read a FROM item without a name as `_1`, `_2`, ... These generated names, also of GROUP BY keys, no longer replace a name of the query ([#1036](https://github.com/partiql/partiql-lang-rust/pull/1036)).
 - pqlite (EXPERIMENTAL): a statement reads all its tables, and the graphs built from them, in one snapshot. A write by another process in between could change its result ([#1033](https://github.com/partiql/partiql-lang-rust/pull/1033)).
 - pqlite (EXPERIMENTAL): a database closes with its last session. On macOS each new file left two of the system's semaphores behind until a restart ([#1027](https://github.com/partiql/partiql-lang-rust/pull/1027)).
 - pqlite (EXPERIMENTAL): the graph page names lit nodes that have others close by, and messages say `1 row`, not `1 rows` ([#1026](https://github.com/partiql/partiql-lang-rust/pull/1026)).

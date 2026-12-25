@@ -713,6 +713,17 @@ mod tests {
         assert_eq!((target.vertex_table, &target.key_order), (1, &vec![1, 0]));
     }
 
+    /// A FROM item without a name gets none that the subquery has, here `_1`.
+    #[test]
+    fn generated_names_in_a_subquery() {
+        let def = def(
+            "VERTEX TABLES ((SELECT _1.id AS id FROM (SELECT VALUE p FROM person AS p), \
+             city AS _1) AS item KEY (id))",
+        );
+        let def = format!("{def:?}");
+        assert!(def.contains(r#"as_key: "_2""#), "{def}");
+    }
+
     // G921
     #[test]
     fn a_graph_can_be_empty() {
