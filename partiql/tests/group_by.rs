@@ -153,7 +153,8 @@ fn the_first_error_is_the_first_groups() {
         let query = "k, COUNT(*) AS c, SUM(t.v) AS s";
         assert_same(rows, true, query, "GROUP BY t.k AS k");
         assert_same(rows, false, query, "GROUP BY t.k AS k");
-        // The groups before it are read first, and a query that asks for no more raises nothing
+        // HAVING reads every group, so a later one still raises its error. With LIMIT none is read after the first.
         assert_same(rows, true, query, "GROUP BY t.k AS k HAVING k < 2");
+        assert_same(rows, true, query, "GROUP BY t.k AS k HAVING TRUE LIMIT 1");
     }
 }

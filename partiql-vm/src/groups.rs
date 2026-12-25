@@ -20,7 +20,7 @@ const SORTED_ROWS: usize = 4;
 const GROUPS_PER_REPEAT: usize = 16;
 /// The most groups it finds rows for. An entry is about 34 bytes at the least load, so this is about 18 MiB.
 const MAX_GROUPS: usize = 1 << 19;
-/// The most values in the accumulators, of 40 bytes each on a 64-bit target: 40 MiB.
+/// The most values it reserves for accumulators, of 40 bytes each on a 64-bit target: 40 MiB.
 const MAX_VALUES: usize = 1 << 20;
 /// How many groups have their accumulators in one allocation.
 const BLOCK: usize = 256;
@@ -57,6 +57,8 @@ pub(crate) struct Groups {
     width: usize,
     /// How many groups have accumulators.
     len: usize,
+    /// How many values the accumulators have room for.
+    reserved: usize,
     /// The first error of an aggregate in each group that has one.
     errors: FxHashMap<u32, EngineError>,
 }
@@ -82,6 +84,7 @@ impl Groups {
             accums: Vec::new(),
             width: 0,
             len: 0,
+            reserved: 0,
             errors: FxHashMap::default(),
         }
     }
@@ -159,14 +162,12 @@ impl Groups {
             return false;
         };
         if self.states[first] == ALONE {
-            self.states[first] = self.len as u32;
             self.width = stepping.steps.width as usize;
-            if self.len.is_multiple_of(BLOCK) {
-                self.accums.push(Vec::with_capacity(BLOCK * self.width));
-            }
-            let block = &mut self.accums[self.len / BLOCK];
-            block.resize(block.len() + self.width, ValueRef::Missing);
-            self.len += 1;
+            let Some(state) = self.add_accums() else {
+                self.close();
+                return false;
+            };
+            self.states[first] = state;
             self.step(self.states[first], records.inputs(first), stepping);
         }
         self.step(self.states[first], row, stepping);
@@ -192,14 +193,46 @@ impl Groups {
         let few_repeats = groups > FIRST_ROWS
             && groups.is_power_of_two()
             && self.len < groups / GROUPS_PER_REPEAT;
-        if groups == MAX_GROUPS || self.len * self.width.max(1) >= MAX_VALUES || few_repeats {
-            self.phase = Phase::Closed;
-            self.by_hash = FxHashMap::default();
+        if groups == MAX_GROUPS || few_repeats {
+            self.close();
         } else {
             self.by_hash.insert(hash, next as u32);
             self.states.push(ALONE);
         }
         None
+    }
+
+    /// Make every later row a record.
+    fn close(&mut self) {
+        self.phase = Phase::Closed;
+        self.by_hash = FxHashMap::default();
+    }
+
+    /// Give one more group its accumulators, unless they would pass [`MAX_VALUES`]. All accumulators are reserved here.
+    fn add_accums(&mut self) -> Option<u32> {
+        let (state, at) = (self.len as u32, self.len / BLOCK);
+        if at == self.accums.len() {
+            self.accums.push(Vec::new());
+        }
+        let block = &mut self.accums[at];
+        let (len, room) = (block.len(), block.capacity());
+        if len + self.width > room {
+            let full = BLOCK * self.width;
+            // The first block doubles, since a query with many aggregates may have few groups
+            let more = match at {
+                0 => room.max(self.width).min(full - room),
+                _ => full,
+            };
+            let more = more.min(MAX_VALUES - self.reserved);
+            if len + self.width > room + more {
+                return None;
+            }
+            block.reserve_exact(room + more - len);
+            self.reserved += more;
+        }
+        block.resize(len + self.width, ValueRef::Missing);
+        self.len += 1;
+        Some(state)
     }
 
     fn step<C: Fn(ValueRef<'_>) -> ValueRef<'static>>(
@@ -326,6 +359,9 @@ mod tests {
                 records += 1;
             }
         }
+        let reserved: usize = sorter.groups.accums.iter().map(Vec::capacity).sum();
+        assert_eq!(reserved, sorter.groups.reserved);
+        assert!(reserved <= MAX_VALUES, "{reserved} values");
         assert!(sorter.sort().unwrap());
         let mut totals: Vec<(i64, i64)> = vec![];
         loop {
@@ -378,15 +414,35 @@ mod tests {
         let twice = (10..most + 1_000).flat_map(|i| [i, i]);
         let made = FIRST + (most - 10) + 2 * 1_000 + 100;
         assert_eq!(records(ten().chain(twice).chain(again())), made);
-        // The most values, so with 1,000 for each group. The first row of a group has none.
+        // The most values, with 1,000 for each group. The first row of a group has none.
         let width = 1_000;
-        let groups = MAX_VALUES.div_ceil(width) as i64;
+        let groups = (MAX_VALUES / width) as i64;
         let twice = (10..groups + 500).flat_map(|i| [i, i]);
         let made = FIRST + (groups - 10) + 2 * 500 + 100;
         assert_eq!(
             records_with(width as u16, ten().chain(twice).chain(again())),
             made
         );
+        // The same when every group has its first row before any has its second
+        let once = || 10..groups + 500;
+        let rows = ten().chain(once()).chain(once()).chain(again());
+        assert_eq!(records_with(width as u16, rows), made);
+    }
+
+    #[test]
+    fn accumulators_are_reserved_as_groups_need_them() {
+        let reserved = |width, groups| {
+            let mut all = Groups::new();
+            all.width = width;
+            let added = (0..groups).filter(|_| all.add_accums().is_some()).count();
+            (added, all.reserved)
+        };
+        assert_eq!(reserved(60_000, 1), (1, 60_000));
+        assert_eq!(reserved(60_000, 3), (3, 240_000));
+        assert_eq!(reserved(60_000, 100), (17, MAX_VALUES));
+        assert_eq!(reserved(4, BLOCK + 1), (BLOCK + 1, 2 * 4 * BLOCK));
+        assert_eq!(reserved(0, 1_000), (1_000, 0));
+        assert_eq!(reserved(2 * MAX_VALUES, 1), (0, 0));
     }
 
     #[test]

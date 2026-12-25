@@ -1268,7 +1268,9 @@ impl<'vm> QueryIterator<'vm> {
                         Some(ValueRef::I64(weight)) => weight,
                         _ => 1,
                     };
-                    if let Some(steps) = group.as_ref().filter(|_| sorter.aggregates_next()) {
+                    let steps = group.as_ref().filter(|_| sorter.aggregates_next());
+                    let has_keys = steps.is_some();
+                    if let Some(steps) = steps {
                         let key = *key_reg as usize..*key_reg as usize + group_keys;
                         for (reg, key) in (start..).zip(key.clone()) {
                             regs[key] = match eqg_key(regs[reg], &banks[1]) {
@@ -1295,8 +1297,12 @@ impl<'vm> QueryIterator<'vm> {
                     sorter.set_weight(weight);
                     let row = &regs[start..start + count];
                     // A GROUP BY key is grouped by its `eqg` key (made in scratch, then copied)
-                    for reg in &row[..group_keys] {
-                        match eqg_key(*reg, &banks[1]) {
+                    for (i, reg) in row[..group_keys].iter().enumerate() {
+                        let key = match has_keys {
+                            true => Ok(regs[*key_reg as usize + i]),
+                            false => eqg_key(*reg, &banks[1]),
+                        };
+                        match key {
                             Ok(key) => sorter.push(copy(key)),
                             Err(e) => return Some(Err(e)),
                         }

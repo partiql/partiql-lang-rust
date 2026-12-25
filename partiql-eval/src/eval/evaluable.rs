@@ -588,10 +588,12 @@ pub trait AggregateFunction: Debug {
     }
     /// Provides the next value for the given `group`.
     fn next_value(&self, input_value: &Value, state: &mut Option<Value>);
-    /// Provides the same value `times` times, at least one, for the given `group`, in one step of work. By default it is
-    /// provided once, for a function that the same value again doesn't change.
-    fn next_repeated(&self, input_value: &Value, _times: i64, state: &mut Option<Value>) {
-        self.next_value(input_value, state);
+    /// Provides the same value `times` times, at least one, for the given `group`. `times` may be billions, so every
+    /// function here overrides this to do it in one step.
+    fn next_repeated(&self, input_value: &Value, times: i64, state: &mut Option<Value>) {
+        for _ in 0..times {
+            self.next_value(input_value, state);
+        }
     }
     /// Returns the result of the aggregation function for a given `group`.
     fn finalize(&self, state: Option<Value>) -> Result<Value, EvaluationError>;
@@ -829,6 +831,10 @@ impl AggregateFunction for Max {
         };
     }
 
+    fn next_repeated(&self, input_value: &Value, _: i64, state: &mut Option<Value>) {
+        self.next_value(input_value, state);
+    }
+
     fn finalize(&self, state: Option<Value>) -> Result<Value, EvaluationError> {
         Ok(state.unwrap_or(Null))
     }
@@ -848,6 +854,10 @@ impl AggregateFunction for Min {
                 }
             }
         };
+    }
+
+    fn next_repeated(&self, input_value: &Value, _: i64, state: &mut Option<Value>) {
+        self.next_value(input_value, state);
     }
 
     fn finalize(&self, state: Option<Value>) -> Result<Value, EvaluationError> {
@@ -904,6 +914,10 @@ impl AggregateFunction for Any {
         };
     }
 
+    fn next_repeated(&self, input_value: &Value, _: i64, state: &mut Option<Value>) {
+        self.next_value(input_value, state);
+    }
+
     fn finalize(&self, state: Option<Value>) -> Result<Value, EvaluationError> {
         Ok(state.unwrap_or(Null))
     }
@@ -929,6 +943,10 @@ impl AggregateFunction for Every {
                 }
             }
         };
+    }
+
+    fn next_repeated(&self, input_value: &Value, _: i64, state: &mut Option<Value>) {
+        self.next_value(input_value, state);
     }
 
     fn finalize(&self, state: Option<Value>) -> Result<Value, EvaluationError> {

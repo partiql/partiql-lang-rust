@@ -911,6 +911,7 @@ impl<'q> Emitter<'q> {
         for inst in &reset_accums {
             self.asm.push(inst.clone());
         }
+        let group = group_steps(agg).map(Box::new);
         self.emit_op(&agg.input, &mut |e| {
             for (dst, expr) in (agg.insert..).zip(&agg.record_exprs) {
                 e.emit_expr(expr, dst)?;
@@ -927,7 +928,7 @@ impl<'q> Emitter<'q> {
                 reg_count: agg.record_exprs.len() as u16,
                 key_reg: agg.eqg_keys,
                 weight,
-                group: group_steps(agg).map(Box::new),
+                group: group.clone(),
             });
             Ok(())
         })?;
@@ -966,7 +967,7 @@ impl<'q> Emitter<'q> {
         }
         self.asm.bind(accumulate);
         let aggregated = self.asm.label();
-        if group_steps(agg).is_some() {
+        if group.is_some() {
             self.asm.push_to(
                 Inst::SorterGroupAccums {
                     sorter_id,

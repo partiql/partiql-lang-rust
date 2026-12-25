@@ -103,6 +103,7 @@ impl Sorter {
         self.order.clear();
         self.position = 0;
         self.group_starts.clear();
+        self.started = 0;
         self.groups.reset();
         self.weights.clear();
         self.json_keys = false;
