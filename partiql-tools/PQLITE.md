@@ -89,6 +89,7 @@ cargo build --release --bin pqlite
 
 ```
 pqlite open [--no-color] <db>                 # REPL against <db>
+pqlite graph [--no-open] <db> [<name>]        # REPL, with a property graph in the browser
 pqlite exec [--db <path>] [--format text|ion|none] "<stmt>[; <stmt>...]"
 pqlite --version
 pqlite --debug ast,plan,program ...           # or --debug all (alias '*')
@@ -130,7 +131,7 @@ none   runs every statement to completion (all rows drained) but writes nothing
 
 In `text` and `none` mode, timing is printed to stderr, one line per statement. The
 input is parsed once up front, so parse time appears only on the total line. Rows are
-rows returned (queries) or written (CTAS / INSERT), and the total sums them:
+rows returned (queries), written (CTAS / INSERT) or changed (UPDATE / DELETE), and the total sums them:
 
 ```
 Statement 1: (3 rows in 0.5ms, lower: 0.3ms, compile: 0.1ms, exec: 0.1ms)
@@ -146,8 +147,47 @@ A single statement prints only the `Total Timing:` line.
 .help
 .budget [N]       show the graph work budget per statement, or set it up to --max-query-budget
 .match-work [N]   show the graph match limit per statement, or set it up to its cap
+.graph [NAME]     show a property graph in the browser (--no-open: only print the address)
+.graph off        stop the page
 .quit             (alias .exit)
 ```
+
+**Graph page**
+
+`pqlite graph my.pqlite`, or `.graph` in the REPL, opens a page in the browser that shows a
+property graph. Put it beside the terminal. After each entry the page shows the last statement, its
+rows, its timing and what it matched:
+
+```
+pqlite graph lineage.pqlite
+pqlite> SELECT r.name FROM GRAPH_TABLE (lineage
+     ->   MATCH ANY (a WHERE a.name = 'raw_orders') -[]->+ (b)
+     ->   COLUMNS (b.name AS name)) AS r;
+```
+
+- Name the graph when the database has several. A name in lowercase needs no quotes. If there is no
+  property graph yet, the page waits for the first `CREATE PROPERTY GRAPH`. A graph named `off` is
+  written `"off"`.
+- If the browser finds no file, open the printed address by hand. On Linux, a browser from snap or
+  flatpak may not read the file in `/tmp` that leads it to the page.
+- The page lights up every node and edge on the paths that the query matched, one step at a time.
+  pqlite runs the query a second time in the background to find them, so they are exact: a match that
+  the outer `WHERE` or `LIMIT` drops stays dark. With `GROUP BY`, an aggregate or `DISTINCT`, every
+  match before grouping, `HAVING` and `LIMIT` lights up, and the page says so.
+- The page says why when it lights nothing. A query must have at least one graph pattern on that
+  graph in its main `FROM`, and read nothing else. One that took over 5 seconds is not run again, and
+  the second run stops after 5 seconds.
+- A picture has at most 200 nodes and 400 edges, and says how many the graph has. It starts from the
+  nodes that the last query matched, or from a sample. Click a node to see its properties and add up
+  to 100 of its neighbors, until the page has 400 nodes.
+- After a write the page draws the graph again if its tables have at most 20,000 rows. Otherwise
+  `.graph` does, and so does the next query on the graph if its graph is kept.
+- The terminal never waits for the page. The page keeps the graph in memory until it shows another.
+
+The page only reads, and it is only for this computer. pqlite listens on 127.0.0.1, on a port that
+the system picks, and only while the REPL runs. `exec` never does. The address has a random token,
+new for each run, so other users of the computer cannot read the page without it. Don't share the
+address. The page is one file inside pqlite and loads nothing from the network.
 
 **REPL syntax highlighting**
 
@@ -304,9 +344,10 @@ the least recently used go first. The cap also covers the property graphs that p
 below. A stored graph counts as whichever is larger of 9 bytes per byte in its row and 48 bytes per
 unit, an estimate from the measured decode: a 1M-edge graph of small tuple payloads counts about 490
 MB. A graph larger than the cap is not kept. A kept stored graph is known by its database, table,
-row, place in the row and the commit its read saw, so any commit, by this pqlite or another process,
-makes every kept stored graph unreachable; this pqlite also drops them when it commits rows. If
-commits keep landing while a scan opens, its rows are read without a known commit and are not kept.
+row, place in the row and the number of writes to the table that its read saw, so a write to the
+table, by this pqlite or another process, makes its kept stored graphs unreachable. A pqlite from
+before these counts adds rows without counting them, which leaves the graphs of the other rows as they
+were. This pqlite also drops all of them when it commits rows.
 A kept graph charges the units its decode charged, so the budget and the point a query fails at are
 the same with or without it.
 
@@ -346,11 +387,9 @@ is read later, so it can have rows that another process added in between.
 
 A session keeps the graphs it builds, so in the REPL the second query of a graph costs only its
 match. Each statement checks a kept graph in its own snapshot. It builds the graph again if the
-definition is another one, or if a table that the definition reads, in a subquery too, has another
-number of rows or another last row id. pqlite only ever appends rows, so this finds every change
-that pqlite makes, in this process or another one. If something else replaces a table with one that
-has as many rows and the same last row id, the kept graph is out of date and pqlite does not notice.
-A write to any other table keeps the graph. These graphs are built for every statement:
+definition is another one, or if a table that the definition reads, in a subquery too, was written
+to since, in this process or another one. The file counts the writes to each table for this. A write
+to any other table keeps the graph. These graphs are built for every statement:
 
 - One that is larger than `--graph-cache-bytes`. A kept property graph counts about the memory it
   takes, and so do the indexes that later queries add to a kept graph of either kind. This is an
@@ -496,6 +535,63 @@ pqlite exec --db repos.pqlite "SELECT * FROM _tables"
 pqlite open repos.pqlite -> opens the REPL for commands like CREATE TABLE/INSERT directly 
 ```
 
+`INSERT INTO t <source>` stores the rows of a SELECT. If the source is a bag, it stores one row
+per element:
+
+| Source | Rows added |
+|---|---|
+| `SELECT ...` | one per result row |
+| `<< {'a': 1}, {'a': 2} >>`, with or without parentheses | 2 |
+| `<< >>` | 0 |
+| `u`, the name of a table | one per row of `u`. `INSERT INTO t t` doubles `t` |
+| `[ {'a': 1}, {'a': 2} ]`, an array | 1, the array |
+| `{'a': 1}` or `5`, a tuple or a scalar | 1 |
+
+`CREATE TABLE t AS (<< ... >>)` stores the bag as one row. To store its elements, write
+`CREATE TABLE t AS (SELECT VALUE x FROM << ... >> AS x)`.
+
+`DELETE FROM t [AS a] [WHERE condition]` removes rows, and
+`UPDATE t [AS a] SET path = expression [, ...] [WHERE condition]` changes them:
+
+```
+pqlite exec --db repos.pqlite "UPDATE issues SET state = 'closed', meta.by = 'me' WHERE number = 7"
+pqlite exec --db repos.pqlite "DELETE FROM issues WHERE state = 'closed'"
+```
+
+- They change the rows for which the condition is true. Without WHERE they change every row. A
+  condition that is FALSE, NULL or MISSING leaves its row alone. The count they print includes a row
+  that UPDATE sets to the values it had.
+- Every expression reads the rows from before the statement, so `SET a = b, b = a` swaps two
+  attributes, and a subquery on the same table sees no change. A statement that fails changes
+  nothing.
+- A path starts with an attribute of the row, not with the table or its alias, and goes on with
+  names, `['Name']` and list indexes, as in `SET a.b[0]."C" = 1`. An attribute that the row does not
+  have is added at its end, and so is an element at the index one past the end of a list. A step into
+  anything that is not a tuple or a list is an error, also when it is NULL or absent.
+- `SET a = MISSING` removes the attribute `a`. An expression whose value is MISSING does too, such as
+  `b + 1` when `b` is a string or the row has no `b`.
+- An unquoted name matches any case. If a row has several attributes that match, `SET a = 1` changes
+  the first, and `SET a = MISSING` removes them all.
+- Two paths of one UPDATE may not overlap, as in `SET a = 1, a.b = 2`. One UPDATE sets at most 1023.
+- Rows keep their order. The system tables can't be changed.
+- `RETURNING`, `SET (a, b) = ...`, `DEFAULT` and a qualified table name are not supported.
+
+The statement keeps its changes in memory until it has read the whole table: about 16 bytes per
+deleted row, and about 32 bytes plus the new values per updated row. If another connection writes to
+the table meanwhile, the statement runs again. After 3 runs it fails. A write to another table that
+a subquery reads does not make it run again. A file does not get smaller when rows are deleted, and
+grows while many rows change. Later writes use the free space, but the first write after the delete
+cannot yet.
+
+`DROP TABLE t [RESTRICT]` removes a table and its rows. `DROP TABLE t` means the same as with
+RESTRICT: a table that a property graph reads stays, and the error names the graph. Drop the graph
+first. `CASCADE` and `IF EXISTS` are not supported. The name is free for a new table. The file does
+not get smaller, as after a DELETE.
+
+The first DROP TABLE, or UPDATE or DELETE that changes a row, stamps the file with schema version 6,
+so an older pqlite refuses to open it. An older pqlite that already has the file open does not count
+the writes, so it can keep using a graph from before the change. Close it first.
+
 **Files**
 
 ```
@@ -519,6 +615,7 @@ partiql-tools/
 │   │   ├── planner.rs          # compilation catalog, drain_source_rows
 │   │   ├── property_graph.rs   # CREATE PROPERTY GRAPH storage, and building graphs from tables
 │   │   ├── render.rs           # text / ion output formatting (both query rows and outcomes)
+│   │   ├── matches.rs          # runs a query again for the nodes and edges it matched
 │   │   ├── outcome.rs          # StatementOutcome, StatementTiming, DebugCapture
 │   │   ├── ion_output.rs       # Ion envelope for non-query outcomes + shared escape helper
 │   │   ├── value.rs            # VM register rows -> partiql_value::Value; Ion encoder adapter
@@ -528,9 +625,16 @@ partiql-tools/
 │   │   └── naming.rs           # table-name canonicalization
 │   ├── bootstrap/
 │   │   └── v1.pql              # v1 DDL script, embedded via include_str!
+│   ├── viewer.rs               # the graph page: what it says after each statement
+│   ├── viewer/
+│   │   ├── server.rs           # its HTTP server, on 127.0.0.1 only
+│   │   ├── picture.rs          # which nodes and edges it draws, as JSON
+│   │   ├── browser.rs          # opens the browser
+│   │   └── page.html           # the page, embedded via include_str!
 │   ├── storage.rs              # HeedDB: LMDB env, tables, writers
 │   ├── catalog.rs              # HeedTableSource (chunked reader), metadata
 │   ├── row_codec.rs            # tagged binary row format
+│   ├── row_edit.rs             # changes one value of an encoded row, for UPDATE
 │   ├── common.rs               # parse/lower helpers; mem, table-function stubs
 │   ├── ingest.rs               # read, stdin, exec, curl: JSON/Ion decoder and byte sources
 │   └── lib.rs
@@ -558,7 +662,7 @@ Full stack from REPL down to disk:
 
 • Frontend: Interactive terminal REPL with pqlite open / pqlite exec subcommands, file-backed history, multiline statements terminated by ;, and five streaming table functions (mem, read, stdin, exec, curl) that pull rows from files, subprocesses, and live HTTP endpoints.
 
-• Compiler: Extended the LALRPOP grammar to parse `CREATE TABLE`, `CREATE TABLE AS (query)`, and `INSERT INTO … SELECT`, added multi-statement parsing to run the bootstrap DDL script, and threaded each statement through the AST → logical-planner pipeline as a new LogicalStatement variant.
+• Compiler: Extended the LALRPOP grammar to parse `CREATE TABLE`, `CREATE TABLE AS (query)`, `INSERT INTO … SELECT`, `UPDATE`, `DELETE` and `DROP TABLE`, added multi-statement parsing to run the bootstrap DDL script, and threaded each statement through the AST → logical-planner pipeline as a new LogicalStatement variant.
 
 • Execution: Wired the read-only bytecode VM into pqlite's write path via a session-owned dispatcher that drains query rows into the writer.
 
@@ -570,9 +674,9 @@ Full stack from REPL down to disk:
 
 ## Overview
 
-Currently supports INSERT INTO ... SELECT, and CREATE TABLE AS (SELECT)
+Currently supports INSERT INTO with a SELECT or a single value (a bag is one row per element), CREATE TABLE AS (SELECT), UPDATE, DELETE and DROP TABLE
 
-The CLI orchestrates writes from the Session. `exec.rs::dispatch_write` reads a `LogicalStatement`, and routes CTAS/INSERT/CREATE TABLE statements to their handler functions. After that, each handler will drain rows through the engine and open an LMDB write and commit.
+The CLI orchestrates writes from the Session. `exec.rs::dispatch_write` reads a `LogicalStatement`, and routes CTAS/INSERT/UPDATE/DELETE/CREATE TABLE/DROP TABLE statements to their handler functions. After that, each handler will drain rows through the engine and open an LMDB write and commit.
 
 LMDB (Lightning Memory-Mapped Database) was used for storage via the heed crate. It was chosen because of its ability to have multiple concurrent readers at the same time. It gives us atomic writes, and a single file memory-mapped database. A bonus is its quick compile time (relative to RocksDB).
 
@@ -642,7 +746,7 @@ Every test is a  `.test.ion`  file in  `partiql-tools/tests/pqlite/cases`  a
   expect: { affected_rows: 1 }
 }
 ```
-A bare string step is a setup script. In a struct step, `expect: $bag::[...]` is shorthand for `expect: { rows: $bag::[...] }`; the struct form of `expect:` holds either `error: "<substring>"` or one of the success keys `rows` / `affected_rows` / `created_table` / `created_property_graph` / `dropped_property_graph`. A step can be prefixed with the `skip::` annotation to load but not execute it.
+A bare string step is a setup script. In a struct step, `expect: $bag::[...]` is shorthand for `expect: { rows: $bag::[...] }`; the struct form of `expect:` holds either `error: "<substring>"` or one of the success keys `rows` / `affected_rows` / `created_table` / `dropped_table` / `created_property_graph` / `dropped_property_graph`. A step can be prefixed with the `skip::` annotation to load but not execute it.
 
 ## Common Issues
 
@@ -655,5 +759,4 @@ A bare string step is a setup script. In a struct step, `expect: $bag::[...]` is
 
 - Application-owned transactions - The write path currently buffers all source rows in RAM before opening the LMDB write transaction. Problem is `Box<dyn DataSource>` requires `'static` but `heed::RoTxn<'env>` borrows, so a live read txn can't be held inside a trait. Fix is a LazyHeedSource that owns its own RoTxn for reads, and the pqlite session owns a separate RwTxn so CTAS and row writes commit atomically as one write txn.
 - Storage trait - HeedDB is concrete so a Storage trait that would abstract Env / RwTxn / RoTxn / Database / Cursor, would allow for other non-LMDB backends. Deferred until a second backend is needed.
-- DROP TABLE - Parser grammar contains `DdlOp::DropTable` but it is rejected by the lowerer. Wiring it end-to-end would need extending LogicalStatement with a DropTable variant, executing it in `session/exec.rs`.
 

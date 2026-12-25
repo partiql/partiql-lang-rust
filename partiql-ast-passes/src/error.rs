@@ -43,6 +43,10 @@ pub enum AstTransformError {
     #[error("Unsupported aggregation function: {0}")]
     UnsupportedAggregationFunction(String),
 
+    /// Indicates a query whose plan would grow past a limit.
+    #[error("Limit exceeded: {0}")]
+    LimitExceeded(String),
+
     /// Any other lowering error.
     #[error("Lowering error: {0}")]
     Unknown(String),
@@ -55,6 +59,10 @@ pub enum AstTransformError {
     /// SQL/PGQ, or needs a clause the catalog cannot infer.
     #[error("{0}")]
     InvalidPropertyGraph(String),
+
+    /// Indicates a `DELETE` or an `UPDATE` that breaks a rule of SQL.
+    #[error("{0}")]
+    InvalidDml(String),
 
     /// Indicates that a `HAVING` clause was provided without a `GROUP BY`
     #[error("HAVING clause provided without GROUP BY")]

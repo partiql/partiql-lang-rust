@@ -27,7 +27,9 @@ pub mod source;
 pub mod value;
 
 // Catalog Support
-pub use catalog::{CompilationCatalog, CompilationContext, ExecutionCatalog, ExecutionContext};
+pub use catalog::{
+    CompilationCatalog, CompilationContext, ExecutionCatalog, ExecutionContext, MATCH_ELEMENTS,
+};
 
 // Compilation & Execution
 pub use compile::PlanCompiler;

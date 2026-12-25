@@ -66,7 +66,7 @@ impl fmt::Display for Statement {
 pub enum DdlOp {
     /// `CREATE TABLE <symbol>` or `CREATE TABLE <symbol> AS (<query>)`
     CreateTable(CreateTable),
-    /// `DROP TABLE <Ident>`
+    /// `DROP TABLE <name> [RESTRICT | CASCADE]` (SQL:2023 §11.21)
     DropTable(DropTable),
     /// `CREATE INDEX ON <Ident> (<expr> [, <expr>]...)`
     CreateIndex(CreateIndex),
@@ -95,6 +95,9 @@ pub struct CreateTable {
 pub struct DropTable {
     #[visit(skip)]
     pub table_name: SymbolPrimitive,
+    /// `None` when the statement has neither word, which means `RESTRICT`. SQL:2023 requires one.
+    #[visit(skip)]
+    pub behavior: Option<DropBehavior>,
 }
 
 #[derive(Visit, Clone, Debug, PartialEq)]
@@ -131,11 +134,12 @@ pub enum DmlOp {
     Insert(Insert),
     /// `INSERT INTO <expr> VALUE <expr> [AT <expr>]` [ON CONFLICT WHERE <expr> DO NOTHING]`
     InsertValue(InsertValue),
-    /// `SET <assignment>...`
+    /// The `SET <assignment> [, <assignment>]...` of an UPDATE. The table and its alias are the
+    /// statement's `from_clause`.
     Set(Set),
     /// `REMOVE <expr>`
     Remove(Remove),
-    /// DELETE
+    /// DELETE. The table and its alias are the statement's `from_clause`.
     Delete(Delete),
 }
 
@@ -200,7 +204,7 @@ pub struct InsertValue {
 #[derive(Visit, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Set {
-    pub assignment: Assignment,
+    pub assignments: Vec<Assignment>,
 }
 
 /// Represents `<expr> = <expr>` in a DML SET operation.  Note that in this case, `=` is representing

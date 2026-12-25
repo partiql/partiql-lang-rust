@@ -5,9 +5,9 @@
 //! the crate's nested value order, [`crate::canonical::value_cmp`] and
 //! [`crate::canonical::value_hash`], so that `Eq`, `Hash` and `Ord` agree by construction.
 //!
-//! [`super::GraphBuilder`] sorts the elements by id once and keeps the result in the topology as
-//! a [`CanonicalOrder`]. A graph never changes after it is built, so comparisons and hashes
-//! read that order and never sort elements again. The label table is sorted by name, so an
+//! The first comparison or hash of a graph sorts its elements by id and keeps the result in the
+//! topology as a [`CanonicalOrder`]. A graph never changes after it is built, so later ones read
+//! that order and never sort elements again. The label table is sorted by name, so an
 //! element's labels, kept sorted by id, are already sorted by name.
 
 use super::{EdgeDirection, GEdgeId, GElemRef, GNodeId, Graph, GraphTopology};
@@ -15,6 +15,7 @@ use crate::BindingsName;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 #[cfg(test)]
 thread_local! {
@@ -47,8 +48,8 @@ pub trait GraphPayload {
     fn has_field(&self, name: &BindingsName<'_>) -> bool;
 }
 
-/// The elements of a graph sorted by id. Built once by [`super::GraphBuilder`].
-#[derive(Debug, Default)]
+/// The elements of a graph sorted by id. [`LazyOrder`] builds it once.
+#[derive(Debug)]
 pub(super) struct CanonicalOrder {
     /// Node positions, sorted by node id.
     nodes: Box<[u32]>,
@@ -71,8 +72,27 @@ impl CanonicalOrder {
         }
     }
 
-    pub(super) fn heap_bytes(&self) -> usize {
+    /// The heap memory it holds.
+    #[cfg(test)]
+    pub(super) fn size(&self) -> usize {
         size_of_val(&*self.nodes) + size_of_val(&*self.edges)
+    }
+
+    /// The heap memory that the order of `t` holds, once it is built.
+    pub(super) fn heap_bytes(t: &GraphTopology) -> usize {
+        (t.node_count() + t.edge_count()) * size_of::<u32>()
+    }
+}
+
+/// A graph's [`CanonicalOrder`], sorted by the first read of it. The order depends only on ids,
+/// which never change, so it does not make a graph's equality or hash change.
+#[derive(Debug, Default)]
+pub(super) struct LazyOrder(OnceLock<CanonicalOrder>);
+
+impl LazyOrder {
+    /// The order of `t`, the topology that this belongs to.
+    pub(super) fn get(&self, t: &GraphTopology) -> &CanonicalOrder {
+        self.0.get_or_init(|| CanonicalOrder::new(t))
     }
 }
 
@@ -101,6 +121,7 @@ fn end(t: &GraphTopology, edge: GEdgeId) -> Option<End<'_>> {
 /// One graph as a comparison sees it.
 struct Side<'a, P> {
     t: &'a GraphTopology,
+    order: &'a CanonicalOrder,
     payloads: &'a [Option<P>],
 }
 
@@ -113,14 +134,19 @@ impl<P> Clone for Side<'_, P> {
 impl<P> Copy for Side<'_, P> {}
 
 impl<'a, P> Side<'a, P> {
+    fn new(t: &'a GraphTopology, payloads: &'a [Option<P>]) -> Self {
+        let order = t.order();
+        Side { t, order, payloads }
+    }
+
     /// The `i`-th node in canonical order.
     fn node(&self, i: usize) -> GElemRef {
-        GElemRef::Node(GNodeId(self.t.order().nodes[i]))
+        GElemRef::Node(GNodeId(self.order.nodes[i]))
     }
 
     /// The `i`-th edge in canonical order.
     fn edge(&self, i: usize) -> GElemRef {
-        GElemRef::Edge(GEdgeId(self.t.order().edges[i]))
+        GElemRef::Edge(GEdgeId(self.order.edges[i]))
     }
 
     fn payload(&self, e: GElemRef) -> Option<&'a P> {
@@ -192,13 +218,7 @@ impl GraphTopology {
         if ord != Ordering::Equal {
             return ord;
         }
-        let (a, b) = (
-            Side { t: self, payloads },
-            Side {
-                t: other,
-                payloads: other_payloads,
-            },
-        );
+        let (a, b) = (Side::new(self, payloads), Side::new(other, other_payloads));
         for i in 0..self.node_count() {
             let ord = elem_cmp(a, a.node(i), b, b.node(i));
             if ord != Ordering::Equal {
@@ -221,7 +241,7 @@ impl GraphTopology {
         payloads: &[Option<P>],
         state: &mut H,
     ) {
-        let s = Side { t: self, payloads };
+        let s = Side::new(self, payloads);
         self.node_count().hash(state);
         self.edge_count().hash(state);
         for i in 0..self.node_count() {

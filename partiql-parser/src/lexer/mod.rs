@@ -98,6 +98,11 @@ where
 /// - `DEFAULT` joins before `LABEL`, and `ARE` between `PROPERTIES` and `ALL`;
 /// - `RESTRICT` and `CASCADE` join after the graph name of a `DROP`.
 ///
+/// `DROP` joins as the first word of a statement before `TABLE` too, and `RESTRICT` and `CASCADE`
+/// after the table's name. `DELETE` joins as the first word of a statement before `FROM`, and
+/// `UPDATE` before a name. The first `SET` of an `UPDATE` that is not where the table's name or an
+/// alias after `AS` goes joins.
+///
 /// For `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` (SQL:2023 §6.40) it joins an
 /// unquoted `json` and the `(` after it into [`Token::JsonParen`], so `json`, `format`,
 /// `unique` and `keys` stay names everywhere else. Directly inside that `(`, it joins
@@ -302,11 +307,15 @@ pub(crate) fn ends_operand(tok: &Token<'_>) -> bool {
     )
 }
 
-/// The property graph DDL statement being lexed, if any.
+/// The statement being lexed, if it is one that has keywords in certain positions only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DdlMode {
     Create,
     Drop,
+    /// `DELETE FROM`, until its first word is a token.
+    Delete,
+    /// `UPDATE`, until its `SET` is a token.
+    Update,
 }
 
 /// The last token at depth 0 or 1 of a DDL statement, as far as the keyword positions care.
@@ -326,7 +335,11 @@ enum DdlPrev {
     Source,
     Destination,
     Graph,
+    /// `TABLE`, before the name of a table to drop.
+    Table,
     Properties,
+    /// `UPDATE`, before the table's name.
+    Update,
     Other,
 }
 
@@ -341,7 +354,9 @@ impl DdlPrev {
             Token::Source => DdlPrev::Source,
             Token::Destination(_) => DdlPrev::Destination,
             Token::Graph => DdlPrev::Graph,
+            Token::Table => DdlPrev::Table,
             Token::Properties(_) => DdlPrev::Properties,
+            Token::Update => DdlPrev::Update,
             _ => DdlPrev::Other,
         }
     }
@@ -365,7 +380,7 @@ impl DdlPrev {
 }
 
 /// Where the lexer is in a statement, for the words that are keywords only in
-/// `CREATE PROPERTY GRAPH` and `DROP PROPERTY GRAPH`.
+/// `CREATE PROPERTY GRAPH`, `DROP PROPERTY GRAPH`, `DROP TABLE`, `DELETE FROM` and `UPDATE`.
 #[derive(Debug)]
 struct DdlContext {
     /// Whether the next token starts a statement.
@@ -400,6 +415,12 @@ impl DdlContext {
         }
         match tok {
             Token::Semicolon if self.depth == 0 => *self = DdlContext::default(),
+            Token::Delete | Token::Set => {
+                *self = DdlContext {
+                    at_start: false,
+                    ..DdlContext::default()
+                }
+            }
             Token::OpenParen
             | Token::JsonParen(_)
             | Token::JsonValueParen(_)
@@ -458,13 +479,28 @@ where
         }
     }
 
-    /// At the start of a statement, enters DDL mode for `CREATE PROPERTY GRAPH` and
-    /// `DROP PROPERTY GRAPH`.
+    /// At the start of a statement, enters DDL mode for `CREATE PROPERTY GRAPH`,
+    /// `DROP PROPERTY GRAPH`, `DROP TABLE`, `DELETE FROM` and `UPDATE` with a name.
     fn begin_statement(&mut self) {
         if self.peek(0).is_none() {
             return;
         }
         self.ddl.at_start = false;
+        let first = |w: &str, word: Option<&str>| word.is_some_and(|f| f.eq_ignore_ascii_case(w));
+        let word = self.peek_word(0);
+        if first("delete", word) && self.peek_is(1, |t| matches!(t, Token::From)) {
+            self.ddl.mode = Some(DdlMode::Delete);
+            return;
+        }
+        let name = |t: &Token<'_>| matches!(t, Token::UnquotedIdent(_) | Token::QuotedIdent(_));
+        if first("update", word) && self.peek_is(1, name) {
+            self.ddl.mode = Some(DdlMode::Update);
+            return;
+        }
+        if first("drop", word) && self.peek_is(1, |t| matches!(t, Token::Table)) {
+            self.ddl.mode = Some(DdlMode::Drop);
+            return;
+        }
         let property_graph = self.peek_is(1, |t| matches!(t, Token::Property(_)))
             && self.peek_is(2, |t| matches!(t, Token::Graph));
         if !property_graph {
@@ -472,10 +508,7 @@ where
         }
         if self.peek_is(0, |t| matches!(t, Token::Create)) {
             self.ddl.mode = Some(DdlMode::Create);
-        } else if self
-            .peek_word(0)
-            .is_some_and(|w| w.eq_ignore_ascii_case("drop"))
-        {
+        } else if first("drop", word) {
             self.ddl.mode = Some(DdlMode::Drop);
         }
     }
@@ -489,17 +522,20 @@ where
         let prev = self.ddl.prev;
         let name_position = DdlPrev::is_name_position(prev);
         match (mode, self.ddl.depth) {
-            (DdlMode::Drop, 0) => {
-                if prev.is_none() && is("drop") {
-                    Some(Token::Drop)
-                } else if prev != Some(DdlPrev::Graph) && is("restrict") {
-                    Some(Token::Restrict)
-                } else if prev != Some(DdlPrev::Graph) && is("cascade") {
-                    Some(Token::Cascade)
-                } else {
-                    None
-                }
-            }
+            (DdlMode::Delete, 0) => (prev.is_none() && is("delete")).then_some(Token::Delete),
+            (DdlMode::Update, 0) => match prev {
+                None => is("update").then_some(Token::Update),
+                // The table's name, or its alias
+                Some(DdlPrev::Update | DdlPrev::As) => None,
+                Some(_) => is("set").then_some(Token::Set),
+            },
+            (DdlMode::Drop, 0) => match prev {
+                None => is("drop").then_some(Token::Drop),
+                // The name of what is dropped
+                Some(DdlPrev::Graph | DdlPrev::Table) => None,
+                Some(_) if is("restrict") => Some(Token::Restrict),
+                Some(_) => is("cascade").then_some(Token::Cascade),
+            },
             (DdlMode::Create, 1) => {
                 if is("key") && self.peek_is(1, |t| matches!(t, Token::OpenParen)) {
                     match prev {

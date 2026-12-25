@@ -76,7 +76,7 @@ impl DataSourceMetadata for HeedTableMetadata {
 }
 
 /// A property graph is one graph value, not a collection of rows.
-struct PropertyGraphMetadata;
+pub(crate) struct PropertyGraphMetadata;
 
 impl DataSourceMetadata for PropertyGraphMetadata {
     fn buffer_stability(&self) -> BufferStability {
@@ -96,12 +96,22 @@ impl DataSourceMetadata for PropertyGraphMetadata {
 pub(crate) type PropertyGraphs = HashMap<EntryId, Arc<VmGraph>>;
 
 /// Reads one property graph: a single row that is the graph.
-struct PropertyGraphSource {
+pub(crate) struct PropertyGraphSource {
     graph: Arc<VmGraph>,
     /// Keeps the statement's [`GraphRead`] until the query ends, since that is when the indexes
     /// the query added to the graph are counted.
     _graphs: Arc<GraphRead>,
     done: bool,
+}
+
+impl PropertyGraphSource {
+    pub(crate) fn new(graph: Arc<VmGraph>, graphs: Arc<GraphRead>) -> Self {
+        PropertyGraphSource {
+            graph,
+            _graphs: graphs,
+            done: false,
+        }
+    }
 }
 
 impl DataSource for PropertyGraphSource {
@@ -200,11 +210,10 @@ impl ExecutionCatalog for HeedExecutionCatalog {
             ))
         })?;
         if let Some(graph) = self.property_graphs.get(&entry_id) {
-            return Ok(Box::new(PropertyGraphSource {
-                graph: Arc::clone(graph),
-                _graphs: Arc::clone(&self.graphs),
-                done: false,
-            }));
+            return Ok(Box::new(PropertyGraphSource::new(
+                Arc::clone(graph),
+                Arc::clone(&self.graphs),
+            )));
         }
         let name = self.entry_to_name.get(&entry_id).ok_or_else(|| {
             EngineError::IllegalState(format!(
@@ -335,8 +344,8 @@ pub(crate) struct RowBlock {
     offsets: Vec<std::ops::Range<u32>>,
     /// Per-row ids, for user tables; empty for system tables.
     row_ids: Vec<u64>,
-    /// The commit whose snapshot the rows were read from, if known.
-    txn: Option<u64>,
+    /// The table's write count in the snapshot the rows were read from.
+    writes: u64,
 }
 
 impl RowBlock {
@@ -378,18 +387,17 @@ impl RowBlock {
         self.offsets.iter().map(ExactSizeIterator::len).max()
     }
 
-    /// Every row of the user table `table`, as `rtxn`, whose snapshot commit `txn` made, sees it.
+    /// Every row of the user table `table`, as `rtxn` sees it.
     /// `admit` gets the bytes of each row before it is copied, and stops the copy with an error.
     /// The whole table stays in memory as long as the block does.
     pub(crate) fn copy_table<E: From<StorageError>>(
         db: &HeedDB,
         rtxn: &heed::RoTxn<'_>,
-        txn: Option<u64>,
         table: &str,
         mut admit: impl FnMut(usize) -> Result<(), E>,
     ) -> Result<RowBlock, E> {
         let mut block = RowBlock {
-            txn,
+            writes: db.table_writes(rtxn, table)?,
             ..RowBlock::default()
         };
         let rows = db.open_table(rtxn, table)?;
@@ -492,7 +500,7 @@ impl DataSource for HeedTableSource {
             db: self.db.id(),
             table: &self.table_key,
             row,
-            txn: block.txn,
+            writes: block.writes,
         });
         unsafe { deserialize_row_into(row, writer, 0, &self.graphs, origin) }.map_err(
             |e: DeserializeError| {
@@ -533,13 +541,13 @@ impl HeedTableSource {
             self.exhausted = true;
             return Ok(());
         };
-        let (rtxn, txn) = self.db.read_txn_at()?;
+        let rtxn = self.db.read_txn()?;
         // Per-chunk _tables membership re-open is interim cost; a cached catalog
         // handle is deferred to the streaming/handle work.
         let tbl = self.db.open_table(&rtxn, &self.table)?;
 
         block.clear();
-        block.txn = txn;
+        block.writes = self.db.table_writes(&rtxn, &self.table)?;
         self.pos = 0;
 
         // Range lower bound: strictly after the last key of the previous chunk,

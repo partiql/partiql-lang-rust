@@ -52,11 +52,7 @@ grammar<'input, 'state, Id>(input: &'input str, state: &'state mut ParserState<'
 pub(crate) Statement: ast::AstNode<ast::Statement> = {
     <lo:@L> <query:TopLevelQuery> <hi:@R> => state.node(ast::Statement::Query(query.node), lo..hi),
     <lo:@L> <ddl_op:DdlOp> <hi:@R> => state.node(ast::Statement::Ddl(ddl_op), lo..hi),
-    <lo:@L> <dml_op:DmlOp> <hi:@R> => state.node(
-        ast::Statement::Dml(ast::Dml {
-            op: dml_op, from_clause: None, where_clause: None, returning: None,
-        }),
-        lo..hi),
+    <lo:@L> <dml:Dml> <hi:@R> => state.node(ast::Statement::Dml(dml), lo..hi),
 }
 
 // A `;`-separated sequence of statements with an optional trailing `;`, e.g.
@@ -86,6 +82,9 @@ DdlOp: ast::DdlOp = {
     <c:CreateTable> => ast::DdlOp::CreateTable(c),
     <c:CreatePropertyGraph> => ast::DdlOp::CreatePropertyGraph(c),
     <d:DropPropertyGraph> => ast::DdlOp::DropPropertyGraph(d),
+    // A qualified name is a syntax error, as in `CREATE TABLE`
+    "DROP" "TABLE" <table_name:SymbolPrimitive> <behavior:DropBehavior?>
+        => ast::DdlOp::DropTable(ast::DropTable { table_name, behavior }),
 }
 
 // ------------------------------------------------------------------------------ //
@@ -210,8 +209,77 @@ CtasClause: Box<ast::AstNode<ast::TopLevelQuery>> = {
     "AS" "(" <query:TopLevelQuery> ")" => Box::new(query),
 }
 
-DmlOp: ast::DmlOp = {
-    <i:Insert> => ast::DmlOp::Insert(i),
+Dml: ast::Dml = {
+    <i:Insert> => ast::Dml {
+        op: ast::DmlOp::Insert(i), from_clause: None, where_clause: None, returning: None,
+    },
+    "DELETE" "FROM" <target:DmlTarget> <condition:DmlCondition> => ast::Dml {
+        op: ast::DmlOp::Delete(ast::Delete {}),
+        from_clause: Some(target), where_clause: condition, returning: None,
+    },
+    "UPDATE" <target:DmlTarget> "SET" <assignments:CommaSepPlus<Assignment>> <condition:DmlCondition> => ast::Dml {
+        op: ast::DmlOp::Set(ast::Set { assignments }),
+        from_clause: Some(target), where_clause: condition, returning: None,
+    },
+}
+
+// The table of a DELETE or an UPDATE, with its alias (SQL:2023 §14.9, §14.14).
+// `DELETE`, `UPDATE` and `SET` are tokens only in their positions in these statements; see
+// `KeywordJoinLexer`.
+DmlTarget: ast::FromClause = {
+    <lo:@L> <name:QualifiedName> <as_alias:AsIdent?> <hi:@R> => ast::FromClause {
+        source: ast::FromSource::FromLet(state.node(ast::FromLet {
+            expr: Box::new(name), kind: ast::FromLetKind::Scan, as_alias, at_alias: None, by_alias: None,
+        }, lo..hi)),
+    }
+}
+
+// `t`, or `catalog.schema.t`, which is a path.
+QualifiedName: ast::Expr = {
+    <lo:@L> <root:DmlName> <mut steps:("." <DmlName>)*> <hi:@R> => match steps.is_empty() {
+        true => root,
+        false => ast::Expr::Path(state.node(ast::Path {
+            root: Box::new(root),
+            steps: steps.drain(..)
+                .map(|step| ast::PathStep::PathProject(ast::PathExpr { index: Box::new(step) }))
+                .collect(),
+        }, lo..hi)),
+    }
+}
+
+DmlName: ast::Expr = {
+    <lo:@L> <name:SymbolPrimitive> <hi:@R> => ast::Expr::VarRef(state.node(
+        ast::VarRef { name, qualifier: ast::ScopeQualifier::Unqualified }, lo..hi)),
+}
+
+#[inline]
+DmlCondition: Option<Box<ast::Expr>> = {
+    <condition:WhereClause?> => condition.map(|w| w.node.expr),
+}
+
+// `<attribute>[.<name> | [<literal>]]... = <expr>`.
+Assignment: ast::Assignment = {
+    <target:AssignmentTarget> "=" <value:ExprQuery> => ast::Assignment { target: Box::new(target), value },
+}
+
+AssignmentTarget: ast::Expr = {
+    <lo:@L> <root:DmlName> <steps:AssignmentStep*> <hi:@R> => match steps.is_empty() {
+        true => root,
+        false => ast::Expr::Path(state.node(ast::Path { root: Box::new(root), steps }, lo..hi)),
+    }
+}
+
+AssignmentStep: ast::PathStep = {
+    "." <name:DmlName> => ast::PathStep::PathProject(ast::PathExpr { index: Box::new(name) }),
+    "[" <lo:@L> <index:AssignmentIndex> <hi:@R> "]" => ast::PathStep::PathIndex(ast::PathExpr {
+        index: Box::new(ast::Expr::Lit(state.node(index, lo..hi))),
+    }),
+}
+
+#[inline]
+AssignmentIndex: ast::Lit = {
+    <LiteralNumber>,
+    <LiteralString>,
 }
 
 // `INSERT INTO <name> <query>`. The source is bare: the only spec paren-slot
@@ -3024,6 +3092,9 @@ extern {
         "IS_NOT_DIRECTED" => lexer::Token::IsNotDirected,
         "IS_SOURCE_OF" => lexer::Token::IsSourceOf,
         "DROP" => lexer::Token::Drop,
+        "DELETE" => lexer::Token::Delete,
+        "UPDATE" => lexer::Token::Update,
+        "SET" => lexer::Token::Set,
         "KEY" => lexer::Token::Key,
         "REFERENCES" => lexer::Token::References,
         "SOURCE" => lexer::Token::Source,
