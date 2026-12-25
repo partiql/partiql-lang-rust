@@ -861,6 +861,36 @@ fn order_by_nested_nulls() {
     );
 }
 
+/// With a LIMIT, the sorter of an ORDER BY is told how many rows are read.
+#[test]
+fn a_limit_reaches_the_sorter() {
+    let query = "SELECT VALUE d.v FROM data AS d ORDER BY d.v";
+    for (rest, limited) in [
+        ("", false),
+        (" OFFSET 1", false),
+        (" LIMIT 2", true),
+        (" LIMIT 2 OFFSET 1", true),
+    ] {
+        let (_, plan) = start_vm(
+            &format!("{query}{rest}"),
+            &[("data", "[{v: 1}]")],
+            EvaluationMode::Permissive,
+            ExecutionContext::new(),
+        );
+        let resets: Vec<_> = plan
+            .lines()
+            .filter(|line| line.contains("SorterReset"))
+            .collect();
+        assert_eq!(resets.len(), 1, "{plan}");
+        assert_eq!(
+            resets[0].contains("top: Some"),
+            limited,
+            "{rest}: {}",
+            resets[0]
+        );
+    }
+}
+
 /// Ints and floats compare exactly: near 2^53, `as f64` would make the order intransitive
 /// and `sort_by` panic.
 #[test]
