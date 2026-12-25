@@ -433,7 +433,7 @@ function drawNode(n) {
   } else {
     make('circle', {class: 'box', r: dot + 3}, g);
     make('path', {class: 'glyph', d, fill, transform: `scale(${dot / 9})`}, g);
-    make('text', {y: dot + 17}, g).textContent = n.shown;
+    make('text', {}, g).textContent = n.shown;
   }
   g.addEventListener('click', () => { focusOn(n); show(n, 'n'); });
   g.addEventListener('focus', () => { focusOn(n, true); });
@@ -471,6 +471,8 @@ function ends() {
   return {starts: starts.length > STARTS_MOST ? [] : starts, last};
 }
 
+const hits = (a, b) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+
 // Dots get their names while there is room on some side, lit ones first
 function nameDots() {
   if (pills) return;
@@ -484,14 +486,14 @@ function nameDots() {
     // Where the middle of the name is, and where its text starts from
     const spots = [[0, dot + 12, 0, 'middle'], [0, -dot - 12, 0, 'middle'], [side + w, 0, side, 'start'], [-side - w, 0, -side, 'end']]
       .map(([x, y, at, anchor]) => ({box: [n.x + x - w, n.y + y - 8, n.x + x + w, n.y + y + 8], x: at, y: y + 5, anchor}));
-    const free = used => spots.find(({box: a}) => ![...used, ...names].some(b => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]));
+    const free = used => spots.find(({box: a}) => !used.some(b => hits(a, b)) && !names.some(b => hits(a, b)));
     // The name of a lit dot may cover dim dots, and a marked start always has its name
     const spot = free(dots) || (isLit(n) && free(lit)) || (first.has(n) && spots[0]);
     n.g.classList.toggle('named', !!spot);
-    if (!spot) continue;
-    names.push(spot.box);
-    const text = n.g.querySelector('text');
-    text.setAttribute('x', spot.x); text.setAttribute('y', spot.y); text.style.textAnchor = spot.anchor;
+    if (spot) names.push(spot.box);
+    // Without room the name is hidden, and shows below the node on hover
+    const {x, y, anchor} = spot || spots[0], text = n.g.querySelector('text');
+    text.setAttribute('x', x); text.setAttribute('y', y); text.style.textAnchor = anchor;
   }
   for (const n of [...all.filter(isLit), ...starts]) $('nodes').append(n.g);   // on top of the others
 }

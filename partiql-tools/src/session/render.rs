@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use partiql_vm::value::Shape;
 
+use crate::session::describe::rows_text;
 use crate::session::engine_error::engine_error;
 use crate::session::exec::CountingRows;
 use crate::session::ion_output::{escape_control_chars_in_strings, write_outcome_ion};
@@ -154,14 +155,14 @@ pub fn render_outcome_text(outcome: &StatementOutcome, err: &mut dyn Write) -> i
             err,
             "Created table {} ({})",
             format_table_name(table_name),
-            row_count(*rows)
+            rows_text(*rows)
         )?,
         StatementOutcome::InsertInto {
             table_name, rows, ..
         } => writeln!(
             err,
             "Inserted {} into {}",
-            row_count(*rows),
+            rows_text(*rows),
             format_table_name(table_name)
         )?,
         StatementOutcome::Delete {
@@ -169,7 +170,7 @@ pub fn render_outcome_text(outcome: &StatementOutcome, err: &mut dyn Write) -> i
         } => writeln!(
             err,
             "Deleted {} from {}",
-            row_count(*rows),
+            rows_text(*rows),
             format_table_name(table_name)
         )?,
         StatementOutcome::Update {
@@ -177,7 +178,7 @@ pub fn render_outcome_text(outcome: &StatementOutcome, err: &mut dyn Write) -> i
         } => writeln!(
             err,
             "Updated {} in {}",
-            row_count(*rows),
+            rows_text(*rows),
             format_table_name(table_name)
         )?,
         StatementOutcome::CreateTable { table_name, .. } => {
@@ -254,15 +255,71 @@ pub fn render_total_timing(
 }
 
 fn rows_prefix(rows: Option<u64>) -> String {
-    rows.map(|n| format!("{} in ", row_count(n)))
+    rows.map(|n| format!("{} in ", rows_text(n)))
         .unwrap_or_default()
-}
-
-/// `1 row`, `2 rows`
-fn row_count(rows: u64) -> String {
-    format!("{rows} {}", if rows == 1 { "row" } else { "rows" })
 }
 
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use partiql_value::BindingsName;
+
+    use super::*;
+
+    #[test]
+    fn a_count_of_one_has_no_plural() {
+        for (rows, text) in [(0, "0 rows"), (1, "1 row"), (2, "2 rows")] {
+            let table_name = BindingsName::CaseInsensitive(Cow::Borrowed("t"));
+            let (timing, debug) = (StatementTiming::default, DebugCapture::default);
+            let outcomes = [
+                (
+                    StatementOutcome::CreateTableAs {
+                        table_name: table_name.clone(),
+                        canonical_key: "t".to_string(),
+                        rows,
+                        timing: timing(),
+                        debug: debug(),
+                    },
+                    format!("Created table t ({text})\n"),
+                ),
+                (
+                    StatementOutcome::InsertInto {
+                        table_name: table_name.clone(),
+                        rows,
+                        timing: timing(),
+                        debug: debug(),
+                    },
+                    format!("Inserted {text} into t\n"),
+                ),
+                (
+                    StatementOutcome::Delete {
+                        table_name: table_name.clone(),
+                        rows,
+                        timing: timing(),
+                        debug: debug(),
+                    },
+                    format!("Deleted {text} from t\n"),
+                ),
+                (
+                    StatementOutcome::Update {
+                        table_name,
+                        rows,
+                        timing: timing(),
+                        debug: debug(),
+                    },
+                    format!("Updated {text} in t\n"),
+                ),
+            ];
+            for (outcome, expected) in outcomes {
+                let mut err = Vec::new();
+                render_outcome_text(&outcome, &mut err).unwrap();
+                assert_eq!(String::from_utf8(err).unwrap(), expected);
+            }
+        }
+    }
 }
