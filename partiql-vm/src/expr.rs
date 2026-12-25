@@ -1444,7 +1444,7 @@ impl Program {
     }
 
     /// Run a scalar instruction whose operands are decoded.
-    fn eval_decoded<'a>(
+    pub(crate) fn eval_decoded<'a>(
         &self,
         inst: &Inst,
         arena: &'a Arena,

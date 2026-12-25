@@ -439,9 +439,9 @@ impl QueryIterator<'_> {
                     }
                     _ => payload_of(frame, arg, var, scratch)?,
                 };
-                let mut value = [payload];
+                let mut value = [variant::lower(payload, scratch)?];
                 let program = &compiled.program;
-                program.eval_inst(step, scratch, &mut value, None)?;
+                program.eval_decoded(step, scratch, &mut value, None)?;
                 to_static(value[0])
             }
             GraphFunc::PathLength => {
