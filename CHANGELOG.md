@@ -304,6 +304,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - partiql-graph (EXPERIMENTAL): `Materializer::finish` refuses a definition with two element tables of one alias, which could give two elements one id ([#1013](https://github.com/partiql/partiql-lang-rust/pull/1013)).
+- *BREAKING* partiql-eval, partiql-vm (EXPERIMENTAL): `ORDER BY x` sorts by the SELECT alias `x`, whatever its expression, even where a FROM variable or GROUP BY key has that name. In partiql-eval, the alias also wins over an attribute `x` inside a larger key, such as `x + 0` ([#999](https://github.com/partiql/partiql-lang-rust/pull/999)).
+- *BREAKING* partiql-logical-planner: `ORDER BY` keys that repeat large SELECT expressions now fail with a planning error past a size limit ([#999](https://github.com/partiql/partiql-lang-rust/pull/999)).
 - pqlite: a write checks in its own transaction that no newer pqlite stamped the file meanwhile. ([#1014](https://github.com/partiql/partiql-lang-rust/pull/1014)).
 - partiql-eval: in the `(g MATCH ...)` form, `a.id` in the `WHERE` of a node or edge `a` with no payload reads the element, as in `GRAPH_TABLE`. It read a global table named `a` if there was one ([#1009](https://github.com/partiql/partiql-lang-rust/pull/1009)).
 - partiql-vm (EXPERIMENTAL), partiql-eval: an alias hides the table's name. In `SELECT (SELECT o.id FROM t AS o WHERE o.id <> t.id) FROM t`, the inner `t` read the wrong row or no row ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
