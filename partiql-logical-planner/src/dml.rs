@@ -1,4 +1,4 @@
-//! The targets of `DELETE` and `UPDATE` (SQL:2023 §14.9, §14.14).
+//! The targets of `DELETE`, `UPDATE` and `DROP TABLE` (SQL:2023 §14.9, §14.14, §11.21).
 
 use partiql_ast::ast::{self, Expr, PathStep};
 use partiql_ast_passes::error::{AstTransformError, AstTransformationError};
@@ -6,6 +6,18 @@ use partiql_logical::{UpdateStep, UpdateTarget};
 use partiql_value::BindingsName;
 
 use crate::lower::{symprim_to_binding, Result};
+
+/// The table to drop. Without a behavior the statement is RESTRICT, since the only form of
+/// partiql-lang-kotlin's grammar has none.
+pub(crate) fn lower_drop_table(
+    drop: &ast::DropTable,
+) -> std::result::Result<BindingsName<'static>, AstTransformationError> {
+    let name = match drop.behavior {
+        Some(ast::DropBehavior::Cascade) => Err(not_yet("DROP TABLE ... CASCADE".to_string())),
+        _ => symprim_to_binding(&drop.table_name),
+    };
+    name.map_err(|e| AstTransformationError { errors: vec![e] })
+}
 
 /// The table `dml` changes, and the item that names it with its alias. `statement` names the
 /// statement in an error.
@@ -30,9 +42,21 @@ pub(crate) fn dml_target<'a>(
     target.map_err(|e| AstTransformationError { errors: vec![e] })
 }
 
+/// The most assignments of one UPDATE. A row of its query has a value for each and the position, and
+/// pqlite encodes at most `MAX_FIELDS_PER_ROW` (1024) values in a row. pqlite's test
+/// `the_longest_update_changes_a_row` fails if that limit gets lower. This also bounds the
+/// comparison of each target with the others.
+const MAX_ASSIGNMENTS: usize = 1023;
+
 /// The targets of an UPDATE's assignments. No two of them may change the same value
 /// (§14.15 SR 8), nor may one change a value inside another's.
 pub(crate) fn lower_targets(assignments: &[ast::Assignment]) -> Result<Vec<UpdateTarget>> {
+    if assignments.len() > MAX_ASSIGNMENTS {
+        return Err(AstTransformError::InvalidDml(format!(
+            "SET has {} assignments, more than {MAX_ASSIGNMENTS}",
+            assignments.len()
+        )));
+    }
     let mut targets: Vec<UpdateTarget> = Vec::with_capacity(assignments.len());
     for assignment in assignments {
         let target = lower_target(&assignment.target)?;
@@ -99,17 +123,15 @@ fn overlap(a: &UpdateTarget, b: &UpdateTarget) -> bool {
     same_name(&a.attribute, &b.attribute) && a.steps.iter().zip(&b.steps).all(|(a, b)| same(a, b))
 }
 
+/// Whether two names can be the same attribute, as a row's attributes are matched.
 fn same_name(a: &BindingsName<'_>, b: &BindingsName<'_>) -> bool {
+    use BindingsName::{CaseInsensitive, CaseSensitive};
     match (a, b) {
-        (BindingsName::CaseSensitive(a), BindingsName::CaseSensitive(b)) => a == b,
-        _ => name_text(a).to_lowercase() == name_text(b).to_lowercase(),
-    }
-}
-
-fn name_text<'a>(name: &'a BindingsName<'_>) -> &'a str {
-    match name {
-        BindingsName::CaseSensitive(s) | BindingsName::CaseInsensitive(s) => s,
-        _ => "",
+        (CaseSensitive(a), CaseSensitive(b)) => a == b,
+        (CaseInsensitive(a), CaseInsensitive(b) | CaseSensitive(b))
+        | (CaseSensitive(a), CaseInsensitive(b)) => unicase::eq(a.as_ref(), b.as_ref()),
+        // A kind of name that this does not know
+        _ => true,
     }
 }
 

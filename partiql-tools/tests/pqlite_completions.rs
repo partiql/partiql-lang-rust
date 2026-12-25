@@ -33,6 +33,7 @@ fn completions_generated_for_every_shell(#[case] shell: &str) {
     for word in [
         "pqlite",
         "open",
+        "graph",
         "exec",
         "completions",
         "db",

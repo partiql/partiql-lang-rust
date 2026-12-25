@@ -92,7 +92,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             return Value::Missing;
         };
         let mut results = Vec::with_capacity(matches.rows.len());
-        match self.emit_rows(&matches, true, |named, groups, lengths| {
+        match self.emit_rows(&matches, true, |named, groups, lengths, _| {
             results.push(row(named, groups, lengths));
         }) {
             Ok(()) => Value::from(Bag::from(results)),
@@ -104,12 +104,15 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// [`Self::eval_rows`] passes its `row`, for a caller that keeps its rows in its own
     /// values. It does the same work and stops at the same point. `false` when matching
     /// stopped; the engine has recorded why.
+    /// `row` also gets each path pattern's whole path, in pattern order, with the elements that
+    /// no variable names, or `None` when the row has no path for it.
     pub fn visit_rows<F>(&self, matcher: &PathPatternMatch<StringGraphTypes>, row: F) -> bool
     where
         F: FnMut(
             &[(&str, GraphElement<'_, GT>)],
             &[(&str, Vec<GraphElement<'_, GT>>)],
             &[Option<usize>],
+            &[Option<&PathPatternNodes<GT>>],
         ),
     {
         let matcher = self.graph.convert_pathpattern_match(matcher);
@@ -160,7 +163,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         }
         if !counts_last_level(&matcher) {
             let matches = self.eval_matches(matcher).ok()?;
-            self.emit_rows(&matches, false, |_, _, _| {}).ok()?;
+            self.emit_rows(&matches, false, |_, _, _, _| {}).ok()?;
             return Some(matches.rows.len());
         }
         self.graph.set_pattern(0, 1);
@@ -205,7 +208,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             let mut unbound = false;
             self.eval_matches(matcher)
                 .and_then(|matches| {
-                    self.emit_rows(&matches, true, |named, _, _| {
+                    self.emit_rows(&matches, true, |named, _, _, _| {
                         let bound = named.iter().find(|(name, _)| *name == variable);
                         match (bound, &mut count.groups) {
                             (Some((_, element)), Some(groups)) => groups.add(element, 1),
@@ -265,6 +268,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             &[(&str, GraphElement<'_, GT>)],
             &[(&str, Vec<GraphElement<'_, GT>>)],
             &[Option<usize>],
+            &[Option<&PathPatternNodes<GT>>],
         ),
     {
         // decode binders to tuple keys for result tuples, path pattern by path pattern
@@ -293,6 +297,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         // The number of edges of each path pattern's path in a row: the length of its stored
         // path, read in O(1). A path's edges were charged when it was stored.
         let mut lengths: Vec<Option<usize>> = vec![None; matches.paths.len()];
+        let mut whole: Vec<Option<&PathPatternNodes<GT>>> = vec![None; matches.paths.len()];
         if matches.paths.iter().any(|p| p.slots.is_some()) {
             // A searched path pattern binds its variables by slot, not by position.
             let mut singles = vec![];
@@ -302,10 +307,12 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 let mut grouped: Vec<(&str, Vec<GraphElement<'_, GT>>)> = vec![];
                 for (p, (path, row)) in matches.paths.iter().zip(match_row).enumerate() {
                     lengths[p] = None;
+                    whole[p] = None;
                     let Some(nodes) = path.bindings.get_index(*row as usize) else {
                         continue;
                     };
                     lengths[p] = Some(nodes.tail.len());
+                    whole[p] = Some(nodes);
                     singles.clear();
                     groups.clear();
                     // Sorting the path's names into variables reads each one: charged first.
@@ -342,7 +349,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                         grouped.push((keys[p][index].as_str(), elements));
                     }
                 }
-                row(&named, &grouped, &lengths);
+                row(&named, &grouped, &lengths, &whole);
             }
             return Ok(());
         }
@@ -360,17 +367,19 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             {
                 elements.clear();
                 lengths[p] = None;
+                whole[p] = None;
                 if let Some(nodes) = path.bindings.get_index(*row as usize) {
                     debug_assert_eq!(keys[p].len(), nodes.len());
                     elements.extend(nodes.iter());
                     lengths[p] = Some(nodes.tail.len());
+                    whole[p] = Some(nodes);
                 }
             }
             let named: Vec<(&str, GraphElement<'_, GT>)> = firsts
                 .iter()
                 .filter_map(|(p, pos, name)| elements[*p].get(*pos).map(|e| (*name, e.clone())))
                 .collect();
-            row(&named, &[], &lengths);
+            row(&named, &[], &lengths, &whole);
         }
         Ok(())
     }
