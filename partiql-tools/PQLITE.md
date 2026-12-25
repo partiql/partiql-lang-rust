@@ -389,9 +389,9 @@ Reading a stored graph charges one unit of graph work per node, edge and payload
 decodes, nested values and graphs included, before it reads each one. A statement's reads must
 fit the budget together, and a statement charges each stored graph, by its table, row and place
 in the row, once: a join that reads a table again for each outer row charges each of its graphs
-once, not once per outer row, even if another process commits in between. Past the budget, the
-query fails with `the statement's stored-graph reads passed the limit of N units of graph work
-(--max-graph-bindings)`, at the same point every time.
+once, not once per outer row. Past the budget, the query fails with `the statement's stored-graph
+reads passed the limit of N units of graph work (--max-graph-bindings)`, at the same point every
+time.
 
 Writing counts the same units, and refuses a graph that needs more than the budget on its own:
 raise `--max-graph-bindings` together with `--max-graph-bytes`. So a graph stored with some
@@ -787,7 +787,7 @@ Each statement reads one snapshot of the file: all its tables, however often it 
 they were when it started. A write by another process during the statement does not change its rows
 and does not wait for it. While a statement is open, the file cannot reuse the space that writes
 free, so a query that runs long, or waits in the pager, can make the file grow. Quit the pager to
-close it.
+close it. A file can have at most 126 statements open at once, in all processes together.
 
 ### Files
 

@@ -204,7 +204,8 @@ impl std::fmt::Display for StorageError {
             StorageError::Heed(heed::Error::Mdb(heed::MdbError::MapFull)) => write!(
                 f,
                 "the database is full: it reached the size limit that --max-db-size sets. Start \
-                 pqlite with a larger one, such as --max-db-size 200G"
+                 pqlite with a larger one, such as --max-db-size 200G. If a query on this \
+                 file is still open, such as one in a pager, end it first: it holds freed space"
             ),
             StorageError::Heed(heed::Error::Mdb(heed::MdbError::DbsFull)) => write!(
                 f,
@@ -372,6 +373,9 @@ impl Drop for OpenEnv {
 
 /// The named-database handles are valid only while the env is alive, so they
 /// live together with it.
+///
+/// Use all `HeedDB`s of one file from one thread at a time. LMDB can mix up the tables that two
+/// threads open at once.
 #[derive(Debug)]
 pub struct HeedDB {
     env: OpenEnv,

@@ -2512,7 +2512,9 @@ fn a_full_database_says_so_and_keeps_its_rows() {
     let (code, _, err) = small("INSERT INTO t SELECT * FROM mem(100000, 2)");
     assert_eq!(code, Some(1));
     assert!(
-        err.contains("the database is full") && err.contains("--max-db-size 200G"),
+        err.contains("the database is full")
+            && err.contains("--max-db-size 200G")
+            && err.contains("still open"),
         "{err}"
     );
     let (_, out, _) = small("SELECT VALUE COUNT(*) FROM t");

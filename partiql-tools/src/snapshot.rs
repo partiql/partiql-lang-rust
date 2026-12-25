@@ -34,7 +34,10 @@ impl Deref for OwnedTxn {
 /// can take over. If this one opens a table after that, it can get the rows of another table. So
 /// [`Snapshot::table`] must open all tables of a statement before anything else in the process can
 /// open or end a transaction. A [`SnapshotTable`], which is all that a scan has, can't open one.
-/// For the same reason one thread at a time may start statements on a [`HeedDB`].
+/// That is enough: LMDB looks at a number's name and state only for a table's first read, which
+/// [`Snapshot::table`] does, and the transaction itself then keeps where the table's pages are.
+///
+/// Another thread could break this, so one thread at a time may use a [`HeedDB`]'s file.
 pub(crate) struct Snapshot {
     db: Arc<HeedDB>,
     txn: Arc<Mutex<OwnedTxn>>,

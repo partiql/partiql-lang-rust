@@ -1,5 +1,6 @@
 //! A statement reads the database as one commit left it, whatever other statements of this process
 //! or of another one commit meanwhile, and it lets go of that state when it ends.
+#![cfg(unix)]
 
 use std::io::Read;
 use std::path::{Path, PathBuf};

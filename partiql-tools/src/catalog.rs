@@ -442,20 +442,20 @@ pub(crate) const OVER_BUDGET: &str = "the graph work limit was reached";
 enum Rows {
     /// Its own buffer, refilled a chunk at a time from the statement's snapshot.
     Chunk(RowBlock, SnapshotTable),
-    /// The whole table as one snapshot had it. It is never refilled.
-    Snapshot(Arc<RowBlock>),
+    /// A copy of the whole table, made from the statement's snapshot. It is never refilled.
+    Whole(Arc<RowBlock>),
 }
 
 impl Rows {
     fn block(&self) -> &RowBlock {
         match self {
             Rows::Chunk(block, _) => block,
-            Rows::Snapshot(block) => block,
+            Rows::Whole(block) => block,
         }
     }
 }
 
-/// Streams a table one CHUNK_ROWS-sized buffer at a time, or a snapshot of it. `resume_after` is
+/// Streams a table one CHUNK_ROWS-sized buffer at a time, or a copy of all of it. `resume_after` is
 /// a keyset cursor (the real last key, not a counter) so chunk boundaries stay
 /// correct across the gaps that a DELETE leaves.
 pub(crate) struct HeedTableSource {
@@ -480,7 +480,7 @@ impl DataSource for HeedTableSource {
                 false
             }
             // Its one block is all there is
-            Rows::Snapshot(_) => true,
+            Rows::Whole(_) => true,
         };
         self.pos = 0;
         self.resume_after = None;
@@ -503,9 +503,9 @@ impl DataSource for HeedTableSource {
         let block = self.rows.block();
         let r = block.offsets[self.pos].clone();
         let row = &block.bytes[r.start as usize..r.end as usize];
-        // Each read of a snapshot's row charges the statement, a join's repeated reads included,
+        // Each read of a copied row charges the statement, a join's repeated reads included,
         // so a stored definition's queries cannot run for long on a small budget
-        if matches!(self.rows, Rows::Snapshot(_)) && !self.graphs.charge_hit(read_units(row)) {
+        if matches!(self.rows, Rows::Whole(_)) && !self.graphs.charge_hit(read_units(row)) {
             return Err(EngineError::ReaderError(OVER_BUDGET.to_string()));
         }
         // Safety: `row`'s string/bytes leaves are laundered into the arena, so
@@ -513,7 +513,7 @@ impl DataSource for HeedTableSource {
         // UntilNext` guarantees the engine won't hold a row past the next
         // `next_row` call (later consumers deep-copy), and a chunk is only
         // refilled in load_next_chunk on a subsequent `next_row` — so no live
-        // borrow aliases the buffer at refill. A snapshot's block is never
+        // borrow aliases the buffer at refill. A copy's block is never
         // refilled, and `self` keeps it alive as it keeps a chunk. See
         // deserialize_row_into's # Safety block.
         let origin = block.row_ids.get(self.pos).map(|&row| RowOrigin {
@@ -644,7 +644,7 @@ impl ExecutionCatalog for SnapshotCatalog {
         let (name, block) = entry.and_then(|id| self.tables.get(id)).ok_or_else(|| {
             EngineError::IllegalState("a scan of a table that is not in the snapshot".to_string())
         })?;
-        let rows = Rows::Snapshot(Arc::clone(block));
+        let rows = Rows::Whole(Arc::clone(block));
         Ok(Box::new(HeedTableSource::new(
             &self.db,
             &self.graphs,
