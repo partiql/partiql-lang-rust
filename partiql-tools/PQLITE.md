@@ -659,7 +659,8 @@ pqlite> SELECT r.name FROM GRAPH_TABLE (lineage
 - With `GROUP BY`, an aggregate or `DISTINCT`, every match before grouping, `HAVING` and `LIMIT`
   lights up, and the page says so. The same goes for:
   - the arms of a set operation, other than `OUTER UNION ALL` with no `LIMIT` and a pattern in each arm,
-  - `ORDER BY r LIMIT 1`, where `r` is the whole match and not one of its columns,
+  - `ORDER BY r LIMIT 1`, where `r` is a whole match, or a whole row of a subquery in `FROM`, and not
+    one of its columns,
   - a subquery that is the first item in `FROM`, and groups, has no list in its `SELECT`, or is used as
     a whole.
 - The page says why when it lights nothing, or not all. A query must have at least one graph pattern
@@ -667,8 +668,9 @@ pqlite> SELECT r.name FROM GRAPH_TABLE (lineage
   `WHERE` or `SELECT` do not light up. A query that took over 5 seconds is not run again, and the
   second run stops after 5 seconds.
 - A query lights nothing when it uses a whole match in `FROM`, `LET` or `WHERE`, as in `WHERE r = s`,
-  when a subquery anywhere in it returns, groups or sorts by one, or when it uses a match outside a
-  `FROM`. The columns of the query itself may show one, as in `SELECT r`.
+  when a subquery returns, groups or sorts by one, or when it uses a match outside a `FROM`. The
+  columns of the query itself may show one, as in `SELECT r`. A subquery that is the first item in
+  `FROM` may group by one or return it as `SELECT VALUE r`, if no other pattern is beside it.
 - A picture has at most 200 nodes and 400 edges, and says how many the graph has. It starts from the
   nodes that the last query matched, or from a sample. Click a node to see its properties and add up
   to 100 of its neighbors, until the page has 400 nodes.
