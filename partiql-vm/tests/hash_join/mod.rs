@@ -264,6 +264,9 @@ const FROM_QUERIES: &[&str] = &[
     "SELECT VALUE [t.id, r.id, s.id] FROM t FULL JOIN r ON <on>t.k = r.k<no> FULL JOIN s ON <on>s.v = r.v<no>",
     "SELECT VALUE [t.id, r.id, s.id] FROM t LEFT JOIN (r FULL JOIN s ON <on>r.v = s.v<no>) ON <on>t.k = r.k<no>",
     "SELECT VALUE [t.id, r.id] FROM t FULL JOIN r ON <on>t.k = r.k AND 1 / (r.id - t.id) < 9<no>",
+    "SELECT VALUE [t.id, a.k, r.id] FROM t, t.arr AS a FULL JOIN r ON <on>r.k = a.k<no>",
+    "SELECT VALUE [t.id, (SELECT VALUE [r.id, s.id] FROM r FULL JOIN s ON <on>r.v = s.v AND s.id < t.v<no>)] FROM t",
+    "SELECT VALUE [t.id, (SELECT VALUE [r.id, s.id] FROM r FULL JOIN s ON <on>r.v = s.v + t.v<no>)] FROM t",
     // Other conditions, before and after the key
     "SELECT VALUE [t.id, r.id] FROM t LEFT JOIN r ON <on>t.k = r.k AND r.id > t.v<no>",
     "SELECT VALUE [t.id, r.id] FROM t JOIN r ON <on>t.k = r.k AND r.id > t.v AND t.id < 9<no>",
@@ -383,6 +386,13 @@ fn errors_are_the_same() {
          AND 1 / r.v = 1<no>",
         "SELECT VALUE [t.id, r.k] FROM t LEFT JOIN r ON <on>CASE WHEN r.v = 0 THEN JSON('1') ELSE r.k END = t.id<no>",
         "SELECT VALUE [t.id, 1 / r.v] FROM t LEFT JOIN r ON <on>r.k = t.id<no>",
+        // A FULL JOIN reads each side again for the right rows
+        "SELECT VALUE [t.id, r.k] FROM none AS t FULL JOIN r ON <on>1 / r.v = 1 AND r.k = t.id<no>",
+        "SELECT VALUE [t.id, r.k] FROM none AS t FULL JOIN r ON <on>1 / r.v = t.id<no>",
+        "SELECT VALUE [t.id, r.k] FROM t FULL JOIN none AS r ON <on>4 / (t.id - 3) < 100 AND r.k = t.id<no>",
+        "SELECT VALUE [t.id, r.k] FROM t FULL JOIN r ON <on>1 / r.v = 1 AND r.k = t.id<no>",
+        "SELECT VALUE [t.id, r.k] FROM t FULL JOIN r ON <on>4 / (t.id - 3) < 100 AND r.k = t.id<no>",
+        "SELECT VALUE [t.id, r.k] FROM t FULL JOIN r ON <on>r.k = t.id AND 1 / r.v = 1<no>",
         // The same with an `IN`, whose sides fail too
         "SELECT VALUE t.id FROM t WHERE t.k IN <in>(SELECT VALUE 1 / r.v FROM r WHERE r.k = t.id)<ni>",
         "SELECT VALUE t.id FROM t WHERE t.k IN <in>(SELECT VALUE r.k FROM r WHERE 1 / r.v = t.id)<ni>",

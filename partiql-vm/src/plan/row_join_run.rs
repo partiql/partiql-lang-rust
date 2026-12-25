@@ -174,7 +174,7 @@ mod tests {
         // Key 0 has more rows than there are numbers, so its rows run the nested loop
         let other = table(400, |i| if i % 2 == 0 { 0 } else { i % 40 });
         let kept = table(250, |i| i % 45);
-        for join in ["JOIN", "LEFT JOIN"] {
+        for join in ["JOIN", "LEFT JOIN", "FULL JOIN"] {
             let run = |on: &str| {
                 let query = format!(
                     "SELECT t.n AS t, r.n AS r FROM {kept} AS t {join} {other} AS r ON {on}"
