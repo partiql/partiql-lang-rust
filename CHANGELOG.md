@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- partiql-graph, partiql-eval, partiql-vm (EXPERIMENTAL): a path `WHERE` that compares properties is tested as soon as its variables are bound, and fixed-length paths are matched without storing the shorter ones. `used()` can drop.
+- partiql-graph, partiql-eval, partiql-vm (EXPERIMENTAL): a path `WHERE` that compares properties is tested as soon as its variables are bound, and fixed-length paths are matched without storing the shorter ones. `used()` can drop ([#1030](https://github.com/partiql/partiql-lang-rust/pull/1030)).
 - partiql-vm (EXPERIMENTAL): `LEFT`, `INNER` and `RIGHT JOIN` with an equality in the `ON`, and `IN` over a subquery, use a hash join, so one side is read a few times, not once per row ([#1024](https://github.com/partiql/partiql-lang-rust/pull/1024)).
 - partiql-vm (EXPERIMENTAL): `GROUP BY` over many rows aggregates them as it reads them when enough keys repeat, so it no longer keeps every row. Results and their order are unchanged ([#1012](https://github.com/partiql/partiql-lang-rust/pull/1012)).
 - *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm: `_1`, `_2`, ... name the SELECT items that have no name, and items with a name no longer count: `SELECT a, COUNT(*)` gives `a` and `_1`, where it gave `a` and `_2` ([#1020](https://github.com/partiql/partiql-lang-rust/pull/1020)).
@@ -325,7 +325,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
-- partiql-eval: in the `(g MATCH ...)` form, `a.id` in the `WHERE` of a path reads the element `a` when it has no payload, not a global table named `a`.
+- partiql-eval: in the `(g MATCH ...)` form, `a.id` in the `WHERE` of a path reads the element `a` when it has no payload, not a global table named `a` ([#1030](https://github.com/partiql/partiql-lang-rust/pull/1030)).
 - pqlite (EXPERIMENTAL): the graph page names lit nodes that have others close by, and messages say `1 row`, not `1 rows` ([#1026](https://github.com/partiql/partiql-lang-rust/pull/1026)).
 - *BREAKING* partiql-eval: `IN` compares as `=` does, so `1.0 IN (1)` is true. `=` and `<>` treat NaN as partiql-vm does: equal to nothing at the top level, and to NaN inside a collection ([#1021](https://github.com/partiql/partiql-lang-rust/pull/1021)).
 - partiql-logical-planner: an aggregate in `FROM`, `ON`, `WHERE`, `GROUP BY`, `LIMIT` or another aggregate, such as `WHERE SUM(t.a) = 1`, is now a planning error, the new `AstTransformError::AggregateNotAllowed`. A debug build panicked ([#1016](https://github.com/partiql/partiql-lang-rust/pull/1016)).
