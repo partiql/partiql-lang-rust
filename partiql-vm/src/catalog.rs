@@ -328,6 +328,9 @@ impl Default for CompilationContext {
     }
 }
 
+/// The default of [`ExecutionContext::max_join_memory`]: 1 GiB (EXPERIMENTAL).
+pub const DEFAULT_MAX_JOIN_MEMORY: usize = 1 << 30;
+
 /// The attribute that [`ExecutionContext::with_match_elements`] adds to a match's row
 /// (EXPERIMENTAL). It starts with a NUL to stay clear of the names that queries use.
 pub const MATCH_ELEMENTS: &str = "\0elements";
@@ -352,6 +355,8 @@ pub struct ExecutionContext {
     catalogs: FxHashMap<CatalogId, Box<dyn ExecutionCatalog>>,
     table_functions: HashMap<String, Arc<dyn TableFunction>>,
     max_graph_bindings: usize,
+    /// [`ExecutionContext::max_join_memory`].
+    max_join_memory: usize,
     match_elements: bool,
     /// The query clock, or `None` for the system clock when the query starts.
     now: Option<partiql_value::DateTime>,
@@ -366,6 +371,7 @@ impl ExecutionContext {
             catalogs: FxHashMap::default(),
             table_functions: HashMap::new(),
             max_graph_bindings: partiql_graph::DEFAULT_MAX_GRAPH_BINDINGS,
+            max_join_memory: DEFAULT_MAX_JOIN_MEMORY,
             match_elements: false,
             now: None,
             max_json_steps: partiql_json::path::DEFAULT_MAX_JSON_STEPS,
@@ -414,6 +420,21 @@ impl ExecutionContext {
     /// The most work the graph matches of one run may do together.
     pub fn max_graph_bindings(&self) -> usize {
         self.max_graph_bindings
+    }
+
+    /// The same context, with `bytes` as the most memory that the hash joins of one query may use to keep rows and
+    /// keys (EXPERIMENTAL). A query past it still gives the same result, but reads the inner side of a join once per
+    /// batch of outer rows. It reads a batch, of 1,024 rows at first and then more, before it returns any of its rows.
+    /// The limit is split evenly between the tables and batches of the query's joins. It counts an estimate of what
+    /// each row and key takes, not what the allocator holds. The default is [`DEFAULT_MAX_JOIN_MEMORY`].
+    pub fn with_max_join_memory(mut self, bytes: usize) -> Self {
+        self.max_join_memory = bytes;
+        self
+    }
+
+    /// The most memory, in bytes, that the hash joins of one query may use to keep rows and keys (EXPERIMENTAL).
+    pub fn max_join_memory(&self) -> usize {
+        self.max_join_memory
     }
 
     /// The same context, where each row that a graph match gives has one more attribute,
