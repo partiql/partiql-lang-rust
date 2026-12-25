@@ -1198,7 +1198,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
             && fast_path_allowed()
             && msbfs::applies(self.program, &any, false).is_some();
         if fast {
-            self.run_selective(any, None)
+            self.select_paths(any, None, true)
         } else {
             self.run()
         }
@@ -1208,9 +1208,20 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
     /// §9.8 GR 12 and 13), in order of source, then of length. The sources are the nodes that
     /// match the first node pattern, or with `seeds`, those of `seeds` that match it.
     pub(crate) fn run_selective(
+        self,
+        prefix: SearchPrefix,
+        seeds: Option<Vec<GT::NodeId>>,
+    ) -> Result<PathPatternBinding<GT>, Stop> {
+        self.select_paths(prefix, seeds, false)
+    }
+
+    /// [`Self::run_selective`]. With `ends_only`, the query reads only the two ends of each path,
+    /// and [`msbfs::run`] may leave out what is between them.
+    fn select_paths(
         mut self,
         prefix: SearchPrefix,
         seeds: Option<Vec<GT::NodeId>>,
+        ends_only: bool,
     ) -> Result<PathPatternBinding<GT>, Stop> {
         let Some(Op::Node { node, .. }) = self.program.ops.get(HEAD).copied() else {
             return Err(self.graph.invalid_plan("a path pattern with no first node"));
@@ -1247,6 +1258,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
                 self.graph,
                 prefix.kind,
                 fast,
+                ends_only,
                 &heads,
                 select.targets.as_ref(),
             )? {

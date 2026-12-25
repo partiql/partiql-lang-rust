@@ -12,7 +12,7 @@
 //! path is then read from the target back with the same choice among tied parents: the
 //! smallest vertex, then its first edge.
 
-use super::{Batch, LaneMask, State};
+use super::{Batch, LaneMask};
 use crate::engine::{GraphEngine, Steps, Stop};
 use crate::plan::{
     DirectionFilter, LabelFilter, NodeMatch, SearchKind, TripleStepMatch, ValueFilter,
@@ -300,11 +300,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'_, GT, G, M> {
         // From the target back, the parents of each vertex that a returned path visits.
         let mut depth = middle + back.levels.len();
         let mut wanted: FxHashMap<GT::NodeId, u32> = FxHashMap::default();
-        let end = self.intern(State {
-            vertex: target.clone(),
-            pc: self.program.ops.len() - 1,
-            counts: smallvec![],
-        });
+        let end = self.intern(target, self.program.ops.len() - 1, smallvec![]);
         wanted.insert(target.clone(), end);
         self.ends[0].push(end);
         let levels = back.levels.into_iter().map(|links| (links, true));
@@ -325,11 +321,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'_, GT, G, M> {
                 if !every && self.parents.contains_key(&(child, 0)) {
                     continue;
                 }
-                let parent = self.intern(State {
-                    vertex: from.clone(),
-                    pc: meet.pc,
-                    counts: smallvec![0, count],
-                });
+                let parent = self.intern(from, meet.pc, smallvec![0, count]);
                 parents.insert(from.clone(), parent);
                 let mut edges: Vec<GT::EdgeId> = if backward && run.len() > 1 {
                     // Parallel edges count in the order `from` gives them, which `to` may not.

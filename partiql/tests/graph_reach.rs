@@ -230,6 +230,36 @@ fn reachability_equals_enumeration() {
 }
 
 #[test]
+fn the_ends_come_in_the_order_of_whole_paths() {
+    // `ANY` keeps the same pairs of endpoints and rebuilds each path. Reachability gives the
+    // same rows in the same order, for no more work.
+    let mut rng = StdRng::seed_from_u64(0x0011_0E4D);
+    let mut cheaper = 0;
+    for i in 0..200 {
+        let (graph, shape) = random_graph(&mut rng, 10);
+        let pattern = [
+            "TRAIL (a) -[]->+ (b)",
+            "TRAIL (a) -[]->* (b)",
+            "TRAIL (a WHERE a.id = 'n1') <-[]-* (b)",
+            "ACYCLIC (a) -[]->{2,} (b)",
+            "SIMPLE (a) -[]->+ (b)",
+            "WALK (a) -[]-> (t) (-[]-> () -[]->){0,3} (b)",
+        ][i % 6];
+        let rest = format!("{pattern} COLUMNS (a.id AS a, b.id AS b)) AS r");
+        let ends = format!("SELECT DISTINCT r.a, r.b FROM GRAPH_TABLE (g MATCH {rest}");
+        let paths = format!("SELECT r.a, r.b FROM GRAPH_TABLE (g MATCH ANY {rest}");
+        let ends_run = vm_runner::run_vm(&graph, true, LARGE, &ends);
+        let paths_run = vm_runner::run_vm(&graph, true, LARGE, &paths);
+        let rows = |r: Result<Value, _>| r.expect("rows").to_string();
+        let case = format!("{shape}: `{pattern}`");
+        assert_eq!(rows(ends_run.result), rows(paths_run.result), "{case}");
+        assert!(ends_run.used <= paths_run.used, "{case}");
+        cheaper += usize::from(ends_run.used < paths_run.used);
+    }
+    assert!(cheaper > 100, "{cheaper} cases did less work");
+}
+
+#[test]
 fn other_shapes_are_enumerated() {
     // The work is the same with the rewrite on and off, so it did not apply.
     let mut rng = StdRng::seed_from_u64(0x0011_0FF);
