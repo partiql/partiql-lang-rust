@@ -28,6 +28,7 @@ use crate::plan::EvaluationMode;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod duplicates;
 pub(crate) mod eval_expr_wrapper;
 pub mod evaluable;
 pub mod expr;

@@ -2,7 +2,9 @@
 //!
 //! [`List`], [`Bag`] and [`Tuple`] implement `PartialEq`, `Eq` and `Hash` with [`value_cmp`] and
 //! [`value_hash`], so that equal collections hash alike. Hash-based operators (`DISTINCT`,
-//! `GROUP BY`, the set operators) rely on that.
+//! `GROUP BY`, the set operators) rely on that. To them a `NULL` and a `MISSING` are one value, so
+//! partiql-eval makes each `MISSING` in a value `NULL` before it compares (`duplicates.rs`). Here
+//! they stay apart, so that `==` tells a result with one from a result with the other.
 //!
 //! [`value_cmp`] is `PartiQL`'s `eqg` (spec section 7.1.1) as a total order:
 //! - `NULL` equals `NULL` and `MISSING` equals `MISSING`, but not each other;

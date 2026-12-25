@@ -37,11 +37,8 @@ fn assert_same_limits(
         let limited = format!("{query} LIMIT {limit} OFFSET {offset}");
         let (rows, limited_ended) = run(table, strict, &limited);
         assert_eq!(limited_ended, ended, "{limited}, strict {strict}");
-        let expected: Vec<_> = all.iter().skip(*offset).take(*limit).collect();
-        assert!(
-            rows.iter().eq(expected.iter().copied()),
-            "{limited}, strict {strict}: {rows:?}, not {expected:?}"
-        );
+        let expected: Vec<_> = all.iter().skip(*offset).take(*limit).cloned().collect();
+        assert_eq!(rows, expected, "{limited}, strict {strict}");
     }
     ended.is_err()
 }
@@ -103,7 +100,9 @@ fn rows_in_order_and_ties() {
     };
     for key in [&(|n| n) as &dyn Fn(i64) -> i64, &|n| -n, &|_| 1, &|n| n % 7] {
         for order_by in ["t.a", "t.a DESC", "t.a, t.n DESC", "t.n % 3, t.a"] {
-            assert_same(&table(key), false, order_by);
+            for strict in [false, true] {
+                assert!(!assert_same(&table(key), strict, order_by));
+            }
         }
     }
 }
@@ -126,13 +125,75 @@ fn rows_are_dropped_many_times() {
     for key in keys {
         let (few, many) = (table(26_000, key), table(52_000, key));
         for order_by in ["t.a", "t.a DESC", "t.n % 5, t.a"] {
-            assert_same_limits(&few, false, order_by, &[(1, 0), (10, 5)]);
-            assert_same_limits(
-                &many,
+            let limits = [(1, 0), (10, 5)];
+            for strict in [false, true] {
+                assert!(!assert_same_limits(&few, strict, order_by, &limits));
+            }
+            let limits = [(1_024, 0), (1_023, 1), (1_500, 0)];
+            assert!(!assert_same_limits(&many, false, order_by, &limits));
+        }
+    }
+}
+
+/// A row whose sort key is MISSING ties with one whose key is NULL, and ties keep the order of the rows. In strict mode a
+/// path that finds no value is an error, also with a LIMIT.
+#[test]
+fn a_missing_sort_key_ties_with_null() {
+    let row = |n: i64, a: Option<Value>| {
+        let mut row = Tuple::from([("n", Value::from(n))]);
+        if let Some(a) = a {
+            row.insert("a", a);
+        }
+        Value::from(row)
+    };
+    let null = || Some(Value::Null);
+    let few = [
+        row(1, null()),
+        row(2, None),
+        row(3, Some(Value::from(1))),
+        row(4, null()),
+        row(5, None),
+        row(6, Some(Value::from(0))),
+        row(7, None),
+    ];
+    // More rows than the sorter holds. The first seven are the first of each kind of key.
+    let more = (8..20_000).map(|n| match n % 3 {
+        0 => row(n, null()),
+        1 => row(n, None),
+        _ => row(n, Some(Value::from(n))),
+    });
+    let many: Vec<_> = few.iter().cloned().chain(more).collect();
+    let few = Value::from(List::from(few.to_vec()));
+    let many = Value::from(List::from(many));
+    // From PartiQL Kotlin 1.9.0, over `few`
+    let expected: [(&str, [i64; 7]); 5] = [
+        ("t.a", [6, 3, 1, 2, 4, 5, 7]),
+        ("t.a DESC", [1, 2, 4, 5, 7, 3, 6]),
+        ("t.a NULLS FIRST", [1, 2, 4, 5, 7, 6, 3]),
+        ("t.a DESC NULLS LAST", [3, 6, 1, 2, 4, 5, 7]),
+        ("t.a, t.n DESC", [6, 3, 7, 5, 4, 2, 1]),
+    ];
+    for (order_by, expected) in expected {
+        let query = format!("SELECT VALUE t.n FROM g AS t ORDER BY {order_by}");
+        let numbers = |rows: &[i64]| -> Vec<_> {
+            let rows = rows.iter().map(|&n| Value::from(n));
+            rows.map(|n| format!("{n:?}")).collect()
+        };
+        for (limit, offset) in [(7, 0), (4, 0), (2, 3)] {
+            let (rows, ended) = run(
+                &few,
                 false,
-                order_by,
-                &[(1_024, 0), (1_023, 1), (1_500, 0)],
+                &format!("{query} LIMIT {limit} OFFSET {offset}"),
             );
+            assert_eq!(ended, Ok(()));
+            assert_eq!(rows, numbers(&expected[offset..][..limit]), "{order_by}");
+        }
+        assert!(!assert_same(&many, false, order_by), "{order_by}");
+        assert!(assert_same(&many, true, order_by), "{order_by}");
+        // A key that is NULL or MISSING comes first, and the first rows are those of `few`
+        if ["t.a DESC", "t.a NULLS FIRST"].contains(&order_by) {
+            let (rows, _) = run(&many, false, &format!("{query} LIMIT 5"));
+            assert_eq!(rows, numbers(&[1, 2, 4, 5, 7]), "{order_by}");
         }
     }
 }

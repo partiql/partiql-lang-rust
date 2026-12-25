@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-eval: `DISTINCT`, `GROUP BY`, `UNION`, `INTERSECT` and `EXCEPT` take a NULL and a MISSING as one value, bare or nested, as PartiQL Kotlin does ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
+- *BREAKING* partiql-eval: arithmetic on a datetime or interval and NULL is NULL. It was MISSING, or an error in strict mode ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
+- *BREAKING* partiql-eval: `OUTER EXCEPT` without `ALL` drops every row that is in the right side, not one row for each ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
+- *BREAKING* partiql-logical-planner: a path that is a `GROUP BY` key reads the key in `HAVING`, `ORDER BY`, `SELECT VALUE` and inside larger expressions. It was MISSING there ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
 - partiql-value, partiql-vm (EXPERIMENTAL): loading a graph with `GraphBuilder` takes less time and memory. So does reading a stored graph in pqlite ([#1032](https://github.com/partiql/partiql-lang-rust/pull/1032)).
 - partiql-vm (EXPERIMENTAL): `ORDER BY` with a `LIMIT` drops rows that cannot be in the result as it reads them, when it can, so it keeps fewer rows. Results are unchanged ([#1028](https://github.com/partiql/partiql-lang-rust/pull/1028)).
 - partiql-vm (EXPERIMENTAL): `LEFT`, `INNER` and `RIGHT JOIN` with an equality in the `ON`, and `IN` over a subquery, use a hash join, so one side is read a few times, not once per row ([#1024](https://github.com/partiql/partiql-lang-rust/pull/1024)).

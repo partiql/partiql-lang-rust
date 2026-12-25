@@ -144,8 +144,8 @@ was deleted.
   only in FROM, the single-binding implicit attribute, and `AmbiguousReference`.
 - INNER, LEFT, CROSS and comma joins are lateral; RIGHT and FULL joins are not.
 - Behaviour changes, each a fix:
-  - A SELECT item equal to a GROUP BY key reads that key's alias. It used to read its
-    own alias, which gave `unresolved var k`.
+  - After GROUP BY, an expression equal to a key, or a part of one, reads that key's alias
+    in SELECT, HAVING and ORDER BY. Subqueries in these clauses do not do this yet.
   - Aggregates in HAVING and ORDER BY reach the GROUP BY.
   - Unnamed SELECT items are named `_1`, `_2`, ... in order; items with a name do not count.
   - Set-operation subqueries in scalar position lower.

@@ -1,4 +1,5 @@
 use crate::error::EvaluationError;
+use crate::eval::duplicates::{without_missing, Row};
 use crate::eval::expr::{
     json_array_elements, refuse_json, value_type_name, CountRows, EvalExpr, RowCount,
 };
@@ -11,13 +12,12 @@ use partiql_value::{
 };
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Borrow;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
-use std::collections::HashSet;
 use std::fmt::{Debug, Formatter};
 
 use crate::env::basic::MapBindings;
@@ -578,7 +578,7 @@ pub trait AggregateFunction: Debug {
         state: &mut Option<Value>,
         seen: &mut FxHashMap<Value, ()>,
     ) {
-        match seen.entry(input_value.clone()) {
+        match seen.entry(without_missing(input_value).into_owned()) {
             Entry::Occupied(_) => {}
             Entry::Vacant(v) => {
                 v.insert(());
@@ -973,7 +973,7 @@ pub(crate) struct EvalGroupBy {
 
 // TODO: a key that is a bare number uses `Value`'s derived equality, so `1` and `1e0` are two
 // groups; spec section 7.1.1 groups them with `eqg`, as it does numbers nested in a key.
-type GroupKey = Vec<Value>;
+type GroupKey = Vec<Row<Value>>;
 type AggState = Vec<Option<Value>>;
 type DAggState = Vec<(Option<Value>, FxHashMap<Value, ()>)>;
 #[derive(Clone)]
@@ -1025,8 +1025,8 @@ impl EvalGroupBy {
         self.group
             .iter()
             .map(|expr| match expr.evaluate(bindings, ctx).as_ref() {
-                Missing => Value::Null,
-                val => val.clone(),
+                Missing => Row(Value::Null),
+                val => Row(val.clone()),
             })
             .collect()
     }
@@ -1058,7 +1058,7 @@ impl Evaluable for EvalGroupBy {
                     let v_as_tuple = v.as_datum_tuple_ref();
                     let group_key = self.group_key(&v_as_tuple, ctx);
                     // A key that holds a value of type JSON would be compared with the others
-                    if refuse_json_rows(group_key.iter(), ctx) {
+                    if refuse_json_rows(group_key.iter().map(|key| &key.0), ctx) {
                         return Missing;
                     }
                     let weight = match &self.weight {
@@ -1126,7 +1126,8 @@ impl Evaluable for EvalGroupBy {
                     .into_iter()
                     .map(|(group_key, state)| {
                         let CombinedState(agg_state, distinct_state, group_as) = state;
-                        let group = self.aliases.iter().cloned().zip(group_key);
+                        let keys = group_key.into_iter().map(|key| key.0);
+                        let group = self.aliases.iter().cloned().zip(keys);
 
                         // finalize all aggregates
                         let aggs_with_state = self.aggs.iter().zip(agg_state);
@@ -1703,7 +1704,7 @@ impl Evaluable for EvalDistinct {
         if refuse_json_rows(input_value.iter(), ctx) {
             return Missing;
         }
-        let values = input_value.into_iter().unique();
+        let values = input_value.into_iter().unique_by(|row| Row(row.clone()));
         match ordered {
             true => Value::from(values.collect::<List>()),
             false => Value::from(values.collect::<Bag>()),
@@ -1841,7 +1842,9 @@ impl Evaluable for EvalOuterUnion {
                 if refuse_json_rows(rows.iter(), ctx) {
                     return Missing;
                 }
-                rows.into_iter().unique().collect_vec()
+                rows.into_iter()
+                    .unique_by(|row| Row(row.clone()))
+                    .collect_vec()
             }
         };
         Value::from(Bag::from(vals))
@@ -1878,25 +1881,22 @@ impl Evaluable for EvalOuterIntersect {
         if refuse_json_rows(lhs.iter().chain(&rhs), ctx) {
             return Missing;
         }
-        let (lhs, rhs) = (lhs.into_iter(), rhs.into_iter());
-
         let bag: Bag = match self.setq {
             SetQuantifier::All => {
-                let mut lhs = lhs.counts();
-                Bag::from_iter(rhs.filter(|elem| match lhs.get_mut(elem) {
+                let mut lhs = lhs.iter().map(Row).counts();
+                let both = rhs.iter().filter(|elem| match lhs.get_mut(&Row(*elem)) {
                     Some(count) if *count > 0 => {
                         *count -= 1;
                         true
                     }
                     _ => false,
-                }))
+                });
+                both.cloned().collect()
             }
             SetQuantifier::Distinct => {
-                let lhs: HashSet<Value> = lhs.collect();
-                Bag::from_iter(
-                    rhs.filter(|elem| lhs.contains(elem))
-                        .collect::<HashSet<_>>(),
-                )
+                let lhs: FxHashSet<_> = lhs.iter().map(Row).collect();
+                let both = rhs.iter().filter(|elem| lhs.contains(&Row(*elem)));
+                both.unique_by(|elem| Row(*elem)).cloned().collect()
             }
         };
         Value::from(bag)
@@ -1933,19 +1933,27 @@ impl Evaluable for EvalOuterExcept {
         if refuse_json_rows(lhs.iter().chain(&rhs), ctx) {
             return Missing;
         }
-        let (lhs, rhs) = (lhs.into_iter(), rhs.into_iter());
-
-        let mut exclude = rhs.counts();
-        let excepted = lhs.filter(|elem| match exclude.get_mut(elem) {
-            Some(count) if *count > 0 => {
-                *count -= 1;
-                false
-            }
-            _ => true,
-        });
+        let mut exclude = rhs.iter().map(Row).counts();
         let vals = match self.setq {
-            SetQuantifier::All => excepted.collect_vec(),
-            SetQuantifier::Distinct => excepted.unique().collect_vec(),
+            // Each row of `rhs` takes away one that is equal
+            SetQuantifier::All => lhs
+                .iter()
+                .filter(|elem| match exclude.get_mut(&Row(*elem)) {
+                    Some(count) if *count > 0 => {
+                        *count -= 1;
+                        false
+                    }
+                    _ => true,
+                })
+                .cloned()
+                .collect_vec(),
+            // and here all of them (SQL:2023 part 2, 7.17)
+            SetQuantifier::Distinct => lhs
+                .iter()
+                .filter(|elem| !exclude.contains_key(&Row(*elem)))
+                .unique_by(|elem| Row(*elem))
+                .cloned()
+                .collect_vec(),
         };
         Value::from(Bag::from(vals))
     }

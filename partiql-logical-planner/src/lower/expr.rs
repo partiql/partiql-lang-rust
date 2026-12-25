@@ -39,7 +39,7 @@ impl Lowerer<'_> {
         self.check_property_expr(expr)?;
         // Lowering recurses here once per level of the query, so each arm is only a call: what an
         // arm needs is then on the stack only while that arm runs.
-        match expr {
+        let lowered = match expr {
             Expr::Lit(lit) => self.lower_lit(&lit.node),
             // A reference to an element variable of a graph match reads the current match.
             Expr::VarRef(var) if self.graph_element_vars.contains_key(&var.id) => {
@@ -81,7 +81,8 @@ impl Lowerer<'_> {
                 "error node in expression".into(),
             )),
             _ => Err(nyi("Unsupported expression")),
-        }
+        };
+        lowered.map(|lowered| cx.key_or(lowered))
     }
 
     fn lower_lit(&mut self, lit: &Lit) -> Result<ValueExpr> {
@@ -554,6 +555,7 @@ impl Lowerer<'_> {
             clause: Clause::AggregateArgument,
             aggregate_scope: None,
             select_aliases: None,
+            group_keys: &[],
             ..cx
         };
         let mut args = self.lower_call_args(&call.args, arg_cx)?;

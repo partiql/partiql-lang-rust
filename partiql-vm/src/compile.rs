@@ -694,6 +694,7 @@ impl<'q> Emitter<'q> {
         };
         match &limit.input {
             Op::Sort(sort) if limit.limit.is_some() => {
+                // The first `DecrOrJump` runs before the sorter is reset, so `rows_read` adds that row again
                 let top = TopRows {
                     counter_reg: limit.counter,
                     skip_reg: limit.offset.is_some().then_some(limit.skip),

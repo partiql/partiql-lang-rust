@@ -262,6 +262,44 @@ impl<const STRICT: bool, OnMissing: ArgShortCircuit> ArgChecker
     }
 }
 
+/// An [`ArgChecker`] for arithmetic. The types it takes are numbers, but a datetime or an interval with a NULL is NULL,
+/// and with a MISSING is MISSING, as in PartiQL Kotlin 1.9.0 (SQL:2023 part 2, 6.42 and 6.44).
+///
+/// TODO: arithmetic on datetimes and intervals. Without a NULL or MISSING it is a type mismatch here.
+#[derive(Debug)]
+pub(crate) struct MathArgChecker<const STRICT: bool> {}
+
+impl<const STRICT: bool> ArgChecker for MathArgChecker<STRICT> {
+    #[inline]
+    fn arg_check<'a>(
+        typ: &PartiqlShape,
+        arg: Cow<'a, Value>,
+    ) -> ArgCheckControlFlow<Value, Cow<'a, Value>> {
+        match arg.borrow() {
+            // The other operand decides
+            Value::DateTime(_) | Value::Interval(_) => ArgCheckControlFlow::Continue(arg),
+            _ => DefaultArgChecker::<STRICT, PropagateMissing<true>>::arg_check(typ, arg),
+        }
+    }
+
+    #[inline]
+    fn validate_args(args: Vec<Cow<'_, Value>>) -> Result<Vec<Cow<'_, Value>>, ArgValidateError> {
+        let not_a_number =
+            |arg: &&Cow<'_, Value>| matches!(arg.as_ref(), Value::DateTime(_) | Value::Interval(_));
+        match args.iter().find(not_a_number) {
+            None => Ok(args),
+            Some(arg) => Err(ArgValidateError {
+                message: format!(
+                    "no arithmetic on a value of type `{}`",
+                    value_type_name(arg)
+                ),
+                propagate: Missing,
+                refusal: None,
+            }),
+        }
+    }
+}
+
 /// The `=` of this engine: MISSING if either side is MISSING, else NULL if either is NULL, and deep equality
 /// for collections (spec section 7.1.1, which has no MISSING result). NaN equals nothing, but inside a
 /// collection it equals NaN, as a NULL there equals a NULL or a MISSING.
@@ -295,7 +333,6 @@ impl BindEvalExpr for EvalOpBinary {
             JsonComparisonArgChecker<DefaultArgChecker<STRICT, PropagateMissing<false>>>;
         type CompCheck<const STRICT: bool> =
             JsonComparisonArgChecker<ComparisonArgChecker<STRICT, PropagateMissing<true>>>;
-        type MathCheck<const STRICT: bool> = DefaultArgChecker<STRICT, PropagateMissing<true>>;
 
         // use DummyShapeBuilder, as we don't care about shape Ids for evaluation dispatch
         let mut bld = PartiqlNoIdShapeBuilder::default();
@@ -335,7 +372,7 @@ impl BindEvalExpr for EvalOpBinary {
         macro_rules! math {
             ($f:expr) => {{
                 let nums = type_numeric!(&mut bld);
-                create!(MathCheck<STRICT>, [nums.clone(), nums], $f)
+                create!(MathArgChecker<STRICT>, [nums.clone(), nums], $f)
             }};
         }
 
@@ -366,7 +403,7 @@ impl BindEvalExpr for EvalOpBinary {
                 // to a BIGINT (a DECIMAL rounded half to even, out of range an error) and AND the
                 // BIGINTs; until a case pins that, such an operand is not implemented.
                 let nums = type_numeric!(&mut bld);
-                EvalExprWrapper::create_checked::<{ STRICT }, 2, MathCheck<STRICT>>(
+                EvalExprWrapper::create_checked::<{ STRICT }, 2, MathArgChecker<STRICT>>(
                     BinaryValueExpr::default(),
                     [nums.clone(), nums],
                     args,
