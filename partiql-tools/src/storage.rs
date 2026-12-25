@@ -325,6 +325,9 @@ static OPEN_ENVS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
 /// An open LMDB environment, which the last one for its file closes. heed keeps every environment
 /// open until it is told to close it. On macOS one that is never closed leaves two of the system's
 /// semaphores behind for each file, until a restart, and the system has only so many.
+///
+/// Never keep a clone of the [`heed::Env`] in it: the file would stay open after the last drop, and
+/// heed would refuse to open it again.
 #[derive(Debug)]
 struct OpenEnv(Option<heed::Env>);
 
@@ -405,7 +408,8 @@ impl HeedDB {
 
         // SAFETY: NO_SUB_DIR only changes the on-disk layout (single file vs.
         // directory). The dangerous flags (NO_SYNC / NO_META_SYNC / NO_LOCK)
-        // are not set, and heed opens each env path at most once per process.
+        // are not set, and heed has each env path open at most once at a time in a
+        // process: `OpenEnv` closes one under the lock that it opens them under.
         let env = unsafe {
             let mut options = heed::EnvOpenOptions::new();
             options.map_size(steps * MAP_SIZE_STEP).max_dbs(MAX_DBS);
@@ -1019,6 +1023,23 @@ mod tests {
             }
         });
         assert!(!is_open());
+    }
+
+    #[test]
+    fn a_closed_file_opens_with_another_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.pqlite");
+        let first = HeedDB::open_sized(&path, MAP_SIZE_STEP).unwrap();
+        let refused = HeedDB::open_sized(&path, 2 * MAP_SIZE_STEP);
+        assert!(matches!(
+            refused,
+            Err(StorageError::Heed(heed::Error::BadOpenOptions { .. }))
+        ));
+        // The error holds the environment too
+        drop(refused);
+        drop(first);
+        let again = HeedDB::open_sized(&path, 2 * MAP_SIZE_STEP).unwrap();
+        assert_eq!(again.env().info().map_size, 2 * MAP_SIZE_STEP);
     }
 
     /// Open a DB and bootstrap `_tables` so user-table creates can proceed.

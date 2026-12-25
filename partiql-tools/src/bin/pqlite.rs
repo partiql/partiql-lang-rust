@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::io::{IsTerminal, Read, Write};
 use std::str::SplitWhitespace;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use partiql_tools::graph_cache::DEFAULT_GRAPH_CACHE_BYTES;
 use partiql_tools::highlight::{color_enabled, PqliteHighlighter};
@@ -272,10 +273,8 @@ fn main() {
                 &mut stderr,
                 &mut |_, _| {},
             ) {
-                let _ = writeln!(stderr, "{e}");
-                // An exit drops nothing, and the drop closes the database
-                drop(session);
-                std::process::exit(1);
+                report(&e, &mut stderr);
+                fail(session);
             }
         }
         CliCommand::Open { db, no_color } => {
@@ -283,8 +282,7 @@ fn main() {
             if std::io::stdin().is_terminal() {
                 run_repl(&mut session, &db, color_enabled(no_color), None);
             } else if !run_stdin(&mut session) {
-                drop(session);
-                std::process::exit(1);
+                fail(session);
             }
         }
         CliCommand::Graph {
@@ -306,6 +304,16 @@ fn main() {
             clap_complete::generate(shell, &mut command, bin_name, &mut std::io::stdout());
         }
     }
+    // The REPL ends without an error, also then
+    if nothing_reads() {
+        std::process::exit(SIGPIPE_STATUS);
+    }
+}
+
+/// Ends pqlite after an error. An exit drops nothing, and it is the drop that closes the database.
+fn fail(session: PqliteSession) -> ! {
+    drop(session);
+    std::process::exit(if nothing_reads() { SIGPIPE_STATUS } else { 1 })
 }
 
 /// Opens the database file, or ends the process: a session that silently keeps nothing would be worse.
@@ -415,7 +423,7 @@ fn dispatch(
                     OutputFormat::None => Ok(()),
                     format => Err(format!("no way to write rows as {format}").into()),
                 })
-                .map_err(end_if_nothing_reads)?;
+                .inspect_err(|e| note_if_nothing_reads(e.as_ref()))?;
             Ok((Some(footer.row_count), footer.timing))
         }
         RunOutcome::Statement(outcome) => {
@@ -499,14 +507,29 @@ impl<W: Write> Write for Output<W> {
     }
 }
 
-/// Ends pqlite without a message if `e` is that nothing reads its output any more, as in
-/// `pqlite exec "..." | head`, with the status of a process that SIGPIPE ends.
-fn end_if_nothing_reads(e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+/// The status of a process that SIGPIPE ends.
+const SIGPIPE_STATUS: i32 = 128 + 13;
+
+/// Whether nothing reads the output any more, as in `pqlite exec "..." | head`. pqlite then ends
+/// without a message, with [`SIGPIPE_STATUS`].
+static NOTHING_READS: AtomicBool = AtomicBool::new(false);
+
+fn nothing_reads() -> bool {
+    NOTHING_READS.load(Ordering::Relaxed)
+}
+
+fn note_if_nothing_reads(e: &(dyn std::error::Error + 'static)) {
     let io_error = e.downcast_ref::<std::io::Error>();
     if io_error.is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) {
-        std::process::exit(128 + 13);
+        NOTHING_READS.store(true, Ordering::Relaxed);
     }
-    e
+}
+
+/// Writes a statement's error, but not that nothing reads the output.
+fn report(e: &str, stderr: &mut dyn Write) {
+    if !nothing_reads() {
+        let _ = writeln!(stderr, "{e}");
+    }
 }
 
 struct PqlitePrompt;
@@ -943,7 +966,7 @@ fn handle_entry_at(
     let outcome = match result {
         Ok(()) => EntryOutcome::Continue,
         Err(e) => {
-            let _ = writeln!(stderr, "{e}");
+            report(&e, stderr);
             EntryOutcome::Failed
         }
     };
@@ -1026,8 +1049,9 @@ fn run_repl(
                 let _ = line_editor.sync_history();
                 interrupt::reset();
                 match handle_entry(session, &mut viewer, &buffer, &mut stdout, &mut stderr) {
-                    EntryOutcome::Continue | EntryOutcome::Failed => {}
                     EntryOutcome::Quit => break,
+                    EntryOutcome::Failed if nothing_reads() => break,
+                    EntryOutcome::Continue | EntryOutcome::Failed => {}
                 }
             }
             Ok(Signal::CtrlC) => {
