@@ -17,6 +17,7 @@ mod lexer;
 pub mod row_codec;
 mod row_edit;
 pub mod session;
+mod snapshot;
 pub mod storage;
 pub mod viewer;
 

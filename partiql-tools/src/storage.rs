@@ -58,7 +58,7 @@ type TablesDb = heed::Database<heed::types::Str, heed::types::Bytes>;
 /// numeric order.
 type RowKey = heed::types::Bytes;
 
-type RowDb = heed::Database<RowKey, heed::types::Bytes>;
+pub(crate) type RowDb = heed::Database<RowKey, heed::types::Bytes>;
 
 /// The key of a table's write count is this and the table's name, in the unnamed database.
 const WRITES_KEY_PREFIX: &[u8] = b"\0w";
@@ -304,6 +304,8 @@ impl HeedDB {
                 .open(&normalized)?
         };
 
+        // As before every write
+        env.clear_stale_readers()?;
         let mut wtxn = env.write_txn()?;
         // `create_database` is idempotent.
         let default_db = env.create_database(&mut wtxn, None)?;
@@ -345,7 +347,7 @@ impl HeedDB {
         if name == PROPERTY_GRAPHS_DB {
             return Err(StorageError::SystemTableReadOnly(name.to_string()));
         }
-        let mut wtxn = self.env.write_txn()?;
+        let mut wtxn = self.write_txn()?;
         // Tables and property graphs share one namespace (SQL/PGQ §11.19 NOTE 157)
         if let Some(graphs) = self.property_graphs_ro(&wtxn)? {
             if graphs.get(&wtxn, name)?.is_some() {
@@ -420,7 +422,7 @@ impl HeedDB {
         system_row: &[u8],
     ) -> Result<(), StorageError> {
         Self::guard_name(name)?;
-        let mut wtxn = self.env.write_txn()?;
+        let mut wtxn = self.write_txn()?;
         self.refuse_newer_schema(&wtxn)?;
         let all_tables = self
             .tables_ro(&wtxn)?
@@ -459,7 +461,7 @@ impl HeedDB {
     /// Removes the property graph `name`.
     pub fn drop_property_graph(&self, name: &str) -> Result<(), StorageError> {
         Self::guard_name(name)?;
-        let mut wtxn = self.env.write_txn()?;
+        let mut wtxn = self.write_txn()?;
         self.refuse_newer_schema(&wtxn)?;
         let deleted = match self.property_graphs_ro(&wtxn)? {
             Some(graphs) => graphs.delete(&mut wtxn, name)?,
@@ -486,7 +488,7 @@ impl HeedDB {
         if is_system_table(name) {
             return Err(StorageError::SystemTableReadOnly(name.to_string()));
         }
-        let mut wtxn = self.env.write_txn()?;
+        let mut wtxn = self.write_txn()?;
         // Catalog membership defines existence for reads (see `open_table`), so
         // the append path checks it too: a table absent from `_tables` is not
         // appendable, matching what a subsequent SELECT would see. `_tables`
@@ -549,7 +551,7 @@ impl HeedDB {
         if is_system_table(name) {
             return Err(StorageError::SystemTableReadOnly(name.to_string()));
         }
-        let mut wtxn = self.env.write_txn()?;
+        let mut wtxn = self.write_txn()?;
         let table = self.open_table(&wtxn, name)?;
         if self.table_version(&wtxn, name)? != *version {
             return Ok(false);
@@ -606,7 +608,7 @@ impl HeedDB {
         if is_system_table(name) {
             return Err(StorageError::SystemTableReadOnly(name.to_string()));
         }
-        let mut wtxn = self.env.write_txn()?;
+        let mut wtxn = self.write_txn()?;
         self.refuse_newer_schema(&wtxn)?;
         if let Some(graphs) = self.property_graphs_ro(&wtxn)? {
             if graphs.get(&wtxn, name)?.is_some() {
@@ -635,6 +637,18 @@ impl HeedDB {
         self.count_write(&mut wtxn, name)?;
         self.stamp(&mut wtxn, ROW_CHANGES_SCHEMA_VERSION)?;
         Ok(wtxn.commit()?)
+    }
+
+    /// A write transaction. First it frees the reads that a process left open when it died, since
+    /// LMDB can't use the pages again that were freed after them.
+    fn write_txn(&self) -> Result<heed::RwTxn<'_>, StorageError> {
+        self.env.clear_stale_readers()?;
+        Ok(self.env.write_txn()?)
+    }
+
+    /// A read transaction that keeps the environment open, for [`crate::snapshot::Snapshot`].
+    pub(crate) fn owned_read_txn(&self) -> Result<heed::RoTxn<'static>, StorageError> {
+        Ok(self.env.clone().static_read_txn()?)
     }
 
     /// Drop the returned txn to release the read snapshot.
@@ -749,7 +763,7 @@ impl HeedDB {
     /// version now on disk (>= requested) so the caller can detect a concurrent
     /// newer stamp and reject the DB.
     pub fn set_schema_version(&self, version: u32) -> Result<u32, StorageError> {
-        let mut wtxn = self.env.write_txn()?;
+        let mut wtxn = self.write_txn()?;
         let version = self.stamp(&mut wtxn, version)?;
         wtxn.commit()?;
         Ok(version)
@@ -799,6 +813,15 @@ impl HeedDB {
         let key = row_id.to_be_bytes();
         tbl.put(&mut wtxn, &key[..], payload).unwrap();
         self.count_write(&mut wtxn, table).unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    /// List `name` as a table, without the table.
+    #[cfg(test)]
+    pub fn inject_name_for_tests(&self, name: &str) {
+        let mut wtxn = self.env.write_txn().unwrap();
+        let tables = self.tables_ro(&wtxn).unwrap().unwrap();
+        tables.put(&mut wtxn, name, &[]).unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -1419,6 +1442,7 @@ mod tests {
                 "open_table_for_append",
                 "change_rows",
                 "drop_table",
+                "write_txn",
                 "count_write",
                 "set_schema_version",
                 "stamp",

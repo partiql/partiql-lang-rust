@@ -382,8 +382,7 @@ table. A table and a property graph cannot share a name.
 
 pqlite stores the definition, not the graph. A statement that names the graph uses the graph that
 its tables' rows make in the statement's snapshot, and has it before it runs. The property graphs of
-one statement all see one snapshot of the tables. A table that the statement also reads directly
-is read later, so it can have rows that another process added in between.
+one statement, and the tables that it also reads directly, all come from that one snapshot.
 
 A session keeps the graphs it builds, so in the REPL the second query of a graph costs only its
 match. Each statement checks a kept graph in its own snapshot. It builds the graph again if the
@@ -600,6 +599,14 @@ The first DROP TABLE, or UPDATE or DELETE that changes a row, stamps the file wi
 so an older pqlite refuses to open it. An older pqlite that already has the file open does not count
 the writes, so it can keep using a graph from before the change. Close it first.
 
+**Snapshots**
+
+Each statement reads one snapshot of the file: all its tables, however often it scans them, are as
+they were when it started. A write by another process during the statement does not change its rows
+and does not wait for it. While a statement is open, the file cannot reuse the space that writes
+free, so a query that runs long, or waits in the pager, can make the file grow. Quit the pager to
+close it.
+
 **Files**
 
 ```
@@ -643,6 +650,7 @@ partiql-tools/
 │   ├── storage.rs              # HeedDB: LMDB env, tables, writers
 │   ├── catalog.rs              # HeedTableSource (chunked reader), metadata
 │   ├── row_codec.rs            # tagged binary row format
+│   ├── snapshot.rs             # one read snapshot of the file for each statement
 │   ├── row_edit.rs             # changes one value of an encoded row, for UPDATE
 │   ├── common.rs               # parse/lower helpers; mem, table-function stubs
 │   ├── ingest.rs               # read, stdin, exec, curl: JSON/Ion decoder and byte sources
@@ -675,7 +683,7 @@ Full stack from REPL down to disk:
 
 • Execution: Wired the read-only bytecode VM into pqlite's write path via a session-owned dispatcher that drains query rows into the writer.
 
-• Engine: LMDB-backed read/write pipelines. Created a bounded 64-row streaming reader that uses a keyset resume cursor across the read path.
+• Engine: LMDB-backed read/write pipelines. Created a bounded 64-row streaming reader that uses a keyset resume cursor across the read path. All the reads of one statement share one LMDB snapshot.
 
 • Storage: Custom zero-allocation self-describing tagged binary row codec covering the full PartiQL value space.
 

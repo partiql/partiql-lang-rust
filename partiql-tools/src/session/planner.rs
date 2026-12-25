@@ -17,7 +17,8 @@ use crate::session::engine_error::engine_error;
 use crate::session::outcome::DebugCapture;
 use crate::session::property_graph;
 use crate::session::GraphSettings;
-use crate::storage::{HeedDB, StorageError};
+use crate::snapshot::Snapshot;
+use crate::storage::StorageError;
 
 /// Bundles `HeedCompilationCatalog` with the existing `TableFnCompilationCatalog`
 /// under `PlanCompiler`'s single `"default"` catalog name. Also records the
@@ -64,7 +65,7 @@ impl partiql_vm::CompilationCatalog for CombinedCatalog {
 pub(super) fn build_compiled(
     logical: &partiql_logical::LogicalPlan<partiql_logical::BindingsOp>,
     debug: &DebugFlags,
-    db: Option<Arc<HeedDB>>,
+    snapshot: Option<Arc<Snapshot>>,
     capture: &mut DebugCapture,
 ) -> Result<(partiql_vm::CompiledPlan, CatalogId), Box<dyn std::error::Error>> {
     if debug.plan {
@@ -77,7 +78,7 @@ pub(super) fn build_compiled(
     let unresolved_table_name: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let combined = CombinedCatalog {
         table_fns: common::TableFnCompilationCatalog::new(column_names),
-        heed: db.map(HeedCompilationCatalog::new),
+        heed: snapshot.map(HeedCompilationCatalog::new),
         unresolved_table_name: Arc::clone(&unresolved_table_name),
     };
     let catalog: Arc<dyn partiql_vm::CompilationCatalog> = Arc::new(combined);
@@ -111,7 +112,7 @@ pub(super) fn build_compiled(
 /// session's cache of decoded graphs. The property graphs it reads are built here, once each
 /// whatever rows the statement reaches, within the same budget.
 pub(super) fn build_exec_context(
-    db: Option<Arc<HeedDB>>,
+    snapshot: Option<Arc<Snapshot>>,
     catalog_id: CatalogId,
     compiled: &partiql_vm::CompiledPlan,
     graphs: &GraphSettings,
@@ -135,16 +136,16 @@ pub(super) fn build_exec_context(
         Arc::new(crate::ingest::JsonIonTableFunction::curl()),
     );
 
-    if let Some(db) = db {
+    if let Some(snapshot) = snapshot {
         let read = GraphRead::new(graphs.max_graph_bindings())
             .with_cache(Arc::clone(graphs.graph_cache()))
             .with_build_threads(graphs.build_threads());
         let read = Arc::new(read);
         let scans = compiled.scans_for_catalog(catalog_id);
         let entries = scans.iter().map(|(_, entry, _)| entry).collect();
-        let property_graphs = property_graph::build(&db, &entries, &read)?;
+        let property_graphs = property_graph::build(&snapshot, &entries, &read)?;
         let mut heed_exec =
-            HeedExecutionCatalog::new(db, read).with_property_graphs(property_graphs);
+            HeedExecutionCatalog::new(snapshot, read).with_property_graphs(property_graphs);
         heed_exec.prepare(&scans);
         exec_context.add_catalog(catalog_id, Box::new(heed_exec));
     }
@@ -170,17 +171,16 @@ pub(super) enum BagSource {
 }
 
 /// Compile the source plan, run it, and buffer every result row into owned
-/// bytes. The source is fully drained here — before any caller opens a write
-/// txn — because a streaming source holds a read txn open across iteration, and
-/// LMDB rejects opening a table handle in a write txn while one is live
-/// (MDB_BAD_DBI). Returns the buffered rows, the compile time, and the exec
+/// bytes. The source is fully drained and `snapshot` closed here, before any
+/// caller opens a write txn, because LMDB fails a write whose table handles a
+/// read txn that ends meanwhile had too (MDB_BAD_DBI). Returns the buffered rows, the compile time, and the exec
 /// start instant so the caller can finish timing after its own write + commit.
 pub(super) fn drain_source_rows(
     query: &partiql_logical::LogicalPlan<partiql_logical::BindingsOp>,
     bag: BagSource,
     debug: &DebugFlags,
     graphs: &GraphSettings,
-    db: &Arc<HeedDB>,
+    snapshot: Arc<Snapshot>,
     capture: &mut DebugCapture,
 ) -> Result<DrainedSource, Box<dyn std::error::Error>> {
     let mut rows: Vec<Vec<u8>> = Vec::new();
@@ -189,7 +189,8 @@ pub(super) fn drain_source_rows(
         rows.push(encoded.to_vec());
         Ok(())
     };
-    let (compile, start, schema) = drain_source(query, bag, debug, graphs, db, capture, push)?;
+    let (compile, start, schema) =
+        drain_source(query, bag, debug, graphs, snapshot, capture, push)?;
     Ok((rows, compile, start, schema))
 }
 
@@ -199,16 +200,17 @@ pub(super) fn drain_source(
     bag: BagSource,
     debug: &DebugFlags,
     graphs: &GraphSettings,
-    db: &Arc<HeedDB>,
+    snapshot: Arc<Snapshot>,
     capture: &mut DebugCapture,
     mut push: impl FnMut(&[u8]) -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<Drained, Box<dyn std::error::Error>> {
     let compile_start = Instant::now();
-    let (compiled, catalog_id) = build_compiled(query, debug, Some(Arc::clone(db)), capture)?;
+    let (compiled, catalog_id) =
+        build_compiled(query, debug, Some(Arc::clone(&snapshot)), capture)?;
     let compile_time = compile_start.elapsed();
 
     let exec_start = Instant::now();
-    let exec_context = build_exec_context(Some(Arc::clone(db)), catalog_id, &compiled, graphs)?;
+    let exec_context = build_exec_context(Some(snapshot), catalog_id, &compiled, graphs)?;
     let mut vm = partiql_vm::PartiQLVM::new(compiled, &exec_context)
         .map_err(|e| format!("Execution setup error: {:?}", e))?;
 

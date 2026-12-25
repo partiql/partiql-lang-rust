@@ -24,6 +24,7 @@ use crate::session::planner::{self, BagSource};
 use crate::session::property_graph;
 use crate::session::syntax_error::syntax_errors;
 use crate::session::GraphSettings;
+use crate::snapshot::Snapshot;
 use crate::storage::{self, HeedDB, RowChange, StorageError};
 
 /// Result of dispatching a statement. Queries hand back a `QueryHandle` so the
@@ -133,12 +134,34 @@ struct StatementCtx<'a> {
     debug: &'a DebugFlags,
     graphs: &'a GraphSettings,
     db: Option<&'a Arc<HeedDB>>,
+    /// What the statement was planned from and reads. A write closes it before it opens its
+    /// transaction.
+    snapshot: Option<Arc<Snapshot>>,
     parse_time: Duration,
     lower_time: Duration,
     capture: &'a mut DebugCapture,
 }
 
+/// The snapshot that a statement on `db` reads.
+fn open_snapshot(
+    db: Option<&Arc<HeedDB>>,
+) -> Result<Option<Arc<Snapshot>>, Box<dyn std::error::Error>> {
+    let snapshot = db.map(Snapshot::new).transpose();
+    Ok(snapshot.map_err(|e| format!("Error: {e}"))?)
+}
+
 impl StatementCtx<'_> {
+    /// The statement's snapshot, or a new one of `db` once that is taken.
+    fn take_snapshot(
+        &mut self,
+        db: &Arc<HeedDB>,
+    ) -> Result<Arc<Snapshot>, Box<dyn std::error::Error>> {
+        match self.snapshot.take() {
+            Some(snapshot) => Ok(snapshot),
+            None => Ok(Snapshot::new(db).map_err(|e| format!("Error: {e}"))?),
+        }
+    }
+
     fn timing(&self, compile: Duration, exec: Duration) -> StatementTiming {
         StatementTiming {
             parse: self.parse_time,
@@ -210,8 +233,10 @@ pub(super) fn execute_statement_silent(
     db: Arc<HeedDB>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut capture = DebugCapture::default();
-    let catalog = common::create_planner_catalog(Some(Arc::clone(&db)));
+    let snapshot = open_snapshot(Some(&db))?;
+    let catalog = common::create_planner_catalog(snapshot.clone());
     let statement = common::lower_statement(&*catalog, stmt).map_err(|e| lower_error(&e))?;
+    drop(catalog);
 
     let graphs = GraphSettings::default();
     let mut ctx = StatementCtx {
@@ -219,6 +244,7 @@ pub(super) fn execute_statement_silent(
         debug,
         graphs: &graphs,
         db: Some(&db),
+        snapshot,
         parse_time: Duration::ZERO,
         lower_time: Duration::ZERO,
         capture: &mut capture,
@@ -247,10 +273,13 @@ fn dispatch(
     parse_time: Duration,
     capture: &mut DebugCapture,
 ) -> Result<RunOutcome, Box<dyn std::error::Error>> {
-    let catalog = common::create_planner_catalog(db.cloned());
+    let snapshot = open_snapshot(db)?;
+    let catalog = common::create_planner_catalog(snapshot.clone());
 
     let lower_start = Instant::now();
     let statement = common::lower_statement(&*catalog, stmt).map_err(|e| lower_error(&e))?;
+    // It has the snapshot too
+    drop(catalog);
     let lower_time = lower_start.elapsed();
 
     let mut ctx = StatementCtx {
@@ -258,6 +287,7 @@ fn dispatch(
         debug,
         graphs,
         db,
+        snapshot,
         parse_time,
         lower_time,
         capture,
@@ -287,8 +317,21 @@ fn dispatch_write(
             targets,
             query,
         } => exec_update(table_name, &targets, &query, ctx),
-        LogicalStatement::CreateTable { table_name } => exec_create_table(table_name, ctx),
         LogicalStatement::CreatePropertyGraph(def) => exec_create_property_graph(&def, ctx),
+        // The others read nothing before they write
+        other => {
+            ctx.snapshot = None;
+            exec_ddl(other, ctx)
+        }
+    }
+}
+
+fn exec_ddl(
+    statement: LogicalStatement,
+    ctx: &mut StatementCtx<'_>,
+) -> Result<StatementOutcome, Box<dyn std::error::Error>> {
+    match statement {
+        LogicalStatement::CreateTable { table_name } => exec_create_table(table_name, ctx),
         LogicalStatement::DropPropertyGraph { name } => exec_drop_property_graph(name, ctx),
         LogicalStatement::DropTable { table_name } => exec_drop_table(table_name, ctx),
         other => Err(format!("unsupported statement: {other:?}").into()),
@@ -303,10 +346,10 @@ fn compile_query(
     ctx: &mut StatementCtx<'_>,
 ) -> Result<QueryHandle, Box<dyn std::error::Error>> {
     let compile_start = Instant::now();
+    let snapshot = ctx.snapshot.take();
     let (compiled, catalog_id) =
-        planner::build_compiled(&plan, ctx.debug, ctx.db.cloned(), ctx.capture)?;
-    let exec_context =
-        planner::build_exec_context(ctx.db.cloned(), catalog_id, &compiled, ctx.graphs)?;
+        planner::build_compiled(&plan, ctx.debug, snapshot.clone(), ctx.capture)?;
+    let exec_context = planner::build_exec_context(snapshot, catalog_id, &compiled, ctx.graphs)?;
     let vm = partiql_vm::PartiQLVM::new(compiled, &exec_context)
         .map_err(|e| format!("Execution setup error: {:?}", e))?;
     let compile_time = compile_start.elapsed();
@@ -342,12 +385,13 @@ fn exec_ctas(
     crate::row_codec::serialize_name_row(&[&key], &mut tables_value)
         .map_err(|e| format!("Error: {}", e))?;
 
+    let snapshot = ctx.take_snapshot(db)?;
     let (rows, compile_time, exec_start, schema) = planner::drain_source_rows(
         &query,
         BagSource::Value,
         ctx.debug,
         ctx.graphs,
-        db,
+        snapshot,
         ctx.capture,
     )?;
     if schema > 0 {
@@ -405,12 +449,13 @@ fn exec_insert(
         .db
         .ok_or("Error: The `--db <PATH>` option is required for INSERT.")?;
 
+    let snapshot = ctx.take_snapshot(db)?;
     let (rows, compile_time, exec_start, schema) = planner::drain_source_rows(
         &query,
         BagSource::Rows,
         ctx.debug,
         ctx.graphs,
-        db,
+        snapshot,
         ctx.capture,
     )?;
     if schema > 0 {
@@ -531,18 +576,15 @@ fn change_rows<T>(
     let error = |e: StorageError| format!("Error: {e}");
 
     for _ in 0..MAX_CHANGE_TRIES {
-        // A block, since no read transaction may be open when the write opens the table
-        let version = {
-            let rtxn = db.read_txn().map_err(error)?;
-            db.table_version(&rtxn, &key).map_err(error)?
-        };
+        let snapshot = ctx.take_snapshot(db)?;
+        let version = db.table_version(&snapshot.txn(), &key).map_err(error)?;
         let mut edits: Vec<T> = Vec::new();
         let (compile_time, exec_start, schema) = planner::drain_source(
             query,
             BagSource::Value,
             ctx.debug,
             ctx.graphs,
-            db,
+            snapshot,
             ctx.capture,
             |encoded| {
                 edits.push(read(encoded)?);
@@ -612,7 +654,8 @@ fn exec_create_property_graph(
         .db
         .ok_or("Error: The `--db <PATH>` option is required for CREATE PROPERTY GRAPH.")?;
     let exec_start = Instant::now();
-    property_graph::create(db, create, def).map_err(|e| format!("Error: {e}"))?;
+    let snapshot = ctx.take_snapshot(db)?;
+    property_graph::create(snapshot, create, def).map_err(|e| format!("Error: {e}"))?;
     let exec_time = exec_start.elapsed();
 
     Ok(StatementOutcome::CreatePropertyGraph {
