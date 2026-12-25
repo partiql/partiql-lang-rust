@@ -377,7 +377,7 @@ pub(crate) fn property_texts(
 }
 
 /// `text`, or its start and an ellipsis if it is longer than `longest` bytes.
-fn cut(text: &str, longest: usize) -> String {
+pub(crate) fn cut(text: &str, longest: usize) -> String {
     if text.len() <= longest {
         return text.to_string();
     }
