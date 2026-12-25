@@ -43,7 +43,7 @@ use crate::row_codec::{
     serialize_name_row, take_array, take_byte, take_str, DeserializeError, GraphRead,
     MAX_CONTAINER_ELEMENTS, MAX_STRING_LEN, TAG_INTEGER, TAG_LIST, TAG_STRING, TAG_TUPLE,
 };
-use crate::session::graph_rows;
+use crate::session::graph_rows::{self, Panicked};
 use crate::session::value::{row_to_columns, TOO_LARGE};
 use crate::storage::{is_system_table, HeedDB, StorageError, PROPERTY_GRAPHS_DB};
 
@@ -730,7 +730,9 @@ fn build_one(
     catalog: &SnapshotCatalog,
     graphs: &GraphRead,
 ) -> Result<(Arc<VmGraph>, usize)> {
-    if let Some(built) = graph_rows::build(def, catalog, graphs.left()) {
+    let built = graph_rows::build(def, catalog, graphs.left(), graphs.build_threads());
+    let bug = |Panicked| in_graph(name, "building it failed: this is a bug in pqlite");
+    if let Some(built) = built.map_err(bug)? {
         if graphs.charge_hit(built.units) {
             return Ok((built.graph, built.needed));
         }
@@ -1868,22 +1870,38 @@ mod tests {
         (text, units, needed)
     }
 
-    /// The graph `g` as [`graph_rows`] builds it with `left` units, and as the engine does with
-    /// no limit.
+    /// The graph `g` as [`graph_rows`] builds it with `left` units on 1, 2 and 8 threads, which
+    /// must give the same, and as the engine does with no limit.
     fn both_ways(session: &PqliteSession, left: usize) -> (Option<Shown>, Result<Shown>) {
+        both_ways_after(session, left, || {})
+    }
+
+    /// As [`both_ways`], calling `between` once the tables are read.
+    fn both_ways_after(
+        session: &PqliteSession,
+        left: usize,
+        between: impl FnOnce(),
+    ) -> (Option<Shown>, Result<Shown>) {
         let db = db(session);
         let rtxn = db.read_txn().unwrap();
         let row = db.property_graph_row(&rtxn, "g").unwrap().unwrap();
         let (def, _) = load(row, "g", &Names::read(db, &rtxn).unwrap()).unwrap();
         let copy = |table: String| {
-            let block = copy_table(db, &rtxn, None, &table, |_| Ok(())).unwrap();
+            let block = copy_table(db, &rtxn, &table, |_| Ok(())).unwrap();
             (table, Arc::new(block))
         };
         let blocks: Vec<_> = tables_of(&def).unwrap().into_iter().map(copy).collect();
         let graphs = Arc::new(GraphRead::new(usize::MAX));
         let catalog = SnapshotCatalog::new(db, &graphs, blocks).unwrap();
-        let by_rows = graph_rows::build(&def, &catalog, left);
-        let by_rows = by_rows.map(|b| shown(&b.graph, b.units, b.needed));
+        drop(rtxn);
+        between();
+        let on = |threads| {
+            let built = graph_rows::build(&def, &catalog, left, threads).unwrap();
+            built.map(|b| shown(&b.graph, b.units, b.needed))
+        };
+        let by_rows = on(1);
+        // not `assert_eq`, whose message would be the graph
+        assert!(by_rows == on(2) && by_rows == on(8));
         let by_engine = build_with_engine("g", &def, &catalog, &graphs)
             .map(|(graph, needed)| shown(&graph, graphs.used(), needed));
         (by_rows, by_engine)
@@ -1938,6 +1956,18 @@ mod tests {
         }
     }
 
+    /// The bytes of a row with these attributes.
+    fn row_of(attributes: Vec<(&str, i64)>) -> Vec<u8> {
+        let mut row = vec![TAG_TUPLE];
+        row.extend((attributes.len() as u32).to_le_bytes());
+        for (name, value) in attributes {
+            put_text(&mut row, name).unwrap();
+            row.push(TAG_INTEGER);
+            row.extend(value.to_le_bytes());
+        }
+        row
+    }
+
     /// A table of several parts keeps the order of its rows, whatever thread reads each.
     #[test]
     fn tables_of_many_parts_build_the_graph_that_the_engine_builds() {
@@ -1945,15 +1975,8 @@ mod tests {
         run_each(&session, &["CREATE TABLE v", "CREATE TABLE e"]);
         let append = |table: &str, rows: &mut dyn Iterator<Item = Vec<(&str, i64)>>| {
             let mut writer = db(&session).open_table_for_append(table).unwrap();
-            for attributes in rows {
-                let mut row = vec![TAG_TUPLE];
-                row.extend((attributes.len() as u32).to_le_bytes());
-                for (name, value) in attributes {
-                    put_text(&mut row, name).unwrap();
-                    row.push(TAG_INTEGER);
-                    row.extend(value.to_le_bytes());
-                }
-                writer.push_row(&row).unwrap();
+            for row in rows {
+                writer.push_row(&row_of(row)).unwrap();
             }
             writer.commit().unwrap();
         };
@@ -1966,15 +1989,69 @@ mod tests {
                       SOURCE KEY (s) REFERENCES v (id) DESTINATION KEY (d) REFERENCES v (id))";
         run_each(&session, &[create]);
         let (by_rows, by_engine) = both_ways(&session, usize::MAX);
-        // not `assert_eq`, whose message would be the graph
-        assert!(by_rows.unwrap() == by_engine.unwrap());
+        let by_engine = by_engine.unwrap();
+        assert!(by_rows.as_ref() == Some(&by_engine));
+        // The budget is one for all threads
+        let least = by_engine.1.max(by_engine.2);
+        assert!(both_ways(&session, least).0 == by_rows);
+        assert!(both_ways(&session, least - 1).0.is_none());
 
-        // one row at the end of the last part ends the work of all
-        append("e", &mut [vec![("s", 1), ("d", 0), ("id", -1)]].into_iter());
+        // The threads read the rows that one transaction saw, not what is written meanwhile
+        let more = || append("e", &mut [vec![("s", 0), ("d", 0), ("id", -1)]].into_iter());
+        assert!(both_ways_after(&session, usize::MAX, more).0 == by_rows);
+
+        // Two bad rows in different parts: the error is of the first, whoever finds which first
+        for (at, table, bad, error) in [
+            (
+                30_000,
+                "e",
+                vec![("s", 1), ("d", 0), ("id", -2)],
+                "source key that matches no row",
+            ),
+            (
+                20_000,
+                "e",
+                vec![("s", 0), ("d", 1), ("id", -3)],
+                "destination key that matches",
+            ),
+            (
+                10_000,
+                "e",
+                vec![("s", 0), ("id", -4)],
+                "NULL or MISSING destination key",
+            ),
+            (
+                15_000,
+                "v",
+                vec![("id", 7)],
+                "rows 2 and 15001 of vertex table",
+            ),
+            (9_000, "v", vec![("n", 7)], "NULL or MISSING KEY column"),
+        ] {
+            db(&session).inject_row_for_tests(table, at, &row_of(bad));
+            let (by_rows, by_engine) = both_ways(&session, usize::MAX);
+            assert!(by_rows.is_none());
+            let engine_error = by_engine.unwrap_err().to_string();
+            assert!(engine_error.contains(error), "{engine_error}");
+            assert!(
+                engine_error.contains(&(at + 1).to_string()),
+                "{engine_error}"
+            );
+            assert_eq!(run(&session, MATCH_G), Err(engine_error));
+        }
+    }
+
+    /// UPDATE and DELETE leave gaps in the row ids.
+    #[test]
+    fn gaps_in_the_row_ids_change_nothing() {
+        let (_dir, session) = open_people();
+        for id in [5, 9, 1 << 40] {
+            let row = id_row(&session, id);
+            db(&session).inject_row_for_tests("person", id as u64, &row);
+        }
         let (by_rows, by_engine) = both_ways(&session, usize::MAX);
-        assert_eq!(by_rows, None);
-        let error = by_engine.unwrap_err().to_string();
-        assert!(error.contains("row 60001 of edge table"), "{error}");
+        assert_eq!(by_rows, Some(by_engine.unwrap()));
+        assert_eq!(rows(&session, IDS), "[ 1, 2, 5, 9, 1099511627776 ]");
     }
 
     /// The engine builds these, or finds what is wrong with them.
@@ -2035,6 +2112,8 @@ mod tests {
             let (by_rows, by_engine) = both_ways(&session, usize::MAX);
             assert_eq!(by_rows, None, "{rows} {definition}");
             assert_eq!(by_engine.is_ok(), works, "{rows} {definition}");
+            let error = by_engine.err().map(|e| e.to_string());
+            assert_eq!(run(&session, MATCH_G).err(), error, "{rows} {definition}");
         }
     }
 }

@@ -9,10 +9,10 @@ use partiql_tools::row_codec::{
     DEFAULT_MAX_QUERY_BUDGET, DEFAULT_STORED_GRAPH_BINDINGS,
 };
 use partiql_tools::session::{
-    flush_debug, normalize_query, parse_script, render_outcome_ion, render_outcome_text,
-    render_query_ion, render_query_text, render_statement_timing, render_total_timing, DebugFlags,
-    GraphSettings, OutputFormat, PqliteSession, RunOutcome, Script, StatementTiming,
-    DEFAULT_MAX_MATCH_WORK,
+    default_build_threads, flush_debug, normalize_query, parse_script, render_outcome_ion,
+    render_outcome_text, render_query_ion, render_query_text, render_statement_timing,
+    render_total_timing, DebugFlags, GraphSettings, OutputFormat, PqliteSession, RunOutcome,
+    Script, StatementTiming, DEFAULT_MAX_MATCH_WORK, MAX_GRAPH_BUILD_THREADS,
 };
 
 use clap::builder::{PossibleValue, PossibleValuesParser};
@@ -82,6 +82,13 @@ struct Cli {
     #[arg(long, global = true, value_name = "BYTES", default_value_t = DEFAULT_GRAPH_CACHE_BYTES)]
     graph_cache_bytes: usize,
 
+    /// The most threads that build a property graph from its tables: 1 to 64, by default one for
+    /// each core and at most 8. 1 starts no other thread. It changes no result.
+    #[arg(long, global = true, value_name = "N", hide_default_value = true,
+        default_value_t = default_build_threads() as u8,
+        value_parser = clap::value_parser!(u8).range(1..=MAX_GRAPH_BUILD_THREADS as i64))]
+    graph_build_threads: u8,
+
     #[command(subcommand)]
     command: CliCommand,
 }
@@ -99,7 +106,9 @@ impl Cli {
         settings
             .set_max_match_work(self.max_match_work)
             .map_err(|e| format!("Error: --max-match-work: {e}"))?;
-        Ok(settings.with_graph_cache_bytes(self.graph_cache_bytes))
+        Ok(settings
+            .with_graph_cache_bytes(self.graph_cache_bytes)
+            .with_build_threads(self.graph_build_threads.into()))
     }
 }
 

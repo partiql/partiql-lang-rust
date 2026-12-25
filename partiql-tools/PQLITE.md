@@ -363,9 +363,10 @@ to any other table keeps the graph. These graphs are built for every statement:
   looks for the word alone.
 - One whose tables have graph values in the rows it reads.
 
-The first query of a graph waits for the build. The build reads the rows on up to 8 threads if each
+The first query of a graph waits for the build. The build reads the rows on several threads if each
 element table is a table by name, its properties are its own columns, and its keys are INTEGER or
-STRING. With an element subquery, an expression as a property, or a key of another type, the engine
+STRING. `--graph-build-threads N` sets how many, 1 to 64. The default is one for each core and at
+most 8, and 1 uses no other thread. The number changes no result, error or charge. With an element subquery, an expression as a property, or a key of another type, the engine
 runs a query for each element table on one thread, which takes several times as long.
 
 The rows must make a graph, and an error names the graph, the table and the row, not its data:

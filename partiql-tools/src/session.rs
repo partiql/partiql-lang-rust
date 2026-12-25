@@ -22,6 +22,7 @@ pub(crate) mod value;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::thread;
 
 use partiql_graph::DEFAULT_MAX_GRAPH_BINDINGS;
 
@@ -72,6 +73,16 @@ pub struct GraphSettings {
     /// Decoded stored graphs and built property graphs, kept between statements
     /// (`--graph-cache-bytes`).
     cache: Arc<GraphCache>,
+    /// The most threads that build one property graph (`--graph-build-threads`).
+    build_threads: usize,
+}
+
+/// The most threads that may build one property graph.
+pub const MAX_GRAPH_BUILD_THREADS: usize = 64;
+
+/// The default of `--graph-build-threads`: one thread for each core, and at most 8.
+pub fn default_build_threads() -> usize {
+    thread::available_parallelism().map_or(1, |cores| cores.get().min(8))
 }
 
 impl GraphSettings {
@@ -88,6 +99,7 @@ impl GraphSettings {
             max_query_budget,
             max_match_work: DEFAULT_MAX_MATCH_WORK,
             cache: Arc::new(GraphCache::new(DEFAULT_GRAPH_CACHE_BYTES)),
+            build_threads: default_build_threads(),
         };
         settings.set_max_graph_bindings(max_graph_bindings)?;
         Ok(settings)
@@ -112,6 +124,18 @@ impl GraphSettings {
     pub fn with_graph_cache_bytes(mut self, bytes: usize) -> Self {
         self.cache = Arc::new(GraphCache::new(bytes));
         self
+    }
+
+    /// The settings with at most `threads` threads for the build of one property graph, up to
+    /// [`MAX_GRAPH_BUILD_THREADS`]. 1 builds on the caller's thread, and starts no other.
+    pub fn with_build_threads(mut self, threads: usize) -> Self {
+        self.build_threads = threads.clamp(1, MAX_GRAPH_BUILD_THREADS);
+        self
+    }
+
+    /// The most threads that build one property graph.
+    pub fn build_threads(&self) -> usize {
+        self.build_threads
     }
 
     /// The cache of decoded stored graphs and built property graphs.
@@ -162,6 +186,7 @@ impl Default for GraphSettings {
             max_query_budget: DEFAULT_MAX_QUERY_BUDGET,
             max_match_work: DEFAULT_MAX_MATCH_WORK,
             cache: Arc::new(GraphCache::new(DEFAULT_GRAPH_CACHE_BYTES)),
+            build_threads: default_build_threads(),
         }
     }
 }

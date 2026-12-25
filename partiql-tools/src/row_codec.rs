@@ -168,6 +168,7 @@ pub struct GraphRead {
     cache: Option<std::sync::Arc<crate::graph_cache::GraphCache>>,
     /// [`GraphCache::now`](crate::graph_cache::GraphCache::now) before the statement used it.
     start: u64,
+    build_threads: usize,
 }
 
 /// The statement has ended, so the indexes that its queries added to the kept graphs count now.
@@ -209,7 +210,19 @@ impl GraphRead {
             state: std::sync::Mutex::default(),
             cache: None,
             start: 0,
+            build_threads: 1,
         }
+    }
+
+    /// The same, building property graphs on at most `threads` threads. It is 1 otherwise.
+    pub fn with_build_threads(mut self, threads: usize) -> Self {
+        self.build_threads = threads;
+        self
+    }
+
+    /// The most threads that build a property graph.
+    pub(crate) fn build_threads(&self) -> usize {
+        self.build_threads
     }
 
     /// The same, finding and keeping decoded graphs in `cache`.

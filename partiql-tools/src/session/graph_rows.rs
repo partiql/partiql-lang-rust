@@ -6,14 +6,16 @@
 //! table is a table by name, each property is one of its columns, and each key is an INTEGER or a
 //! STRING. It returns `None` for any other graph, for one whose data is an error, and for one
 //! past the budget. The caller then builds the graph the other way, which also finds the error
-//! and its text. So nothing here reports an error, and what a statement returns cannot depend on
-//! the number of threads.
+//! and its text. So this reports no error but a bug, a panic of one of its threads, and what a
+//! statement returns cannot depend on the number of threads.
+//!
+//! The threads read the copies that the statement made of its tables in one read transaction, so
+//! all of them see one state of the tables. None of them uses the database.
 
 use std::fmt::Write;
 use std::hash::{BuildHasher, RandomState};
-use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::panic::resume_unwind;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -39,8 +41,6 @@ use crate::row_codec::{
 use crate::session::property_graph::ROW_BYTES_PER_UNIT;
 use crate::session::value::{date_to_value, time_to_value, timestamp_to_value, VALUE_BYTES};
 
-/// The most threads that build one graph.
-const MAX_THREADS: usize = 8;
 /// The rows that a thread takes at a time. A table of fewer is read on the caller's thread.
 const PART_ROWS: usize = 8192;
 /// A thread adds its graph work to the count that all share when it has this much.
@@ -363,56 +363,86 @@ impl IdSet {
     }
 }
 
-/// The set of the first `n` ids of `id_of`, or `None` if two are the same.
-fn distinct_ids<'a>(n: usize, id_of: impl Fn(u32) -> Option<&'a str> + Sync) -> Option<IdSet> {
-    let ids = IdSet::new(n);
-    in_parts(n, |part| {
-        for at in part {
-            let at = u32::try_from(at).ok()?;
-            ids.add(id_of(at)?, at, &id_of).then_some(())?;
-        }
-        Some(())
-    })?;
-    Some(ids)
+/// A thread panicked, which is a bug.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Panicked;
+
+/// The threads that build a graph, the caller's own included. The others live only as long as one
+/// call of [`Workers::in_parts`], and they read nothing but memory that the caller filled: the
+/// database and its transactions stay on the caller's thread.
+struct Workers {
+    threads: usize,
+    panicked: AtomicBool,
 }
 
-/// What `work` gives for each part of `n` rows, in the order of the rows, from as many threads as
-/// that is worth. `None` once it gives `None` for a part.
-fn in_parts<T: Send>(n: usize, work: impl Fn(Range<usize>) -> Option<T> + Sync) -> Option<Vec<T>> {
-    let parts = n.div_ceil(PART_ROWS);
-    let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
-    let run = || {
-        let mut done = vec![];
-        while !failed.load(Ordering::Relaxed) {
-            let part = next.fetch_add(1, Ordering::Relaxed);
-            if part >= parts {
-                break;
+impl Workers {
+    /// What `work` gives for each part of `n` rows, in the order of the rows. `None` once it gives
+    /// `None` for a part or panics; the other threads stop after the part they have.
+    fn in_parts<T: Send>(
+        &self,
+        n: usize,
+        work: impl Fn(Range<usize>) -> Option<T> + Sync,
+    ) -> Option<Vec<T>> {
+        let parts = n.div_ceil(PART_ROWS);
+        let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let run = || {
+            let mut done = vec![];
+            while !failed.load(Ordering::Relaxed) {
+                let part = next.fetch_add(1, Ordering::Relaxed);
+                if part >= parts {
+                    break;
+                }
+                let start = part * PART_ROWS;
+                let rows = start..n.min(start + PART_ROWS);
+                // What a panic leaves half done is not read again, since the whole build fails
+                match catch_unwind(AssertUnwindSafe(|| work(rows))) {
+                    Ok(Some(result)) => done.push((part, result)),
+                    Ok(None) => failed.store(true, Ordering::Relaxed),
+                    Err(_) => {
+                        self.panicked.store(true, Ordering::Relaxed);
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                }
             }
-            let start = part * PART_ROWS;
-            match work(start..n.min(start + PART_ROWS)) {
-                Some(result) => done.push((part, result)),
-                None => failed.store(true, Ordering::Relaxed),
+            done
+        };
+        let threads = self.threads.min(parts);
+        let mut done = thread::scope(|scope| {
+            // If the system has no thread to give, the others do its work
+            let start = |_| thread::Builder::new().spawn_scoped(scope, run).ok();
+            let helpers: Vec<_> = (1..threads).map_while(start).collect();
+            let mut done = run();
+            for helper in helpers {
+                match helper.join() {
+                    Ok(more) => done.extend(more),
+                    Err(_) => self.panicked.store(true, Ordering::Relaxed),
+                }
             }
+            done
+        });
+        if failed.into_inner() || self.panicked.load(Ordering::Relaxed) {
+            return None;
         }
-        done
-    };
-    let threads = thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    let threads = threads.min(MAX_THREADS).min(parts);
-    let mut done = thread::scope(|scope| {
-        // If the system has no thread to give, the others do its work
-        let start = |_| thread::Builder::new().spawn_scoped(scope, run).ok();
-        let helpers: Vec<_> = (1..threads).map_while(start).collect();
-        let mut done = run();
-        for helper in helpers {
-            done.extend(helper.join().unwrap_or_else(|panic| resume_unwind(panic)));
-        }
-        done
-    });
-    if failed.into_inner() {
-        return None;
+        done.sort_unstable_by_key(|(part, _)| *part);
+        Some(done.into_iter().map(|(_, result)| result).collect())
     }
-    done.sort_unstable_by_key(|(part, _)| *part);
-    Some(done.into_iter().map(|(_, result)| result).collect())
+
+    /// The set of the first `n` ids of `id_of`, or `None` if two are the same.
+    fn distinct_ids<'a>(
+        &self,
+        n: usize,
+        id_of: impl Fn(u32) -> Option<&'a str> + Sync,
+    ) -> Option<IdSet> {
+        let ids = IdSet::new(n);
+        self.in_parts(n, |part| {
+            for at in part {
+                let at = u32::try_from(at).ok()?;
+                ids.add(id_of(at)?, at, &id_of).then_some(())?;
+            }
+            Some(())
+        })?;
+        Some(ids)
+    }
 }
 
 /// The elements of some rows of a table.
@@ -520,24 +550,14 @@ impl Plain<'_> {
             text += id.len();
             part.ids.push(&id);
 
-            let declared: SmallVec<[_; 8]> = (self.properties.iter())
-                .filter_map(|(name, of)| Some((name, column(of)?)))
-                .collect();
-            part.needed = part
-                .needed
-                .max(part.units + copied.div_ceil(ROW_BYTES_PER_UNIT));
-
+            // Each property: its name, and where its value starts
+            let mut kept: SmallVec<[(Arc<str>, usize); 8]> = SmallVec::new();
             // One for the element, and one for its properties' tuple
             let mut size = Size { values: 2, text };
-            let mut fields = Vec::with_capacity(match self.def.all_columns.is_empty() {
-                true => declared.len(),
-                false => attributes.len() + declared.len(),
-            });
-            let mut kept = |name: Arc<str>, at: usize, of_value: Size, names: &mut Names| {
+            let mut keep = |name: Arc<str>, at, of_value| {
                 size.text += name.len();
                 size.add(of_value);
-                fields.push((name, read_value(row, &mut { at }, names)?));
-                Some(())
+                kept.push((name, at));
             };
             let mut left_out = 0;
             if !self.def.all_columns.is_empty() {
@@ -547,20 +567,29 @@ impl Plain<'_> {
                     if lists.all(|except| except.iter().any(named)) {
                         left_out += 1;
                     } else if let Some(of_value) = attribute.size {
-                        let name = names.get(i, attribute.name);
-                        kept(name, attribute.at, of_value, &mut names)?;
+                        keep(names.get(i, attribute.name), attribute.at, of_value);
                     }
                 }
             }
-            for (name, (at, of_value)) in declared {
-                kept(Arc::clone(name), at, of_value, &mut names)?;
+            for (name, of) in &self.properties {
+                if let Some((at, of_value)) = column(of) {
+                    keep(Arc::clone(name), at, of_value);
+                }
             }
-            part.payloads.push(Some(PayloadValue::tuple(fields)));
+            part.needed = part
+                .needed
+                .max(part.units + copied.div_ceil(ROW_BYTES_PER_UNIT));
             part.units += size.values + left_out + size.text / TEXT_BYTES_PER_UNIT;
+            // Before the values are made, so what the threads hold at once and have not taken
+            // from the budget stays small, however large a row is
             if part.units - spent >= SHARED_UNITS {
                 spend(part.units - spent).then_some(())?;
                 spent = part.units;
             }
+            let fields = (kept.into_iter())
+                .map(|(name, mut at)| Some((name, read_value(row, &mut at, &mut names)?)))
+                .collect::<Option<Vec<_>>>()?;
+            part.payloads.push(Some(PayloadValue::tuple(fields)));
         }
         spend(part.units - spent).then_some(())?;
         Some(part)
@@ -568,11 +597,30 @@ impl Plain<'_> {
 }
 
 /// Builds the graph of `def` from the tables of `catalog`, for a statement that has `left` units
-/// of graph work. `None` if it is left to the engine, see the module's text. It charges nothing.
+/// of graph work, on at most `threads` threads. `None` if it is left to the engine, see the
+/// module's text. It charges nothing.
 pub(super) fn build(
     def: &PropertyGraphDef,
     catalog: &SnapshotCatalog,
     left: usize,
+    threads: usize,
+) -> Result<Option<Built>, Panicked> {
+    let workers = Workers {
+        threads,
+        panicked: AtomicBool::new(false),
+    };
+    let built = build_with(def, catalog, left, &workers);
+    match workers.panicked.into_inner() {
+        true => Err(Panicked),
+        false => Ok(built),
+    }
+}
+
+fn build_with(
+    def: &PropertyGraphDef,
+    catalog: &SnapshotCatalog,
+    left: usize,
+    workers: &Workers,
 ) -> Option<Built> {
     let plain = |table| Plain::new(table, catalog);
     let vertex_tables: Vec<_> = def.vertex_tables.iter().map(plain).collect::<Option<_>>()?;
@@ -587,6 +635,7 @@ pub(super) fn build(
         needed: 0,
         spent: AtomicUsize::new(0),
         left,
+        workers,
     };
     graph.topology.reserve(nodes, edges);
     for table in &vertex_tables {
@@ -596,7 +645,7 @@ pub(super) fn build(
         graph.add(table, &[], None)?;
     }
     let topology = &graph.topology;
-    let vertices = distinct_ids(nodes, |at| topology.node_id(GNodeId::new(at)))?;
+    let vertices = workers.distinct_ids(nodes, |at| topology.node_id(GNodeId::new(at)))?;
     for table in &edge_tables {
         let ends = table.ends.as_ref()?;
         let start = |(_, table): &(_, usize)| Some(id_start(&def.vertex_tables.get(*table)?.alias));
@@ -605,7 +654,7 @@ pub(super) fn build(
     }
     drop(vertices);
     let topology = &graph.topology;
-    distinct_ids(edges, |at| topology.edge_id(GEdgeId::new(at)))?;
+    workers.distinct_ids(edges, |at| topology.edge_id(GEdgeId::new(at)))?;
 
     if graph.units.max(graph.needed) > left {
         return None;
@@ -619,7 +668,7 @@ pub(super) fn build(
 }
 
 /// The graph so far.
-struct Graph {
+struct Graph<'a> {
     topology: TopologyBuilder,
     payloads: Vec<Option<PayloadValue>>,
     units: usize,
@@ -627,9 +676,10 @@ struct Graph {
     /// The units of `left` that are taken, those of a table that is not added yet included.
     spent: AtomicUsize,
     left: usize,
+    workers: &'a Workers,
 }
 
-impl Graph {
+impl Graph<'_> {
     /// Adds the elements of `table`. For an edge table, `ends` has how the ids of the
     /// source and of the destination vertex table start, and `vertices` has all vertices.
     fn add(&mut self, table: &Plain<'_>, ends: &[String], vertices: Option<&IdSet>) -> Option<()> {
@@ -641,7 +691,7 @@ impl Graph {
             ids,
             starts: ends,
         });
-        let parts = in_parts(table.rows.len(), |rows| {
+        let parts = self.workers.in_parts(table.rows.len(), |rows| {
             table.part(rows, &start, vertices.as_ref(), &spend)
         })?;
 
@@ -656,5 +706,65 @@ impl Graph {
             self.units += part.units;
         }
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workers(threads: usize) -> Workers {
+        Workers {
+            threads,
+            panicked: AtomicBool::new(false),
+        }
+    }
+
+    #[test]
+    fn parts_come_in_order_on_any_number_of_threads() {
+        for n in [0, 1, PART_ROWS, PART_ROWS + 1, 9 * PART_ROWS + 5] {
+            for threads in [1, 2, 8, 64] {
+                let parts = workers(threads).in_parts(n, Some).unwrap();
+                let rows: Vec<usize> = parts.into_iter().flatten().collect();
+                assert!(rows == (0..n).collect::<Vec<_>>(), "{n} on {threads}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_thread_is_the_callers() {
+        let caller = thread::current().id();
+        let same = |_| (thread::current().id() == caller).then_some(());
+        assert!(workers(1).in_parts(9 * PART_ROWS, same).is_some());
+    }
+
+    /// The caller gets no result, whichever thread panics, and no thread is left.
+    #[test]
+    fn a_panic_of_any_thread_ends_the_work() {
+        for threads in [1, 8] {
+            for bad in [0, 3 * PART_ROWS, 8 * PART_ROWS] {
+                let workers = workers(threads);
+                let work = |rows: Range<usize>| {
+                    assert_ne!(rows.start, bad, "a panic of this test");
+                    Some(())
+                };
+                assert!(workers.in_parts(9 * PART_ROWS, work).is_none());
+                assert!(workers.panicked.into_inner());
+            }
+        }
+    }
+
+    #[test]
+    fn an_id_set_finds_what_it_has() {
+        let ids: Vec<String> = (0..1000).map(|i| format!("[{i}]")).collect();
+        let id_of = |at: u32| ids.get(at as usize).map(String::as_str);
+        let set = workers(1).distinct_ids(ids.len(), id_of).unwrap();
+        for (at, id) in ids.iter().enumerate() {
+            assert_eq!(set.find(id, id_of), Some(at as u32));
+        }
+        assert_eq!(set.find("[1000]", id_of), None);
+        assert_eq!(IdSet::new(0).find("", id_of), None);
+        let twice = |at: u32| id_of(at % 999);
+        assert!(workers(1).distinct_ids(ids.len(), twice).is_none());
     }
 }
