@@ -19,6 +19,7 @@ mod json;
 mod lower_ir;
 mod overlaps;
 mod plan;
+mod row_join;
 #[allow(dead_code)]
 mod sorter;
 
