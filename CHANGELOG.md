@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- partiql-vm (EXPERIMENTAL): `FULL JOIN` with an equality in the `ON` uses a hash join, as the other joins do ([#YYYY](https://github.com/partiql/partiql-lang-rust/pull/YYYY)).
+- partiql-vm (EXPERIMENTAL): `FULL JOIN` with an equality in the `ON` uses a hash join, as the other joins do ([#1040](https://github.com/partiql/partiql-lang-rust/pull/1040)).
 - partiql-vm (EXPERIMENTAL): `FROM t, s WHERE t.a = s.a` uses a hash join, as `JOIN ... ON` does ([#1037](https://github.com/partiql/partiql-lang-rust/pull/1037)).
 - *BREAKING* partiql-vm (EXPERIMENTAL): a NULL and a MISSING are one value for `DISTINCT`, `GROUP BY` and set operations, and inside a list or bag for `=`, `<=` and the like: `[NULL] = [MISSING]` is true ([#1031](https://github.com/partiql/partiql-lang-rust/pull/1031)).
 - partiql-value, partiql-vm (EXPERIMENTAL): loading a graph with `GraphBuilder` takes less time and memory. So does reading a stored graph in pqlite ([#1032](https://github.com/partiql/partiql-lang-rust/pull/1032)).
