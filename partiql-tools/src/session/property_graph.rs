@@ -38,18 +38,18 @@ use crate::catalog::{
     OVER_BUDGET,
 };
 use crate::common;
-use crate::graph_cache::{BuildCost, BuiltGraph, GraphSource};
+use crate::graph_cache::{BuildCost, BuiltGraph, GraphSource, Parts};
 use crate::interrupt::INTERRUPTED;
 use crate::lexer::{PartiqlLexer, Token};
 use crate::row_codec::{
     serialize_name_row, take_array, take_byte, take_str, DeserializeError, GraphRead,
     MAX_CONTAINER_ELEMENTS, MAX_STRING_LEN, TAG_INTEGER, TAG_LIST, TAG_STRING, TAG_TUPLE,
 };
-use crate::session::graph_rows::{self, Bug};
+use crate::session::graph_rows::{self, Bug, Elements};
 use crate::session::value::{row_to_columns, TOO_LARGE};
 use crate::session::GraphSettings;
 use crate::snapshot::Snapshot;
-use crate::storage::{is_system_table, HeedDB, StorageError, PROPERTY_GRAPHS_DB};
+use crate::storage::{is_system_table, HeedDB, StorageError, TableVersion, PROPERTY_GRAPHS_DB};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -505,8 +505,18 @@ enum State {
         copies: Vec<usize>,
         /// See [`BuildCost::largest_built_row`].
         largest_built_row: usize,
+        /// See [`Parts::sizes`].
+        sizes: Vec<(usize, usize)>,
         keep: bool,
     },
+}
+
+/// Whether [`build`] may read all rows of the tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AllRows {
+    Read,
+    /// It gives no graph if one of them needs that.
+    Refuse,
 }
 
 /// The property graphs among `entries`, the catalog objects a statement reads: each one from the
@@ -524,6 +534,7 @@ pub(super) fn build(
     snapshot: &Snapshot,
     entries: &HashSet<EntryId>,
     graphs: &Arc<GraphRead>,
+    all_rows: AllRows,
 ) -> Result<PropertyGraphs> {
     if entries.is_empty() {
         return Ok(PropertyGraphs::new());
@@ -571,7 +582,22 @@ pub(super) fn build(
             tables: versions.collect::<Result<_>>()?,
         };
         let cache = graphs.cache();
-        let state = match cache.and_then(|c| c.get_built(db.id(), &name, &source)) {
+        let kept = cache.map_or(Err(None), |c| c.get_built(db.id(), &name, &source));
+        let kept = match (cache, kept) {
+            (Some(cache), Err(Some(older))) => {
+                let extended = extend(db, &rtxn, *older, (&name, &def, &text), &source, graphs)?;
+                extended.map(|mut built| {
+                    if built.bytes > cache.cap() {
+                        built.forget_ids();
+                    }
+                    let built = Arc::new(built);
+                    cache.insert_built(db.id(), &name, Arc::clone(&built));
+                    built
+                })
+            }
+            (_, kept) => kept.ok(),
+        };
+        let state = match kept {
             Some(kept) => {
                 for (table, units) in tables.into_iter().zip(&kept.cost.copies) {
                     if paid.insert(table) && !graphs.charge_hit(*units) {
@@ -580,9 +606,9 @@ pub(super) fn build(
                 }
                 State::Kept(kept)
             }
+            None if all_rows == AllRows::Refuse => return Ok(PropertyGraphs::new()),
             None => {
-                let mut copies = Vec::with_capacity(tables.len());
-                let mut largest_row = 0;
+                let mut sizes = Vec::with_capacity(tables.len());
                 for table in tables {
                     let block = match blocks.get(&table) {
                         Some(block) => Arc::clone(block),
@@ -597,12 +623,13 @@ pub(super) fn build(
                             Arc::clone(blocks.entry(table).or_insert(Arc::new(block)))
                         }
                     };
-                    copies.push(row_units(block.bytes()));
-                    largest_row = largest_row.max(block.largest_row().unwrap_or(0));
+                    sizes.push((block.bytes(), block.largest_row().unwrap_or(0)));
                 }
+                let (copies, largest_built_row) = costs_of(&text, &sizes);
                 State::ToBuild {
                     copies,
-                    largest_built_row: built_bytes(&text, largest_row),
+                    largest_built_row,
+                    sizes,
                     keep: !reads_clock(&text),
                 }
             }
@@ -641,6 +668,114 @@ pub(super) fn build(
         .collect()
 }
 
+/// [`BuildCost::copies`] and [`BuildCost::largest_built_row`] of a graph with the definition `text`
+/// over tables of `sizes`, see [`Parts::sizes`].
+fn costs_of(text: &str, sizes: &[(usize, usize)]) -> (Vec<usize>, usize) {
+    let copies = sizes.iter().map(|(bytes, _)| row_units(*bytes)).collect();
+    let largest_row = sizes.iter().map(|(_, largest)| *largest).max();
+    (copies, built_bytes(text, largest_row.unwrap_or(0)))
+}
+
+/// Whether `older` can be extended to a graph of `source`: this process made every write between
+/// them, and each only added rows. No more rows may be new than were there, so that the kept graph is
+/// a good part of the new one.
+fn can_extend(db: &HeedDB, older: &BuiltGraph, source: &GraphSource) -> bool {
+    let tables = || older.source.tables.iter().zip(&source.tables);
+    let rows = |tables: &[(String, TableVersion)]| -> u64 {
+        tables.iter().map(|(_, version)| version.rows()).sum()
+    };
+    let (had, has) = (rows(&older.source.tables), rows(&source.tables));
+    older.parts.is_some()
+        && older.source.definition == source.definition
+        && older.source.tables.len() == source.tables.len()
+        && has.saturating_sub(had) <= had
+        && tables().all(|((a, from), (b, to))| a == b && db.only_appended(a, from, to))
+}
+
+/// The graph of `source` made from `older` and the rows that were added since, or `None` if it has
+/// to be built from all rows. That also finds the error, if the new rows have one. The graph and its
+/// cost are the same either way, and nothing is charged here.
+fn extend(
+    db: &Arc<HeedDB>,
+    rtxn: &heed::RoTxn<'_>,
+    older: BuiltGraph,
+    (name, def, text): (&str, &PropertyGraphDef, &str),
+    source: &GraphSource,
+    graphs: &Arc<GraphRead>,
+) -> Result<Option<BuiltGraph>> {
+    if !can_extend(db, &older, source) || graphs.left() < older.cost.needed {
+        return Ok(None);
+    }
+    let Some(mut parts) = older.parts else {
+        return Ok(None);
+    };
+    let mut blocks = Vec::with_capacity(source.tables.len());
+    let mut room = graphs.left().saturating_mul(ROW_BYTES_PER_UNIT);
+    let versions = older.source.tables.iter().zip(&source.tables);
+    for (((_, from), (table, to)), (bytes, largest)) in versions.zip(&mut parts.sizes) {
+        let block = match from == to {
+            true => RowBlock::default(),
+            false => {
+                let copied = RowBlock::copy_after(db, rtxn, table, from.last_key(), |row| {
+                    room = room.checked_sub(row).ok_or(TooMuch)?;
+                    Ok::<_, TooMuch>(())
+                });
+                let Ok(block) = copied else {
+                    return Ok(None);
+                };
+                block
+            }
+        };
+        if to.rows().checked_sub(from.rows()) != u64::try_from(block.len()).ok() {
+            return Ok(None);
+        }
+        *bytes += block.bytes();
+        *largest = (*largest).max(block.largest_row().unwrap_or(0));
+        blocks.push((table.clone(), Arc::new(block)));
+    }
+    let added = SnapshotCatalog::new(db, graphs, blocks)?;
+    let (left, threads) = (graphs.left(), graphs.build_threads());
+    let built = graph_rows::extend(def, &added, older.graph, parts.elements, left, threads);
+    let Some(built) = built.map_err(|Bug| build_bug(name))? else {
+        return Ok(None);
+    };
+    #[cfg(test)]
+    EXTENDED.set(EXTENDED.get() + 1);
+    let (copies, largest_built_row) = costs_of(text, &parts.sizes);
+    let parts = Parts {
+        elements: built.tables,
+        ..parts
+    };
+    Ok(Some(BuiltGraph {
+        bytes: built.graph.heap_bytes() + parts.heap_bytes(),
+        graph: built.graph,
+        source: source.clone(),
+        cost: BuildCost {
+            copies,
+            largest_built_row,
+            units: built.units,
+            needed: built.needed,
+        },
+        parts: Some(parts),
+    }))
+}
+
+/// The rows to add cannot be read within the statement's budget.
+struct TooMuch;
+
+impl From<StorageError> for TooMuch {
+    /// Building the graph from all rows gives the error.
+    fn from(_: StorageError) -> Self {
+        TooMuch
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many graphs [`extend`] made on this thread.
+    static EXTENDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A property graph and what it was built from, for a caller that holds on to it. The cache does
 /// not keep every graph.
 #[derive(Clone)]
@@ -663,9 +798,9 @@ pub enum GraphNow {
     Gone,
 }
 
-/// The property graph `name`: `held` or the kept one if it is still right, or else built here if
-/// its tables have at most `max_rows` rows together. The graph is built as a statement
-/// builds it, and the cache keeps it if it can. The cache never keeps one that reads the clock, but
+/// The property graph `name`: `held` or the kept one if it is still right or can be extended, or
+/// else built here if its tables have at most `max_rows` rows together. The graph is built as a
+/// statement builds it, and the cache keeps it if it can. The cache never keeps one that reads the clock, but
 /// `held` stays right until the date changes, since the date is all that a definition reads.
 pub(super) fn now(
     db: &Arc<HeedDB>,
@@ -676,7 +811,7 @@ pub(super) fn now(
 ) -> Result<GraphNow> {
     let cache = graphs.graph_cache();
     let snapshot = Snapshot::new(db)?;
-    let (source, today) = {
+    let (source, today, all_rows) = {
         let rtxn = snapshot.txn();
         let Some(row) = db.property_graph_row(&rtxn, name)? else {
             return Ok(GraphNow::Gone);
@@ -700,15 +835,19 @@ pub(super) fn now(
         if let Some(held) = held.filter(right) {
             return Ok(GraphNow::Ready(held.clone()));
         }
-        if rows > max_rows && !cache.has_built(db.id(), name, &source) {
-            return Ok(GraphNow::Changed);
-        }
-        (source, today)
+        let at_hand = |built: &BuiltGraph| built.source == source || can_extend(db, built, &source);
+        let all_rows = match rows > max_rows {
+            true if !cache.has_built(db.id(), name, at_hand) => return Ok(GraphNow::Changed),
+            true => AllRows::Refuse,
+            false => AllRows::Read,
+        };
+        (source, today, all_rows)
     };
     let id = hash_to_entry_id(name);
     let read = GraphRead::new(graphs.max_graph_bindings()).with_cache(Arc::clone(cache));
-    let mut built = build(&snapshot, &HashSet::from([id]), &Arc::new(read))?;
-    Ok(built.remove(&id).map_or(GraphNow::Gone, |graph| {
+    let mut built = build(&snapshot, &HashSet::from([id]), &Arc::new(read), all_rows)?;
+    // The snapshot has the graph, so it is only missing if it needs all rows
+    Ok(built.remove(&id).map_or(GraphNow::Changed, |graph| {
         GraphNow::Ready(HeldGraph {
             graph,
             name: name.to_string(),
@@ -744,7 +883,7 @@ impl Wanted {
         graphs: &GraphRead,
     ) -> Result<Arc<VmGraph>> {
         let name = &self.name;
-        let (copies, largest_built_row, keep) = match self.state {
+        let (copies, largest_built_row, sizes, keep) = match self.state {
             State::Kept(kept) => {
                 let cost = &kept.cost;
                 if graphs.left() < cost.needed || !graphs.charge_hit(cost.units) {
@@ -755,12 +894,13 @@ impl Wanted {
             State::ToBuild {
                 copies,
                 largest_built_row,
+                sizes,
                 keep,
-            } => (copies, largest_built_row, keep),
+            } => (copies, largest_built_row, sizes, keep),
         };
         let stored_reads = graphs.stored_reads();
         let before = graphs.used();
-        let (graph, needed) = build_one(name, &self.def, catalog, graphs)?;
+        let (graph, needed, elements) = build_one(name, &self.def, catalog, graphs)?;
         let units = graphs.used() - before;
         // A statement charges a stored graph once, wherever it reads it, so what a build with
         // stored graphs in its rows charges depends on the rest of the statement
@@ -776,8 +916,9 @@ impl Wanted {
                     needed,
                 },
                 bytes: graph.heap_bytes(),
+                parts: elements.map(|elements| Parts { sizes, elements }),
             };
-            cache.insert_built(db.id(), name, built);
+            cache.insert_built(db.id(), name, Arc::new(built));
         }
         Ok(graph)
     }
@@ -835,25 +976,30 @@ pub(super) fn reads_table(
     }
 }
 
-/// Builds the property graph `name`. Also returns the units that had to be left at the start.
+fn build_bug(name: &str) -> Box<dyn std::error::Error> {
+    in_graph(name, "building it failed: this is a bug in pqlite")
+}
+
+/// Builds the property graph `name`. Also returns the units that had to be left at the start, and
+/// the elements of each table if [`graph_rows::extend`] can add to them.
 fn build_one(
     name: &str,
     def: &PropertyGraphDef,
     catalog: &SnapshotCatalog,
     graphs: &GraphRead,
-) -> Result<(Arc<VmGraph>, usize)> {
+) -> Result<(Arc<VmGraph>, usize, Option<Vec<Elements>>)> {
     // What this gives up on, the engine does from the start with the whole budget, so a build that
     // fails can do up to twice the work of the budget. Which error a statement gets depends on
     // what comes first in the order of the rows, the end of the budget or a bad row, and threads
     // that stop early do not know that.
     let built = graph_rows::build(def, catalog, graphs.left(), graphs.build_threads());
-    let bug = |Bug| in_graph(name, "building it failed: this is a bug in pqlite");
-    if let Some(built) = built.map_err(bug)? {
+    if let Some(built) = built.map_err(|Bug| build_bug(name))? {
         if graphs.charge_hit(built.units) {
-            return Ok((built.graph, built.needed));
+            return Ok((built.graph, built.needed, Some(built.tables)));
         }
     }
-    build_with_engine(name, def, catalog, graphs)
+    let (graph, needed) = build_with_engine(name, def, catalog, graphs)?;
+    Ok((graph, needed, None))
 }
 
 /// As [`build_one`], with the engine running the query of each element table.
@@ -1662,11 +1808,13 @@ mod tests {
                     &Snapshot::new(db(&session)).unwrap(),
                     &HashSet::from([hash_to_entry_id(name)]),
                     &Arc::new(read),
+                    AllRows::Read,
                 )
                 .unwrap();
             }
             let read = Arc::new(GraphRead::new(budget).with_cache(Arc::clone(cache)));
-            let built = build(&Snapshot::new(db(&session)).unwrap(), &entries, &read);
+            let snapshot = Snapshot::new(db(&session)).unwrap();
+            let built = build(&snapshot, &entries, &read, AllRows::Read);
             if built.is_ok() {
                 assert_eq!(cache.hits_and_misses().0, names.len() as u64);
             }
@@ -2253,16 +2401,23 @@ mod tests {
         (by_rows, by_engine)
     }
 
-    /// A thread that panics ends the statement, which does not try the engine instead.
+    /// A thread that panics or a payload that is lost ends the statement, which does not try the
+    /// engine instead. So it does when the graph is extended.
     #[test]
-    fn a_panic_of_a_build_thread_is_an_error() {
-        let (_dir, session) = open_people();
-        graph_rows::PANIC_IN_BUILDS.set(true);
-        let failed = run(&session, MATCH_G);
-        graph_rows::PANIC_IN_BUILDS.set(false);
+    fn a_bug_of_a_build_is_an_error() {
         let error = "property graph \"g\": building it failed: this is a bug in pqlite";
-        assert_eq!(failed, Err(error.to_string()));
-        assert_eq!(run(&session, MATCH_G), Ok(1));
+        for bug in [&graph_rows::PANIC_IN_BUILDS, &graph_rows::LOSE_A_PAYLOAD] {
+            let (_dir, session) = open_people();
+            for person in [3, 4] {
+                bug.set(true);
+                let failed = run(&session, MATCH_G);
+                bug.set(false);
+                assert_eq!(failed, Err(error.to_string()));
+                assert_eq!(run(&session, MATCH_G), Ok(1));
+                let insert = format!("INSERT INTO person << {{'id': {person}}} >>");
+                run(&session, &insert).unwrap();
+            }
+        }
     }
 
     /// The planner refuses such a definition, so no statement gets here.
@@ -2556,5 +2711,367 @@ mod tests {
             let error = by_engine.err().map(|e| e.to_string());
             assert_eq!(run(&session, MATCH_G).err(), error, "{rows} {definition}");
         }
+    }
+
+    /// Everything that a session keeps for the graph `g`, but not its memory, which depends on how
+    /// the graph was made.
+    fn kept(session: &PqliteSession) -> Option<String> {
+        let mut text = None;
+        let cache = session.graphs.graph_cache();
+        cache.has_built(db(session).id(), "g", |built| {
+            let sizes = built.parts.as_ref().map(|parts| &parts.sizes);
+            let cost = &built.cost;
+            let graph = shown(&built.graph, cost.units, cost.needed);
+            let index = format!("{:?}", built.graph.topology().index());
+            text = Some(format!("{graph:?} {index} {cost:?} {sizes:?}"));
+            true
+        });
+        text
+    }
+
+    /// A session of the same open database that has built nothing.
+    fn another(session: &PqliteSession, threads: usize) -> PqliteSession {
+        let path = db(session).path().to_path_buf();
+        let session = PqliteSession::open(&path, DebugFlags::default()).unwrap();
+        session.with_graph_settings(GraphSettings::default().with_build_threads(threads))
+    }
+
+    /// Runs a query of `g` in the session and in a new one, which must agree on the result or the
+    /// error, and on all that they keep. Returns whether the session extended its graph.
+    fn agrees_with_a_rebuild(session: &PqliteSession, after: &str) -> bool {
+        let query = "SELECT * FROM (g MATCH (a)-[e]->(b)) AS m";
+        let result = |session: &PqliteSession| match run(session, query) {
+            Ok(_) => Ok(rows(session, query)),
+            Err(e) => Err(e),
+        };
+        let before = EXTENDED.get();
+        let ours = result(session);
+        let extended = EXTENDED.get() > before;
+        let new = another(session, 1);
+        // not `assert_eq`, whose message would be the graph
+        assert!(ours == result(&new), "{after}");
+        assert!(kept(session) == kept(&new), "{after}");
+        extended
+    }
+
+    /// Vertices of two tables, one with keys of two columns, and edges within and between them.
+    /// `v` is in the graph twice.
+    const CREATE_MIXED: &str =
+        "CREATE PROPERTY GRAPH g VERTEX TABLES (v KEY (id), w KEY (id, k) LABEL w LABEL x \
+         PROPERTIES (n), v AS u KEY (id) NO PROPERTIES) EDGE TABLES (e KEY (id) SOURCE KEY (s) \
+         REFERENCES v (id) DESTINATION KEY (d) REFERENCES v (id), f KEY (id) SOURCE KEY (s) \
+         REFERENCES u (id) DESTINATION KEY (k, d) REFERENCES w (k, id) NO PROPERTIES)";
+
+    fn open_mixed() -> (tempfile::TempDir, PqliteSession) {
+        let (dir, session) = open();
+        let tables = ["v", "w", "e", "f"].map(|table| format!("CREATE TABLE {table}"));
+        run_each(&session, &tables.each_ref().map(String::as_str));
+        let numbers = |row: &str| {
+            let rows: Vec<String> = (0..9).map(|i| row.replace('#', &i.to_string())).collect();
+            rows.join(", ")
+        };
+        for (table, row) in [
+            ("v", "{'id': #, 'n': 'v#'}"),
+            ("w", "{'id': #, 'k': 'k', 'n': #}"),
+            ("e", "{'id': #, 's': #, 'd': 0, 'n': 1.5}"),
+            ("f", "{'id': #, 's': 1, 'd': #, 'k': 'k'}"),
+        ] {
+            run(
+                &session,
+                &format!("INSERT INTO {table} << {} >>", numbers(row)),
+            )
+            .unwrap();
+        }
+        run(&session, CREATE_MIXED).unwrap();
+        assert!(!agrees_with_a_rebuild(&session, "the first build"));
+        (dir, session)
+    }
+
+    #[test]
+    fn inserts_extend_the_graph() {
+        let (_dir, session) = open_mixed();
+        for statement in [
+            "INSERT INTO v << {'id': 10, 'n': 'new'} >>",
+            "INSERT INTO e << {'id': 10, 's': 10, 'd': 3} >>",
+            "INSERT INTO w << {'id': 10, 'k': 'k'}, {'id': 10, 'k': 'l'} >>",
+            // the largest row yet, and an edge between two new vertices
+            "INSERT INTO f << {'id': 10, 's': 10, 'd': 10, 'k': 'l', \
+             'long': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'} >>",
+        ] {
+            run(&session, statement).unwrap();
+            assert!(agrees_with_a_rebuild(&session, statement), "{statement}");
+            assert!(!agrees_with_a_rebuild(&session, "nothing"), "{statement}");
+        }
+        // Writes to several tables, and two to one of them, are one change
+        run_each(
+            &session,
+            &[
+                "INSERT INTO v << {'id': 11} >>",
+                "INSERT INTO e << {'id': 11, 's': 12, 'd': 11} >>",
+                "INSERT INTO v << {'id': 12} >>",
+            ],
+        );
+        assert!(agrees_with_a_rebuild(&session, "three inserts"));
+    }
+
+    /// These build the graph from all rows, or give the error that doing so gives.
+    #[test]
+    fn other_changes_build_the_graph_again() {
+        let add = "INSERT INTO v << {'id': 100} >>";
+        for (statements, works) in [
+            (&["INSERT INTO v << {'id': 3} >>"][..], false),
+            (&["INSERT INTO e << {'id': 3, 's': 1, 'd': 1} >>"], false),
+            (&["INSERT INTO e << {'id': 10, 's': 10, 'd': 1} >>"], false),
+            (
+                &["INSERT INTO f << {'id': 10, 's': 1, 'd': 1, 'k': 'j'} >>"],
+                false,
+            ),
+            (&["INSERT INTO v << {'id': NULL} >>"], false),
+            (&["INSERT INTO v << {'n': 1} >>"], false),
+            (&["INSERT INTO v << 1 >>"], false),
+            (&["INSERT INTO v << {'id': 200}, {'id': 200} >>"], false),
+            // a key of another type
+            (&["INSERT INTO v << {'id': 1.5} >>"], true),
+            (&["UPDATE v SET n = 2 WHERE id = 1"], true),
+            (&[add, "UPDATE v SET n = 2 WHERE id = 1"], true),
+            (&["UPDATE v SET n = 2 WHERE id = 1", add], true),
+            (&["DELETE FROM e WHERE id = 1", add], true),
+            // the new row gets the key of the deleted one, and as many rows are there
+            (
+                &[
+                    "DELETE FROM e WHERE id = 8",
+                    "INSERT INTO e << {'id': 80, 's': 1, 'd': 1} >>",
+                ],
+                true,
+            ),
+            // more rows than there were
+            (
+                &["INSERT INTO v SELECT VALUE {'id': r.id * 10 + 50 + s.id} FROM v AS r, w AS s"],
+                true,
+            ),
+            (&["DROP PROPERTY GRAPH g RESTRICT", CREATE_MIXED, add], true),
+        ] {
+            let (_dir, session) = open_mixed();
+            run_each(&session, statements);
+            let after = statements.join("; ");
+            assert!(!agrees_with_a_rebuild(&session, &after), "{after}");
+            assert_eq!(kept(&session).is_some(), works, "{after}");
+        }
+    }
+
+    /// Another open database of the file writes, as another process does.
+    #[test]
+    fn a_write_of_another_connection_builds_the_graph_again() {
+        let (dir, session) = open_mixed();
+        let add = |session: &PqliteSession, id: u32| {
+            run(session, &format!("INSERT INTO v << {{'id': {id}}} >>")).unwrap();
+        };
+        let path = db(&session).path().to_path_buf();
+        let other = PqliteSession::open(&path, DebugFlags::default()).unwrap();
+        add(&other, 20);
+        assert!(!agrees_with_a_rebuild(&session, "their write"));
+        add(&session, 21);
+        assert!(agrees_with_a_rebuild(&session, "our write"));
+        add(&session, 22);
+        add(&other, 23);
+        add(&session, 24);
+        assert!(!agrees_with_a_rebuild(&session, "theirs between ours"));
+        drop(dir);
+    }
+
+    #[test]
+    fn only_a_committed_insert_extends_the_graph() {
+        let (_dir, session) = open_mixed();
+        let row = row_of(vec![("id", 30)]);
+        let mut writer = db(&session).open_table_for_append("v").unwrap();
+        writer.push_row(&row).unwrap();
+        drop(writer);
+        assert!(!agrees_with_a_rebuild(&session, "a write that rolled back"));
+        assert_eq!(lookups(&session).1, 1);
+        run(&session, "INSERT INTO v << {'id': 31} >>").unwrap();
+        assert!(agrees_with_a_rebuild(&session, "a write after it"));
+    }
+
+    /// Two graphs that read one table, each kept at its own version of it.
+    #[test]
+    fn graphs_at_two_versions_are_both_extended() {
+        let (_dir, session) = open_mixed();
+        run(
+            &session,
+            "CREATE PROPERTY GRAPH h VERTEX TABLES (v KEY (id))",
+        )
+        .unwrap();
+        let of_h = "SELECT VALUE COUNT(*) FROM (h MATCH (a)) AS m";
+        assert_eq!(rows(&session, of_h), "<< 9 >>");
+        let add = |id: u32| {
+            run(&session, &format!("INSERT INTO v << {{'id': {id}}} >>")).unwrap();
+        };
+        add(40);
+        assert!(agrees_with_a_rebuild(&session, "40"));
+        add(41);
+        let before = EXTENDED.get();
+        assert_eq!(rows(&session, of_h), "<< 11 >>");
+        assert_eq!(EXTENDED.get(), before + 1);
+        assert!(agrees_with_a_rebuild(&session, "41"));
+    }
+
+    /// A reader keeps the graph that it has.
+    #[test]
+    fn a_held_graph_does_not_change() {
+        let (_dir, session) = open_mixed();
+        let held = || match session.property_graph("g", 0, None).unwrap() {
+            GraphNow::Ready(held) => held.graph,
+            _ => panic!("no graph at hand"),
+        };
+        let old = held();
+        let before = shown(&old, 0, 0);
+        run(&session, "INSERT INTO v << {'id': 50} >>").unwrap();
+        // The page gets the new graph though its tables have more rows than it builds one for
+        let new = held();
+        assert!(shown(&old, 0, 0) == before);
+        assert_eq!(new.topology().node_count(), old.topology().node_count() + 2);
+        assert!(!agrees_with_a_rebuild(&session, "the page extended it"));
+        run(&session, "DELETE FROM v WHERE id = 50").unwrap();
+        let changed = || {
+            let now = session.property_graph("g", 0, None).unwrap();
+            assert!(matches!(now, GraphNow::Changed));
+        };
+        changed();
+        // Only a build from all rows has the error for a row that does not fit
+        let kept = run(&session, MATCH_G);
+        run(&session, "INSERT INTO v << {'id': 1.5} >>").unwrap();
+        changed();
+        run(&session, "DELETE FROM v WHERE id = 1.5").unwrap();
+        assert_eq!(run(&session, MATCH_G), kept);
+    }
+
+    /// A graph that fits the cache only without the ids for the next extension is kept without them.
+    #[test]
+    fn an_extended_graph_is_kept_without_its_ids_if_they_do_not_fit() {
+        let (_dir, session) = open_mixed();
+        let bytes_of = |session: &PqliteSession| {
+            let mut bytes = None;
+            let cache = session.graphs.graph_cache();
+            cache.has_built(db(session).id(), "g", |built| {
+                bytes = Some(built.bytes);
+                true
+            });
+            bytes
+        };
+        let kept_in = |cap| {
+            let small = another(&session, 1)
+                .with_graph_settings(GraphSettings::default().with_graph_cache_bytes(cap));
+            run(&small, MATCH_G).unwrap();
+            run(&small, "INSERT INTO v << {'id': 70} >>").unwrap();
+            let before = EXTENDED.get();
+            run(&small, MATCH_G).unwrap();
+            assert_eq!(EXTENDED.get(), before + 1);
+            let bytes = bytes_of(&small);
+            run(&small, "DELETE FROM v WHERE id = 70").unwrap();
+            bytes
+        };
+        let with_ids = kept_in(1 << 30).unwrap();
+        let without = kept_in(with_ids - 1).unwrap();
+        assert!(without < with_ids);
+        assert_eq!(kept_in(without), Some(without));
+        assert_eq!(kept_in(without - 1), None);
+    }
+
+    /// A budget that a rebuild fails at fails an extended graph too, with the same error.
+    #[test]
+    fn an_extended_graph_needs_the_budget_of_a_rebuild() {
+        let (_dir, session) = open_mixed();
+        let all = with_budget(&session, 1_000_000);
+        let mut least = 0;
+        run(&all, MATCH_G).unwrap();
+        all.graphs
+            .graph_cache()
+            .has_built(db(&all).id(), "g", |built| {
+                let cost = &built.cost;
+                least = cost.copies.iter().sum::<usize>() + cost.needed.max(cost.units);
+                true
+            });
+        let before = EXTENDED.get();
+        for budget in least - 5..least + 40 {
+            let (_dir, session) = open_mixed();
+            let small = with_budget(&session, budget);
+            let first = run(&small, MATCH_G);
+            assert_eq!(first.is_ok(), budget >= least, "{budget}");
+            run(
+                &session,
+                "INSERT INTO v << {'id': 60, 'n': 'twenty bytes of text'} >>",
+            )
+            .unwrap();
+            let after = run(&small, MATCH_G);
+            assert_eq!(
+                after,
+                run(&with_budget(&session, budget), MATCH_G),
+                "{budget}"
+            );
+        }
+        assert!(EXTENDED.get() > before);
+    }
+
+    /// Random batches of statements: rows added to every table, some of them wrong and then taken
+    /// out again, and rows changed and deleted.
+    #[test]
+    fn random_batches_agree_with_a_rebuild() {
+        let (_dir, session) = open_mixed();
+        let mut state = 7u64;
+        let mut random = move |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        let mut next = 1000u64;
+        let (mut extended, mut failed) = (0, 0);
+        for round in 0..150 {
+            let mut batch = vec![];
+            for _ in 0..1 + random(3) {
+                next += 2;
+                let (id, some) = (next, random(9));
+                batch.push(match random(24) {
+                    0..=6 => format!(
+                        "INSERT INTO v << {{'id': {id}, 'n': {some}}}, {{'id': {}}} >>",
+                        id + 1
+                    ),
+                    7..=10 => {
+                        format!("INSERT INTO w << {{'id': {id}, 'k': 'k{some}', 'n': 'n'}} >>")
+                    }
+                    11..=15 => format!(
+                        "INSERT INTO e << {{'id': {id}, 's': {some}, 'd': {}}} >>",
+                        random(9)
+                    ),
+                    16..=19 => format!(
+                        "INSERT INTO f << {{'id': '{id}', 's': {some}, 'd': {}, 'k': 'k'}} >>",
+                        random(9)
+                    ),
+                    20 => format!("UPDATE v SET n = {id} WHERE id = {some}"),
+                    21 => format!("DELETE FROM e WHERE id = {some} OR id > {}", id - 6),
+                    22 => format!("INSERT INTO e << {{'id': {some}, 's': {some}, 'd': {id}}} >>"),
+                    _ => format!("INSERT INTO v << {{'id': {some}, 'bad': true}} >>"),
+                });
+            }
+            run_each(
+                &session,
+                &batch.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
+            let after = format!("round {round}: {}", batch.join("; "));
+            extended += usize::from(agrees_with_a_rebuild(&session, &after));
+            if kept(&session).is_none() {
+                failed += 1;
+                run_each(
+                    &session,
+                    &[
+                        "DELETE FROM v WHERE bad",
+                        "DELETE FROM e WHERE d >= 1000 OR id < 9",
+                    ],
+                );
+                assert!(!agrees_with_a_rebuild(&session, &after), "{after}");
+                assert!(kept(&session).is_some(), "{after}");
+            }
+        }
+        assert!(extended > 50 && failed > 5, "{extended} {failed}");
     }
 }

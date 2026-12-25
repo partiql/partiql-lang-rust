@@ -1249,8 +1249,8 @@ mod tests {
         assert_eq!(asked.get(), 3);
     }
 
-    /// Whether the graph is built here depends on how many rows its tables have, and one that is
-    /// kept needs no build.
+    /// Whether the graph is built here depends on how many rows its tables have. One that is kept
+    /// needs no build, nor does one that only has more rows.
     #[test]
     fn a_large_graph_is_not_built_after_a_write() {
         let dir = tempfile::tempdir().unwrap();
@@ -1263,12 +1263,14 @@ mod tests {
             &session,
             "INSERT INTO n SELECT * FROM << {'id': 'e'} >> AS x",
         );
-        assert!(matches!(now(8), GraphNow::Changed));
-        run(&session, "SELECT r.a FROM (g MATCH (a)) AS r");
         let GraphNow::Ready(HeldGraph { graph, .. }) = now(0) else {
-            panic!("the query kept its graph");
+            panic!("added rows need no build");
         };
         assert_eq!(graph.topology().node_count(), 5);
+        run(&session, "UPDATE n SET id = 'f' WHERE id = 'e'");
+        assert!(matches!(now(8), GraphNow::Changed));
+        run(&session, "SELECT r.a FROM (g MATCH (a)) AS r");
+        assert!(matches!(now(0), GraphNow::Ready(_)), "the query kept it");
         // Three edges and two nodes go, one of them with no edge left
         run(
             &session,
