@@ -157,7 +157,8 @@ In the REPL an entry runs once it ends with `;`, so a script can span several li
 text   (default) rows on stdout; per-statement summary and timing on stderr
 ion    one Ion envelope per statement on stdout; stderr silent on success
 json   one JSON text per row and line (JSON Lines); stderr silent on success
-csv    a header, then one line per row; stderr silent on success
+csv    a header, then one line per row; stderr silent on success. Each query of several writes
+       its own header, so run one query per file
 none   runs every statement to completion (all rows drained) but writes nothing
        to stdout; timing and --debug output still go to stderr. For benchmarking.
 ```
