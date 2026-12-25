@@ -1288,7 +1288,7 @@ mod tests {
         };
         let mut out = Vec::new();
         handle
-            .drain(|rows, shape| Ok(render_query_text(rows, shape, &mut out)?))
+            .drain(|rows, shape| render_query_text(rows, shape, &mut out))
             .unwrap();
         let text = String::from_utf8(out).unwrap();
         text.split_whitespace().collect::<Vec<_>>().join(" ")
