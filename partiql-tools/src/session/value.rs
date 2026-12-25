@@ -12,7 +12,7 @@ use crate::session::json_text::value_text;
 
 /// A `partiql_value::Value` that has no PartiQL-encoded-Ion representation.
 #[derive(Debug)]
-pub(super) struct RowConvertError(pub(super) String);
+pub(crate) struct RowConvertError(pub(super) String);
 
 impl std::fmt::Display for RowConvertError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -128,6 +128,13 @@ pub(super) fn row_to_columns(
             .ok_or_else(|| RowConvertError("the row has an unknown column".to_string()))? = value;
     }
     Ok((values, room - left.unwrap_or(room)))
+}
+
+/// Convert the value `view` is on into an owned `Value`.
+pub(crate) fn view_to_value(
+    view: &mut partiql_vm::value::ValueView<'_>,
+) -> Result<Value, RowConvertError> {
+    value_view_to_value(view, &mut None)
 }
 
 fn value_view_to_value(
@@ -370,7 +377,7 @@ pub(crate) fn property_texts(
 }
 
 /// `text`, or its start and an ellipsis if it is longer than `longest` bytes.
-fn cut(text: &str, longest: usize) -> String {
+pub(crate) fn cut(text: &str, longest: usize) -> String {
     if text.len() <= longest {
         return text.to_string();
     }

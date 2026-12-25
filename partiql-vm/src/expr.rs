@@ -89,7 +89,8 @@ pub enum Expr {
         id: u32,
         dst: SlotId,
     },
-    /// COLL_TO_SCALAR: the one attribute of the one tuple in a collection, else MISSING.
+    /// COLL_TO_SCALAR: the one attribute of the one tuple in a collection, NULL for an empty
+    /// collection, else MISSING.
     CollToScalar(Box<Expr>),
     /// NULLIF(a, b): NULL when `a = b` is true, else `a`.
     NullIf(Box<Expr>, Box<Expr>),
@@ -401,7 +402,8 @@ pub enum Inst {
         rows: u16,
     },
     /// COLL_TO_SCALAR (spec 9.1): a collection of one tuple with one attribute becomes that
-    /// attribute's value; anything else becomes MISSING.
+    /// attribute's value, an empty collection becomes NULL (SQL:2023 part 2, 7.19 GR 3b), and
+    /// anything else becomes MISSING.
     CollToScalar {
         dst: u16,
         src: u16,
@@ -656,18 +658,25 @@ pub enum Inst {
     },
 
     /// Copy registers `src_reg..src_reg+reg_count` from the row bank into the
-    /// sorter's persistent bank, appending a new record.
+    /// sorter's persistent bank, appending a new record. It stands for as many rows as register `weight`
+    /// holds, or for one when that is no integer. With `group`, a
+    /// row may be aggregated into the record of its group instead (see `Groups`), with its `eqg`
+    /// keys in registers from `key_reg`.
     SorterInsert {
         sorter_id: u16,
         src_reg: u16,
         reg_count: u16,
+        key_reg: u16,
+        weight: Option<u16>,
+        group: Option<Box<GroupSteps>>,
     },
 
-    /// The record that `SorterInsert` adds next stands for as many rows as register `src` holds, or
-    /// for one when that is no integer.
-    SorterSetWeight {
+    /// GROUP BY: if the current record's group was aggregated as its rows were read, read its
+    /// accumulators into registers from `accums` and jump to `target`, or raise its error.
+    SorterGroupAccums {
         sorter_id: u16,
-        src: u16,
+        accums: u16,
+        target: u32,
     },
 
     /// Write how many rows the current record stands for into `dst`.
@@ -987,6 +996,15 @@ pub enum Coercion {
     /// An operand of OUTER UNION, INTERSECT or EXCEPT (RFC-0007): NULL and MISSING are no
     /// rows, and any other value that is no collection is its one row.
     SetOp,
+}
+
+/// How `SorterInsert` aggregates a row into its group.
+#[derive(Debug, Clone)]
+pub struct GroupSteps {
+    /// How many accumulators a group has.
+    pub width: u16,
+    /// Each step's function, its first accumulator and its input, counted from the row's first aggregate input.
+    pub steps: Vec<(AggFunc, u16, u16)>,
 }
 
 /// Aggregate function type used by AggStep and AggFinal instructions.
@@ -1814,6 +1832,7 @@ impl Program {
                             _ => ValueRef::Missing,
                         }
                     }
+                    ValueRef::Bag([]) | ValueRef::List([]) => ValueRef::Null,
                     _ => ValueRef::Missing,
                 };
             }
@@ -2221,7 +2240,7 @@ impl Program {
             | Inst::AssertCollection { .. }
             | Inst::SorterReset { .. }
             | Inst::SorterInsert { .. }
-            | Inst::SorterSetWeight { .. }
+            | Inst::SorterGroupAccums { .. }
             | Inst::SorterWeight { .. }
             | Inst::SorterSort { .. }
             | Inst::SorterData { .. }

@@ -421,24 +421,26 @@ fn a_graph_decides_whether_its_matches_are_grouped() {
 #[test]
 fn a_graph_is_checked_once_and_only_for_a_query_that_asks() {
     let node = |v: i64| Some(Value::from(tuple![("k", 1), ("v", v)]));
-    let graph = GraphBuilder::new()
-        .node("a", ["A"], node(1))
-        .node("b", ["A"], node(2))
-        .edge("e", "a", "b", ["E"], None, EdgeDirection::Directed);
-    let graph = Value::from(Graph::from(graph.build().expect("a graph")));
-    let run = |aggregate: &str| {
-        let query = format!(
-            "SELECT x, {aggregate} AS v FROM (g MATCH (a:A) -[]-> (b)) AS m GROUP BY m.a.k AS x"
-        );
-        assert!(is_grouped(&query, false), "{query}");
-        eval(&graph, false, usize::MAX, &query).0.expect("rows");
-        passes()
-    };
-    let before = passes();
-    assert_eq!(run("COUNT(*)"), before);
-    assert_eq!(run("COUNT(m.a.v)"), before);
-    assert_eq!(run("SUM(m.a.v)"), before + 1);
-    assert_eq!(run("MAX(m.a.v)"), before + 1);
+    for engine in [eval as fn(&_, _, _, &_) -> Outcome, vm] {
+        let graph = GraphBuilder::new()
+            .node("a", ["A"], node(1))
+            .node("b", ["A"], node(2))
+            .edge("e", "a", "b", ["E"], None, EdgeDirection::Directed);
+        let graph = Value::from(Graph::from(graph.build().expect("a graph")));
+        let run = |aggregate: &str| {
+            let query = format!(
+                "SELECT x, {aggregate} AS v FROM (g MATCH (a:A) -[]-> (b)) AS m GROUP BY m.a.k AS x"
+            );
+            assert!(is_grouped(&query, false), "{query}");
+            engine(&graph, false, usize::MAX, &query).0.expect("rows");
+            passes()
+        };
+        let before = passes();
+        assert_eq!(run("COUNT(*)"), before);
+        assert_eq!(run("COUNT(m.a.v)"), before);
+        assert_eq!(run("SUM(m.a.v)"), before + 1);
+        assert_eq!(run("MAX(m.a.v)"), before + 1);
+    }
 }
 
 /// Both engines count the matches without building them: the work is less than one unit per match.
@@ -468,6 +470,44 @@ fn grouping_does_less_work_than_the_matches() {
         let expected = Value::from(tuple![("x", "a"), ("n", PARALLEL as i64)]);
         assert_eq!(rows, Ok(Value::from(Bag::from(vec![expected]))), "{engine}");
         assert!(used < PARALLEL, "{engine}: {used} units");
+    }
+}
+
+/// The rows of the grouped match are enough for the VM's GROUP BY to aggregate them as it reads them, and then to stop.
+/// Each counts as often as its node has matches.
+#[test]
+fn many_rows_of_a_grouped_match_keep_their_counts() {
+    let (repeated, unique) = (10_000, 20_000);
+    let mut graph = GraphBuilder::new().node("b", ["B"], None);
+    for i in 0..repeated + unique {
+        let k = match i < repeated {
+            true => i % 100,
+            false => i,
+        };
+        let id = format!("a{i}");
+        graph = graph.node(&*id, ["A"], Some(Value::from(tuple![("k", k), ("v", i)])));
+        for j in 0..1 + i % 3 {
+            let edge = format!("e{i}x{j}");
+            graph = graph.edge(edge, &*id, "b", ["E"], None, EdgeDirection::Directed);
+        }
+    }
+    let graph = Value::from(Graph::from(graph.build().expect("a graph")));
+    let query = |more: &str| {
+        format!(
+            "SELECT x, COUNT(*) AS n, SUM(r.v) AS s, AVG(r.v) AS a FROM GRAPH_TABLE (g MATCH \
+             (a:A) -[:E]-> (b) COLUMNS (a.k AS k, a.v AS v{more})) AS r GROUP BY r.k AS x"
+        )
+    };
+    let (grouped, reference) = (query(""), query(", ELEMENT_ID(a) || '' AS reference"));
+    assert!(is_grouped(&grouped, false) && !is_grouped(&reference, false));
+    let expected = eval(&graph, false, usize::MAX, &reference).0;
+    assert!(expected.is_ok());
+    for (engine, run) in [("eval", eval as fn(&_, _, _, &_) -> Outcome), ("VM", vm)] {
+        // Not `assert_eq`, which would print every group
+        assert!(
+            run(&graph, false, usize::MAX, &grouped).0 == expected,
+            "{engine}"
+        );
     }
 }
 
