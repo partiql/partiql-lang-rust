@@ -120,6 +120,8 @@ pub(crate) struct HashJoin {
     /// The keys of rows of the batch, from row `first` on, by their position in the table.
     pub(crate) rows: Vec<OuterKey<u32>>,
     pub(crate) first: usize,
+    /// One of `rows` is [`OuterKey::Never`].
+    pub(crate) has_never: bool,
 }
 
 impl HashJoin {
@@ -145,14 +147,17 @@ impl HashJoin {
         self.rows.get(row.checked_sub(self.first)?).copied()
     }
 
-    /// Whether `key` changes nothing in a run that marks keys: no row of the batch has it, or its mark is
-    /// set. A key that is NULL or MISSING says nothing: the WHERE goes on after it.
-    pub(crate) fn is_settled(&self, key: ValueRef<'_>, scratch: &Arena) -> Result<bool> {
-        if self.running != Use::Mark || matches!(key, ValueRef::Null | ValueRef::Missing) {
+    /// Whether the WHERE of every row of the batch is false at `key`, in a run that marks keys, so the
+    /// conditions after it are not evaluated. A NULL or MISSING key, of either side, is no reason: the WHERE
+    /// goes on after it, and may fail. So may it at a key that is marked already.
+    pub(crate) fn is_skipped(&self, key: ValueRef<'_>, scratch: &Arena) -> Result<bool> {
+        if self.running != Use::Mark
+            || self.has_never
+            || matches!(key, ValueRef::Null | ValueRef::Missing)
+        {
             return Ok(false);
         }
-        let at = self.table.find(key, scratch)?;
-        Ok(at.is_none_or(|at| self.table.is_marked(at)))
+        Ok(self.table.find(key, scratch)?.is_none())
     }
 
     /// Give the table an inner key.

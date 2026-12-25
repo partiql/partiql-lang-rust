@@ -197,6 +197,9 @@ const QUERIES: &[&str] = &[
     // The inner join reads a row two queries out
     "SELECT VALUE t.id FROM t WHERE COLL_COUNT(SELECT VALUE r.id FROM r \
      WHERE EXISTS (SELECT 1 FROM s WHERE s.k = r.k AND s.v = t.v<end>)) > 1",
+    // A condition after the key fails on one inner row
+    "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r WHERE r.k = t.k AND 1 / (r.id - 5) < 9<end>)",
+    "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 / (r.id - 5) FROM r WHERE r.v = t.v<end>)",
 ];
 
 #[test]
@@ -268,6 +271,40 @@ fn errors_are_the_same() {
         failed >= 10,
         "only {failed} runs failed, so little was tested"
     );
+}
+
+/// The conditions after the keys fail on an inner row that a run for a batch of outer rows need not read to
+/// find the matches: one with no outer row's key, next to an outer key that is NULL or MISSING, and one whose
+/// key has a match already.
+#[test]
+fn an_error_after_the_keys_is_the_same() {
+    let query =
+        "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r WHERE r.k = t.k AND 1 / r.v = 1<end>)";
+    let inner = "[{k: 1, v: 1}, {k: 2, v: 1}, {k: 3, v: 0}]";
+    for (t, r) in [
+        ("[{id: 1, k: 2}, {id: 2, k: 1}, {id: 4, k: null}]", inner),
+        ("[{id: 1, k: 2}, {id: 2, k: 1}, {id: 4}]", inner),
+        (
+            "[{id: 1, k: 5}, {id: 2, k: 5}, {id: 3, k: 1}]",
+            "[{k: 1, v: 1}, {k: 2, v: 1}, {k: 1, v: 0}]",
+        ),
+    ] {
+        let outcomes = assert_same(query, &[("t", t), ("r", r)]);
+        assert!(outcomes.iter().any(|o| o.error.is_some()), "{outcomes:?}");
+    }
+}
+
+/// When a run for a batch of outer rows fails, each row after it runs the subquery, also the row that was read
+/// but had no room in the batch.
+#[test]
+fn no_row_is_lost_when_a_run_for_a_batch_fails() {
+    let query =
+        "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 / r.v FROM r WHERE r.k = t.k<end>)";
+    let t = "[{id: 1, k: 2}, {id: 2, k: 1}, {id: 3, k: null}, {id: 4, k: 2}, {id: 5, k: 1}, {id: 6, k: 2}]";
+    let r = "[{k: 1, v: 1}, {k: 2, v: 1}, {k: 3, v: 0}]";
+    for outcome in assert_same(query, &[("t", t), ("r", r)]) {
+        assert_eq!((outcome.rows.len(), outcome.error), (5, None));
+    }
 }
 
 /// A LIMIT that ends before the row that fails gives no error, though a batch reads past it.

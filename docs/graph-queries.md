@@ -1230,8 +1230,8 @@ returns `true` for them. To fix it, make the pattern more selective with labels 
 clauses, share variables between path patterns, or raise the budget.
 
 The budget is per query. A `GRAPH_TABLE` in a subquery, or one that reads an earlier `FROM`
-item and runs once per row of it, spends the same budget each time. With a budget of 40, two path
-patterns of people fit once, giving `<< { 'n': 9 } >>`, but three rows of them do not:
+item and runs once per row of it, spends the same budget each time. With a budget of 40, two
+path patterns of people fit once, giving `<< { 'n': 9 } >>`, but three rows of them do not:
 
 ```sql
 SELECT COUNT(*) AS n FROM << 1, 2, 3 >> AS t, GRAPH_TABLE (g MATCH (a:Person), (b:Person) COLUMNS (1 AS k)) AS r

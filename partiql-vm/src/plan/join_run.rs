@@ -117,6 +117,7 @@ impl QueryIterator<'_> {
         state.table.clear();
         state.rows.clear();
         state.first = row;
+        state.has_never = false;
         let scratch = self.vm.banks[1].mark();
         for next in row..kept.max(row + 1) {
             if next > row {
@@ -135,7 +136,9 @@ impl QueryIterator<'_> {
                     }
                 }
             };
-            self.vm.joins[join].rows.push(key);
+            let state = &mut self.vm.joins[join];
+            state.has_never |= matches!(key, OuterKey::Never);
+            state.rows.push(key);
             self.vm.banks[1].rewind(scratch);
         }
         if kept > 0 {
@@ -250,7 +253,11 @@ impl QueryIterator<'_> {
                 .iter()
                 .any(|&join| self.vm.joins[join as usize].state == State::Batch);
             if !keep {
-                return self.batch_input(regs, b);
+                // `finish` put a row that was read but not kept back in the registers
+                return match mem::take(&mut self.vm.batches[b].pending) {
+                    true => Ok(true),
+                    false => self.batch_input(regs, b),
+                };
             }
             self.fill_batch(regs, b, site);
         }

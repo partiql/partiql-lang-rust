@@ -1097,7 +1097,7 @@ impl<'vm> QueryIterator<'vm> {
                         Err(e) => return Some(Err(e)),
                     };
                     if *first {
-                        match self.vm.joins[*join as usize].is_settled(*reg, &banks[1]) {
+                        match self.vm.joins[*join as usize].is_skipped(*reg, &banks[1]) {
                             Ok(true) => self.vm.ip = *target as usize,
                             Ok(false) => {}
                             Err(e) => return Some(Err(e)),
