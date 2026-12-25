@@ -5,7 +5,7 @@
 //! plans on its own, so each engine calls them where it plans those. An engine lowers each
 //! WHERE clause itself, through [`WhereLowering`], and the plan names them by [`FilterId`].
 
-use crate::kernel::{CmpOp, Kernel, Scalar};
+use crate::kernel::{CmpOp, GroupProof, Kernel, Needs, Scalar};
 use crate::plan::{self as physical, FilterId, ValueFilter};
 use crate::reach::names as names_variable;
 use crate::seed::{SeedKey, SeedRead};
@@ -503,7 +503,9 @@ pub fn counted_graph_match<'p>(
     else {
         return None;
     };
-    columns_cannot_fail(graph_match, strict)?;
+    if !columns_cannot_fail(graph_match, strict) {
+        return None;
+    }
     let BindingsOp::GroupBy(logical::GroupBy {
         strategy: GroupingStrategy::GroupFull,
         exprs,
@@ -520,19 +522,18 @@ pub fn counted_graph_match<'p>(
     Some((graph_match, names))
 }
 
-/// The columns of `graph_match`, none for a `(g MATCH ...)`, when none can fail.
-fn columns_cannot_fail(graph_match: &GraphMatchExpr, strict: bool) -> Option<&[GraphColumn]> {
+/// Whether no column of `graph_match` can fail. A `(g MATCH ...)` has none.
+fn columns_cannot_fail(graph_match: &GraphMatchExpr, strict: bool) -> bool {
     let columns: &[_] = match &graph_match.output {
         GraphMatchOutput::Payloads => &[],
         GraphMatchOutput::Columns(columns) => columns,
-        _ => return None,
+        _ => return false,
     };
     let elements = element_count(graph_match);
     let singletons = no_groups(&graph_match.pattern);
     columns
         .iter()
         .all(|c| column_cannot_fail(&c.expr, strict, elements, singletons))
-        .then_some(columns)
 }
 
 /// The number of element variables of `graph_match`, which come first in its variables.
@@ -562,21 +563,26 @@ pub struct MatchGroup {
     /// What the match read of each variable before it was grouped, so that a graph store is
     /// asked for the same names, with the same charges and errors.
     pub reads: StoreReads,
+    /// What must hold of a graph value for the match to group over it. Over any other graph, and
+    /// over a graph store, it gives one row per match, each with 1 in [`Self::matches`].
+    pub proof: Option<GroupProof>,
 }
 
-/// A scan of a graph match and the `GROUP BY` that reads it, rewritten to match in groups.
+/// A scan of a graph match below a `GROUP BY`, rewritten to match in groups.
 #[derive(Debug, Clone)]
 pub struct GroupedScan {
-    /// The scan, of a `GRAPH_TABLE` with only the columns that the keys read, all of
-    /// [`MatchGroup::variable`]. An engine adds [`MatchGroup::matches`] to each row.
+    /// The scan, of a `GRAPH_TABLE` with only the columns that the `GROUP BY` reads. An engine
+    /// adds [`MatchGroup::matches`] to each row.
     pub scan: BindingsOp,
-    /// The `GROUP BY`, with a sum of the matches for each `COUNT`.
-    pub group: BindingsOp,
+    /// The number of matches that a row stands for, or one when it gives no integer, as for a value
+    /// that is no graph, which is scanned as one row. The `GROUP BY` runs as it is written, but each
+    /// aggregate takes its input this many times.
+    pub weight: ValueExpr,
     /// The element that the scan gives one row for, and where each row has its number of matches.
     pub match_group: MatchGroup,
 }
 
-/// `scan` and `group` rewritten to count matches per element, when every key of `group` depends
+/// `scan` rewritten to count matches per element, when every key and aggregate of `group` depends
 /// on the element of one variable alone: the matches are first grouped by that element, which
 /// an engine does while it matches, and the `GROUP BY` then groups one row per element, so it
 /// computes and compares each key once per element. The rows come in the order of each element's
@@ -584,10 +590,19 @@ pub struct GroupedScan {
 ///
 /// `scan` scans, with no `AT`, a graph match with no quantified part, whose columns cannot fail
 /// ([`column_cannot_fail`]). `group` has keys that read columns of one element variable, no
-/// `GROUP AS`, and only `COUNT` aggregates of literals that are not NULL or MISSING. The rows
-/// of a `(g MATCH ...)` hold whole payloads, and a key that reads an absent property of one is
-/// an error in strict mode, so there it is only rewritten in permissive mode. For the same reason
-/// a key in strict mode names a column and steps no further into its value.
+/// `GROUP AS`, and these aggregates, none of them `DISTINCT`:
+/// - `COUNT` of a literal that is not NULL or MISSING.
+/// - `COUNT` of what a key may be.
+/// - `SUM` and `AVG` of a node's property that is an integer at every node. The scale of a sum of
+///   decimals and the rounding of a sum of floats depend on the order of the inputs, so their
+///   matches are not grouped.
+/// - `MIN` and `MAX` of a node's property that is an integer at every node, or a string at every
+///   node.
+///
+/// In strict mode a read that finds no value is an error. There a key or an argument is a literal,
+/// a column that cannot fail, or a node's property that is an integer or a string at every node.
+///
+/// What must hold at every node is checked for each graph ([`MatchGroup::proof`]).
 pub fn grouped_graph_match(
     scan: &BindingsOp,
     group: &BindingsOp,
@@ -610,49 +625,89 @@ pub fn grouped_graph_match(
     else {
         return None;
     };
-    if !aggregate_exprs.iter().all(counts_rows) || !no_groups(&graph_match.pattern) {
+    if !no_groups(&graph_match.pattern) {
         return None;
     }
-    let mut keys = vec![];
-    if !exprs
-        .values()
-        .all(|key| columns_read(key, as_key, strict, &mut keys))
-    {
-        return None;
+    let mut reads = vec![];
+    for key in exprs.values() {
+        let needs = strict.then_some(Needs::Present);
+        columns_read(key, as_key, needs, &mut reads)?;
     }
-    let all = columns_cannot_fail(graph_match, strict)?;
+    for aggregate in aggregate_exprs {
+        if counts_rows(aggregate) {
+            continue;
+        }
+        let needs = match aggregate.func {
+            _ if aggregate.setq != SetQuantifier::All => return None,
+            AggFunc::AggCount => strict.then_some(Needs::Present),
+            AggFunc::AggSum | AggFunc::AggAvg => Some(Needs::Int),
+            AggFunc::AggMin | AggFunc::AggMax => Some(Needs::OneKind),
+            _ => return None,
+        };
+        if matches!(aggregate.expr, ValueExpr::Lit(_)) {
+            return None;
+        }
+        columns_read(&aggregate.expr, as_key, needs, &mut reads)?;
+    }
     let whole: Vec<GraphColumn>;
     let columns = match &graph_match.output {
-        GraphMatchOutput::Payloads if strict => return None,
         GraphMatchOutput::Payloads => {
             whole = payload_columns(&graph_match.pattern);
             &whole
         }
-        _ => all,
+        GraphMatchOutput::Columns(columns) => columns,
+        _ => return None,
     };
-    let mut read: Vec<&GraphColumn> = vec![];
-    for key in keys {
-        // The lookup of a key in a row finds one column whatever the others hold.
-        let mut found = columns.iter().filter(|c| names_variable(key, &c.name));
-        let (column, None) = (found.next()?, found.next()) else {
-            return None;
-        };
-        if !read.iter().any(|c| c.name == column.name) {
-            read.push(column);
-        }
-    }
+    let mut kept = vec![false; columns.len()];
     let mut variable: Option<&str> = None;
-    for column in &read {
-        let of = match &column.expr {
-            ValueExpr::Lit(_) => continue,
-            expr => column_variable(expr, graph_match)?,
-        };
-        if variable.is_some_and(|v| v != of) {
+    let mut properties: Vec<(BindingsName<'static>, Needs)> = vec![];
+    for read in &reads {
+        // The lookup of a key in a row finds one column whatever the others hold.
+        let mut found =
+            (0..columns.len()).filter(|i| names_variable(read.column, &columns[*i].name));
+        let (at, None) = (found.next()?, found.next()) else {
             return None;
+        };
+        kept[at] = true;
+        let column = &columns[at].expr;
+        if !matches!(column, ValueExpr::Lit(_)) {
+            let of = column_variable(column, graph_match)?;
+            if variable.is_some_and(|v| v != of) {
+                return None;
+            }
+            variable = Some(of);
         }
-        variable = Some(of);
+        let Some(needs) = read.needs else {
+            continue;
+        };
+        let steps = match (column, read.steps) {
+            (ValueExpr::Path(_, steps), []) => steps,
+            (ValueExpr::VarRef(..), steps) => steps,
+            (_, []) if needs == Needs::Present => continue,
+            _ => return None,
+        };
+        let [PathComponent::Key(property)] = steps else {
+            return None;
+        };
+        properties.push((property.clone(), needs));
     }
-    let variable = variable?.to_string();
+    // In strict mode a property that is read was given a need above. The rest must not fail.
+    let elements = element_count(graph_match);
+    let cannot_fail = |(column, kept): (&GraphColumn, &bool)| {
+        column_cannot_fail(&column.expr, strict && !kept, elements, true)
+    };
+    let whole_rows = matches!(graph_match.output, GraphMatchOutput::Payloads);
+    if !whole_rows && !columns.iter().zip(&kept).all(cannot_fail) {
+        return None;
+    }
+    let variable = variable?;
+    let proof = match properties.is_empty() {
+        true => None,
+        false => Some(GroupProof::new(
+            label_filter(node_label(&graph_match.pattern, variable)?).ok()?,
+            properties,
+        )),
+    };
     // A key may name a column in any case, and must not find the number of matches.
     let mut matches = "$matches".to_string();
     while columns.iter().any(|c| {
@@ -663,78 +718,117 @@ pub fn grouped_graph_match(
     }) {
         matches.push('$');
     }
-    let sum = |count: &logical::AggregateExpression| logical::AggregateExpression {
-        name: count.name.clone(),
-        // A value that is no graph is scanned as one row, with no count.
-        expr: ValueExpr::CoalesceExpr(logical::CoalesceExpr {
-            elements: vec![
-                ValueExpr::Path(
-                    Box::new(ValueExpr::VarRef(
-                        BindingsName::CaseSensitive(as_key.clone().into()),
-                        VarRefType::Local,
-                    )),
-                    vec![PathComponent::Key(BindingsName::CaseSensitive(
-                        matches.clone().into(),
-                    ))],
-                ),
-                ValueExpr::Lit(Box::new(Lit::Int64(1))),
-            ],
-        }),
-        func: AggFunc::AggSum,
-        setq: SetQuantifier::All,
-    };
-    let group = BindingsOp::GroupBy(logical::GroupBy {
-        strategy: GroupingStrategy::GroupFull,
-        exprs: exprs.clone(),
-        aggregate_exprs: aggregate_exprs.iter().map(sum).collect(),
-        group_as_alias: None,
-    });
+    let weight = ValueExpr::Path(
+        Box::new(ValueExpr::VarRef(
+            BindingsName::CaseSensitive(as_key.clone().into()),
+            VarRefType::Local,
+        )),
+        vec![PathComponent::Key(BindingsName::CaseSensitive(
+            matches.clone().into(),
+        ))],
+    );
     let mut table = graph_match.as_ref().clone();
-    table.output = GraphMatchOutput::Columns(read.into_iter().cloned().collect());
+    let kept = columns.iter().zip(kept).filter(|(_, kept)| *kept);
+    table.output = GraphMatchOutput::Columns(kept.map(|(c, _)| c.clone()).collect());
     Some(GroupedScan {
         scan: BindingsOp::Scan(logical::Scan {
             expr: ValueExpr::GraphMatch(Box::new(table)),
             as_key: as_key.clone(),
             at_key: None,
         }),
-        group,
+        weight,
         match_group: MatchGroup {
-            variable,
+            variable: variable.to_string(),
             matches,
             reads: StoreReads::of(graph_match),
+            proof,
         },
     })
 }
 
-/// Whether `key`, a key of a `GROUP BY` over the rows `row`, reads nothing that differs from row
-/// to row but columns by name, which it adds to `columns`, and raises no error of its own. A step
-/// into the value of a column is an error in strict mode when the value has no such part.
+/// What a key or an aggregate of a `GROUP BY` reads of a row of a graph match.
+struct ColumnRead<'e> {
+    column: &'e BindingsName<'static>,
+    /// The steps into the value of the column.
+    steps: &'e [PathComponent],
+    /// What must hold of the value read, if anything.
+    needs: Option<Needs>,
+}
+
+/// Adds what `expr`, a key or an argument of a `GROUP BY` over the rows `row`, reads to `reads`.
+/// `None` when it reads anything that differs from row to row but columns by name, or may raise an
+/// error of its own whatever they hold. What each read must hold is `needs`.
 fn columns_read<'e>(
-    key: &'e ValueExpr,
+    expr: &'e ValueExpr,
     row: &str,
-    strict: bool,
-    columns: &mut Vec<&'e BindingsName<'static>>,
-) -> bool {
-    match key {
-        ValueExpr::Lit(_) => true,
-        ValueExpr::Path(base, steps) => match steps.as_slice() {
-            [PathComponent::Key(column), rest @ ..] => {
-                columns.push(column);
-                is_row(base, row)
-                    && (rest.is_empty() || !strict)
-                    && rest
-                        .iter()
-                        .all(|s| matches!(s, PathComponent::Key(_) | PathComponent::Index(_)))
+    needs: Option<Needs>,
+    reads: &mut Vec<ColumnRead<'e>>,
+) -> Option<()> {
+    let is_global = |e: &ValueExpr| matches!(e, ValueExpr::VarRef(_, VarRefType::Global));
+    match expr {
+        ValueExpr::Lit(_) => Some(()),
+        ValueExpr::Path(base, steps) => {
+            let [PathComponent::Key(column), steps @ ..] = steps.as_slice() else {
+                return None;
+            };
+            let known = |s: &_| matches!(s, PathComponent::Key(_) | PathComponent::Index(_));
+            (is_row(base, row) && steps.iter().all(known)).then(|| {
+                reads.push(ColumnRead {
+                    column,
+                    steps,
+                    needs,
+                });
+            })
+        }
+        // A name with no qualifier is the first of these that is not MISSING. A read that must
+        // hold something comes first, so that no global hides it.
+        ValueExpr::DynamicLookup(lookups) => {
+            if needs.is_some() && lookups.first().is_none_or(is_global) {
+                return None;
             }
-            _ => false,
-        },
-        // A name with no qualifier is the first of these that is not MISSING.
-        ValueExpr::DynamicLookup(lookups) => lookups.iter().all(|e| {
-            matches!(e, ValueExpr::VarRef(_, VarRefType::Global))
-                || columns_read(e, row, strict, columns)
-        }),
-        _ => false,
+            lookups
+                .iter()
+                .filter(|e| !is_global(e))
+                .try_for_each(|e| columns_read(e, row, needs, reads))
+        }
+        _ => None,
     }
+}
+
+/// The label expression of a node pattern of `pattern` that binds `variable`, one that tests labels
+/// if there is one. Every node that `variable` binds has it. `None` for an edge variable.
+fn node_label<'p>(
+    pattern: &'p logical::graph::PathPatternMatch,
+    variable: &str,
+) -> Option<&'p logical::graph::LabelFilter> {
+    use logical::graph::{LabelFilter, PathPatternMatch as P, TripleMatch};
+    fn add<'p>(pattern: &'p P, variable: &str, found: &mut Vec<&'p LabelFilter>) {
+        let of_triple = |triple: &'p TripleMatch| {
+            let (left, _, right) = &triple.binders;
+            let spec = &triple.spec.triple;
+            [(left, &spec.lhs), (right, &spec.rhs)]
+        };
+        let mut add_named =
+            |(binder, node): (&logical::graph::BindSpec, &'p logical::graph::NodeFilter)| {
+                if binder.0 == variable {
+                    found.push(&node.label);
+                }
+            };
+        match pattern {
+            P::Node(node) => add_named((&node.binder, &node.spec)),
+            P::Match(triple) => of_triple(triple).into_iter().for_each(add_named),
+            P::Concat(series, _) => {
+                let triples = series.iter().flat_map(|s| &s.triples);
+                triples.flat_map(of_triple).for_each(add_named);
+            }
+            P::Graph(graph) => graph.patterns.iter().for_each(|p| add(p, variable, found)),
+            _ => {}
+        }
+    }
+    let mut found = vec![];
+    add(pattern, variable, &mut found);
+    let tests = found.iter().find(|l| !matches!(l, LabelFilter::Always));
+    tests.or(found.first()).copied()
 }
 
 /// Whether `expr` is the variable `row` of the `FROM`, or a global of its name where `row` is
