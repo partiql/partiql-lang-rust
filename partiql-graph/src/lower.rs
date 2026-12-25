@@ -684,6 +684,8 @@ pub fn grouped_graph_match(
             (ValueExpr::Path(_, steps), []) => steps,
             (ValueExpr::VarRef(..), steps) => steps,
             (_, []) if needs == Needs::Present => continue,
+            // A whole element is refused too: a row leaves out one with no payload, and strict mode
+            // makes reading it an error.
             _ => return None,
         };
         let [PathComponent::Key(property)] = steps else {

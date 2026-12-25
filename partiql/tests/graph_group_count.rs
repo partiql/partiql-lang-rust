@@ -421,24 +421,26 @@ fn a_graph_decides_whether_its_matches_are_grouped() {
 #[test]
 fn a_graph_is_checked_once_and_only_for_a_query_that_asks() {
     let node = |v: i64| Some(Value::from(tuple![("k", 1), ("v", v)]));
-    let graph = GraphBuilder::new()
-        .node("a", ["A"], node(1))
-        .node("b", ["A"], node(2))
-        .edge("e", "a", "b", ["E"], None, EdgeDirection::Directed);
-    let graph = Value::from(Graph::from(graph.build().expect("a graph")));
-    let run = |aggregate: &str| {
-        let query = format!(
-            "SELECT x, {aggregate} AS v FROM (g MATCH (a:A) -[]-> (b)) AS m GROUP BY m.a.k AS x"
-        );
-        assert!(is_grouped(&query, false), "{query}");
-        eval(&graph, false, usize::MAX, &query).0.expect("rows");
-        passes()
-    };
-    let before = passes();
-    assert_eq!(run("COUNT(*)"), before);
-    assert_eq!(run("COUNT(m.a.v)"), before);
-    assert_eq!(run("SUM(m.a.v)"), before + 1);
-    assert_eq!(run("MAX(m.a.v)"), before + 1);
+    for engine in [eval as fn(&_, _, _, &_) -> Outcome, vm] {
+        let graph = GraphBuilder::new()
+            .node("a", ["A"], node(1))
+            .node("b", ["A"], node(2))
+            .edge("e", "a", "b", ["E"], None, EdgeDirection::Directed);
+        let graph = Value::from(Graph::from(graph.build().expect("a graph")));
+        let run = |aggregate: &str| {
+            let query = format!(
+                "SELECT x, {aggregate} AS v FROM (g MATCH (a:A) -[]-> (b)) AS m GROUP BY m.a.k AS x"
+            );
+            assert!(is_grouped(&query, false), "{query}");
+            engine(&graph, false, usize::MAX, &query).0.expect("rows");
+            passes()
+        };
+        let before = passes();
+        assert_eq!(run("COUNT(*)"), before);
+        assert_eq!(run("COUNT(m.a.v)"), before);
+        assert_eq!(run("SUM(m.a.v)"), before + 1);
+        assert_eq!(run("MAX(m.a.v)"), before + 1);
+    }
 }
 
 /// Both engines count the matches without building them: the work is less than one unit per match.

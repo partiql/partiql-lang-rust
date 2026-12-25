@@ -398,7 +398,8 @@ impl<'c> EvaluatorPlanner<'c> {
                 group_as_alias,
             }) => {
                 let weight = self.weight_next.take();
-                let weight = weight.map(|w| self.plan_value::<{ STRICT }>(&w));
+                // A row with no number of matches counts as one, which is no error in either mode
+                let weight = weight.map(|w| self.plan_value::<false>(&w));
                 let strategy = match strategy {
                     GroupingStrategy::GroupFull => EvalGroupingStrategy::GroupFull,
                     GroupingStrategy::GroupPartial => EvalGroupingStrategy::GroupPartial,

@@ -663,7 +663,8 @@ fn add_repeated(total: &mut Value, input: &Value, times: i64) {
     }
 }
 
-/// Adds `more` to `count`. A count out of range is the state that [`finish_total`] makes an error.
+/// Adds `more` to `count`. A count out of range is the state that [`finish_total`] makes an error,
+/// the same one as for a total.
 fn add_count(count: &mut Value, more: i64) {
     match count {
         Value::Integer(n) if n.checked_add(more).is_some() => *n += more,

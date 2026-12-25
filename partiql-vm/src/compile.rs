@@ -981,6 +981,8 @@ impl<'q> Emitter<'q> {
         }
         for group_agg in &agg.aggs {
             let skip = self.asm.label();
+            // A DISTINCT aggregate takes a value once, however many rows have it
+            let weight = weight.filter(|_| group_agg.distinct.is_none());
             if let Some(distinct) = &group_agg.distinct {
                 self.asm.push(Inst::HashInsert {
                     table: distinct.table,

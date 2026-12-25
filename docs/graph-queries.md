@@ -1279,10 +1279,10 @@ as building the rows raises it.
 A `GROUP BY` over a single graph match counts the matches of each element first, and then reads
 each key and each aggregate's input once per element, not once per match. That holds when the
 pattern has no quantified or parenthesized part, when the keys and inputs all read one element
-variable, and when no other column can raise an error. `COUNT` allows any value. `SUM` and `AVG`
-need an integer at every node that the variable's label admits, and `MIN` and `MAX` an integer at
-every one of them or a string at every one. In `Strict` mode a property that a key or a `COUNT`
-reads needs that too. The graph value keeps the result of this check, as described below for a
+variable, and when no other column can raise an error. `SUM` and `AVG` need an integer at every node
+that the variable's label admits, and `MIN` and `MAX` an integer at every one of them or a string at
+every one. `COUNT` allows any value in `Permissive` mode. In `Strict` mode, a property that a key or
+a `COUNT` reads needs what `MIN` and `MAX` need. The graph value keeps the result of this check, as described below for a
 `WHERE`. Over any other graph, a graph store or an edge's property, such a query reads each match.
 Either way the results and errors are the same, and only the work differs.
 
