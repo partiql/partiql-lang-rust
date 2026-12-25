@@ -1294,7 +1294,8 @@ mod tests {
             (LabelFilter::AnyLabel, 7),
             (LabelFilter::Negated(Box::new(named("A"))), 6),
         ];
-        for limit in (0..=53).chain([usize::MAX]) {
+        // The most a scan here costs is 10 tests, 10 WHEREs of 2 units and 2 kept nodes: 32 units.
+        for limit in (0..=33).chain([usize::MAX]) {
             for (label, admitted) in &labels {
                 // Node 6 has label A. A proof that it breaks is given up, and the scan runs.
                 for broken_at in [None, Some(6)] {
