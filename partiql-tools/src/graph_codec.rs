@@ -34,10 +34,10 @@ use crate::row_codec::{
 use crate::session::value::{date_to_value, time_to_value, timestamp_to_value};
 use partiql_graph::GraphWork;
 use partiql_value::{
-    Bag, EdgeDirection, GEdgeId, GElemRef, GLabelId, GNodeId, Graph, GraphBuilder, List,
-    SimpleGraph, Tuple, Value,
+    Bag, EdgeDirection, GEdgeId, GElemRef, GLabelId, GNodeId, Graph, GraphBuilder, GraphTopology,
+    List, SimpleGraph, Tuple, Value,
 };
-use partiql_vm::value::VmGraph;
+use partiql_vm::value::{PayloadValue, VmGraph};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -319,7 +319,7 @@ fn read_claimed(
         }
     }
     let work = graphs.work(claim);
-    let graph = read_simple_graph(bytes, cursor, depth, &work);
+    let graph = read_vm_graph(bytes, cursor, depth, &work);
     if claim == Claim::New {
         graphs.spent(&work);
     }
@@ -335,10 +335,6 @@ fn read_claimed(
         }
         (e, _) => e,
     })?;
-    // One conversion per stored graph, nested graphs included: they stay `partiql_value`
-    // graphs until here. Decoding payloads straight into VM values would skip it, if the
-    // stored-graph benchmark shows the need.
-    let graph = VmGraph::try_from_owned(graph).map_err(|e| corrupt(e.to_string()))?;
     if let (Some(key), Some(cache)) = (key, graphs.cache()) {
         let cached = CachedGraph {
             graph: Arc::clone(&graph),
@@ -366,13 +362,60 @@ thread_local! {
     static RESERVED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
-/// Read the graph whose tag was just read, at `depth`.
+/// Read the graph whose tag was just read, at `depth`. Each payload becomes a VM value as soon as
+/// it is read, so there is never a second graph. A graph in a payload is a `partiql_value` graph
+/// until its payload is read.
+fn read_vm_graph(
+    bytes: &[u8],
+    cursor: &mut usize,
+    depth: u32,
+    work: &GraphWork,
+) -> Result<Arc<VmGraph>, DeserializeError> {
+    // The first payload that the VM cannot hold. An error in the bytes comes before it, wherever
+    // that is.
+    let mut refused = None;
+    let (topology, payloads) = read_elements(bytes, cursor, depth, work, |value, at| {
+        PayloadValue::try_from(value).unwrap_or_else(|why| {
+            refused.get_or_insert_with(|| format!("{}'s payload {why}", element_name(at)));
+            PayloadValue::MISSING
+        })
+    })?;
+    match refused {
+        Some(why) => Err(corrupt(format!("type error: {why}"))),
+        None => VmGraph::try_from_payloads(topology, payloads.into_vec())
+            .map_err(|e| corrupt(e.to_string())),
+    }
+}
+
+/// As [`read_vm_graph`], for a graph in a payload.
 fn read_simple_graph(
     bytes: &[u8],
     cursor: &mut usize,
     depth: u32,
     work: &GraphWork,
 ) -> Result<SimpleGraph, DeserializeError> {
+    let (topology, payloads) = read_elements(bytes, cursor, depth, work, |value, _| value)?;
+    SimpleGraph::try_from_parts(topology, payloads).map_err(|e| corrupt(e.to_string()))
+}
+
+/// What errors call an element: whether it is an edge, and its position.
+fn element_name((is_edge, i): (bool, usize)) -> String {
+    match is_edge {
+        true => format!("edge {i}"),
+        false => format!("node {i}"),
+    }
+}
+
+/// The topology and the payloads of the graph whose tag was just read, at `depth`. `payload`
+/// makes each payload of its value and its element, as [`element_name`] takes it.
+#[allow(clippy::type_complexity)]
+fn read_elements<P>(
+    bytes: &[u8],
+    cursor: &mut usize,
+    depth: u32,
+    work: &GraphWork,
+    mut payload: impl FnMut(Value, (bool, usize)) -> P,
+) -> Result<(Arc<GraphTopology>, Box<[Option<P>]>), DeserializeError> {
     if depth > MAX_RECURSION_DEPTH {
         return Err(DeserializeError::DepthExceeded(depth));
     }
@@ -417,11 +460,8 @@ fn read_simple_graph(
 
     let (reserve_ids, reserve_nodes) = reservation(nodes, edges, work);
     let mut ids: HashMap<&str, (bool, usize)> = HashMap::with_capacity(reserve_ids);
-    let mut builder = GraphBuilder::new();
-    let name = |(is_edge, i): (bool, usize)| match is_edge {
-        true => format!("edge {i}"),
-        false => format!("node {i}"),
-    };
+    let mut builder = GraphBuilder::with_payload_type();
+    let name = element_name;
     let mut node_ids: Vec<&str> = Vec::with_capacity(reserve_nodes);
     #[cfg(test)]
     RESERVED.with(|r| r.set((ids.capacity(), node_ids.capacity())));
@@ -464,7 +504,7 @@ fn read_simple_graph(
         }
         let payload = match take_byte(bytes, cursor)? {
             0 => None,
-            1 => Some(read_payload(bytes, cursor, depth + 1, work)?),
+            1 => Some(payload(read_payload(bytes, cursor, depth + 1, work)?, at)),
             b => return Err(corrupt(format!("{} has payload flag 0x{b:02x}", name(at)))),
         };
         if !at.0 {
@@ -491,7 +531,7 @@ fn read_simple_graph(
     }
     // The checks above find what `build` would name by id
     builder
-        .build()
+        .build_parts()
         .map_err(|_| corrupt("its elements do not make a graph".into()))
 }
 

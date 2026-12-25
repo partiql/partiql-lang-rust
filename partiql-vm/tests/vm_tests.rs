@@ -861,6 +861,36 @@ fn order_by_nested_nulls() {
     );
 }
 
+/// With a LIMIT, the sorter of an ORDER BY is told how many rows are read.
+#[test]
+fn a_limit_reaches_the_sorter() {
+    let query = "SELECT VALUE d.v FROM data AS d ORDER BY d.v";
+    for (rest, limited) in [
+        ("", false),
+        (" OFFSET 1", false),
+        (" LIMIT 2", true),
+        (" LIMIT 2 OFFSET 1", true),
+    ] {
+        let (_, plan) = start_vm(
+            &format!("{query}{rest}"),
+            &[("data", "[{v: 1}]")],
+            EvaluationMode::Permissive,
+            ExecutionContext::new(),
+        );
+        let resets: Vec<_> = plan
+            .lines()
+            .filter(|line| line.contains("SorterReset"))
+            .collect();
+        assert_eq!(resets.len(), 1, "{plan}");
+        assert_eq!(
+            resets[0].contains("top: Some"),
+            limited,
+            "{rest}: {}",
+            resets[0]
+        );
+    }
+}
+
 /// Ints and floats compare exactly: near 2^53, `as f64` would make the order intransitive
 /// and `sort_by` panic.
 #[test]
@@ -1262,6 +1292,25 @@ fn subqueries_under_full_joins_compile_once() {
         q = format!("(SELECT VALUE a{i} FROM {q} a{i} FULL JOIN {q} b{i} ON a{i} = b{i})");
     }
     assert_vm_eval(&format!("SELECT VALUE x FROM {q} x"), &[], "$bag::[1, 2]");
+}
+
+/// A hash join reads its other side in two ways, and here that side is all the other joins.
+#[test]
+fn a_chain_of_joins_compiles_once() {
+    let source = |i: usize| format!("<<{{'k': 1}}>> AS t{i}");
+    let mut rights = source(0);
+    let mut nested = [source(20), source(20)];
+    for i in 1..=20 {
+        rights += &format!(" RIGHT JOIN {} ON t{}.k = t{i}.k", source(i), i - 1);
+        let (left, right) = (20 - i, 21 - i);
+        for (chain, join) in nested.iter_mut().zip(["LEFT JOIN", "JOIN"]) {
+            let on = format!("t{left}.k = t{right}.k");
+            *chain = format!("({} {join} {chain} ON {on})", source(left));
+        }
+    }
+    for chain in [rights].iter().chain(&nested) {
+        assert_vm_eval(&format!("SELECT VALUE t0.k FROM {chain}"), &[], "$bag::[1]");
+    }
 }
 
 /// `depth` FROM subqueries nested in one another.

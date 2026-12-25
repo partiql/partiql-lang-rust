@@ -347,7 +347,7 @@ fn run(query: &str, graph: Value) -> Value {
 have. They say so, and give their rows in `Permissive` mode only.
 
 The bytecode engine, `partiql-vm`, runs the same queries with the same matcher, so it gives
-the same rows and spends the same graph work, except in an `EXISTS` or `NOT EXISTS` that it runs
+the same rows and spends the same graph work, except in an `EXISTS`, `IN` or join that it runs
 as a hash join (see [the budget](#the-work-budget)). Register the graph as a catalog object that is
 a single value, and set the budget with `ExecutionContext::with_max_graph_bindings`. pqlite
 runs graph queries this way. Three gaps of the VM that are not about graphs remain:
@@ -1242,8 +1242,9 @@ SELECT COUNT(*) AS n FROM << 1, 2, 3 >> AS t, GRAPH_TABLE (g MATCH (a:Person), (
 the query's graph matching passed its limit of 40 units of work (max_graph_bindings) at path pattern 2 of 2
 ```
 
-`partiql-vm` spends less for an `EXISTS` or `NOT EXISTS` whose `WHERE` has an equality with the
-outer row: it runs the subquery a few times and keeps the keys. Such a query can finish on the VM
+`partiql-vm` spends less for an `EXISTS` or `IN` whose subquery's `WHERE` has an equality with the
+outer row, and for a `LEFT`, `INNER` or `RIGHT JOIN` with an equality in its `ON`: it reads the inner
+side a few times and keeps its keys or rows. Such a query can finish on the VM
 where it reaches the limit on `partiql-eval`.
 
 A query whose only aggregates are `COUNT(*)` or `COUNT` of a literal that is not `NULL` or
@@ -1313,6 +1314,20 @@ drops one; a new plan checks any other label, property and type again. A label e
 not know, or a very long label expression or property name, is checked for each plan and not
 kept. Otherwise the `WHERE` is evaluated as written. Either way the results, errors and work are
 the same.
+
+A path pattern with no quantified part may have a `WHERE` that only compares properties, with each
+other or with integer or string literals, joined with `AND`, such as `x.since < y.since`. Each path
+is tested as soon as the last variable that the `WHERE` reads is bound. A path that fails before
+its last step costs one kept path, and nothing for the paths it would have become. Every other path
+costs what it costs when the `WHERE` is evaluated at the end. From the first path where a
+comparison may raise an error, or reads a value other than an integer, a string or `NULL`, the
+`WHERE` is evaluated at the end for the paths not rejected before their last step.
+
+When the next node of a step is already bound, as the last `a` in `(a) -[:E]-> (b) -[:E]-> (a)`,
+the step may read the edges at either node. It reads those of the bound node, for one unit and one
+for each edge, only when that is less than reading the others. So such a query never needs a larger
+budget than matching whole paths first. The results, their order and the errors are the same,
+unless the budget runs out.
 
 A counted `COUNT(*)` over a path pattern with one quantified edge, such as
 `TRAIL (a WHERE a.id = 3) -[:E]->{1,3} (b)`, counts its paths level by level instead of

@@ -80,7 +80,7 @@ fn run(graph: &Value, query: &str, strict: bool, vm: bool, limit: usize) -> Outc
 }
 
 /// Patterns that declare `a` and `b`.
-const PATTERNS: [&str; 10] = [
+const PATTERNS: [&str; 15] = [
     "(a WHERE a.id = 4) -[e:E]-> (b)",
     "(a:A WHERE a.id = 4) -[e:E]-> (b)",
     "(a WHERE a.id = 'nine' AND a.w > 0) -[e:E]-> (b)",
@@ -91,6 +91,12 @@ const PATTERNS: [&str; 10] = [
     "(b) <-[e:E]- (a WHERE a['id'] = 4)",
     "(a WHERE a.id = 4) -[e:E]-> (m), (m) -[f:E]-> (b WHERE b.w = 0)",
     "(a WHERE a.id = 4) -[e:E]-> (b), (a) -[f:E]-> (m)",
+    // The WHERE of a path.
+    "(a) -[e:E]-> (m) -[f:E]-> (b) WHERE e.w < f.w",
+    "((a) -[e:E]-> (m) WHERE a.w < m.w) -[f:E]-> (b)",
+    "(a) (-[e:E]-> (m) WHERE e.w < m.w){1,2} (b) WHERE a.w = b.w",
+    "(a) -[e:E]-> (b), (b) -[f:E]-> (m) WHERE a.w = m.w AND e.w > 1",
+    "(a) -[e:E]-> (b) WHERE a.id = 4 AND b.w > 0",
 ];
 
 #[test]
@@ -203,6 +209,7 @@ fn a_variable_hides_a_global_of_its_name() {
     for query in [
         "SELECT 1 AS c FROM (g MATCH (a WHERE a.id = 4)) AS r",
         "SELECT 1 AS c FROM GRAPH_TABLE (g MATCH (a WHERE a.id = 4) COLUMNS (1 AS c)) AS r",
+        "SELECT 1 AS c FROM (g MATCH (a) WHERE a.id = 4) AS r",
     ] {
         let ctx = CountingContext::new(bindings.clone().into(), usize::MAX);
         let result = plan(query, false).execute(&ctx).expect("result").result;

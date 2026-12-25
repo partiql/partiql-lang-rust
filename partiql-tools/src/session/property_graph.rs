@@ -45,9 +45,10 @@ use crate::row_codec::{
     serialize_name_row, take_array, take_byte, take_str, DeserializeError, GraphRead,
     MAX_CONTAINER_ELEMENTS, MAX_STRING_LEN, TAG_INTEGER, TAG_LIST, TAG_STRING, TAG_TUPLE,
 };
-use crate::session::graph_rows::{self, Panicked};
+use crate::session::graph_rows::{self, Bug};
 use crate::session::value::{row_to_columns, TOO_LARGE};
 use crate::session::GraphSettings;
+use crate::snapshot::Snapshot;
 use crate::storage::{is_system_table, HeedDB, StorageError, PROPERTY_GRAPHS_DB};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -424,7 +425,7 @@ fn plan_definition(text: &str, names: &Names) -> Result<PropertyGraphDef> {
 /// Stores the property graph `def`, which `create` defines. It reads no rows: §9.5 checks the
 /// data each time the graph is built, and rows can change after CREATE.
 pub(super) fn create(
-    db: &Arc<HeedDB>,
+    snapshot: Arc<Snapshot>,
     create: &ast::CreatePropertyGraph,
     def: &PropertyGraphDef,
 ) -> Result<()> {
@@ -442,7 +443,9 @@ pub(super) fn create(
     let encoded = row.encode()?;
 
     // The stored text must mean what the statement did
-    let names = Names::read(db, &db.read_txn()?)?;
+    let db = Arc::clone(snapshot.db());
+    let names = Names::read(&db, &snapshot.txn())?;
+    drop(snapshot);
     let reads_back = plan_definition(&row.definition, &names.only(&tables)).map_err(graph)?;
     if reads_back != *def {
         return Err(graph(
@@ -451,7 +454,7 @@ pub(super) fn create(
     }
     // A plan the VM does not have is an error now, not in every statement that names the graph
     let empty = tables.iter().map(|t| (t.clone(), Arc::default()));
-    let catalog = SnapshotCatalog::new(db, &Arc::new(GraphRead::new(0)), empty)?;
+    let catalog = SnapshotCatalog::new(&db, &Arc::new(GraphRead::new(0)), empty)?;
     for table in def.vertex_tables.iter().chain(&def.edge_tables) {
         compile(table, &catalog).map_err(|e| {
             let table = quoted_name(&table.alias);
@@ -515,18 +518,18 @@ enum State {
 /// charges. A graph from the cache charges what its build did, in the same order, and needs as much
 /// left, so a statement fails at the same budget with and without the cache.
 ///
-/// The tables are read in a transaction that this function opens, so a graph is only ever built
-/// from, or compared with, committed rows. A statement that writes reads all its rows before it
-/// opens its write transaction (`drain_source_rows`).
+/// The tables are read from the statement's snapshot, so a graph is only ever built from, or compared
+/// with, the committed rows that the rest of the statement reads.
 pub(super) fn build(
-    db: &Arc<HeedDB>,
+    snapshot: &Snapshot,
     entries: &HashSet<EntryId>,
     graphs: &Arc<GraphRead>,
 ) -> Result<PropertyGraphs> {
     if entries.is_empty() {
         return Ok(PropertyGraphs::new());
     }
-    let rtxn = db.read_txn()?;
+    let db = snapshot.db();
+    let rtxn = snapshot.txn();
     let mut stored: Vec<(EntryId, String)> = db
         .list_property_graph_names(&rtxn)?
         .into_iter()
@@ -672,8 +675,9 @@ pub(super) fn now(
     held: Option<&HeldGraph>,
 ) -> Result<GraphNow> {
     let cache = graphs.graph_cache();
+    let snapshot = Snapshot::new(db)?;
     let (source, today) = {
-        let rtxn = db.read_txn()?;
+        let rtxn = snapshot.txn();
         let Some(row) = db.property_graph_row(&rtxn, name)? else {
             return Ok(GraphNow::Gone);
         };
@@ -703,8 +707,7 @@ pub(super) fn now(
     };
     let id = hash_to_entry_id(name);
     let read = GraphRead::new(graphs.max_graph_bindings()).with_cache(Arc::clone(cache));
-    let mut built = build(db, &HashSet::from([id]), &Arc::new(read))?;
-    // A write since then makes `source` too old, so the next call builds the graph again
+    let mut built = build(&snapshot, &HashSet::from([id]), &Arc::new(read))?;
     Ok(built.remove(&id).map_or(GraphNow::Gone, |graph| {
         GraphNow::Ready(HeldGraph {
             graph,
@@ -844,7 +847,7 @@ fn build_one(
     // what comes first in the order of the rows, the end of the budget or a bad row, and threads
     // that stop early do not know that.
     let built = graph_rows::build(def, catalog, graphs.left(), graphs.build_threads());
-    let bug = |Panicked| in_graph(name, "building it failed: this is a bug in pqlite");
+    let bug = |Bug| in_graph(name, "building it failed: this is a bug in pqlite");
     if let Some(built) = built.map_err(bug)? {
         if graphs.charge_hit(built.units) {
             return Ok((built.graph, built.needed));
@@ -1654,14 +1657,14 @@ mod tests {
             for name in names {
                 let read = GraphRead::new(usize::MAX).with_cache(Arc::clone(cache));
                 build(
-                    db(&session),
+                    &Snapshot::new(db(&session)).unwrap(),
                     &HashSet::from([hash_to_entry_id(name)]),
                     &Arc::new(read),
                 )
                 .unwrap();
             }
             let read = Arc::new(GraphRead::new(budget).with_cache(Arc::clone(cache)));
-            let built = build(db(&session), &entries, &read);
+            let built = build(&Snapshot::new(db(&session)).unwrap(), &entries, &read);
             if built.is_ok() {
                 assert_eq!(cache.hits_and_misses().0, names.len() as u64);
             }

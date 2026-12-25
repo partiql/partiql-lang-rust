@@ -1,6 +1,6 @@
 use crate::catalog::HeedPlannerCatalog;
 use crate::interrupt;
-use crate::storage::HeedDB;
+use crate::snapshot::Snapshot;
 use partiql_ast_passes::error::AstTransformationError;
 use partiql_catalog::call_defs::{CallDef, CallSpec};
 use partiql_catalog::catalog::{MutableCatalog, PartiqlCatalog, SharedCatalog};
@@ -42,14 +42,14 @@ pub fn lower_statement(
     planner.lower_statement(stmt)
 }
 
-/// Create the planner's catalog: the table function stubs, and the tables of `db`.
-pub fn create_planner_catalog(db: Option<Arc<HeedDB>>) -> Box<dyn SharedCatalog> {
+/// Create the planner's catalog: the table function stubs, and the tables of `snapshot`.
+pub fn create_planner_catalog(snapshot: Option<Arc<Snapshot>>) -> Box<dyn SharedCatalog> {
     let mut catalog = PartiqlCatalog::default();
     let catalog_id = register_table_fn_stubs(&mut catalog);
     Box::new(HeedPlannerCatalog::new(
         catalog.to_shared_catalog(),
         catalog_id,
-        db,
+        snapshot,
     ))
 }
 

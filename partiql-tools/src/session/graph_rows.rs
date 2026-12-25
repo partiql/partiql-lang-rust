@@ -363,16 +363,16 @@ impl IdSet {
     }
 }
 
-/// A thread panicked, which is a bug.
+/// A thread panicked, or the build miscounted. Either is a bug.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Panicked;
+pub(super) struct Bug;
 
 /// The threads that build a graph, the caller's own included. The others live only as long as one
 /// call of [`Workers::in_parts`], and they read nothing but memory that the caller filled: the
 /// database and its transactions stay on the caller's thread.
 struct Workers {
     threads: usize,
-    panicked: AtomicBool,
+    bug: AtomicBool,
     /// Whether a Ctrl-C stops the build before its next part.
     stopped: fn() -> bool,
     /// Every part panics.
@@ -390,7 +390,7 @@ impl Workers {
     fn new(threads: usize) -> Self {
         Workers {
             threads,
-            panicked: AtomicBool::new(false),
+            bug: AtomicBool::new(false),
             stopped: interrupt::requested,
             #[cfg(test)]
             panics: PANIC_IN_BUILDS.get(),
@@ -429,7 +429,7 @@ impl Workers {
                     Ok(Some(result)) => done.push((part, result)),
                     Ok(None) => failed.store(true, Ordering::Relaxed),
                     Err(_) => {
-                        self.panicked.store(true, Ordering::Relaxed);
+                        self.bug.store(true, Ordering::Relaxed);
                         failed.store(true, Ordering::Relaxed);
                     }
                 }
@@ -445,12 +445,12 @@ impl Workers {
             for helper in helpers {
                 match helper.join() {
                     Ok(more) => done.extend(more),
-                    Err(_) => self.panicked.store(true, Ordering::Relaxed),
+                    Err(_) => self.bug.store(true, Ordering::Relaxed),
                 }
             }
             done
         });
-        if failed.into_inner() || self.panicked.load(Ordering::Relaxed) {
+        if failed.into_inner() || self.bug.load(Ordering::Relaxed) {
             return None;
         }
         done.sort_unstable_by_key(|(part, _)| *part);
@@ -601,7 +601,8 @@ impl Plain<'_> {
                 spend(part.units - spent).then_some(())?;
                 spent = part.units;
             }
-            let fields = (kept.into_iter())
+            let fields = kept
+                .into_iter()
                 .map(|(name, mut at)| Some((name, read_value(row, &mut at, &mut names)?)))
                 .collect::<Option<Vec<_>>>()?;
             part.payloads.push(Some(PayloadValue::tuple(fields)));
@@ -619,11 +620,11 @@ pub(super) fn build(
     catalog: &SnapshotCatalog,
     left: usize,
     threads: usize,
-) -> Result<Option<Built>, Panicked> {
+) -> Result<Option<Built>, Bug> {
     let workers = Workers::new(threads);
     let built = build_with(def, catalog, left, &workers);
-    match workers.panicked.into_inner() {
-        true => Err(Panicked),
+    match workers.bug.into_inner() {
+        true => Err(Bug),
         false => Ok(built),
     }
 }
@@ -681,8 +682,11 @@ fn build_with(
         return None;
     }
     let topology = graph.topology.build().ok()?;
+    let built = VmGraph::try_from_payloads(topology, graph.payloads);
+    // The only error is a payload too many or too few, so it is a bug of this module
+    let bug = |_| workers.bug.store(true, Ordering::Relaxed);
     Some(Built {
-        graph: VmGraph::try_from_payloads(topology, graph.payloads).ok()?,
+        graph: built.map_err(bug).ok()?,
         units: graph.units,
         needed: graph.needed,
     })
@@ -767,7 +771,7 @@ mod tests {
                     Some(())
                 };
                 assert!(workers.in_parts(9 * PART_ROWS, work).is_none());
-                assert!(workers.panicked.into_inner());
+                assert!(workers.bug.into_inner());
             }
         }
     }
@@ -779,7 +783,7 @@ mod tests {
             workers.stopped = || true;
             let work = |_| -> Option<()> { panic!("a part ran") };
             assert!(workers.in_parts(9 * PART_ROWS, work).is_none());
-            assert!(!workers.panicked.into_inner());
+            assert!(!workers.bug.into_inner());
         }
     }
 
