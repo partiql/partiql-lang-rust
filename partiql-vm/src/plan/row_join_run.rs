@@ -3,7 +3,7 @@
 //! As for the other hash joins, a run that fails is undone, and the join is then a nested loop, which
 //! raises the error where it belongs.
 
-use super::graph_run::{as_static, to_static};
+use super::graph_run::to_static;
 use super::join_run::Ran;
 use super::QueryIterator;
 use crate::compare::eqg_key;
@@ -20,8 +20,7 @@ impl QueryIterator<'_> {
     /// `RowJoinStart`: find the candidates for the kept side's row in `regs`. If it gives false, the row is
     /// joined by a nested loop.
     #[inline(never)]
-    pub(super) fn row_join_start(&mut self, regs: &mut [ValueRef<'_>], join: u16) -> bool {
-        let regs = as_static(regs);
+    pub(super) fn row_join_start(&mut self, regs: &mut [ValueRef<'static>], join: u16) -> bool {
         let compiled = Arc::clone(&self.vm.compiled);
         let site = &compiled.program.joins.row_joins[join as usize];
         let j = join as usize;

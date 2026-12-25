@@ -9,7 +9,7 @@ use crate::catalog::ExecutionContext;
 use crate::compare;
 use crate::error::{EngineError, Result};
 use crate::expr::{Coercion, Inst, Program};
-use crate::hash_join::{HashJoin, RowBatch, Use};
+use crate::hash_join::{HashJoin, RowBatch};
 use crate::hash_table::HashTable;
 use crate::json::SiteScratch;
 use crate::row_join::RowJoin;
@@ -1084,123 +1084,24 @@ impl<'vm> QueryIterator<'vm> {
                 Inst::GraphYield if nested => return Some(Ok(Exit::Yield)),
 
                 // === Hash Join Instructions ===
-                Inst::JoinProbe { join } => match self.vm.joins[*join as usize].few() {
-                    Some(few) => {
-                        let site = &compiled.program.joins.joins[*join as usize];
-                        regs[site.dst as usize] = few;
-                    }
-                    None => self.join_probe(regs, *join),
-                },
-
-                Inst::JumpIfJoining { join, target } => {
-                    if self.vm.joins[*join as usize].running != Use::Rows {
-                        self.vm.ip = *target as usize;
-                    }
-                }
-
-                Inst::JoinKey {
-                    join,
-                    reg,
-                    first,
-                    target,
-                } => {
-                    let reg = &mut regs[*reg as usize];
-                    *reg = match compare::eqg_key(*reg, &banks[1]) {
-                        Ok(key) => key,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    if *first {
-                        match self.vm.joins[*join as usize].is_skipped(
-                            &compiled.program.joins.joins[*join as usize],
-                            *reg,
-                            &banks[1],
-                        ) {
-                            Ok(true) => self.vm.ip = *target as usize,
-                            Ok(false) => {}
-                            Err(e) => return Some(Err(e)),
+                // Not inline: with more code here, the pointer to the program no longer has a register
+                Inst::JoinProbe { .. }
+                | Inst::JumpIfJoining { .. }
+                | Inst::JoinKey { .. }
+                | Inst::JoinRow { .. }
+                | Inst::RowJoinStart { .. }
+                | Inst::RowJoinNext { .. }
+                | Inst::RowJoinPass { .. }
+                | Inst::RowJoinKeep { .. }
+                | Inst::BatchReset { .. }
+                | Inst::BatchNext { .. }
+                | Inst::BatchYield { .. }
+                | Inst::BatchEnd { .. } => {
+                    let regs = as_static(regs);
+                    if !self.pass_row(inst, &program.joins, regs) {
+                        if let Some(exit) = self.join_inst(inst, &program.joins, regs) {
+                            return Some(exit);
                         }
-                    }
-                }
-
-                Inst::JoinRow { join, target } => {
-                    let room = self.vm.join_share;
-                    let site = &compiled.program.joins.joins[*join as usize];
-                    let join = &mut self.vm.joins[*join as usize];
-                    if join.running == Use::Rows {
-                        continue;
-                    }
-                    if let Err(e) = join.inner_row(site, regs, room, &banks[1]) {
-                        return Some(Err(e));
-                    }
-                    if join.full {
-                        return Some(Ok(Exit::Yield));
-                    }
-                    self.vm.ip = *target as usize;
-                }
-
-                Inst::RowJoinStart { join, target } => {
-                    if !self.row_join_start(regs, *join) {
-                        self.vm.ip = *target as usize;
-                    }
-                }
-
-                Inst::RowJoinNext { join, target } => {
-                    let site = &compiled.program.joins.row_joins[*join as usize];
-                    match self.vm.row_joins[*join as usize].next(site, as_static(regs)) {
-                        // What the ON of the last one allocated is not read again
-                        Some(scratch) => self.vm.banks[1].rewind(scratch),
-                        None => self.vm.ip = *target as usize,
-                    }
-                }
-
-                Inst::RowJoinPass { join, target } => {
-                    if self.vm.row_joins[*join as usize].running != Use::Rows {
-                        self.vm.ip = *target as usize;
-                    }
-                }
-
-                Inst::RowJoinKeep { join } => {
-                    let room = self.vm.join_share;
-                    let site = &compiled.program.joins.row_joins[*join as usize];
-                    let join = &mut self.vm.row_joins[*join as usize];
-                    if let Err(e) = join.keep_other(site, as_static(regs), room, &banks[1]) {
-                        return Some(Err(e));
-                    }
-                    if join.full {
-                        return Some(Ok(Exit::Yield));
-                    }
-                }
-
-                Inst::BatchReset { batch } => self.batch_reset(*batch),
-
-                Inst::BatchNext { batch, target } => {
-                    match self.vm.batches[*batch as usize].passing() {
-                        Some(ip) => self.vm.ip = ip,
-                        None => match self.batch_next(regs, *batch) {
-                            Ok(true) => {}
-                            Ok(false) => self.vm.ip = *target as usize,
-                            Err(e) => return Some(Err(e)),
-                        },
-                    }
-                }
-
-                Inst::BatchYield { batch } => {
-                    let rows = &mut self.vm.batches[*batch as usize];
-                    match rows.head {
-                        Some(head) => rows.ip = std::mem::replace(&mut self.vm.ip, head + 1),
-                        None => return Some(Ok(Exit::Yield)),
-                    }
-                }
-
-                Inst::BatchEnd { batch } => {
-                    let rows = &mut self.vm.batches[*batch as usize];
-                    match rows.head {
-                        // The `BatchNext` ends the batch
-                        Some(head) => {
-                            rows.ended = true;
-                            self.vm.ip = head;
-                        }
-                        None => return Some(Ok(Exit::BatchEnd)),
                     }
                 }
 

@@ -1264,17 +1264,23 @@ fn subqueries_under_full_joins_compile_once() {
     assert_vm_eval(&format!("SELECT VALUE x FROM {q} x"), &[], "$bag::[1, 2]");
 }
 
-/// A hash join reads its other side in two ways, and the other side of a RIGHT JOIN is every join before it.
+/// A hash join reads its other side in two ways, and here that side is all the other joins.
 #[test]
 fn a_chain_of_joins_compiles_once() {
-    let mut chain = "<<{'k': 1}>> AS t0".to_string();
+    let source = |i: usize| format!("<<{{'k': 1}}>> AS t{i}");
+    let mut rights = source(0);
+    let mut nested = [source(20), source(20)];
     for i in 1..=20 {
-        chain += &format!(
-            " RIGHT JOIN <<{{'k': 1}}>> AS t{i} ON t{}.k = t{i}.k",
-            i - 1
-        );
+        rights += &format!(" RIGHT JOIN {} ON t{}.k = t{i}.k", source(i), i - 1);
+        let (left, right) = (20 - i, 21 - i);
+        for (chain, join) in nested.iter_mut().zip(["LEFT JOIN", "JOIN"]) {
+            let on = format!("t{left}.k = t{right}.k");
+            *chain = format!("({} {join} {chain} ON {on})", source(left));
+        }
     }
-    assert_vm_eval(&format!("SELECT VALUE t0.k FROM {chain}"), &[], "$bag::[1]");
+    for chain in [rights].iter().chain(&nested) {
+        assert_vm_eval(&format!("SELECT VALUE t0.k FROM {chain}"), &[], "$bag::[1]");
+    }
 }
 
 /// `depth` FROM subqueries nested in one another.

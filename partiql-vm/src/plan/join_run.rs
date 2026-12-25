@@ -1,17 +1,18 @@
-//! Running hash joins (see [`crate::hash_join`]): `JoinProbe` and `BatchNext`.
+//! Running hash joins (see [`crate::hash_join`]).
 //!
-//! Both run code of the program in a nested run of the dispatch loop: a join its subquery, for the
+//! `JoinProbe` and `BatchNext` run code of the program in a nested run of the dispatch loop: a join its subquery, for the
 //! inner keys, and a batch the outer rows' operators, one row at a time.
 //!
 //! A join never raises an error. If a run for its table fails, all that the run did is undone, and each
 //! outer row runs the subquery as if there were no join, which raises the error where it belongs.
 
-use super::graph_run::{as_static, to_static};
+use super::graph_run::to_static;
 use super::{Exit, PartiQLVM, QueryIterator};
 use crate::compare::eqg_key;
 use crate::error::{EngineError, Result};
+use crate::expr::Inst;
 use crate::hash_join::{
-    equals_nothing, BatchSite, JoinSite, OuterRow, Question, Sides, State, Use, NO_ROW,
+    equals_nothing, BatchSite, JoinCode, JoinSite, OuterRow, Question, Sides, State, Use, NO_ROW,
 };
 use crate::value::ValueRef;
 use std::mem;
@@ -26,11 +27,151 @@ pub(super) enum Ran {
 }
 
 impl QueryIterator<'_> {
+    /// Run `inst` if it does nothing but pass an outer row on. It is apart from [`Self::join_inst`], as it needs no
+    /// stack frame.
+    #[inline(never)]
+    pub(super) fn pass_row(
+        &mut self,
+        inst: &Inst,
+        sites: &JoinCode,
+        regs: &mut [ValueRef<'static>],
+    ) -> bool {
+        let vm = &mut *self.vm;
+        match *inst {
+            Inst::JoinProbe { join } => {
+                let few = vm.joins[join as usize].few();
+                if let Some(few) = few {
+                    regs[sites.joins[join as usize].dst as usize] = few;
+                }
+                few.is_some()
+            }
+            Inst::BatchNext { batch, .. } => {
+                let ip = vm.batches[batch as usize].passing();
+                vm.ip = ip.unwrap_or(vm.ip);
+                ip.is_some()
+            }
+            Inst::BatchYield { batch } => {
+                let rows = &mut vm.batches[batch as usize];
+                if let Some(head) = rows.head {
+                    rows.ip = mem::replace(&mut vm.ip, head + 1);
+                }
+                rows.head.is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// Run `inst`, an instruction of a hash join. If it gives a value, the dispatch loop ends with it.
+    #[inline(never)]
+    pub(super) fn join_inst(
+        &mut self,
+        inst: &Inst,
+        sites: &JoinCode,
+        regs: &mut [ValueRef<'static>],
+    ) -> Option<Result<Exit>> {
+        let vm = &mut *self.vm;
+        let room = vm.join_share;
+        match *inst {
+            Inst::JoinProbe { join } => self.join_probe(regs, join),
+            Inst::JumpIfJoining { join, target } => {
+                if vm.joins[join as usize].running != Use::Rows {
+                    vm.ip = target as usize;
+                }
+            }
+            Inst::JoinKey {
+                join,
+                reg,
+                first,
+                target,
+            } => {
+                let (join, site) = (&vm.joins[join as usize], &sites.joins[join as usize]);
+                let key = match eqg_key(regs[reg as usize], &vm.banks[1]) {
+                    Ok(key) => to_static(key),
+                    Err(e) => return Some(Err(e)),
+                };
+                regs[reg as usize] = key;
+                if first {
+                    match join.is_skipped(site, key, &vm.banks[1]) {
+                        Ok(true) => vm.ip = target as usize,
+                        Ok(false) => {}
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+            }
+            Inst::JoinRow { join, target } => {
+                let (join, site) = (&mut vm.joins[join as usize], &sites.joins[join as usize]);
+                if join.running == Use::Rows {
+                    return None;
+                }
+                if let Err(e) = join.inner_row(site, regs, room, &vm.banks[1]) {
+                    return Some(Err(e));
+                }
+                if join.full {
+                    return Some(Ok(Exit::Yield));
+                }
+                vm.ip = target as usize;
+            }
+            Inst::RowJoinStart { join, target } => {
+                if !self.row_join_start(regs, join) {
+                    self.vm.ip = target as usize;
+                }
+            }
+            Inst::RowJoinNext { join, target } => {
+                let site = &sites.row_joins[join as usize];
+                match vm.row_joins[join as usize].next(site, regs) {
+                    // What the ON of the last one allocated is not read again
+                    Some(scratch) => vm.banks[1].rewind(scratch),
+                    None => vm.ip = target as usize,
+                }
+            }
+            Inst::RowJoinPass { join, target } => {
+                if vm.row_joins[join as usize].running != Use::Rows {
+                    vm.ip = target as usize;
+                }
+            }
+            Inst::RowJoinKeep { join } => {
+                let (join, site) = (
+                    &mut vm.row_joins[join as usize],
+                    &sites.row_joins[join as usize],
+                );
+                if let Err(e) = join.keep_other(site, regs, room, &vm.banks[1]) {
+                    return Some(Err(e));
+                }
+                if join.full {
+                    return Some(Ok(Exit::Yield));
+                }
+            }
+            Inst::BatchReset { batch } => self.batch_reset(batch),
+            Inst::BatchNext { batch, target } => match self.batch_next(regs, batch) {
+                Ok(true) => {}
+                Ok(false) => self.vm.ip = target as usize,
+                Err(e) => return Some(Err(e)),
+            },
+            Inst::BatchYield { .. } => return Some(Ok(Exit::Yield)),
+            Inst::BatchEnd { batch } => {
+                let rows = &mut vm.batches[batch as usize];
+                match rows.head {
+                    // The `BatchNext` ends the batch
+                    Some(head) => {
+                        rows.ended = true;
+                        vm.ip = head;
+                    }
+                    None => return Some(Ok(Exit::BatchEnd)),
+                }
+            }
+            _ => {
+                return Some(Err(EngineError::IllegalState(
+                    "not an instruction of a hash join".to_string(),
+                )))
+            }
+        }
+        None
+    }
+
     /// `JoinProbe`: rows that give the same `EXISTS` or `IN` as those of the subquery of `join` for the
     /// outer row in `regs`, or a call of the subquery.
     #[inline(never)]
-    pub(super) fn join_probe(&mut self, regs: &mut [ValueRef<'_>], join: u16) {
-        let regs = as_static(regs);
+    fn join_probe(&mut self, regs: &mut [ValueRef<'static>], join: u16) {
         let join = join as usize;
         let site = self.vm.compiled.program.joins.joins[join];
         let scratch = self.vm.banks[1].mark();
@@ -261,7 +402,7 @@ impl QueryIterator<'_> {
     }
 
     /// `BatchReset`.
-    pub(super) fn batch_reset(&mut self, batch: u16) {
+    fn batch_reset(&mut self, batch: u16) {
         let compiled = Arc::clone(&self.vm.compiled);
         let site = &compiled.program.joins.batches[batch as usize];
         self.vm.batches[batch as usize].restart(site.entry as usize);
@@ -277,8 +418,7 @@ impl QueryIterator<'_> {
     /// `BatchNext`: put the next outer row in `regs`, if there is one. Rows pass through one by one until
     /// a join needs them kept.
     #[inline(never)]
-    pub(super) fn batch_next(&mut self, regs: &mut [ValueRef<'_>], batch: u16) -> Result<bool> {
-        let regs = as_static(regs);
+    fn batch_next(&mut self, regs: &mut [ValueRef<'static>], batch: u16) -> Result<bool> {
         let compiled = Arc::clone(&self.vm.compiled);
         let site = &compiled.program.joins.batches[batch as usize];
         let b = batch as usize;
