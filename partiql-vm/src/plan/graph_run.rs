@@ -1028,7 +1028,9 @@ impl GraphHost for VmHost<'_, '_, '_> {
             ElemField::Value(ValueOwned::String(s)) => Some(Operable::Str(s)),
             ElemField::Value(ValueOwned::Null) => Some(Operable::Absent),
             // A step that finds no value is an error in strict mode
-            ElemField::NoPayload | ElemField::NotStruct | ElemField::Absent if !self.strict => {
+            ElemField::NoPayload | ElemField::Null | ElemField::NotStruct | ElemField::Absent
+                if !self.strict =>
+            {
                 Some(Operable::Absent)
             }
             _ => None,

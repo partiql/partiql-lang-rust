@@ -1329,8 +1329,9 @@ comparison may raise an error, or reads a value other than an integer, a string 
 
 When the next node of a step is already bound, as the last `a` in `(a) -[:E]-> (b) -[:E]-> (a)`,
 the step may read the edges at either node. It reads those of the bound node, for one unit and one
-for each edge, only when that is less than reading the others. So such a query never needs a larger
-budget than matching whole paths first. The results, their order and the errors are the same,
+for each edge, only when that is less than reading the others. With several edges between the two
+nodes, it may then read those of the other node too, for their order, at the cost of reading only
+those. So such a query never needs a larger budget than matching whole paths first. The results, their order and the errors are the same,
 unless the budget runs out.
 
 A counted `COUNT(*)` over a path pattern with one quantified edge, such as

@@ -166,6 +166,7 @@ pub enum Operand {
         variable: BindingsName<'static>,
         key: BindingsName<'static>,
     },
+    /// An integer or a string. Not both sides of a comparison are literals.
     Literal(Scalar),
 }
 

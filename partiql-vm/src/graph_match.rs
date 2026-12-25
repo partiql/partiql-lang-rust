@@ -134,7 +134,7 @@ pub(crate) enum GraphFunc {
     /// `PATH_LENGTH(p)`.
     PathLength,
     /// `a.id`: a property of the one argument, read in place if the element has it. If not, `step`
-    /// runs on the payload, in a register of its own. A graph in a store has the payload in `reg`.
+    /// runs on the payload, in a register of its own, which it reads before it writes. A graph in a store has the payload in `reg`.
     Property {
         name: BindingsName<'static>,
         reg: SlotId,

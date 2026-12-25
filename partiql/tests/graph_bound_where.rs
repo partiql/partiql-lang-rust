@@ -189,7 +189,11 @@ fn check(graph: &Value, query: &str, reference: &str, equal_work: bool) {
             assert_eq!(rows, expected, "{}", at(usize::MAX));
             assert!(used <= most, "{used} > {most}: {}", at(usize::MAX));
             // An engine that stops at the first error has not done all of its work.
-            assert!(used == most || !equal_work, "{used} < {most}: {}", at(0));
+            assert!(
+                used == most || !equal_work,
+                "{used} < {most}: {}",
+                at(usize::MAX)
+            );
             for limit in [0, 1, most / 3, most / 2, most.saturating_sub(1), most] {
                 let (rows, _) = run(graph, strict, limit, query);
                 let (stopped, _) = run(graph, strict, limit, reference);
@@ -204,7 +208,10 @@ fn check(graph: &Value, query: &str, reference: &str, equal_work: bool) {
                         let (_, before) = errors.split_last().expect("an error");
                         all.starts_with(before)
                     }
-                    (Err(errors), Ok(_)) => errors.len() == 1,
+                    (Err(errors), Ok(_)) => {
+                        let budget = ["LimitExceeded", "passed its limit"];
+                        errors.len() == 1 && budget.iter().any(|b| errors[0].contains(b))
+                    }
                     _ => false,
                 };
                 assert!(
@@ -230,6 +237,8 @@ const PATTERNS: &[(&str, bool)] = &[
     ("ACYCLIC (a) -[x]-> (m) -[y]- (b)", true),
     // The step back reads the edges of either end, so a WHERE that waits must get them in order.
     ("(b) -[x]-> (m) -[y]-> (b)", true),
+    // Two variables whose names differ only in case.
+    ("(\"B\") -[x]-> (m) -[y]-> (b)", true),
     ("SIMPLE (a) -[x]- (m) -[y]- (b) -[:E]- (a)", false),
     // A WHERE of a step is evaluated for every path before the next step starts.
     ("(a) -[x WHERE x.n < 7]-> (m) -[y]-> (b)", true),
@@ -242,6 +251,10 @@ const WHERES: &[&str] = &[
     "x.n <> y.n",
     "b.n >= x.n AND x.s <> y.s",
     "x.s = y.s AND y.n < 5 AND 1 <= b.n",
+    "x.s < 'b' AND y.n <> 'a'",
+    "y.n = 'a'",
+    "x.\"N\" = y.n",
+    "x.\"n\" = y.N",
 ];
 
 #[test]

@@ -762,8 +762,8 @@ fn a_two_step_count_reads_no_more_edges_than_the_budget_and_one_node_has() {
     }
 }
 
-/// The step back to a bound node reads the edges of one end, and those of the other for their order.
-/// Each read stops at the budget, even where the store has more edges than it says.
+/// The step back to a bound node reads the edges of one end, and those of the other for their
+/// order. Each read stops at the budget, even where the store has more edges than it says.
 #[test]
 fn a_step_to_a_bound_node_stops_at_the_budget_when_the_degrees_are_wrong() {
     let (nodes, parallel) = (20, 50);
