@@ -162,6 +162,7 @@ impl<'env> TableWriter<'env> {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum StorageError {
     Io(std::io::Error),
     Heed(heed::Error),
@@ -180,6 +181,8 @@ pub enum StorageError {
     NotADatabase,
     /// The file belongs to another thread of this process.
     OtherThread,
+    /// This process has the file open with another size limit.
+    OtherSizeLimit,
     Execution(String),
     Codec(String),
     /// A statement cannot change a row: why, without the row's data.
@@ -218,11 +221,6 @@ impl std::fmt::Display for StorageError {
                 "too many statements are open on this database file, in all processes together. End \
                  a query, or quit one that waits in a pager"
             ),
-            StorageError::OtherThread => write!(
-                f,
-                "a database file is used from one thread, and another thread of this process has this \
-                 one open. Keep the database on that thread and send it the work"
-            ),
             StorageError::Heed(heed::Error::Mdb(heed::MdbError::DbsFull)) => write!(
                 f,
                 "one session can use at most {MAX_DBS} tables, the system tables and dropped tables \
@@ -258,6 +256,16 @@ impl std::fmt::Display for StorageError {
                 write!(f, "invalid table name {name:?}: contains a NUL byte")
             }
             StorageError::TableMissing(name) => write!(f, "table not found: {name}"),
+            StorageError::OtherThread => write!(
+                f,
+                "a database file is used from one thread, and another thread of this process has this \
+                 one open. Keep the database on that thread and send it the work"
+            ),
+            StorageError::OtherSizeLimit => write!(
+                f,
+                "this process has the database file open with another size limit. Open it with the \
+                 same one, or close it first"
+            ),
             StorageError::NotADatabase => write!(f, "the file is not a pqlite database"),
             StorageError::Execution(msg) => write!(f, "execution error: {msg}"),
             StorageError::Codec(msg) | StorageError::CannotChange(msg) => write!(f, "{msg}"),
@@ -291,6 +299,7 @@ impl std::error::Error for StorageError {
             | StorageError::TableMissing(_)
             | StorageError::NotADatabase
             | StorageError::OtherThread
+            | StorageError::OtherSizeLimit
             | StorageError::Execution(_)
             | StorageError::Codec(_)
             | StorageError::CannotChange(_)
@@ -362,9 +371,19 @@ impl OpenEnv {
     unsafe fn open(options: &heed::EnvOpenOptions, path: &Path) -> Result<OpenEnv, StorageError> {
         // Held while heed opens, so that no other thread closes the environment meanwhile
         let mut open = OPEN_ENVS.lock().unwrap_or_else(PoisonError::into_inner);
-        // SAFETY: the caller's
-        let env = unsafe { options.open(path)? };
         let thread = std::thread::current().id();
+        // SAFETY: the caller's
+        let env = match unsafe { options.open(path) } {
+            Ok(env) => env,
+            // The error holds the environment, so it ends here
+            Err(heed::Error::BadOpenOptions { env, .. }) => {
+                return Err(match open.get(env.path()) {
+                    Some((_, owner)) if *owner != thread => StorageError::OtherThread,
+                    _ => StorageError::OtherSizeLimit,
+                });
+            }
+            Err(e) => return Err(e.into()),
+        };
         let (count, owner) = open.entry(env.path().to_path_buf()).or_insert((0, thread));
         if *owner != thread {
             return Err(StorageError::OtherThread);
@@ -376,7 +395,8 @@ impl OpenEnv {
         })
     }
 
-    /// An error on a thread that it does not belong to. Every transaction asks this first.
+    /// An error on a thread that it does not belong to. Every start of a transaction and every opening
+    /// of a table asks this first.
     fn check_thread(&self) -> Result<(), StorageError> {
         match std::thread::current().id() == self.thread {
             true => Ok(()),
@@ -479,6 +499,7 @@ impl HeedDB {
     /// Open `_tables` for reading if it exists yet. `None` on a fresh DB whose
     /// catalog the bootstrap has not created.
     fn tables_ro(&self, txn: &heed::RoTxn<'_>) -> Result<Option<TablesDb>, StorageError> {
+        self.env.check_thread()?;
         Ok(self.env.open_database(txn, Some(TABLES_DB))?)
     }
 
@@ -537,6 +558,7 @@ impl HeedDB {
     /// Open `_property_graphs` for reading. `None` if the file has never had a property graph; an
     /// older file can have a user table of that name.
     fn property_graphs_ro(&self, txn: &heed::RoTxn<'_>) -> Result<Option<TablesDb>, StorageError> {
+        self.env.check_thread()?;
         if self.default_db.get(txn, PROPERTY_GRAPHS_KEY)?.is_none() {
             return Ok(None);
         }
@@ -544,7 +566,7 @@ impl HeedDB {
     }
 
     /// The definition row of the property graph `name`, if there is one.
-    pub fn property_graph_row<'t>(
+    pub(crate) fn property_graph_row<'t>(
         &self,
         txn: &'t heed::RoTxn<'_>,
         name: &str,
@@ -557,7 +579,7 @@ impl HeedDB {
     }
 
     /// The name of every property graph, in key order.
-    pub fn list_property_graph_names(
+    pub(crate) fn list_property_graph_names(
         &self,
         txn: &heed::RoTxn<'_>,
     ) -> Result<Vec<String>, StorageError> {
@@ -835,7 +857,11 @@ impl HeedDB {
     /// Open the named table for read. Returns `TableMissing` if no named
     /// database called `name` exists in the env (i.e., the table was never
     /// created or was dropped).
-    pub fn open_table(&self, txn: &heed::RoTxn<'_>, name: &str) -> Result<RowDb, StorageError> {
+    pub(crate) fn open_table(
+        &self,
+        txn: &heed::RoTxn<'_>,
+        name: &str,
+    ) -> Result<RowDb, StorageError> {
         match self.tables_ro(txn)? {
             Some(tables) if tables.get(txn, name)?.is_some() => {}
             _ => return Err(StorageError::TableMissing(name.to_string())),
@@ -847,7 +873,11 @@ impl HeedDB {
 
     /// How many times the table `name` was written to, as `txn` sees it: 0 if only by a pqlite from
     /// before the count, which leaves it as it is. A row never changes while the count stays.
-    pub fn table_writes(&self, txn: &heed::RoTxn<'_>, name: &str) -> Result<u64, StorageError> {
+    pub(crate) fn table_writes(
+        &self,
+        txn: &heed::RoTxn<'_>,
+        name: &str,
+    ) -> Result<u64, StorageError> {
         let counts = self.default_db.remap_key_type::<heed::types::Bytes>();
         let Some(count) = counts.get(txn, &writes_key(name))? else {
             return Ok(0);
@@ -884,7 +914,7 @@ impl HeedDB {
 
     /// The version of the table `name` in the snapshot of `txn`. In a write transaction that has
     /// changed the table, this is no version of it, since the changes can still roll back.
-    pub fn table_version(
+    pub(crate) fn table_version(
         &self,
         txn: &heed::RoTxn<'_>,
         name: &str,
@@ -900,7 +930,10 @@ impl HeedDB {
     /// Enumerate every table name in `_tables`, in lexicographic key order.
     /// A fresh DB whose catalog the bootstrap has not created yields an empty
     /// list.
-    pub fn list_table_names(&self, txn: &heed::RoTxn<'_>) -> Result<Vec<String>, StorageError> {
+    pub(crate) fn list_table_names(
+        &self,
+        txn: &heed::RoTxn<'_>,
+    ) -> Result<Vec<String>, StorageError> {
         let Some(tables) = self.tables_ro(txn)? else {
             return Ok(Vec::new());
         };
@@ -1090,14 +1123,22 @@ mod tests {
         second.read_txn().unwrap();
         drop(second);
         assert!(!is_open());
-        // Threads that open and close one file never find it closing. One has it at a time
-        let open = || match HeedDB::open(&path) {
-            Ok(_) | Err(StorageError::OtherThread) => {}
+        // Threads that open and close one file never find it closing. One has it at a time, and each
+        // gets it 50 times
+        let refused = || match HeedDB::open(&path) {
+            Ok(_) => false,
+            Err(StorageError::OtherThread) => true,
             Err(e) => panic!("{e}"),
         };
         std::thread::scope(|threads| {
             for _ in 0..4 {
-                threads.spawn(|| (0..50).for_each(|_| open()));
+                threads.spawn(|| {
+                    for _ in 0..50 {
+                        while refused() {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
             }
         });
         assert!(!is_open());
@@ -1106,23 +1147,29 @@ mod tests {
     /// Any other thread gets an error, whatever it tries, until the last handle is gone.
     #[test]
     fn a_file_belongs_to_the_thread_that_opened_it() {
-        fn other_thread<T>(result: Result<T, StorageError>) -> bool {
-            matches!(result, Err(StorageError::OtherThread))
+        #[track_caller]
+        fn refused<T>(result: Result<T, StorageError>) {
+            match result {
+                Err(StorageError::OtherThread) => {}
+                Err(e) => panic!("another error: {e}"),
+                Ok(_) => panic!("not refused"),
+            }
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.pqlite");
         let db = open_bootstrapped(&path);
         std::thread::scope(|threads| {
             threads.spawn(|| {
-                assert!(other_thread(HeedDB::open(&path)));
-                assert!(other_thread(db.read_txn()));
-                assert!(other_thread(db.owned_read_txn()));
-                assert!(other_thread(db.create_table("t", &tables_value("t"))));
-                assert!(other_thread(db.open_table_for_append("t")));
-                assert!(other_thread(db.drop_property_graph("g")));
-                assert!(other_thread(db.read_schema_version()));
-                assert!(other_thread(db.set_schema_version(9)));
-                assert!(other_thread(db.tables_has_self_entry()));
+                refused(HeedDB::open(&path));
+                refused(HeedDB::open_sized(&path, 2 * DEFAULT_MAX_DB_BYTES));
+                refused(db.read_txn());
+                refused(db.owned_read_txn());
+                refused(db.create_table("t", &tables_value("t")));
+                refused(db.open_table_for_append("t"));
+                refused(db.drop_property_graph("g"));
+                refused(db.read_schema_version());
+                refused(db.set_schema_version(9));
+                refused(db.tables_has_self_entry());
                 assert!(HeedDB::open(&dir.path().join("own.pqlite")).is_ok());
             });
         });
@@ -1146,12 +1193,8 @@ mod tests {
         let path = dir.path().join("t.pqlite");
         let first = HeedDB::open_sized(&path, MAP_SIZE_STEP).unwrap();
         let refused = HeedDB::open_sized(&path, 2 * MAP_SIZE_STEP);
-        assert!(matches!(
-            refused,
-            Err(StorageError::Heed(heed::Error::BadOpenOptions { .. }))
-        ));
-        // The error holds the environment too
-        drop(refused);
+        assert!(matches!(refused, Err(StorageError::OtherSizeLimit)));
+        // The error does not keep the file open
         drop(first);
         let again = HeedDB::open_sized(&path, 2 * MAP_SIZE_STEP).unwrap();
         assert_eq!(again.env().info().map_size, 2 * MAP_SIZE_STEP);

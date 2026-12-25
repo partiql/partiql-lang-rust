@@ -356,7 +356,7 @@ impl PqliteSession {
 mod tests {
     use super::*;
 
-    /// Nothing that holds a transaction can go to another thread. If one of these types could, the
+    /// Nothing that a user gets and that holds a transaction can go to another thread. If one of these types could, the
     /// compiler would find two `HERE`s for it.
     #[test]
     fn what_holds_a_transaction_stays_on_its_thread() {
@@ -365,10 +365,10 @@ mod tests {
         }
         impl<T> OneThread<()> for T {}
         impl<T: Send> OneThread<u8> for T {}
-        <PqliteSession as OneThread<_>>::HERE;
-        <QueryHandle as OneThread<_>>::HERE;
-        <RunOutcome as OneThread<_>>::HERE;
-        <crate::storage::TableWriter<'_> as OneThread<_>>::HERE;
+        let () = <PqliteSession as OneThread<_>>::HERE;
+        let () = <QueryHandle as OneThread<_>>::HERE;
+        let () = <RunOutcome as OneThread<_>>::HERE;
+        let () = <crate::storage::TableWriter<'_> as OneThread<_>>::HERE;
     }
 
     /// A budget may be lowered, or raised up to the cap, and one above the cap is refused.
