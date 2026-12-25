@@ -5,12 +5,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use partiql_common::catalog::CatalogId;
+use partiql_vm::value::{RowShape, Shape};
 use partiql_vm::EvaluationMode;
 use partiql_vm::{CompilationContext, ExecutionCatalog, ExecutionContext, PlanCompiler};
 
 use crate::catalog::{HeedCompilationCatalog, HeedExecutionCatalog};
 use crate::common;
-use crate::row_codec::{GraphRead, GraphWrite};
+use crate::row_codec::{serialize_bag_elements, GraphRead, GraphWrite};
 use crate::session::debug::DebugFlags;
 use crate::session::engine_error::engine_error;
 use crate::session::outcome::DebugCapture;
@@ -154,6 +155,16 @@ pub(super) fn build_exec_context(
 /// values of type JSON need (0 for none).
 pub(super) type DrainedSource = (Vec<Vec<u8>>, std::time::Duration, Instant, u32);
 
+/// What a write stores for a source that is one bag, such as `<< 1, 2 >>` or a table's name. The
+/// rows of a SELECT are not affected.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BagSource {
+    /// One row per element
+    Rows,
+    /// One row, the bag itself
+    Value,
+}
+
 /// Compile the source plan, run it, and buffer every result row into owned
 /// bytes. The source is fully drained here — before any caller opens a write
 /// txn — because a streaming source holds a read txn open across iteration, and
@@ -162,6 +173,7 @@ pub(super) type DrainedSource = (Vec<Vec<u8>>, std::time::Duration, Instant, u32
 /// start instant so the caller can finish timing after its own write + commit.
 pub(super) fn drain_source_rows(
     query: &partiql_logical::LogicalPlan<partiql_logical::BindingsOp>,
+    bag: BagSource,
     debug: &DebugFlags,
     graphs: &GraphSettings,
     db: &Arc<HeedDB>,
@@ -178,6 +190,10 @@ pub(super) fn drain_source_rows(
 
     // Snapshot RowShape before vm.execute() borrows the VM mutably.
     let row_shape = vm.shape().row_shape().clone();
+    let bag_slot = match vm.shape() {
+        Shape::Single(RowShape::Register(slot, _)) if bag == BagSource::Rows => Some(*slot),
+        _ => None,
+    };
 
     let mut rows: Vec<Vec<u8>> = Vec::new();
     // Reused warm across rows (serialize_row clears on entry); each retained row
@@ -193,8 +209,17 @@ pub(super) fn drain_source_rows(
             while let Some(r) = source.next() {
                 let row =
                     r.map_err(|e| format!("Error: {}", StorageError::Execution(engine_error(&e))))?;
+                let codec_error = |e| format!("Error: {}", StorageError::Codec(format!("{e}")));
+                if let Some(slot) = bag_slot {
+                    let push = |encoded: &[u8]| rows.push(encoded.to_vec());
+                    if serialize_bag_elements(&row, slot, &write, &mut scratch, push)
+                        .map_err(codec_error)?
+                    {
+                        continue;
+                    }
+                }
                 crate::row_codec::serialize_row(&row, &row_shape, &write, &mut scratch)
-                    .map_err(|e| format!("Error: {}", StorageError::Codec(format!("{e}"))))?;
+                    .map_err(codec_error)?;
                 rows.push(scratch.clone());
             }
         }

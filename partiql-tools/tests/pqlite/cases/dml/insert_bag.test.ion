@@ -1,0 +1,142 @@
+// INSERT stores one row per element of a bag. Any other single value is one row.
+'''
+  CREATE TABLE u;
+  INSERT INTO u SELECT * FROM << {'a': 1}, {'a': 2} >>;
+  CREATE TABLE bag_literal;
+  CREATE TABLE nested;
+  CREATE TABLE from_table;
+  CREATE TABLE from_select;
+  CREATE TABLE single;
+'''
+
+{
+  sql: '''
+    INSERT INTO bag_literal << {'a': 1}, {'a': 2} >>
+  ''',
+  expect: { affected_rows: 2 }
+}
+
+{
+  sql: '''
+    INSERT INTO bag_literal (<< {'a': 3}, 4, NULL >>)
+  ''',
+  expect: { affected_rows: 3 }
+}
+
+{
+  sql: '''
+    INSERT INTO bag_literal << >>
+  ''',
+  expect: { affected_rows: 0 }
+}
+
+{
+  sql: '''
+    SELECT VALUE x FROM bag_literal AS x
+  ''',
+  expect: $bag::[{ a: 1 }, { a: 2 }, { a: 3 }, 4, null]
+}
+
+// Only the outer bag is split
+{
+  sql: '''
+    INSERT INTO nested << << 1, 2 >>, [3, 4] >>
+  ''',
+  expect: { affected_rows: 2 }
+}
+
+{
+  sql: '''
+    SELECT VALUE x FROM nested AS x
+  ''',
+  expect: $bag::[$bag::[1, 2], [3, 4]]
+}
+
+// A table's name is the bag of its rows
+{
+  sql: '''
+    INSERT INTO from_table u
+  ''',
+  expect: { affected_rows: 2 }
+}
+
+{
+  sql: '''
+    SELECT a FROM from_table
+  ''',
+  expect: $bag::[{ a: 1 }, { a: 2 }]
+}
+
+// ... and the table itself is read before it is written
+{
+  sql: '''
+    INSERT INTO from_table from_table
+  ''',
+  expect: { affected_rows: 2 }
+}
+
+{
+  sql: '''
+    SELECT a FROM from_table
+  ''',
+  expect: $bag::[{ a: 1 }, { a: 2 }, { a: 1 }, { a: 2 }]
+}
+
+// The rows of a SELECT are stored as they are, a bag too
+{
+  sql: '''
+    INSERT INTO from_select SELECT VALUE x FROM << {'a': 1}, << 1, 2 >> >> AS x
+  ''',
+  expect: { affected_rows: 2 }
+}
+
+{
+  sql: '''
+    SELECT VALUE x FROM from_select AS x
+  ''',
+  expect: $bag::[{ a: 1 }, $bag::[1, 2]]
+}
+
+// An array, a tuple and a scalar are one row each
+{
+  sql: '''
+    INSERT INTO single [ {'a': 1}, {'a': 2} ]
+  ''',
+  expect: { affected_rows: 1 }
+}
+
+{
+  sql: '''
+    INSERT INTO single {'a': 1}
+  ''',
+  expect: { affected_rows: 1 }
+}
+
+{
+  sql: '''
+    INSERT INTO single 5
+  ''',
+  expect: { affected_rows: 1 }
+}
+
+{
+  sql: '''
+    SELECT VALUE x FROM single AS x
+  ''',
+  expect: $bag::[[{ a: 1 }, { a: 2 }], { a: 1 }, 5]
+}
+
+// CREATE TABLE AS stores a bag as one row
+{
+  sql: '''
+    CREATE TABLE copied AS (<< {'a': 1}, {'a': 2} >>)
+  ''',
+  expect: { created_table: { name: ["copied"], rows: 1 } }
+}
+
+{
+  sql: '''
+    SELECT VALUE x FROM copied AS x
+  ''',
+  expect: $bag::[$bag::[{ a: 1 }, { a: 2 }]]
+}

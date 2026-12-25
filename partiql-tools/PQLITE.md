@@ -488,6 +488,21 @@ pqlite exec --db repos.pqlite "SELECT * FROM _tables"
 pqlite open repos.pqlite -> opens the REPL for commands like CREATE TABLE/INSERT directly 
 ```
 
+`INSERT INTO t <source>` stores the rows of a SELECT. If the source is a bag, it stores one row
+per element:
+
+| Source | Rows added |
+|---|---|
+| `SELECT ...` | one per result row |
+| `<< {'a': 1}, {'a': 2} >>`, with or without parentheses | 2 |
+| `<< >>` | 0 |
+| `u`, the name of a table | one per row of `u`. `INSERT INTO t t` doubles `t` |
+| `[ {'a': 1}, {'a': 2} ]`, an array | 1, the array |
+| `{'a': 1}` or `5`, a tuple or a scalar | 1 |
+
+`CREATE TABLE t AS (<< ... >>)` stores the bag as one row. To store its elements, write
+`CREATE TABLE t AS (SELECT VALUE x FROM << ... >> AS x)`.
+
 **Files**
 
 ```
@@ -562,7 +577,7 @@ Full stack from REPL down to disk:
 
 ## Overview
 
-Currently supports INSERT INTO ... SELECT, and CREATE TABLE AS (SELECT)
+Currently supports INSERT INTO with a SELECT or a single value (a bag is one row per element), and CREATE TABLE AS (SELECT)
 
 The CLI orchestrates writes from the Session. `exec.rs::dispatch_write` reads a `LogicalStatement`, and routes CTAS/INSERT/CREATE TABLE statements to their handler functions. After that, each handler will drain rows through the engine and open an LMDB write and commit.
 
