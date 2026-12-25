@@ -132,9 +132,9 @@ fn sorted_steps(topology: &GraphTopology) -> (Box<[u32]>, Box<[Step]>) {
     };
     let mut steps = vec![nowhere; next.last().map_or(0, |end| *end as usize)];
     for_each_entry(topology, |at, step| {
-        let next = &mut next[at + 1];
-        steps[*next as usize] = step;
-        *next += 1;
+        let end = &mut next[at + 1];
+        steps[*end as usize] = step;
+        *end += 1;
     });
     next.pop();
     (next.into_boxed_slice(), steps.into_boxed_slice())
@@ -188,6 +188,7 @@ impl GraphIndex {
                 if runs[first_run..].last().map(|(last, _)| last) != Some(label) {
                     runs.push((*label, offset(placed)));
                 }
+                // Equal steps are enough: a loop's two steps are equal, and only values are read
                 if labeled.is_none() && steps.get(placed) != Some(step) {
                     let mut same = Vec::with_capacity(steps.len());
                     same.extend_from_slice(&steps[..placed]);
@@ -415,7 +416,7 @@ mod tests {
             }
             g.build().expect("a graph")
         };
-        let cases: [(&[(&str, &[&str])], bool); 6] = [
+        let cases: [(&[(&str, &[&str])], bool); 8] = [
             (&[("b", &["X"]), ("b", &["X"])], true),
             (&[("b", &["X"]), ("b", &["Y"])], true),
             (&[("b", &["Y"]), ("b", &["X"])], false),
@@ -423,6 +424,9 @@ mod tests {
             // The last steps have no label
             (&[("b", &["X"]), ("b", &[])], false),
             (&[("b", &[])], false),
+            // The loop of `a`
+            (&[("a", &["X"])], true),
+            (&[("a", &["X", "Y"])], false),
         ];
         for (edges, shared) in cases {
             let g = build(edges);

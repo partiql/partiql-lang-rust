@@ -780,7 +780,7 @@ fn build_one(
     }
     let graph = materializer.finish().map_err(failed)?;
     // This error names an element's position and a type, never its data
-    let graph = VmGraph::try_from_simple(&graph).map_err(|e| in_graph(name, &e.to_string()))?;
+    let graph = VmGraph::try_from_owned(graph).map_err(|e| in_graph(name, &e.to_string()))?;
     Ok((graph, needed.max(graphs.used() - before)))
 }
 
