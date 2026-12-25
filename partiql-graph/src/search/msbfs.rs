@@ -10,6 +10,9 @@
 //! frontier is sorted by state, so a lane's choice among tied parents does not depend on the
 //! other lanes of its batch.
 //!
+//! When the query reads only the two ends of each path, a lane keeps no parents and no path is
+//! rebuilt.
+//!
 //! The state, parents and finished lanes of a batch are one owned [`Batch`], so batches could
 //! run on other threads. Work is charged per lane: what a search from that source alone would
 //! read, so the budget does not depend on how sources are batched.
@@ -24,6 +27,7 @@ use crate::result::{PathPatternNodes, Slot};
 use crate::types::GraphTypes;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
+use std::cmp::Ordering;
 use std::hash::Hash;
 use std::ops::Range;
 
@@ -115,19 +119,16 @@ impl LaneMask for Wide {
     }
 }
 
-/// A state of the search (see the module docs). Its order sorts the frontier.
+/// The counts of the open quantifiers.
+type Counts = SmallVec<[u32; 4]>;
+
+/// A state of the search (see the module docs).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct State<GT: GraphTypes> {
     vertex: GT::NodeId,
-    pc: usize,
-    counts: SmallVec<[u32; 4]>,
-}
-
-impl<GT: GraphTypes> State<GT> {
-    /// The frontier's order: by vertex, then place in the program, then counts.
-    fn order(&self, other: &Self) -> std::cmp::Ordering {
-        (&self.vertex, self.pc, &self.counts).cmp(&(&other.vertex, other.pc, &other.counts))
-    }
+    /// The place in the program and the counts, as a position in [`Batch::places`]. A pattern has
+    /// few of them, so a state is a small key.
+    place: u32,
 }
 
 /// The fewest edges one repetition of the group whose `Enter` is at `enter` matches.
@@ -227,12 +228,12 @@ pub(super) fn applies<GT: GraphTypes>(
     })
 }
 
-/// One state reached by node-only moves, with the named slots bound on the way.
-type Reached<GT> = (State<GT>, SmallVec<[Slot; 4]>);
+/// One state reached by node-only moves, by its number, with the named slots bound on the way.
+type Reached = (u32, SmallVec<[Slot; 4]>);
 
 /// A place the node-only moves have yet to go on from: the program counter, the counts and
 /// the slots bound so far.
-type Pending = (usize, SmallVec<[u32; 4]>, SmallVec<[Slot; 4]>);
+type Pending = (usize, Counts, SmallVec<[Slot; 4]>);
 
 /// The parents of a state for one lane: each state before it, with the edge between.
 type Parents<GT> = SmallVec<[(u32, <GT as GraphTypes>::EdgeId); 1]>;
@@ -246,36 +247,58 @@ struct Batch<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> {
     program: &'p PathProgram<GT>,
     graph: &'p G,
     kind: SearchKind,
+    /// Whether the query reads only the two ends of each path. Then no parent is kept.
+    ends_only: bool,
+    /// Each place in the program with counts that the search has come to.
+    places: Vec<(usize, Counts)>,
+    place_ids: FxHashMap<(usize, Counts), u32>,
+    /// For each place at an edge step, the place after that edge, once it is known.
+    after_edge: Vec<Option<u32>>,
     ids: FxHashMap<State<GT>, u32>,
     states: Vec<State<GT>>,
     seen: Vec<M>,
     /// The parents of each state for each lane: the state before it and the edge between.
     parents: FxHashMap<(u32, u16), Parents<GT>>,
-    /// The `End` states each lane reached, in order, by target.
+    /// The `End` states each lane reached, in order. No quantifier is open at `End`, so each
+    /// target has one.
     ends: Vec<Vec<u32>>,
-    reached: Vec<FxHashSet<GT::NodeId>>,
+    /// With `ends_only`, whether each lane matched the path of no edge, which is its first end.
+    empty: Vec<bool>,
+    /// With `ends_only`, an edge into each state, which stands for the whole path.
+    last_edge: Vec<Option<GT::EdgeId>>,
     /// The result of each [`Self::closure`] so far, so that lanes and the rebuild share it.
     /// Memory follows charged work: each entry is an arrival a lane paid for.
     memo: FxHashMap<State<GT>, Closure>,
     /// The states of every closure in `memo`, one after another, so that a new vertex
     /// allocates no list of its own.
-    arena: Vec<Reached<GT>>,
+    arena: Vec<Reached>,
     /// The stack of [`Self::closure`], kept for its capacity.
     pending: Vec<Pending>,
 }
 
 impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
-    fn new(program: &'p PathProgram<GT>, graph: &'p G, kind: SearchKind, lanes: usize) -> Self {
+    fn new(
+        program: &'p PathProgram<GT>,
+        graph: &'p G,
+        kind: SearchKind,
+        ends_only: bool,
+        lanes: usize,
+    ) -> Self {
         Batch {
             program,
             graph,
             kind,
+            ends_only,
+            places: vec![],
+            place_ids: FxHashMap::default(),
+            after_edge: vec![],
             ids: FxHashMap::default(),
             states: vec![],
             seen: vec![],
             parents: FxHashMap::default(),
             ends: vec![vec![]; lanes],
-            reached: vec![FxHashSet::default(); lanes],
+            empty: vec![false; lanes],
+            last_edge: vec![],
             memo: FxHashMap::default(),
             arena: vec![],
             pending: vec![],
@@ -284,16 +307,10 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
 
     /// [`Self::closure`], computed once per batch. Every call charges its units of work, as a
     /// search from one source alone would.
-    fn reach(
-        &mut self,
-        pc: usize,
-        vertex: &GT::NodeId,
-        counts: &SmallVec<[u32; 4]>,
-    ) -> Result<Closure, Stop> {
+    fn reach(&mut self, place: u32, vertex: &GT::NodeId) -> Result<Closure, Stop> {
         let at = State {
             vertex: vertex.clone(),
-            pc,
-            counts: counts.clone(),
+            place,
         };
         if let Some((reached, units)) = self.memo.get(&at) {
             self.graph.charge(*units)?;
@@ -301,6 +318,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
         }
         let before = self.graph.work_done();
         let start = self.arena.len();
+        let (pc, counts) = self.places[place as usize].clone();
         self.closure(pc, vertex, counts)?;
         // What the closure charged, its WHEREs included.
         let units = self.graph.work_done().saturating_sub(before);
@@ -311,26 +329,15 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
 
     /// Appends to the arena the states that node-only moves reach from `pc` at `vertex` with
     /// `counts`, in the order the depth-first search tries them.
-    fn closure(
-        &mut self,
-        pc: usize,
-        vertex: &GT::NodeId,
-        counts: &SmallVec<[u32; 4]>,
-    ) -> Result<(), Stop> {
+    fn closure(&mut self, pc: usize, vertex: &GT::NodeId, counts: Counts) -> Result<(), Stop> {
         let program = self.program;
-        self.pending.push((pc, counts.clone(), SmallVec::new()));
+        self.pending.push((pc, counts, SmallVec::new()));
         while let Some((mut pc, mut counts, mut slots)) = self.pending.pop() {
             loop {
                 match program.ops[pc] {
                     Op::Edge { .. } | Op::End => {
-                        self.arena.push((
-                            State {
-                                vertex: vertex.clone(),
-                                pc,
-                                counts,
-                            },
-                            slots,
-                        ));
+                        let id = self.intern(vertex, pc, counts);
+                        self.arena.push((id, slots));
                         break;
                     }
                     Op::Node { node, slot } => {
@@ -383,15 +390,57 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
         Ok(())
     }
 
-    fn intern(&mut self, state: State<GT>) -> u32 {
+    /// The number of the place `pc` with `counts`.
+    fn place(&mut self, pc: usize, counts: Counts) -> u32 {
+        let next = self.places.len() as u32;
+        let id = *self.place_ids.entry((pc, counts.clone())).or_insert(next);
+        if id == next {
+            self.places.push((pc, counts));
+            self.after_edge.push(None);
+        }
+        id
+    }
+
+    /// The place after the edge step at `place`, with the same counts.
+    fn after_edge(&mut self, place: u32) -> u32 {
+        if let Some(after) = self.after_edge[place as usize] {
+            return after;
+        }
+        let (pc, counts) = self.places[place as usize].clone();
+        let after = self.place(pc + 1, counts);
+        self.after_edge[place as usize] = Some(after);
+        after
+    }
+
+    /// The number of the state at `vertex`, at `pc` with `counts`.
+    fn intern(&mut self, vertex: &GT::NodeId, pc: usize, counts: Counts) -> u32 {
+        let state = State {
+            vertex: vertex.clone(),
+            place: self.place(pc, counts),
+        };
         if let Some(id) = self.ids.get(&state) {
             return *id;
         }
         let id = self.states.len() as u32;
         self.states.push(state.clone());
         self.seen.push(M::default());
+        if self.ends_only {
+            self.last_edge.push(None);
+        }
         self.ids.insert(state, id);
         id
+    }
+
+    /// The frontier's order: by vertex, then place in the program, then counts.
+    fn order(&self, a: u32, b: u32) -> Ordering {
+        let (a, b) = (&self.states[a as usize], &self.states[b as usize]);
+        a.vertex
+            .cmp(&b.vertex)
+            .then_with(|| self.places[a.place as usize].cmp(&self.places[b.place as usize]))
+    }
+
+    fn op(&self, id: u32) -> Op {
+        self.program.ops[self.places[self.states[id as usize].place as usize].0]
     }
 
     /// Runs the batch from `sources`, which match the first node pattern. `targets`, when
@@ -403,12 +452,14 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
     ) -> Result<(), Stop> {
         let mut active = M::default();
         let mut next: FxHashMap<u32, M> = FxHashMap::default();
+        let start = self.place(0, Counts::new());
         for (lane, source) in sources.iter().enumerate() {
             active = active.or(M::bit(lane));
-            let (reached, _) = self.reach(0, source, &SmallVec::new())?;
+            let (reached, _) = self.reach(start, source)?;
             for at in reached {
                 self.graph.charge(1)?;
-                let id = self.intern(self.arena[at].0.clone());
+                let id = self.arena[at].0;
+                self.empty[lane] |= matches!(self.op(id), Op::End);
                 let bits = next.entry(id).or_default();
                 *bits = bits.or(M::bit(lane));
             }
@@ -420,19 +471,16 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
                 let seen = &mut self.seen[*id as usize];
                 *seen = seen.or(*bits);
             }
-            frontier.sort_by(|a, b| self.states[a.0 as usize].order(&self.states[b.0 as usize]));
+            frontier.sort_unstable_by(|a, b| self.order(a.0, b.0));
             // Paths found at this level.
             for (id, bits) in &frontier {
-                let state = &self.states[*id as usize];
-                if !matches!(self.program.ops[state.pc], Op::End) {
+                if !matches!(self.op(*id), Op::End) {
                     continue;
                 }
                 for lane in bits.and(active).lanes() {
-                    if self.reached[lane].insert(state.vertex.clone()) {
-                        self.ends[lane].push(*id);
-                        if targets.is_some_and(|t| self.reached[lane].len() >= t.len()) {
-                            active = active.and_not(M::bit(lane));
-                        }
+                    self.ends[lane].push(*id);
+                    if targets.is_some_and(|t| self.ends[lane].len() >= t.len()) {
+                        active = active.and_not(M::bit(lane));
                     }
                 }
             }
@@ -444,29 +492,35 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
                 if lanes.is_empty() {
                     continue;
                 }
-                let state = self.states[id as usize].clone();
-                let Op::Edge { step, .. } = self.program.ops[state.pc] else {
+                let Op::Edge { step, .. } = self.op(id) else {
                     continue;
                 };
+                let State { vertex, place } = self.states[id as usize].clone();
+                let place = self.after_edge(place);
                 // The adjacency is read once for every lane, and charged as each lane would
                 // read it alone.
                 let before = self.graph.work_done();
-                let steps = self
-                    .graph
-                    .expand(&state.vertex, &self.program.steps[step])?;
+                let steps = self.graph.expand(&vertex, &self.program.steps[step])?;
                 let read = self.graph.work_done().saturating_sub(before);
                 let others = lanes.count() - 1;
                 self.graph.charge(read.saturating_mul(others))?;
                 for (edge, vertex) in steps {
-                    let (reached, units) = self.reach(state.pc + 1, &vertex, &state.counts)?;
+                    let (reached, units) = self.reach(place, &vertex)?;
                     self.graph.charge(units.saturating_mul(others))?;
                     for at in reached {
-                        let to = self.intern(self.arena[at].0.clone());
+                        let to = self.arena[at].0;
                         let new = lanes.and_not(self.seen[to as usize]);
                         if new.is_empty() {
                             continue;
                         }
                         let entry = next.entry(to).or_default();
+                        if self.ends_only {
+                            let first = new.and_not(*entry);
+                            self.graph.charge(first.count())?;
+                            *entry = entry.or(new);
+                            self.last_edge[to as usize].get_or_insert_with(|| edge.clone());
+                            continue;
+                        }
                         let arriving = match self.kind {
                             // Only the first, smallest parent of each lane.
                             SearchKind::Any | SearchKind::ShortestPaths => new.and_not(*entry),
@@ -495,6 +549,52 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
                 return Ok(());
             }
         }
+    }
+
+    /// The ends of the paths of `lane`, from `source`, one row per target, in the order
+    /// [`Self::rows`] gives them. A row binds only the first and the last node pattern, and an edge
+    /// into its last vertex stands for the path between them.
+    fn end_rows(
+        &mut self,
+        lane: usize,
+        source: &GT::NodeId,
+        out: &mut Vec<PathPatternNodes<GT>>,
+    ) -> Result<(), Stop> {
+        let ops = &self.program.ops;
+        let (Some(Op::Node { slot: head, .. }), Some(Op::Node { slot: last, .. })) =
+            // The program ends with the last node, the exit of the root group and `End`
+            (ops.get(HEAD), ops.iter().rev().nth(2))
+        else {
+            return Err(self.graph.invalid_plan("a path with no node at an end"));
+        };
+        let slots = self.program.binders.len();
+        for (i, end) in self.ends[lane].iter().enumerate() {
+            // The cost of a whole path of no edge: its one state is read, then its row is built
+            self.graph.charge(row_cost(1, slots).saturating_add(1))?;
+            let empty = i == 0 && self.empty[lane];
+            let vertex = &self.states[*end as usize].vertex;
+            let tail = match &self.last_edge[*end as usize] {
+                _ if empty => vec![],
+                Some(edge) => vec![(edge.clone(), vertex.clone())],
+                None => return Err(self.graph.invalid_plan("a fast path step with no edge")),
+            };
+            let mut names = vec![];
+            let mut firsts = vec![None; slots];
+            for (slot, position) in [(*head, 0), (*last, 2 * tail.len() as u32)] {
+                if self.program.named[usize::from(slot)] {
+                    names.push((position, slot));
+                    firsts[usize::from(slot)].get_or_insert(position);
+                }
+            }
+            self.graph.count_stored(1 + 2 * tail.len());
+            out.push(PathPatternNodes {
+                head: source.clone(),
+                tail,
+                names,
+                firsts,
+            });
+        }
+        Ok(())
     }
 
     /// The paths of `lane`, from `source`, as reduced rows: one per target for `ANY`, every
@@ -549,11 +649,8 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
         source: &GT::NodeId,
         path: &[(u32, Option<GT::EdgeId>)],
     ) -> Result<PathPatternNodes<GT>, Stop> {
-        self.graph.charge(
-            path.len()
-                .saturating_mul(2)
-                .saturating_add(self.program.binders.len()),
-        )?;
+        self.graph
+            .charge(row_cost(path.len(), self.program.binders.len()))?;
         let mut names: Vec<(u32, Slot)> = vec![];
         let mut firsts: Vec<Option<u32>> = vec![None; self.program.binders.len()];
         let mut tail = vec![];
@@ -561,28 +658,29 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
             names.push((position, slot));
             firsts[usize::from(slot)].get_or_insert(position);
         };
-        let first = self.states[path[0].0 as usize].clone();
-        for slot in self.route(0, source, &SmallVec::new(), &first)? {
+        let start = self.place(0, Counts::new());
+        for slot in self.route(start, source, path[0].0)? {
             name(0, slot, &mut names);
         }
         for (i, window) in path.windows(2).enumerate() {
-            let from = self.states[window[0].0 as usize].clone();
-            let edge = &window[0].1;
-            let to = self.states[window[1].0 as usize].clone();
+            let (from, edge) = &window[0];
+            let to = window[1].0;
+            let vertex = self.states[to as usize].vertex.clone();
             let Some(edge) = edge else {
                 return Err(self.graph.invalid_plan("a fast path step with no edge"));
             };
-            let Op::Edge { slot, .. } = self.program.ops[from.pc] else {
+            let Op::Edge { slot, .. } = self.op(*from) else {
                 return Err(self.graph.invalid_plan("a fast path step at no edge"));
             };
             let position = (2 * i + 1) as u32;
             if self.program.named[usize::from(slot)] {
                 name(position, slot, &mut names);
             }
-            for slot in self.route(from.pc + 1, &to.vertex, &from.counts, &to)? {
+            let place = self.after_edge(self.states[*from as usize].place);
+            for slot in self.route(place, &vertex, to)? {
                 name(position + 1, slot, &mut names);
             }
-            tail.push((edge.clone(), to.vertex.clone()));
+            tail.push((edge.clone(), vertex));
         }
         self.graph
             .count_stored(1usize.saturating_add(tail.len().saturating_mul(2)));
@@ -596,38 +694,44 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
 }
 
 impl<GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'_, GT, G, M> {
-    /// The named slots node-only moves bind from `pc` at `vertex` with `counts` to `to`. A state
+    /// The named slots node-only moves bind from `place` at `vertex` to the state `to`. A state
     /// sequence is one binding, so there is one such route.
     fn route(
         &mut self,
-        pc: usize,
+        place: u32,
         vertex: &GT::NodeId,
-        counts: &SmallVec<[u32; 4]>,
-        to: &State<GT>,
+        to: u32,
     ) -> Result<SmallVec<[Slot; 4]>, Stop> {
-        let (reached, _) = self.reach(pc, vertex, counts)?;
+        let (reached, _) = self.reach(place, vertex)?;
         self.arena[reached]
             .iter()
-            .find(|(state, _)| state == to)
+            .find(|(state, _)| *state == to)
             .map(|(_, slots)| slots.clone())
             .ok_or_else(|| self.graph.invalid_plan("a fast path state with no route"))
     }
 }
 
+/// The units of work of building the row of a path of `states` states that has `slots` slots.
+fn row_cost(states: usize, slots: usize) -> usize {
+    states.saturating_mul(2).saturating_add(slots)
+}
+
 /// The rows the fast path selects from `heads`, in batches of up to [`LANES`] sources, in
-/// order.
+/// order. With `ends_only`, the rows hold the ends of each path (see [`Batch::end_rows`]).
 pub(super) fn run<GT: GraphTypes, G: GraphEngine<GT>>(
     program: &PathProgram<GT>,
     graph: &G,
     kind: SearchKind,
     fast: FastPath,
+    ends_only: bool,
     heads: &[GT::NodeId],
     targets: Option<&FxHashSet<GT::NodeId>>,
 ) -> Result<Vec<PathPatternNodes<GT>>, Stop> {
     let mut rows = vec![];
     if let Some((source, target)) = one_pair(heads, targets) {
         if let Some(meet) = Meet::new(program) {
-            let mut batch = Batch::<'_, GT, G, u64>::new(program, graph, kind, 1);
+            // This search joins two halves of one path, so it builds that path with `ends_only` too
+            let mut batch = Batch::<'_, GT, G, u64>::new(program, graph, kind, false, 1);
             if batch.meet(&meet, source, target)? {
                 batch.rows(0, source, &mut rows)?;
                 return Ok(rows);
@@ -635,10 +739,10 @@ pub(super) fn run<GT: GraphTypes, G: GraphEngine<GT>>(
         }
     }
     if heads.len() <= NARROW_LANES {
-        batch::<GT, G, u64>(program, graph, kind, heads, targets, &mut rows)?;
+        batch::<GT, G, u64>(program, graph, kind, ends_only, heads, targets, &mut rows)?;
     } else {
         for sources in heads.chunks(LANES) {
-            batch::<GT, G, Wide>(program, graph, kind, sources, targets, &mut rows)?;
+            batch::<GT, G, Wide>(program, graph, kind, ends_only, sources, targets, &mut rows)?;
         }
     }
     if fast == (FastPath::Chain { drop_cycles: true }) {
@@ -665,14 +769,18 @@ fn batch<GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask>(
     program: &PathProgram<GT>,
     graph: &G,
     kind: SearchKind,
+    ends_only: bool,
     sources: &[GT::NodeId],
     targets: Option<&FxHashSet<GT::NodeId>>,
     rows: &mut Vec<PathPatternNodes<GT>>,
 ) -> Result<(), Stop> {
-    let mut batch: Batch<'_, GT, G, M> = Batch::new(program, graph, kind, sources.len());
+    let mut batch: Batch<'_, GT, G, M> = Batch::new(program, graph, kind, ends_only, sources.len());
     batch.run(sources, targets)?;
     for (lane, source) in sources.iter().enumerate() {
-        batch.rows(lane, source, rows)?;
+        match ends_only {
+            true => batch.end_rows(lane, source, rows)?,
+            false => batch.rows(lane, source, rows)?,
+        }
     }
     Ok(())
 }

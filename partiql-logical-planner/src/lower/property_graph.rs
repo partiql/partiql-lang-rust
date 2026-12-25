@@ -15,6 +15,7 @@ use partiql_ast::ast::{
     ElementProperties, ElementTable, ElementTableSource, Expr, ScopeQualifier, SymbolPrimitive,
     TopLevelQuery,
 };
+use partiql_ast::visit::Visit;
 use partiql_ast_passes::error::{AstTransformError, AstTransformationError};
 use partiql_catalog::catalog::SharedCatalog;
 use partiql_logical::{
@@ -304,6 +305,7 @@ impl GraphLowerer<'_> {
         }
         let mut lowerer = Lowerer::new(self.catalog, VarRefResolution::Static);
         lowerer.position = Position::ElementSubquery;
+        query.visit(&mut lowerer.numbered_names);
         let subquery = lowerer.lower_subquery(&query.query.node, &Scope::new(None));
         self.finish(what, lowerer, subquery)
     }
@@ -709,6 +711,17 @@ mod tests {
         // the referenced columns are the key's, in any order
         let [_, target] = has.ends.as_ref().expect("ends");
         assert_eq!((target.vertex_table, &target.key_order), (1, &vec![1, 0]));
+    }
+
+    /// A FROM item without a name gets none that the subquery has, here `_1`.
+    #[test]
+    fn generated_names_in_a_subquery() {
+        let def = def(
+            "VERTEX TABLES ((SELECT _1.id AS id FROM (SELECT VALUE p FROM person AS p), \
+             city AS _1) AS item KEY (id))",
+        );
+        let def = format!("{def:?}");
+        assert!(def.contains(r#"as_key: "_2""#), "{def}");
     }
 
     // G921
