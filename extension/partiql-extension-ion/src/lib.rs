@@ -153,6 +153,71 @@ mod tests {
         assert_decode_encode(ion, element, val, Encoding::PartiqlEncodedAsIon);
     }
 
+    /// The datetime structs of partiql-tests, outside `$json`.
+    #[test]
+    fn datetime_structs_in_partiql_encoded_ion() {
+        let decode = |text: &str| decode_ion_text(text, Encoding::PartiqlEncodedAsIon);
+        let month = |m| NonZeroU8::new(m).expect("a month");
+        let timestamp = |offset| {
+            DateTime::from_ymdhms_nano_offset_minutes(
+                2025,
+                month(1),
+                2,
+                3,
+                4,
+                5,
+                60_000_000,
+                offset,
+            )
+        };
+        for (text, expected) in [
+            (
+                "$date::{year: 2021, month: 8, day: 22}",
+                DateTime::from_ymd(2021, month(8), 22),
+            ),
+            (
+                "$time::{hour: 12, minute: 11, second: 10.5, offset: null}",
+                DateTime::from_hms_nano(12, 11, 10, 500_000_000),
+            ),
+            (
+                "$time::{hour: 12, minute: 11, second: 10.5, offset: null.int}",
+                DateTime::from_hms_nano(12, 11, 10, 500_000_000),
+            ),
+            (
+                "$time::{hour: 12, minute: 11, second: 10.5, offset: 0}",
+                DateTime::from_hms_nano_tz(12, 11, 10, 500_000_000, Some(0), Some(0)),
+            ),
+            (
+                "$time::{hour: 12, minute: 11, second: 10.5, offset: -90}",
+                DateTime::from_hms_nano_tz(12, 11, 10, 500_000_000, Some(-1), Some(-30)),
+            ),
+            (
+                "$timestamp::{year: 2025, month: 1, day: 2, hour: 3, minute: 4, second: 5.06, offset: null}",
+                timestamp(None),
+            ),
+            (
+                "$timestamp::{year: 2025, month: 1, day: 2, hour: 3, minute: 4, second: 5.06, offset: -90}",
+                timestamp(Some(-90)),
+            ),
+        ] {
+            assert_eq!(decode(text), Ok(Value::from(expected)), "{text}");
+        }
+        for text in [
+            "$date::{year: 2021, month: 2, day: 30}",
+            "$date::{year: 2021, month: 0, day: 1}",
+            "$date::{year: 2021, month: 8}",
+            "$time::{hour: 12, minute: 11, second: 10.5, offset: 1081}",
+            "$time::{hour: 12, minute: 11, second: 10.5, offset: 9223372036854775808}",
+            "$time::{hour: 12, minute: 11, second: 10.5, offset: 1.5}",
+            "$timestamp::{year: 2025, month: 1, day: 2, hour: 24, minute: 4, second: 5., offset: null}",
+        ] {
+            assert!(
+                matches!(decode(text), Err(IonDecodeError::ConversionError(_))),
+                "{text}"
+            );
+        }
+    }
+
     #[test]
     fn intervals_in_partiql_encoded_ion() {
         use partiql_value::Interval;

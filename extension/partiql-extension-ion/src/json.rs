@@ -11,7 +11,8 @@ use partiql_value::json::{
     BuildError, JsonBuilder, JsonDate, JsonDecimal, JsonItem, JsonKind, JsonScalar, JsonTime,
     JsonView, MAX_DECIMAL_DIGITS, MAX_OFFSET_MINUTES,
 };
-use partiql_value::Value;
+use partiql_value::{DateTime, Value};
+use std::num::NonZeroU8;
 use std::str::FromStr;
 
 use crate::common::{DATE_ANNOT, JSON_ANNOT, TIMESTAMP_ANNOT, TIME_ANNOT};
@@ -53,7 +54,7 @@ fn shown(name: &str) -> String {
 
 /// The datetime annotations allowed inside `$json`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DatetimeKind {
+pub(crate) enum DatetimeKind {
     Date,
     Time,
     Timestamp,
@@ -211,6 +212,41 @@ where
     let mut builder = JsonBuilder::new();
     read_item(reader, item, &annotations, &mut builder)?;
     builder.finish().map_err(build_error)
+}
+
+/// Reads a `$date` or `$timestamp` struct outside `$json`, with the same rules as inside it.
+pub(crate) fn decode_datetime<R>(reader: &mut R, kind: DatetimeKind) -> IonDecodeResult
+where
+    R: IonReader<Item = StreamItem, Symbol = Symbol>,
+{
+    let mut builder = JsonBuilder::new();
+    read_datetime(reader, kind, &mut builder).map_err(|e| match e {
+        IonDecodeError::InvalidJson(reason) => IonDecodeError::ConversionError(reason),
+        e => e,
+    })?;
+    let item = builder.finish().map_err(build_error)?;
+    let (date, time, offset) = match item.scalar() {
+        Some(JsonScalar::Date(d)) => (d, None, None),
+        Some(JsonScalar::Timestamp(d, t)) => (d, Some(t), None),
+        Some(JsonScalar::TimestampTz(d, t, o)) => (d, Some(t), Some(i32::from(o))),
+        _ => return Err(IonDecodeError::Unknown),
+    };
+    // The builder takes only real dates and times, so these do not panic.
+    let year = i32::from(date.year);
+    let month = NonZeroU8::new(date.month).ok_or(IonDecodeError::Unknown)?;
+    Ok(Value::from(match time {
+        None => DateTime::from_ymd(year, month, date.day),
+        Some(t) => DateTime::from_ymdhms_nano_offset_minutes(
+            year,
+            month,
+            date.day,
+            t.hour,
+            t.minute,
+            t.second,
+            t.nanosecond,
+            offset,
+        ),
+    }))
 }
 
 fn ion_type_name(t: IonType) -> &'static str {

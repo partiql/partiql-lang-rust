@@ -1,7 +1,7 @@
 use delegate::delegate;
 use ion_rs_old::{Decimal, Int, IonError, IonReader, IonType, StreamItem, Symbol};
 use once_cell::sync::Lazy;
-use partiql_value::json::JsonItem;
+use partiql_value::json::{JsonItem, MAX_OFFSET_MINUTES};
 use partiql_value::{
     Bag, DateTime, EdgeDirection, Graph, GraphBuildError, GraphBuilder, Interval, IntervalKind,
     List, SimpleGraph, Tuple, Value, Variant,
@@ -14,10 +14,10 @@ use crate::boxed_ion::BoxedIonType;
 use crate::common::{
     Encoding, BAG_ANNOT, BOXED_ION_ANNOT, DATE_ANNOT, GRAPH_ANNOT, INTERVAL_DT_ANNOT,
     INTERVAL_DT_KEYS, INTERVAL_SIGN_KEY, INTERVAL_YM_ANNOT, INTERVAL_YM_KEYS, MISSING_ANNOT,
-    RE_SET_TIME_PARTS, TIME_ANNOT, TIME_PARTS_HOUR, TIME_PARTS_MINUTE, TIME_PARTS_SECOND,
-    TIME_PARTS_TZ_HOUR, TIME_PARTS_TZ_MINUTE,
+    RE_SET_TIME_PARTS, TIMESTAMP_ANNOT, TIME_ANNOT, TIME_PARTS_HOUR, TIME_PARTS_MINUTE,
+    TIME_PARTS_OFFSET, TIME_PARTS_SECOND, TIME_PARTS_TZ_HOUR, TIME_PARTS_TZ_MINUTE,
 };
-use crate::json;
+use crate::json::{self, DatetimeKind};
 use crate::util::decimal_from_ion_text;
 use std::num::NonZeroU8;
 use std::rc::Rc;
@@ -709,6 +709,31 @@ impl PartiqlEncodedIonValueDecoder {
                 ))),
             }
         }
+        /// An offset in minutes, as its hours and minutes. NULL is a time without a time zone.
+        fn maybe_offset<R>(
+            reader: &mut R,
+            typ: Option<IonType>,
+        ) -> Result<(Option<i8>, Option<i8>), IonDecodeError>
+        where
+            R: IonReader<Item = StreamItem, Symbol = Symbol>,
+        {
+            let max = i64::from(MAX_OFFSET_MINUTES);
+            match typ {
+                Some(IonType::Int) => match reader.read_int()? {
+                    // Within 18 hours, so both parts fit.
+                    Int::I64(i) if (-max..=max).contains(&i) => {
+                        Ok((Some((i / 60) as i8), Some((i % 60) as i8)))
+                    }
+                    _ => Err(IonDecodeError::ConversionError(
+                        "value for offset outside of range".into(),
+                    )),
+                },
+                None => Ok((None, None)),
+                Some(typ) => Err(IonDecodeError::ConversionError(format!(
+                    "value for offset unexpected type {typ:?}"
+                ))),
+            }
+        }
         fn expect_f64<R>(
             reader: &mut R,
             typ: Option<IonType>,
@@ -756,6 +781,9 @@ impl PartiqlEncodedIonValueDecoder {
                 Some(TIME_PARTS_SECOND) => time.second = Some(expect_f64(reader, typ, "second")?),
                 Some(TIME_PARTS_TZ_HOUR) => time.tz_hour = maybe_i8(reader, typ, "tz_hour")?,
                 Some(TIME_PARTS_TZ_MINUTE) => time.tz_minute = maybe_i8(reader, typ, "tz_minute")?,
+                Some(TIME_PARTS_OFFSET) => {
+                    (time.tz_hour, time.tz_minute) = maybe_offset(reader, typ)?;
+                }
                 _ => {
                     return Err(IonDecodeError::ConversionError(
                         "unexpected field name for time".to_string(),
@@ -1141,6 +1169,10 @@ where
     fn decode_struct(&self, reader: &mut R) -> IonDecodeResult {
         if has_annotation(reader, TIME_ANNOT) {
             self.decode_time(reader)
+        } else if has_annotation(reader, DATE_ANNOT) {
+            json::decode_datetime(reader, DatetimeKind::Date)
+        } else if has_annotation(reader, TIMESTAMP_ANNOT) {
+            json::decode_datetime(reader, DatetimeKind::Timestamp)
         } else if has_annotation(reader, GRAPH_ANNOT) {
             self.decode_graph(reader)
         } else if has_annotation(reader, INTERVAL_YM_ANNOT) {
