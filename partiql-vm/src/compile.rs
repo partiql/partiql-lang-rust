@@ -24,7 +24,9 @@
 use crate::arena::SlotId;
 use crate::catalog::CompilationContext;
 use crate::error::{count_u16, EngineError, Result};
-use crate::expr::{AggFunc, Expr, GroupSteps, Inst, Program, ProgramBuilder, SubqueryCall};
+use crate::expr::{
+    AggFunc, Expr, GroupSteps, Inst, Program, ProgramBuilder, SubqueryCall, TopRows,
+};
 use crate::graph_match::{GraphSiteCode, GroupSiteCode, Routine, SiteOutput};
 use crate::hash_join::{BatchSite, JoinSite, Sides};
 use crate::lower_ir::{
@@ -395,7 +397,7 @@ impl<'q> Emitter<'q> {
             Op::Filter(filter) => self.emit_filter(filter, row),
             Op::Project(project) => self.emit_project(project, row),
             Op::Aggregate(aggregate) => self.emit_aggregate(aggregate, row),
-            Op::Sort(sort) => self.emit_sort(sort, row),
+            Op::Sort(sort) => self.emit_sort(sort, None, row),
             Op::Limit(limit) => self.emit_limit(limit, row),
             Op::Distinct(distinct) => self.emit_distinct(distinct, row),
             Op::SetOperator(set_op) => self.emit_set_op(set_op, row),
@@ -672,7 +674,7 @@ impl<'q> Emitter<'q> {
             });
             self.asm.push_to(decr.clone(), done);
         }
-        self.emit_op(&limit.input, &mut |e| {
+        let row: Row<'_, 'q> = &mut |e| {
             let next = e.asm.label();
             if limit.offset.is_some() {
                 e.asm.push_to(
@@ -689,7 +691,17 @@ impl<'q> Emitter<'q> {
             }
             e.asm.bind(next);
             Ok(())
-        })?;
+        };
+        match &limit.input {
+            Op::Sort(sort) if limit.limit.is_some() => {
+                let top = TopRows {
+                    counter_reg: limit.counter,
+                    skip_reg: limit.offset.is_some().then_some(limit.skip),
+                };
+                self.emit_sort(sort, Some(top), row)?;
+            }
+            input => self.emit_op(input, row)?,
+        }
         self.asm.bind(done);
         for cursor_id in cursors(&limit.input) {
             self.asm.push(Inst::CloseCursor { cursor_id });
@@ -1079,7 +1091,10 @@ impl<'q> Emitter<'q> {
                 table: distinct.table,
             });
         }
-        self.asm.push(Inst::SorterReset { sorter_id });
+        self.asm.push(Inst::SorterReset {
+            sorter_id,
+            top: None,
+        });
         if needs_no_records(agg) {
             for inst in reset_accums {
                 self.asm.push(inst);
@@ -1217,7 +1232,7 @@ impl<'q> Emitter<'q> {
     }
 
     /// ORDER BY. It reads all of its input into the sorter, then replays the records
-    /// sorted:
+    /// sorted. With `top`, the sorter keeps only about as many records as that:
     /// ```text
     ///         SorterReset
     ///         for each input row: evaluate the keys; copy the payload; SorterInsert
@@ -1228,11 +1243,11 @@ impl<'q> Emitter<'q> {
     ///         SorterNext → read
     ///   done:
     /// ```
-    fn emit_sort(&mut self, sort: &'q Sort, row: Row<'_, 'q>) -> Result<()> {
+    fn emit_sort(&mut self, sort: &'q Sort, top: Option<TopRows>, row: Row<'_, 'q>) -> Result<()> {
         let sorter_id = sort.sorter;
         let key_count = sort.keys.len() as u16;
         let payload = || (key_count..).zip(&sort.payload);
-        self.asm.push(Inst::SorterReset { sorter_id });
+        self.asm.push(Inst::SorterReset { sorter_id, top });
         self.emit_op(&sort.input, &mut |e| {
             for (dst, key) in (sort.insert..).zip(&sort.keys) {
                 e.emit_expr(key, dst)?;
@@ -1395,7 +1410,10 @@ impl<'q> Emitter<'q> {
             } => {
                 // The row is copied into the sorter, which holds it for the rest of the run
                 let (close, empty) = (self.asm.label(), self.asm.label());
-                self.asm.push(Inst::SorterReset { sorter_id });
+                self.asm.push(Inst::SorterReset {
+                    sorter_id,
+                    top: None,
+                });
                 self.asm.push(Inst::OpenCursor { cursor_id: cursor });
                 self.asm.push_to(
                     Inst::NextRow {
@@ -1692,7 +1710,10 @@ impl<'q> Emitter<'q> {
             ref fields,
             ordered,
         } = *collect;
-        self.asm.push(Inst::SorterReset { sorter_id });
+        self.asm.push(Inst::SorterReset {
+            sorter_id,
+            top: None,
+        });
         let mut insert = |e: &mut Self| {
             for (dst, &src) in (record..).zip(row) {
                 if dst != src {
