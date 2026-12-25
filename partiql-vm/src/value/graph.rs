@@ -15,6 +15,7 @@
 
 use super::datetime::{Date, Offset, Time, Timestamp, MAX_PRECISION};
 use super::internal::ValueRef;
+use super::payload::PayloadValue;
 use super::value_owned::{TupleFieldOwned, TupleOwned, ValueOwned};
 use super::value_view::ValueView;
 use crate::arena::Arena;
@@ -82,6 +83,30 @@ impl VmGraph {
     pub fn try_from_owned(graph: SimpleGraph) -> Result<Arc<VmGraph>> {
         let (topology, payloads) = graph.into_parts();
         Self::try_convert(topology, Vec::from(payloads).into_iter(), from_owned_value)
+    }
+
+    /// The graph of `topology` with `payloads`, one per element in element order: the nodes, then
+    /// the edges (EXPERIMENTAL).
+    ///
+    /// # Errors
+    /// [`EngineError::IllegalState`] if there is not one payload per element.
+    pub fn try_from_payloads(
+        topology: Arc<GraphTopology>,
+        payloads: Vec<Option<PayloadValue>>,
+    ) -> Result<Arc<VmGraph>> {
+        let elements = topology.node_count() + topology.edge_count();
+        if payloads.len() != elements {
+            let payloads = payloads.len();
+            return Err(EngineError::IllegalState(format!(
+                "a graph of {elements} elements got {payloads} payloads"
+            )));
+        }
+        let payloads = payloads.into_iter().map(|p| p.map(|PayloadValue(v)| v));
+        Ok(Arc::new(VmGraph {
+            topology,
+            payloads: payloads.collect(),
+            derived: Derived::default(),
+        }))
     }
 
     fn try_convert<V>(
@@ -230,10 +255,10 @@ impl VmGraph {
 /// The position of the first field that `key` matches, as [`VmGraph::node_field`] says.
 fn field_position(fields: &[TupleFieldOwned], key: &BindingsName<'_>) -> Option<usize> {
     match key {
-        BindingsName::CaseSensitive(n) => fields.iter().position(|f| f.name == n.as_ref()),
+        BindingsName::CaseSensitive(n) => fields.iter().position(|f| *f.name == **n),
         BindingsName::CaseInsensitive(n) => fields
             .iter()
-            .position(|f| UniCase::new(f.name.as_str()) == UniCase::new(n.as_ref())),
+            .position(|f| UniCase::new(&*f.name) == UniCase::new(&**n)),
         // A kind of name this code does not know: a step that finds nothing
         _ => None,
     }
@@ -338,10 +363,8 @@ impl GraphPayload for ValueOwned {
     fn has_field(&self, name: &BindingsName<'_>) -> bool {
         match self {
             ValueOwned::Tuple(t) => t.fields.iter().any(|f| match name {
-                BindingsName::CaseSensitive(n) => f.name == n.as_ref(),
-                BindingsName::CaseInsensitive(n) => {
-                    unicase::UniCase::new(f.name.as_str()) == unicase::UniCase::new(n.as_ref())
-                }
+                BindingsName::CaseSensitive(n) => *f.name == **n,
+                BindingsName::CaseInsensitive(n) => UniCase::new(&*f.name) == UniCase::new(&**n),
                 // A kind of name this code does not know: match as `partiql_value` does
                 _ => to_value(self).is_ok_and(|v| v.has_field(name)),
             }),
@@ -378,7 +401,7 @@ pub(crate) fn from_value(value: &Value) -> std::result::Result<ValueOwned, Strin
                 .pairs()
                 .map(|(name, v)| {
                     Ok(TupleFieldOwned {
-                        name: name.clone(),
+                        name: name.as_str().into(),
                         value: from_value(v)?,
                     })
                 })
@@ -404,7 +427,7 @@ pub(crate) fn from_value(value: &Value) -> std::result::Result<ValueOwned, Strin
 }
 
 /// As [`from_value`], moving text, binary data and lists where it can.
-fn from_owned_value(value: Value) -> std::result::Result<ValueOwned, String> {
+pub(super) fn from_owned_value(value: Value) -> std::result::Result<ValueOwned, String> {
     Ok(match value {
         Value::String(s) => ValueOwned::String(*s),
         Value::Blob(b) => ValueOwned::Bytes(*b),
@@ -423,7 +446,7 @@ fn from_owned_value(value: Value) -> std::result::Result<ValueOwned, String> {
                 .into_pairs()
                 .map(|(name, v)| {
                     Ok(TupleFieldOwned {
-                        name,
+                        name: name.into(),
                         value: from_owned_value(v)?,
                     })
                 })

@@ -3560,7 +3560,7 @@ pub(crate) fn lit_to_value(lit: &Lit) -> Result<ValueOwned> {
                 .iter()
                 .map(|(name, field_lit)| {
                     Ok(super::value::TupleFieldOwned {
-                        name: name.clone(),
+                        name: name.as_str().into(),
                         value: lit_to_value(field_lit)?,
                     })
                 })

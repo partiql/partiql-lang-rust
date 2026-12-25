@@ -35,11 +35,11 @@ use thiserror::Error;
 
 /// The longest element id, in bytes. An id holds its row's whole key, so a limit keeps long key
 /// strings from being copied into every id and edge end.
-const MAX_ID_BYTES: usize = 4096;
+pub const MAX_ID_BYTES: usize = 4096;
 
 /// The bytes of text and binary data that cost one unit of graph work. Below this, a value's own
 /// unit covers it.
-const TEXT_BYTES_PER_UNIT: usize = 64;
+pub const TEXT_BYTES_PER_UNIT: usize = 64;
 
 /// "Null value not allowed" (SQL:2023 Part 2 §24.1).
 const NULL_NOT_ALLOWED: &str = "22004";
@@ -571,9 +571,17 @@ fn write_id_part(id: &mut String, value: &Value) {
     };
 }
 
-/// `text` as an Ion string.
-fn write_text(id: &mut String, text: &str) {
+/// Writes `text` into an element id as an Ion string: an id is `["alias",key,...]`, where a key
+/// component that is a string is written as this does. It may stop once the id is longer than
+/// [`MAX_ID_BYTES`], since such an id is an error.
+pub fn write_text(id: &mut String, text: &str) {
     id.push('"');
+    let plain = |b: u8| matches!(b, b' '..=b'~') && b != b'"' && b != b'\\';
+    if text.len() <= MAX_ID_BYTES && text.bytes().all(plain) {
+        id.push_str(text);
+        id.push('"');
+        return;
+    }
     for c in text.chars() {
         // Past the limit the id is refused, so the rest is not needed
         if id.len() > MAX_ID_BYTES {

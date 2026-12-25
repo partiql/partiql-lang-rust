@@ -1,0 +1,660 @@
+//! Building a property graph straight from the stored rows of its tables, on several threads.
+//!
+//! [`build`] makes the graph that [`super::property_graph`] makes by running each element table's
+//! query and giving its rows to a [`partiql_graph::materialize::Materializer`], and counts the
+//! same graph work. It takes only the graphs that most definitions and tables are: each element
+//! table is a table by name, each property is one of its columns, and each key is an INTEGER or a
+//! STRING. It returns `None` for any other graph, for one whose data is an error, and for one
+//! past the budget. The caller then builds the graph the other way, which also finds the error
+//! and its text. So nothing here reports an error, and what a statement returns cannot depend on
+//! the number of threads.
+
+use std::fmt::Write;
+use std::hash::{BuildHasher, RandomState};
+use std::num::NonZeroUsize;
+use std::ops::Range;
+use std::panic::resume_unwind;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+use partiql_graph::materialize::{write_text, MAX_ID_BYTES, TEXT_BYTES_PER_UNIT};
+use partiql_logical::{
+    BindingsOp, EdgeEndDef, ElementTableDef, PathComponent, PropertyGraphDef, ValueExpr, VarRefType,
+};
+use partiql_value::{
+    BindingsName, DateTime, EdgeDirection, EdgeEnds, ElementIds, GEdgeId, GNodeId, TopologyBuilder,
+    Value,
+};
+use partiql_vm::source::field_matches;
+use partiql_vm::value::{PayloadValue, VmGraph};
+use smallvec::SmallVec;
+
+use crate::catalog::{canonical_name, RowBlock, SnapshotCatalog, READ_BYTES_PER_UNIT};
+use crate::row_codec::{
+    decode_scalar, take_array, take_byte, take_str, Scalar, MAX_CONTAINER_ELEMENTS,
+    MAX_FIELDS_PER_ROW, MAX_NAME_LEN_BYTES, MAX_RECURSION_DEPTH, TAG_BAG, TAG_GRAPH, TAG_LIST,
+    TAG_MISSING, TAG_TUPLE,
+};
+use crate::session::property_graph::ROW_BYTES_PER_UNIT;
+use crate::session::value::{date_to_value, time_to_value, timestamp_to_value, VALUE_BYTES};
+
+/// The most threads that build one graph.
+const MAX_THREADS: usize = 8;
+/// The rows that a thread takes at a time. A table of fewer is read on the caller's thread.
+const PART_ROWS: usize = 8192;
+/// A thread adds its graph work to the count that all share when it has this much.
+const SHARED_UNITS: usize = 4096;
+
+/// A graph and the graph work it took, as `BuildCost` has them.
+pub(super) struct Built {
+    pub(super) graph: Arc<VmGraph>,
+    pub(super) units: usize,
+    pub(super) needed: usize,
+}
+
+/// The size of a value: the values in it, itself included, and its bytes of text, binary data and
+/// attribute names.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Size {
+    values: usize,
+    text: usize,
+}
+
+impl Size {
+    fn add(&mut self, other: Size) {
+        self.values += other.values;
+        self.text += other.text;
+    }
+
+    /// The bytes that copying the value out of the engine counts.
+    fn copied(self) -> usize {
+        self.values * VALUE_BYTES + self.text
+    }
+}
+
+/// What a column of the row query reads: an attribute of the row, by the name in the definition.
+type Column<'a> = &'a BindingsName<'static>;
+
+/// An element table that is a table, with only columns of it for keys and properties.
+struct Plain<'a> {
+    def: &'a ElementTableDef,
+    rows: &'a RowBlock,
+    key: Vec<Column<'a>>,
+    /// The columns of the source and the destination key, in the order of the vertex table's
+    /// `KEY`, and the position of the vertex table.
+    ends: Option<[(Vec<Column<'a>>, usize); 2]>,
+    properties: Vec<(Arc<str>, Column<'a>)>,
+}
+
+impl<'a> Plain<'a> {
+    fn new(def: &'a ElementTableDef, catalog: &'a SnapshotCatalog) -> Option<Self> {
+        let [BindingsOp::Scan(scan), BindingsOp::Project(project), BindingsOp::Sink] =
+            def.rows.operators().as_slice()
+        else {
+            return None;
+        };
+        let ValueExpr::DBRef(table) = &scan.expr else {
+            return None;
+        };
+        let [table] = table.path.as_slice() else {
+            return None;
+        };
+        if scan.at_key.is_some() {
+            return None;
+        }
+        let is_row = |expr: &ValueExpr| match expr {
+            ValueExpr::VarRef(BindingsName::CaseInsensitive(name), VarRefType::Local) => {
+                **name == scan.as_key
+            }
+            _ => false,
+        };
+        // The columns that `ElementTableDef` lists, in its order
+        let mut exprs = project.exprs.iter().map(|(_, expr)| expr);
+        if !is_row(exprs.next()?) {
+            return None;
+        }
+        let mut columns = exprs.map(|expr| match expr {
+            ValueExpr::Path(row, steps) if is_row(row) => match steps.as_slice() {
+                [PathComponent::Key(name)] => Some(name),
+                _ => None,
+            },
+            _ => None,
+        });
+        let mut take = |n: usize| -> Option<Vec<Column<'a>>> {
+            (0..n).map(|_| columns.next().flatten()).collect()
+        };
+        let key = take(def.key.len())?;
+        let ends = match &def.ends {
+            None => None,
+            Some([source, target]) => {
+                let mut end = |end: &EdgeEndDef| {
+                    let columns = take(end.key.len())?;
+                    let ordered = end.key_order.iter().map(|at| columns.get(*at).copied());
+                    Some((ordered.collect::<Option<_>>()?, end.vertex_table))
+                };
+                Some([end(source)?, end(target)?])
+            }
+        };
+        let properties = take(def.properties.len())?;
+        let names = def.properties.iter().map(|name| Arc::from(name.as_str()));
+        let properties = names.zip(properties).collect();
+        Some(Plain {
+            def,
+            rows: catalog.rows(&canonical_name(table)?)?,
+            key,
+            ends,
+            properties,
+        })
+    }
+}
+
+/// An attribute of a row.
+struct Attribute<'a> {
+    name: &'a str,
+    /// Where its value starts in the row.
+    at: usize,
+    /// `None` if it is MISSING.
+    size: Option<Size>,
+}
+
+/// The size of the value at `cursor`, which moves past it. `None` for what [`build`] leaves to
+/// the engine: a graph, a value the engine would not read, and a value that has no PartiQL value.
+fn measure(row: &[u8], cursor: &mut usize, depth: u32) -> Option<Size> {
+    if depth > MAX_RECURSION_DEPTH {
+        return None;
+    }
+    let mut size = Size { values: 1, text: 0 };
+    let tag = take_byte(row, cursor).ok()?;
+    match tag {
+        TAG_TUPLE => {
+            for _ in 0..take_count(row, cursor, MAX_FIELDS_PER_ROW)? {
+                size.text += take_name(row, cursor)?.len();
+                size.add(measure(row, cursor, depth + 1)?);
+            }
+        }
+        TAG_LIST | TAG_BAG => {
+            for _ in 0..take_count(row, cursor, MAX_CONTAINER_ELEMENTS)? {
+                size.add(measure(row, cursor, depth + 1)?);
+            }
+        }
+        TAG_GRAPH => return None,
+        _ => match decode_scalar(tag, row, cursor).ok()? {
+            Scalar::Str(s) => size.text += s.len(),
+            Scalar::Bytes(b) => size.text += b.len(),
+            Scalar::Json(json) => size.text += json.view().as_bytes().len(),
+            Scalar::Date(d) => drop(date_to_value(d)?),
+            Scalar::Timestamp(t) => drop(timestamp_to_value(t)?),
+            _ => {}
+        },
+    }
+    Some(size)
+}
+
+fn take_count(row: &[u8], cursor: &mut usize, most: u32) -> Option<u32> {
+    let count = u32::from_le_bytes(take_array(row, cursor).ok()?);
+    (count <= most).then_some(count)
+}
+
+fn take_name<'a>(row: &'a [u8], cursor: &mut usize) -> Option<&'a str> {
+    let len = take_count(row, cursor, MAX_NAME_LEN_BYTES)?;
+    take_str(row, cursor, len).ok()
+}
+
+/// Reads the attributes of `row` into `attributes` and returns the row's size. `None` as in
+/// [`measure`], and for a row that is not a tuple.
+fn read_row<'a>(row: &'a [u8], attributes: &mut Vec<Attribute<'a>>) -> Option<Size> {
+    attributes.clear();
+    let cursor = &mut 0;
+    if take_byte(row, cursor).ok()? != TAG_TUPLE {
+        return None;
+    }
+    let mut size = Size { values: 1, text: 0 };
+    for _ in 0..take_count(row, cursor, MAX_FIELDS_PER_ROW)? {
+        let name = take_name(row, cursor)?;
+        let at = *cursor;
+        let of_value = measure(row, cursor, 1)?;
+        size.text += name.len();
+        size.add(of_value);
+        attributes.push(Attribute {
+            name,
+            at,
+            size: (row[at] != TAG_MISSING).then_some(of_value),
+        });
+    }
+    (*cursor == row.len()).then_some(size)
+}
+
+/// The names of attributes, each kept once. A row has few, in about the same places as the row
+/// before it.
+#[derive(Default)]
+struct Names(Vec<Arc<str>>);
+
+impl Names {
+    /// `name`, which is likely the one at `at`.
+    fn get(&mut self, at: usize, name: &str) -> Arc<str> {
+        /// The most names that are kept. A table has more only if its rows are used as maps.
+        const MOST: usize = 256;
+        let likely = self.0.get(at).filter(|kept| ***kept == *name);
+        let kept = likely.or_else(|| self.0.iter().find(|kept| ***kept == *name));
+        if let Some(kept) = kept {
+            return Arc::clone(kept);
+        }
+        let new: Arc<str> = name.into();
+        if self.0.len() < MOST {
+            self.0.push(Arc::clone(&new));
+        }
+        new
+    }
+}
+
+/// The value at `cursor`, which [`measure`] has accepted.
+fn read_value(row: &[u8], cursor: &mut usize, names: &mut Names) -> Option<PayloadValue> {
+    let tag = take_byte(row, cursor).ok()?;
+    let datetime = |value: DateTime| Value::from(value).try_into().ok();
+    Some(match tag {
+        TAG_TUPLE => {
+            let count = take_count(row, cursor, MAX_FIELDS_PER_ROW)?;
+            let mut fields = Vec::new();
+            for at in 0..count as usize {
+                let name = names.get(at, take_name(row, cursor)?);
+                fields.push((name, read_value(row, cursor, names)?));
+            }
+            PayloadValue::tuple(fields)
+        }
+        TAG_LIST | TAG_BAG => {
+            let count = take_count(row, cursor, MAX_CONTAINER_ELEMENTS)?;
+            let items: Option<Vec<_>> =
+                (0..count).map(|_| read_value(row, cursor, names)).collect();
+            match tag {
+                TAG_LIST => PayloadValue::list(items?),
+                _ => PayloadValue::bag(items?),
+            }
+        }
+        _ => match decode_scalar(tag, row, cursor).ok()? {
+            Scalar::Null => PayloadValue::NULL,
+            Scalar::Missing => PayloadValue::MISSING,
+            Scalar::Bool(b) => b.into(),
+            Scalar::I64(i) => i.into(),
+            Scalar::F64(f) => f.into(),
+            Scalar::Str(s) => s.to_string().into(),
+            Scalar::Decimal(d) => Value::from(d).try_into().ok()?,
+            Scalar::Bytes(b) => Value::Blob(Box::new(b.to_vec())).try_into().ok()?,
+            Scalar::Json(json) => Value::from(json).try_into().ok()?,
+            Scalar::Date(d) => datetime(date_to_value(d)?)?,
+            Scalar::Time(t) => datetime(time_to_value(t))?,
+            Scalar::Timestamp(t) => datetime(timestamp_to_value(t)?)?,
+        },
+    })
+}
+
+/// Ids of elements, by their text. Threads add to it and read it without a lock.
+struct IdSet {
+    /// Seeded, so a table's author cannot choose keys that share a hash.
+    hasher: RandomState,
+    /// Zero, or half of an id's hash above one more than its element's position. The length is a
+    /// power of two, and a quarter or more of it stays zero.
+    slots: Vec<AtomicU64>,
+}
+
+/// The place of an id in an [`IdSet`]: where to start looking, and what its slot has above the
+/// position.
+struct Place {
+    start: usize,
+    tag: u64,
+}
+
+impl IdSet {
+    /// A set with room for `n` ids.
+    fn new(n: usize) -> Self {
+        let slots = (n + n / 3 + 1).next_power_of_two();
+        IdSet {
+            hasher: RandomState::new(),
+            slots: (0..slots).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    fn place(&self, id: &str) -> Place {
+        let hash = self.hasher.hash_one(id);
+        Place {
+            start: hash as usize,
+            tag: hash & !u64::from(u32::MAX),
+        }
+    }
+
+    fn slots(&self, place: &Place) -> impl Iterator<Item = &AtomicU64> {
+        let start = place.start;
+        (0..self.slots.len())
+            .map(move |i| &self.slots[start.wrapping_add(i) & (self.slots.len() - 1)])
+    }
+
+    /// The position that `slot` has, if its tag is `tag`.
+    fn position(slot: u64, tag: u64) -> Option<u32> {
+        (slot & !u64::from(u32::MAX) == tag).then_some((slot as u32).wrapping_sub(1))
+    }
+
+    /// Adds `id`, the id of the element at `at`. False if it has the id already. `id_of` gives
+    /// the ids of the elements that were added.
+    fn add<'a>(&self, id: &str, at: u32, id_of: impl Fn(u32) -> Option<&'a str>) -> bool {
+        let place = self.place(id);
+        let new = place.tag | u64::from(at.wrapping_add(1));
+        for slot in self.slots(&place) {
+            // A slot only names an element, whose id is there before any thread starts, so there
+            // is nothing else to order
+            let relaxed = Ordering::Relaxed;
+            let Err(taken) = slot.compare_exchange(0, new, relaxed, relaxed) else {
+                return true;
+            };
+            if Self::position(taken, place.tag).is_some_and(|at| id_of(at) == Some(id)) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// The position of the element with `id`.
+    fn find<'a>(&self, id: &str, id_of: impl Fn(u32) -> Option<&'a str>) -> Option<u32> {
+        let place = self.place(id);
+        self.slots(&place)
+            .map(|slot| slot.load(Ordering::Relaxed))
+            .take_while(|slot| *slot != 0)
+            .filter_map(|slot| Self::position(slot, place.tag))
+            .find(|at| id_of(*at) == Some(id))
+    }
+}
+
+/// The set of the first `n` ids of `id_of`, or `None` if two are the same.
+fn distinct_ids<'a>(n: usize, id_of: impl Fn(u32) -> Option<&'a str> + Sync) -> Option<IdSet> {
+    let ids = IdSet::new(n);
+    in_parts(n, |part| {
+        for at in part {
+            let at = u32::try_from(at).ok()?;
+            ids.add(id_of(at)?, at, &id_of).then_some(())?;
+        }
+        Some(())
+    })?;
+    Some(ids)
+}
+
+/// What `work` gives for each part of `n` rows, in the order of the rows, from as many threads as
+/// that is worth. `None` once it gives `None` for a part.
+fn in_parts<T: Send>(n: usize, work: impl Fn(Range<usize>) -> Option<T> + Sync) -> Option<Vec<T>> {
+    let parts = n.div_ceil(PART_ROWS);
+    let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let run = || {
+        let mut done = vec![];
+        while !failed.load(Ordering::Relaxed) {
+            let part = next.fetch_add(1, Ordering::Relaxed);
+            if part >= parts {
+                break;
+            }
+            let start = part * PART_ROWS;
+            match work(start..n.min(start + PART_ROWS)) {
+                Some(result) => done.push((part, result)),
+                None => failed.store(true, Ordering::Relaxed),
+            }
+        }
+        done
+    };
+    let threads = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let threads = threads.min(MAX_THREADS).min(parts);
+    let mut done = thread::scope(|scope| {
+        // If the system has no thread to give, the others do its work
+        let start = |_| thread::Builder::new().spawn_scoped(scope, run).ok();
+        let helpers: Vec<_> = (1..threads).map_while(start).collect();
+        let mut done = run();
+        for helper in helpers {
+            done.extend(helper.join().unwrap_or_else(|panic| resume_unwind(panic)));
+        }
+        done
+    });
+    if failed.into_inner() {
+        return None;
+    }
+    done.sort_unstable_by_key(|(part, _)| *part);
+    Some(done.into_iter().map(|(_, result)| result).collect())
+}
+
+/// The elements of some rows of a table.
+#[derive(Default)]
+struct Part {
+    ids: ElementIds,
+    /// One for each edge.
+    ends: Vec<EdgeEnds>,
+    payloads: Vec<Option<PayloadValue>>,
+    units: usize,
+    /// As [`Built::needed`], from the first of these rows.
+    needed: usize,
+}
+
+/// The vertices of the graph, for its edges.
+struct Vertices<'a> {
+    topology: &'a TopologyBuilder,
+    ids: &'a IdSet,
+    /// How the ids of the table's source and destination vertex tables start.
+    starts: &'a [String],
+}
+
+/// The start of every id of the table `alias`.
+fn id_start(alias: &str) -> String {
+    let mut id = String::from("[");
+    write_text(&mut id, alias);
+    id
+}
+
+/// Writes into `id`, after its start, the key that `columns` of a row are. `None` for a key that
+/// is not all INTEGER and STRING values, or is too long. Two such keys are the same key exactly
+/// when they are the same text.
+fn write_key(
+    id: &mut String,
+    row: &[u8],
+    columns: impl Iterator<Item = Option<usize>>,
+) -> Option<()> {
+    for at in columns {
+        let cursor = &mut at?;
+        id.push(',');
+        let tag = take_byte(row, cursor).ok()?;
+        match decode_scalar(tag, row, cursor).ok()? {
+            Scalar::I64(i) => write!(id, "{i}").ok()?,
+            Scalar::Str(s) => write_text(id, s),
+            _ => return None,
+        }
+        if id.len() > MAX_ID_BYTES {
+            return None;
+        }
+    }
+    id.push(']');
+    Some(())
+}
+
+impl Plain<'_> {
+    /// The elements of the rows `rows`, whose ids start with `start`. `vertices` has the graph's vertices, for an edge table.
+    /// `spend` takes units of the statement's work, and returns whether it has them.
+    fn part(
+        &self,
+        rows: Range<usize>,
+        start: &str,
+        vertices: Option<&Vertices<'_>>,
+        spend: &impl Fn(usize) -> bool,
+    ) -> Option<Part> {
+        let mut part = Part::default();
+        let mut names = Names::default();
+        let mut attributes = vec![];
+        let mut id = String::new();
+        let mut spent = 0;
+        for row in self.rows.rows(rows) {
+            part.units += 1 + row.len() / READ_BYTES_PER_UNIT;
+            let mut copied = read_row(row, &mut attributes)?.copied();
+            let attributes = &attributes;
+            // The first attribute of the name, as the engine reads one
+            let mut column = |name: Column<'_>| {
+                let found = attributes.iter().find(|a| field_matches(name, a.name))?;
+                let size = found.size?;
+                copied += size.copied();
+                Some((found.at, size))
+            };
+            let at = |found: Option<(usize, Size)>| found.map(|(at, _)| at);
+
+            let mut text = 0;
+            if let (Some(ends), Some(vertices)) = (&self.ends, vertices) {
+                let mut nodes = [GNodeId::new(0); 2];
+                for ((node, (key, _)), start) in nodes.iter_mut().zip(ends).zip(vertices.starts) {
+                    id.clear();
+                    id.push_str(start);
+                    write_key(&mut id, row, key.iter().map(|name| at(column(name))))?;
+                    let id_of = |at| vertices.topology.node_id(GNodeId::new(at));
+                    *node = GNodeId::new(vertices.ids.find(&id, id_of)?);
+                    text += id.len();
+                }
+                let [from, to] = nodes;
+                let direction = EdgeDirection::Directed;
+                part.ends.push(EdgeEnds {
+                    from,
+                    to,
+                    direction,
+                });
+            }
+            id.clear();
+            id.push_str(start);
+            write_key(&mut id, row, self.key.iter().map(|name| at(column(name))))?;
+            text += id.len();
+            part.ids.push(&id);
+
+            let declared: SmallVec<[_; 8]> = (self.properties.iter())
+                .filter_map(|(name, of)| Some((name, column(of)?)))
+                .collect();
+            part.needed = part
+                .needed
+                .max(part.units + copied.div_ceil(ROW_BYTES_PER_UNIT));
+
+            // One for the element, and one for its properties' tuple
+            let mut size = Size { values: 2, text };
+            let mut fields = Vec::with_capacity(match self.def.all_columns.is_empty() {
+                true => declared.len(),
+                false => attributes.len() + declared.len(),
+            });
+            let mut kept = |name: Arc<str>, at: usize, of_value: Size, names: &mut Names| {
+                size.text += name.len();
+                size.add(of_value);
+                fields.push((name, read_value(row, &mut { at }, names)?));
+                Some(())
+            };
+            let mut left_out = 0;
+            if !self.def.all_columns.is_empty() {
+                for (i, attribute) in attributes.iter().enumerate() {
+                    let named = |name: &BindingsName<'_>| field_matches(name, attribute.name);
+                    let lists = &mut self.def.all_columns.iter();
+                    if lists.all(|except| except.iter().any(named)) {
+                        left_out += 1;
+                    } else if let Some(of_value) = attribute.size {
+                        let name = names.get(i, attribute.name);
+                        kept(name, attribute.at, of_value, &mut names)?;
+                    }
+                }
+            }
+            for (name, (at, of_value)) in declared {
+                kept(Arc::clone(name), at, of_value, &mut names)?;
+            }
+            part.payloads.push(Some(PayloadValue::tuple(fields)));
+            part.units += size.values + left_out + size.text / TEXT_BYTES_PER_UNIT;
+            if part.units - spent >= SHARED_UNITS {
+                spend(part.units - spent).then_some(())?;
+                spent = part.units;
+            }
+        }
+        spend(part.units - spent).then_some(())?;
+        Some(part)
+    }
+}
+
+/// Builds the graph of `def` from the tables of `catalog`, for a statement that has `left` units
+/// of graph work. `None` if it is left to the engine, see the module's text. It charges nothing.
+pub(super) fn build(
+    def: &PropertyGraphDef,
+    catalog: &SnapshotCatalog,
+    left: usize,
+) -> Option<Built> {
+    let plain = |table| Plain::new(table, catalog);
+    let vertex_tables: Vec<_> = def.vertex_tables.iter().map(plain).collect::<Option<_>>()?;
+    let edge_tables: Vec<_> = def.edge_tables.iter().map(plain).collect::<Option<_>>()?;
+    let count = |tables: &[Plain<'_>]| tables.iter().map(|table| table.rows.len()).sum();
+    let (nodes, edges): (usize, usize) = (count(&vertex_tables), count(&edge_tables));
+
+    let mut graph = Graph {
+        topology: TopologyBuilder::new(),
+        payloads: Vec::with_capacity(nodes + edges),
+        units: 0,
+        needed: 0,
+        spent: AtomicUsize::new(0),
+        left,
+    };
+    graph.topology.reserve(nodes, edges);
+    for table in &vertex_tables {
+        if table.ends.is_some() {
+            return None;
+        }
+        graph.add(table, &[], None)?;
+    }
+    let topology = &graph.topology;
+    let vertices = distinct_ids(nodes, |at| topology.node_id(GNodeId::new(at)))?;
+    for table in &edge_tables {
+        let ends = table.ends.as_ref()?;
+        let start = |(_, table): &(_, usize)| Some(id_start(&def.vertex_tables.get(*table)?.alias));
+        let starts: Vec<String> = ends.iter().map(start).collect::<Option<_>>()?;
+        graph.add(table, &starts, Some(&vertices))?;
+    }
+    drop(vertices);
+    let topology = &graph.topology;
+    distinct_ids(edges, |at| topology.edge_id(GEdgeId::new(at)))?;
+
+    if graph.units.max(graph.needed) > left {
+        return None;
+    }
+    let topology = graph.topology.build().ok()?;
+    Some(Built {
+        graph: VmGraph::try_from_payloads(topology, graph.payloads).ok()?,
+        units: graph.units,
+        needed: graph.needed,
+    })
+}
+
+/// The graph so far.
+struct Graph {
+    topology: TopologyBuilder,
+    payloads: Vec<Option<PayloadValue>>,
+    units: usize,
+    needed: usize,
+    /// The units of `left` that are taken, those of a table that is not added yet included.
+    spent: AtomicUsize,
+    left: usize,
+}
+
+impl Graph {
+    /// Adds the elements of `table`. For an edge table, `ends` has how the ids of the
+    /// source and of the destination vertex table start, and `vertices` has all vertices.
+    fn add(&mut self, table: &Plain<'_>, ends: &[String], vertices: Option<&IdSet>) -> Option<()> {
+        let start = id_start(&table.def.alias);
+        let spend = |units| self.spent.fetch_add(units, Ordering::Relaxed) + units <= self.left;
+        let topology = &self.topology;
+        let vertices = vertices.map(|ids| Vertices {
+            topology,
+            ids,
+            starts: ends,
+        });
+        let parts = in_parts(table.rows.len(), |rows| {
+            table.part(rows, &start, vertices.as_ref(), &spend)
+        })?;
+
+        self.topology.table(&table.def.labels);
+        for mut part in parts {
+            match table.ends {
+                None => self.topology.nodes(&part.ids).ok()?,
+                Some(_) => self.topology.edges(&part.ids, &part.ends).ok()?,
+            }
+            self.payloads.append(&mut part.payloads);
+            self.needed = self.needed.max(self.units + part.needed);
+            self.units += part.units;
+        }
+        Some(())
+    }
+}

@@ -8,6 +8,7 @@ mod bootstrap;
 mod debug;
 mod engine_error;
 mod exec;
+mod graph_rows;
 mod ion_output;
 mod json_text;
 mod naming;

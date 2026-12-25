@@ -41,7 +41,7 @@ pub(super) fn value_to_element(value: &Value) -> Result<ion_rs::element::Element
 }
 
 /// The bytes that copying one value counts, besides its text and binary data.
-const VALUE_BYTES: usize = 64;
+pub(super) const VALUE_BYTES: usize = 64;
 
 /// How many bytes a conversion may still copy. `None` sets no limit.
 type Room = Option<usize>;
