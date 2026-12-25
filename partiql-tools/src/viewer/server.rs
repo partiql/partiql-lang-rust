@@ -12,10 +12,12 @@
 //! - The page may run only its own script (a nonce in `Content-Security-Policy`).
 //! - A request's size, headers and time are bounded, and so is the number of connections. Each
 //!   connection has its own thread, so a client that stops reading holds up only itself.
+//!   When all are taken, the oldest one that has not shown the token yet makes room for the next.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, JoinHandle};
@@ -31,7 +33,7 @@ const NONCE_MARK: &str = "{{nonce}}";
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
 const MAX_HEADERS: usize = 64;
 /// How long a client may take to send its whole request.
-const REQUEST_TIME: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 5000 });
+const REQUEST_TIME: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 2000 });
 /// How long one write to a client may take.
 const WRITE_TIME: Duration = Duration::from_secs(5);
 /// The most connections at once. A page holds one, and opens another when a node is clicked.
@@ -69,7 +71,7 @@ struct Shared {
     host: String,
     token: String,
     stop: AtomicBool,
-    connections: AtomicUsize,
+    connections: Mutex<Connections>,
     /// The pages that are open.
     pages: AtomicUsize,
     shown: Mutex<Shown>,
@@ -80,6 +82,11 @@ impl Shared {
     fn shown(&self) -> MutexGuard<'_, Shown> {
         // A panic while it was locked leaves whole values behind
         self.shown.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn connections(&self) -> MutexGuard<'_, Connections> {
+        let connections = self.connections.lock();
+        connections.unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -117,7 +124,7 @@ impl Server {
             host: address.to_string(),
             token: secret()?,
             stop: AtomicBool::new(false),
-            connections: AtomicUsize::new(0),
+            connections: Mutex::default(),
             pages: AtomicUsize::new(0),
             shown: Mutex::new(Shown {
                 number: 1,
@@ -204,20 +211,52 @@ impl Drop for OpenPage<'_> {
     }
 }
 
-/// One of the [`MAX_CONNECTIONS`], given back when it is dropped.
-struct Slot(Arc<Shared>);
+/// The open connections by number, at most [`MAX_CONNECTIONS`]. One whose request has not shown the
+/// token yet has its stream here, so that it can be closed for a new one.
+#[derive(Default)]
+struct Connections {
+    last: u64,
+    open: BTreeMap<u64, Option<TcpStream>>,
+}
+
+/// One of the open connections, taken off them when it is dropped.
+struct Slot {
+    shared: Arc<Shared>,
+    number: u64,
+}
 
 impl Slot {
-    fn take(shared: &Arc<Shared>) -> Option<Slot> {
-        let slot = Slot(Arc::clone(shared));
-        // The slot is dropped, and so given back, when there were too many
-        (shared.connections.fetch_add(1, Ordering::Relaxed) < MAX_CONNECTIONS).then_some(slot)
+    /// A place for `stream`. When there is none left, the oldest connection without the token makes
+    /// room, so a client that does not know it cannot keep the page from the user.
+    fn take(shared: &Arc<Shared>, stream: &TcpStream) -> Option<Slot> {
+        let stream = stream.try_clone().ok()?;
+        let mut connections = shared.connections();
+        if connections.open.len() >= MAX_CONNECTIONS {
+            let mut open = connections.open.iter();
+            let oldest = open.find_map(|(number, waiting)| waiting.is_some().then_some(*number))?;
+            if let Some(Some(waiting)) = connections.open.remove(&oldest) {
+                let _ = waiting.shutdown(Shutdown::Both);
+            }
+        }
+        connections.last += 1;
+        let number = connections.last;
+        connections.open.insert(number, Some(stream));
+        drop(connections);
+        let shared = Arc::clone(shared);
+        Some(Slot { shared, number })
+    }
+
+    /// Keeps the connection, which has shown the token. False when it was closed for another.
+    fn keep(&self) -> bool {
+        let mut connections = self.shared.connections();
+        let waiting = connections.open.get_mut(&self.number);
+        waiting.map(|waiting| *waiting = None).is_some()
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.connections.fetch_sub(1, Ordering::Relaxed);
+        self.shared.connections().open.remove(&self.number);
     }
 }
 
@@ -231,10 +270,10 @@ fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
             continue;
         };
         // Past the limit the connection closes with no answer, which costs no thread
-        if let Some(slot) = Slot::take(shared) {
+        if let Some(slot) = Slot::take(shared, &stream) {
             let _ = Builder::new()
                 .name("graph-page-client".to_string())
-                .spawn(move || serve(stream, &slot.0));
+                .spawn(move || serve(stream, &slot));
         }
     }
 }
@@ -252,7 +291,8 @@ const TOO_LARGE: Status = (431, "Request Header Fields Too Large");
 const UNAVAILABLE: Status = (503, "Service Unavailable");
 
 /// Answers one request, then closes the connection.
-fn serve(mut stream: TcpStream, shared: &Shared) {
+fn serve(mut stream: TcpStream, slot: &Slot) {
+    let shared = &*slot.shared;
     if stream.set_write_timeout(Some(WRITE_TIME)).is_err() {
         return;
     }
@@ -271,6 +311,9 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
     let Some(path) = after_token(target, &shared.token) else {
         return refuse(&mut stream, NOT_FOUND);
     };
+    if !slot.keep() {
+        return;
+    }
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let _ = match path {
         "" => match secret() {
@@ -744,6 +787,28 @@ mod tests {
             server.publisher().publish("{}".to_string(), None);
             assert!(begin.elapsed() < PATIENCE);
         }
+    }
+
+    /// Clients without the token that take every connection do not keep the page from the user.
+    #[test]
+    fn idle_connections_make_room() {
+        let server = start();
+        let mut events = stream_events(&server);
+        let idle: Vec<_> = (0..3 * MAX_CONNECTIONS).map(|_| connect(&server)).collect();
+        let begin = Instant::now();
+        assert_eq!(status(&page(&server, "")), "200");
+        assert!(begin.elapsed() < REQUEST_TIME, "it did not wait for them");
+        assert!(server.shared.connections().open.len() <= MAX_CONNECTIONS);
+        let mut oldest = idle.into_iter().next().unwrap();
+        assert_eq!(
+            oldest.read(&mut [0]).unwrap_or(0),
+            0,
+            "closed with no answer"
+        );
+        server
+            .publisher()
+            .publish("{\"third\":3}".to_string(), None);
+        assert_eq!(next(&mut events).as_deref(), Some("{\"third\":3}"));
     }
 
     /// An open event stream, past its headers.

@@ -158,6 +158,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - pqlite (EXPERIMENTAL): `pqlite graph DB`, or `.graph` in the REPL, shows a property graph in the browser and lights up the nodes and edges that each query matched. The page is on 127.0.0.1 only and never writes ([#1006](https://github.com/partiql/partiql-lang-rust/pull/1006)).
+- pqlite (EXPERIMENTAL): the graph page also lights up patterns in `FROM` subqueries and `OUTER UNION`, and draws graphs of up to 100,000 rows again after a write ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
 - partiql-vm (EXPERIMENTAL): `ExecutionContext::with_match_elements` and `MATCH_ELEMENTS` give each row of a graph match the elements of its paths, and `VmGraph::with_payload` reads an element's properties ([#1006](https://github.com/partiql/partiql-lang-rust/pull/1006)).
 - pqlite (EXPERIMENTAL): `UPDATE t [AS a] SET path = expr, ... [WHERE cond]` and `DELETE FROM t [AS a] [WHERE cond]` change and remove rows. The first one that changes a row stamps the file with schema version 6 ([#1007](https://github.com/partiql/partiql-lang-rust/pull/1007)).
 - partiql-parser, partiql-logical-planner: `UPDATE` and `DELETE` parse, and `lower_statement` lowers them to `LogicalStatement::Update` and `Delete`. `DELETE`, `UPDATE` and `SET` stay usable as names ([#1007](https://github.com/partiql/partiql-lang-rust/pull/1007)).

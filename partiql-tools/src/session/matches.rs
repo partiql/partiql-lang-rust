@@ -4,7 +4,9 @@
 //! attribute, [`MATCH_ELEMENTS`], in each match's row: the elements of the match's paths. The
 //! second run ([`QueryAgain`]) is the same query with the same `FROM`, `WHERE`, `ORDER BY` and
 //! `LIMIT`, where only the `SELECT` also returns that attribute. So the elements are those of the
-//! rows that the user got, and `ANY` picks the same paths.
+//! rows that the user got, and `ANY` picks the same paths. A subquery in `FROM` passes the
+//! attribute up. One whose rows cannot have it, since it groups, runs alone, and so does each arm
+//! of a set operation.
 //!
 //! The second run has the graph and nothing else. It has no tables, so it never touches the
 //! database and can run on another thread, and no table functions, so `exec()` and `curl()` do
@@ -45,8 +47,9 @@ const CATALOG_NAME: &str = "default";
 
 /// Why the elements of a query are not known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NoMatches {
-    /// Not a query with a match on this graph in its main `FROM`.
+    /// Not a query with a match on this graph in its `FROM` or in a subquery there.
     NoGraphPattern,
     /// It reads a table, another graph or a table function too.
     ReadsMore,
@@ -73,7 +76,8 @@ pub struct Matches {
 
 /// A query to run a second time for the elements it matched. It holds no database handle.
 pub struct QueryAgain {
-    statement: ast::AstNode<ast::Statement>,
+    /// Usually one. The arms of a UNION, and subqueries that group, run on their own.
+    runs: Vec<ast::AstNode<ast::Statement>>,
     behind: bool,
     graph: String,
     names: Names,
@@ -133,30 +137,180 @@ fn binding(name: &ast::SymbolPrimitive) -> BindingsName<'_> {
     }
 }
 
-/// Adds the variable of each match on `graph` in `source` to `found`, and names those that have
-/// no name.
-fn name_matches(source: &mut ast::FromSource, graph: &str, found: &mut Vec<ast::SymbolPrimitive>) {
-    match source {
-        ast::FromSource::Join(join) => {
-            name_matches(&mut join.node.left, graph, found);
-            name_matches(&mut join.node.right, graph, found);
+/// Whether the rows of `select` are not one for each row of its `FROM` and `WHERE`.
+fn groups(select: &ast::Select) -> bool {
+    let mut aggregates = FindAggregate::default();
+    let _ = select.project.visit(&mut aggregates);
+    let project = &select.project.node;
+    select.group_by.is_some()
+        || select.having.is_some()
+        || project.setq == Some(ast::SetQuantifier::Distinct)
+        || matches!(project.kind, ast::ProjectionKind::ProjectPivot(_))
+        || aggregates.found
+}
+
+/// Rewrites a query into the ones that give the elements of its matches on `graph`.
+struct Rewrite<'a> {
+    graph: &'a str,
+    ids: NewIds,
+    runs: Vec<ast::Query>,
+    behind: bool,
+}
+
+impl Rewrite<'_> {
+    /// `variable['field']`
+    fn path(&mut self, variable: &ast::SymbolPrimitive, field: String) -> ast::Expr {
+        let root = self.ids.node(ast::VarRef {
+            name: variable.clone(),
+            qualifier: ast::ScopeQualifier::Qualified,
+        });
+        let field = self.ids.node(ast::Lit::CharStringLit(field));
+        ast::Expr::Path(self.ids.node(ast::Path {
+            root: Box::new(ast::Expr::VarRef(root)),
+            steps: vec![ast::PathStep::PathIndex(ast::PathExpr {
+                index: Box::new(ast::Expr::Lit(field)),
+            })],
+        }))
+    }
+
+    /// Adds to `found` what gives the elements of each match in `source`, and names the items that
+    /// have no name. `first` says that no variable is in scope of `source`.
+    fn source(&mut self, source: &mut ast::FromSource, first: bool, found: &mut Vec<ast::Expr>) {
+        match source {
+            ast::FromSource::Join(join) => {
+                self.source(&mut join.node.left, first, found);
+                self.source(&mut join.node.right, false, found);
+            }
+            ast::FromSource::FromLet(from) => {
+                let from = &mut from.node;
+                let fields = match &mut *from.expr {
+                    ast::Expr::GraphMatch(matched) => match &*matched.node.expr {
+                        ast::Expr::VarRef(name)
+                            if canonical_name(&binding(&name.node.name)).as_deref()
+                                == Some(self.graph) =>
+                        {
+                            vec![MATCH_ELEMENTS.to_string()]
+                        }
+                        _ => Vec::new(),
+                    },
+                    ast::Expr::Query(query) if from.kind == ast::FromLetKind::Scan => {
+                        let columns = self.subquery(&mut query.node, first);
+                        (0..columns).map(|i| format!("{HIDDEN}{i}")).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                if fields.is_empty() {
+                    return;
+                }
+                let hidden = || quoted(format!("{HIDDEN}{}", found.len()));
+                let variable = from.as_alias.get_or_insert_with(hidden).clone();
+                for field in fields {
+                    let elements = self.path(&variable, field);
+                    found.push(elements);
+                }
+            }
+            _ => {}
         }
-        ast::FromSource::FromLet(from) => {
-            let from = &mut from.node;
-            let ast::Expr::GraphMatch(matched) = &*from.expr else {
-                return;
-            };
-            let ast::Expr::VarRef(name) = &*matched.node.expr else {
-                return;
-            };
-            if canonical_name(&binding(&name.node.name)).as_deref() != Some(graph) {
+    }
+
+    /// The elements of each match in the `FROM` of `select`.
+    fn elements(&mut self, select: &mut ast::Select, first: bool) -> Vec<ast::Expr> {
+        let mut found = Vec::new();
+        if let Some(from) = &mut select.from {
+            self.source(&mut from.node.source, first, &mut found);
+        }
+        found
+    }
+
+    fn add_columns(
+        &mut self,
+        items: &mut Vec<ast::AstNode<ast::ProjectItem>>,
+        found: Vec<ast::Expr>,
+    ) {
+        for (i, expr) in found.into_iter().enumerate() {
+            let column = ast::ProjectItem::ProjectExpr(ast::ProjectExpr {
+                expr: Box::new(expr),
+                as_alias: Some(quoted(format!("{HIDDEN}{i}"))),
+            });
+            items.push(self.ids.node(column));
+        }
+    }
+
+    /// Gives the rows of a subquery in `FROM` the elements of its matches, in as many columns as
+    /// this returns. The rows that the outer query drops then drop their elements. Rows that
+    /// cannot have them, such as groups, get none. Such a subquery runs alone instead, if it is
+    /// `first` and so reads no variable of the outer query.
+    fn subquery(&mut self, query: &mut ast::Query, first: bool) -> usize {
+        if let ast::QuerySet::Select(select) = &mut query.set.node {
+            let select = &mut select.node;
+            let is_list = matches!(
+                select.project.node.kind,
+                ast::ProjectionKind::ProjectList(_)
+            );
+            if is_list && !groups(select) {
+                let found = self.elements(select, first);
+                let columns = found.len();
+                if let ast::ProjectionKind::ProjectList(items) = &mut select.project.node.kind {
+                    self.add_columns(items, found);
+                }
+                return columns;
+            }
+        }
+        if first {
+            let runs = self.runs.len();
+            self.query(query.clone());
+            self.behind |= self.runs.len() > runs;
+        }
+        0
+    }
+
+    /// Adds the runs for `query`, which reads no variable from outside it.
+    fn query(&mut self, mut query: ast::Query) {
+        let select = match &mut query.set.node {
+            ast::QuerySet::Select(select) => &mut select.node,
+            ast::QuerySet::BagOp(op) => {
+                let op = &op.node;
+                let all = matches!(
+                    op.bag_op,
+                    ast::BagOperator::Union | ast::BagOperator::OuterUnion
+                ) && op.setq == Some(ast::SetQuantifier::All)
+                    && query.limit_offset.is_none();
+                let runs = self.runs.len();
+                self.query(op.lhs.node.clone());
+                self.query(op.rhs.node.clone());
+                self.behind |= !all && self.runs.len() > runs;
                 return;
             }
-            let hidden = || quoted(format!("{HIDDEN}{}", found.len()));
-            let variable = from.as_alias.get_or_insert_with(hidden).clone();
-            found.push(variable);
+            _ => return,
+        };
+        let found = self.elements(select, true);
+        if found.is_empty() {
+            return;
         }
-        _ => {}
+        let behind = groups(select);
+        if behind {
+            // The rows are groups, so their order and limit say nothing about one match
+            self.behind = true;
+            select.group_by = None;
+            select.having = None;
+            query.order_by = None;
+            query.limit_offset = None;
+        }
+        let project = &mut select.project.node;
+        match &mut project.kind {
+            // The user's columns stay, since ORDER BY can name them
+            ast::ProjectionKind::ProjectList(items) if !behind => self.add_columns(items, found),
+            kind => {
+                let list = self.ids.node(ast::List {
+                    values: found.into_iter().map(Box::new).collect(),
+                    kind: ast::ListKind::Array,
+                });
+                *kind = ast::ProjectionKind::ProjectValue(Box::new(ast::Expr::List(list)));
+                project.setq = None;
+                select.exclude = None;
+            }
+        }
+        self.runs.push(query);
     }
 }
 
@@ -167,93 +321,68 @@ impl QueryAgain {
         statement: &ast::AstNode<ast::Statement>,
         graph: &str,
         names: Names,
-        mut max_match_work: usize,
+        max_match_work: usize,
     ) -> Result<QueryAgain, NoMatches> {
-        if !matches!(&statement.node, ast::Statement::Query(_)) {
-            return Err(NoMatches::NoGraphPattern);
-        }
-        let mut statement = statement.clone();
-        let ast::Statement::Query(top) = &mut statement.node else {
+        let ast::Statement::Query(top) = &statement.node else {
             return Err(NoMatches::NoGraphPattern);
         };
-        let query = &mut top.query.node;
-        let ast::QuerySet::Select(select) = &mut query.set.node else {
-            return Err(NoMatches::NoGraphPattern);
+        let mut rewrite = Rewrite {
+            graph,
+            ids: NewIds(u32::MAX),
+            runs: Vec::new(),
+            behind: false,
         };
-        let select = &mut select.node;
-        let mut variables = Vec::new();
-        if let Some(from) = &mut select.from {
-            name_matches(&mut from.node.source, graph, &mut variables);
-        }
-        if variables.is_empty() {
+        rewrite.query(top.query.node.clone());
+        if rewrite.runs.is_empty() {
             return Err(NoMatches::NoGraphPattern);
         }
-
-        let mut aggregates = FindAggregate::default();
-        let _ = select.project.visit(&mut aggregates);
-        let project = &mut select.project.node;
-        let behind = select.group_by.is_some()
-            || select.having.is_some()
-            || project.setq == Some(ast::SetQuantifier::Distinct)
-            || matches!(project.kind, ast::ProjectionKind::ProjectPivot(_))
-            || aggregates.found;
-        if behind {
-            // The rows are groups, so their order and limit say nothing about one match
-            select.group_by = None;
-            select.having = None;
-            query.order_by = None;
-            query.limit_offset = None;
-            // Without its LIMIT or its counting the query can do far more than the user's run did
-            max_match_work = max_match_work.min(DEFAULT_MAX_GRAPH_BINDINGS);
-        }
-
-        let mut ids = NewIds(u32::MAX);
-        let mut elements = Vec::with_capacity(variables.len());
-        for name in variables {
-            let root = ids.node(ast::VarRef {
-                name,
-                qualifier: ast::ScopeQualifier::Qualified,
-            });
-            let field = ids.node(ast::Lit::CharStringLit(MATCH_ELEMENTS.to_string()));
-            elements.push(Box::new(ast::Expr::Path(ids.node(ast::Path {
-                root: Box::new(ast::Expr::VarRef(root)),
-                steps: vec![ast::PathStep::PathIndex(ast::PathExpr {
-                    index: Box::new(ast::Expr::Lit(field)),
-                })],
-            }))));
-        }
-        match &mut project.kind {
-            // The user's columns stay, since ORDER BY can name them
-            ast::ProjectionKind::ProjectList(items) if !behind => {
-                for (i, expr) in elements.into_iter().enumerate() {
-                    items.push(ids.node(ast::ProjectItem::ProjectExpr(ast::ProjectExpr {
-                        expr,
-                        as_alias: Some(quoted(format!("{HIDDEN}{i}"))),
-                    })));
-                }
+        let run = |query| {
+            let mut top = top.clone();
+            top.query.node = query;
+            ast::AstNode {
+                id: statement.id,
+                node: ast::Statement::Query(top),
             }
-            kind => {
-                let list = ids.node(ast::List {
-                    values: elements,
-                    kind: ast::ListKind::Array,
-                });
-                *kind = ast::ProjectionKind::ProjectValue(Box::new(ast::Expr::List(list)));
-                project.setq = None;
-                select.exclude = None;
-            }
-        }
+        };
+        let behind = rewrite.behind;
         Ok(QueryAgain {
-            statement,
+            runs: rewrite.runs.into_iter().map(run).collect(),
             behind,
             graph: graph.to_string(),
             names,
-            max_match_work,
+            // Without its LIMIT or its counting a query can do far more than the user's run did
+            max_match_work: match behind {
+                true => max_match_work.min(DEFAULT_MAX_GRAPH_BINDINGS),
+                false => max_match_work,
+            },
         })
     }
 
     /// Runs it over `graph`. `stop` is asked at each row whether to give up.
     pub fn run(&self, graph: &Arc<VmGraph>, stop: &dyn Fn() -> bool) -> Result<Matches, NoMatches> {
-        let plan = match lower_statement(&self.names, &self.statement) {
+        let topology = graph.topology();
+        let mut seen = Seen {
+            nodes: vec![false; topology.node_count()],
+            edges: vec![false; topology.edge_count()],
+            matches: Matches {
+                behind: self.behind,
+                ..Matches::default()
+            },
+        };
+        for statement in &self.runs {
+            self.run_one(statement, graph, stop, &mut seen)?;
+        }
+        Ok(seen.matches)
+    }
+
+    fn run_one(
+        &self,
+        statement: &ast::AstNode<ast::Statement>,
+        graph: &Arc<VmGraph>,
+        stop: &dyn Fn() -> bool,
+        seen: &mut Seen,
+    ) -> Result<(), NoMatches> {
+        let plan = match lower_statement(&self.names, statement) {
             Ok(LogicalStatement::Query(plan)) => plan,
             Ok(_) => return Err(NoMatches::Failed),
             // The planner knows no table function, so a call of one ends here
@@ -296,15 +425,6 @@ impl QueryAgain {
         let mut vm = PartiQLVM::new(compiled, &context).map_err(failed)?;
         let shape = vm.shape().clone();
         let ExecutionResult::Query(mut rows) = vm.execute().map_err(failed)?;
-        let topology = graph.topology();
-        let mut seen = Seen {
-            nodes: vec![false; topology.node_count()],
-            edges: vec![false; topology.edge_count()],
-            matches: Matches {
-                behind: self.behind,
-                ..Matches::default()
-            },
-        };
         while let Some(row) = rows.next() {
             if stop() {
                 return Err(NoMatches::TooMuch);
@@ -321,7 +441,7 @@ impl QueryAgain {
                 _ => {}
             }
         }
-        Ok(seen.matches)
+        Ok(())
     }
 }
 
@@ -552,6 +672,27 @@ mod tests {
                  (g MATCH (c WHERE c.id = 'c')-[]->(d)) AS s",
                 "31 a0 c0 d1",
             ),
+            // A subquery in FROM: what the outer query drops stays dark
+            (
+                "SELECT VALUE t FROM (SELECT r.e.id FROM (g MATCH (a)-[e]->(b)) AS r) AS t \
+                 WHERE t.id = 3",
+                "31 c0 d1",
+            ),
+            (
+                "SELECT x FROM (SELECT x FROM (SELECT r.e.id AS x FROM (g MATCH (a)-[e]->(b)) AS r)) \
+                 ORDER BY x DESC LIMIT 1",
+                "41 a0 d1",
+            ),
+            (
+                "SELECT s.b.id FROM (SELECT r.b.id AS x FROM (g MATCH (a WHERE a.id = 'a')-[]->(b)) \
+                 AS r) AS t, (g MATCH (b WHERE b.id = 'c')) AS s WHERE t.x = 'd'",
+                "41 a0 c0 d1",
+            ),
+            (
+                "SELECT r.a.id FROM (g MATCH (a WHERE a.id = 'a')) AS r OUTER UNION ALL \
+                 SELECT r.a.id FROM (g MATCH (a WHERE a.id = 'c')) AS r",
+                "a0 c0",
+            ),
         ] {
             assert_eq!(shown(&session, query), expected, "{query}");
             let rows = run(&session, query);
@@ -570,6 +711,16 @@ mod tests {
             "SELECT DISTINCT r.a.id FROM (g MATCH (a WHERE a.id = 'a')-[]->(b)) AS r",
             "SELECT x, COUNT(*) AS n FROM (g MATCH (a WHERE a.id = 'a')-[]->(b)) AS r \
              GROUP BY r.b.id AS x HAVING COUNT(*) > 0 ORDER BY n LIMIT 1",
+            "SELECT t.n FROM (SELECT COUNT(*) AS n FROM (g MATCH (a WHERE a.id = 'a')-[]->(b)) AS r) \
+             AS t WHERE t.n > 9",
+            // SELECT * has no list to add the elements to
+            "SELECT t.b.id FROM (SELECT * FROM (g MATCH (a WHERE a.id = 'a')-[]->(b)) AS r) AS t \
+             LIMIT 1",
+            "SELECT r.b.id FROM (g MATCH (a WHERE a.id = 'a')-[]->(b WHERE b.id = 'b')) AS r OUTER UNION \
+             SELECT r.b.id FROM (g MATCH (a WHERE a.id = 'a')-[]->(b WHERE b.id = 'd')) AS r",
+            "SELECT t.id FROM (SELECT r.b.id FROM (g MATCH (a WHERE a.id = 'a')-[]->(b WHERE b.id = \
+             'b')) AS r OUTER UNION ALL SELECT r.b.id FROM (g MATCH (a WHERE a.id = 'a')-[]->(b WHERE b.id \
+             = 'd')) AS r) AS t",
         ] {
             assert_eq!(shown(&session, query), "11 41 a0 b1 d1", "{query}");
             assert!(matches(&session, query).unwrap().behind, "{query}");
@@ -617,7 +768,7 @@ mod tests {
             "SELECT r.b FROM (h MATCH (b)) AS r",
             "INSERT INTO other SELECT * FROM << {'id': 'b'} >> AS x",
             "1 + 1",
-            "SELECT VALUE t FROM (SELECT r.a.id FROM (g MATCH (a)) AS r) AS t",
+            "SELECT t.id FROM other AS t WHERE EXISTS (SELECT 1 FROM (g MATCH (a)) AS r)",
         ] {
             assert_eq!(
                 matches(&session, query),

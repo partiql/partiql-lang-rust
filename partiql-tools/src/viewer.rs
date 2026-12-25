@@ -27,13 +27,15 @@ use partiql_vm::value::VmGraph;
 use self::browser::Opener;
 use self::picture::{graph_json, text, Drawn, Picture};
 use self::server::{Elements, Publisher, Server};
+use crate::session::value::cut;
 use crate::session::{
     GraphNow, HeldGraph, Matches, NoMatches, PqliteSession, QueryAgain, StatementTiming,
 };
 
 /// The rows that the tables of the graph may have together for the shell to build it again after a
-/// write. Building one of that many small rows took about 30 ms on a laptop.
-const REBUILD_ROWS: u64 = 20_000;
+/// write, which the prompt waits for. Building one of that many small rows took about 0.15 s on a
+/// busy laptop.
+const REBUILD_ROWS: u64 = 100_000;
 /// A query that ran for longer is not run again to find its matches, and the second run ends at
 /// the first row after this long.
 const MAX_AGAIN: Duration = Duration::from_secs(5);
@@ -240,7 +242,7 @@ impl Viewer {
                 Ok(GraphNow::Ready(held)) => self.hold(held),
                 Ok(GraphNow::Changed) => Seen::Kept(BEHIND_TABLES.to_string(), None),
                 Ok(GraphNow::Gone) => Seen::Nothing,
-                Err(e) => Seen::Kept(cut(&e.to_string()), None),
+                Err(e) => Seen::Kept(cut(&e.to_string(), MAX_SHOWN_TEXT), None),
             },
         };
         let is_query = matches!(ran.statement.node, Statement::Query(_));
@@ -255,7 +257,7 @@ impl Viewer {
             }
             _ => Err(None),
         };
-        let reads_graph = !matches!(again, Err(None));
+        let reads_graph = matches!(again, Ok(_) | Err(Some(TOO_MUCH)));
         let built = match ran.graphs {
             (_, 1..) => Some(true),
             (1.., _) => Some(false),
@@ -265,8 +267,8 @@ impl Viewer {
             name: self.name.clone(),
             graph,
             said: Some(Said {
-                text: cut(ran.text),
-                result: ran.result.map_err(|e| cut(&e)),
+                text: cut(ran.text, MAX_SHOWN_TEXT),
+                result: ran.result.map_err(|e| cut(&e, MAX_SHOWN_TEXT)),
                 built: built.filter(|_| reads_graph),
             }),
             again,
@@ -307,21 +309,13 @@ fn pick(session: &PqliteSession, name: Option<String>) -> Result<Option<String>,
 /// What the page says when the matches of a query are not known.
 fn note_of(why: NoMatches) -> &'static str {
     match why {
-        NoMatches::NoGraphPattern => "No pattern on this graph in the main FROM.",
+        NoMatches::NoGraphPattern => "No pattern on this graph in its FROM.",
         NoMatches::ReadsMore => {
             "This query also reads something else, so its matches are not shown."
         }
         NoMatches::TooMuch => TOO_MUCH,
         NoMatches::Failed => "The matches could not be shown.",
     }
-}
-
-/// The start of `text`, short enough for the page.
-fn cut(text: &str) -> String {
-    let short = (0..=MAX_SHOWN_TEXT.min(text.len()))
-        .rev()
-        .find(|&i| text.is_char_boundary(i));
-    text[..short.unwrap_or(0)].to_string()
 }
 
 /// What the view thread remembers between reports.
@@ -384,12 +378,20 @@ impl Board {
             }
         }
 
+        let rows = report
+            .said
+            .as_ref()
+            .and_then(|said| said.result.as_ref().ok()?.0);
         let mut out = "{\"graph\":".to_string();
         let mut matches = None;
         match (&self.drawn, &self.name) {
             (Some(drawn), Some(name)) => {
                 match report.again {
                     Ok(again) => match run_again(&again, &drawn.graph, stale) {
+                        // A hidden column can change what a query gives, as in `t = {'x': 1}`
+                        Ok(found) if !found.behind && rows != Some(found.rows as u64) => {
+                            note.get_or_insert(note_of(NoMatches::Failed).to_string());
+                        }
                         Ok(found) => matches = Some(found),
                         Err(why) => {
                             note.get_or_insert(note_of(why).to_string());
@@ -638,9 +640,20 @@ mod tests {
         assert_eq!(int(&none, &["graph", "picture"]), picture);
         assert_eq!(
             string(&none, &["note"]),
-            "No pattern on this graph in the main FROM."
+            "No pattern on this graph in its FROM."
         );
         assert!(!has(at(&none, &["statement"]), "built"));
+
+        // The second run gives other rows, since `t` has a hidden column there
+        let whole = "SELECT t.x FROM (SELECT r.b.id AS x FROM (g MATCH (a)-[]->(b)) AS r) AS t \
+                     WHERE t = {'x': 2}";
+        let unknown = after(&session, &mut viewer, &mut board, whole);
+        assert_eq!(int(&unknown, &["statement", "rows"]), 1);
+        assert_eq!(
+            string(&unknown, &["note"]),
+            "The matches could not be shown."
+        );
+        assert!(!has(&unknown, "matched"));
 
         let failed = after(&session, &mut viewer, &mut board, "SELECT * FROM ghost");
         assert!(string(&failed, &["statement", "error"]).contains("ghost"));
@@ -813,7 +826,8 @@ mod tests {
         let session = open_uncached(dir.path());
         let mut viewer = quiet(&session, None).unwrap();
         let mut board = Board::default();
-        let rows = REBUILD_ROWS as usize;
+        // With the edges, one and a half times as many rows
+        let rows = REBUILD_ROWS as usize / 2;
         let none = after(&session, &mut viewer, &mut board, &ring(rows));
         assert!(at(&none, &["graph"]).is_null());
         assert_eq!(string(&none, &["note"]), BEHIND_TABLES);
@@ -843,6 +857,12 @@ mod tests {
         after(&session, &mut viewer, &mut board, PATH);
         let two = "CREATE PROPERTY GRAPH h VERTEX TABLES (n KEY (id))";
         after(&session, &mut viewer, &mut board, two);
+        let other = "SELECT 1 AS x FROM (h MATCH (a)) AS r";
+        let other = after(&session, &mut viewer, &mut board, other);
+        assert!(
+            !has(at(&other, &["statement"]), "built"),
+            "it built h, not g"
+        );
         assert_eq!(viewer.name(), Some("g"), "it stays on its graph");
         assert_eq!(error(None), "name one of the property graphs: \"g\", \"h\"");
         assert_eq!(
