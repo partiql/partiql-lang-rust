@@ -52,7 +52,7 @@ pub enum NoMatches {
     /// Not a query with a match on this graph in its `FROM` or in a subquery there.
     NoGraphPattern,
     /// Its patterns on this graph are only in places that the second run does not follow.
-    InSubquery,
+    NotFollowed,
     /// It reads a table, another graph or a table function too.
     ReadsMore,
     /// The second run did too much work, or was stopped.
@@ -82,7 +82,8 @@ pub struct Matches {
 pub struct QueryAgain {
     /// As the user wrote it.
     statement: ast::AstNode<ast::Statement>,
-    /// Usually one. The arms of a UNION, and subqueries that group, run on their own.
+    /// Usually one. The arms of a set operation, and a first subquery in `FROM` that cannot have the
+    /// hidden columns, run on their own.
     runs: Vec<ast::AstNode<ast::Statement>>,
     behind: bool,
     missed: bool,
@@ -276,6 +277,76 @@ struct CountMatches<'a> {
 impl<'ast> Visitor<'ast> for CountMatches<'_> {
     fn enter_graph_match(&mut self, matched: &'ast ast::GraphMatch) -> Traverse {
         self.count += usize::from(is_on(matched, self.graph));
+        Traverse::Continue
+    }
+}
+
+/// Finds a match on a graph that could give a run other rows than the user's query. In a run every
+/// row of every match has the hidden attribute, also when no column takes it. So the rows are the
+/// same only if the run reads a match by its columns, as in `r.x`. These read the whole row, and one
+/// is enough for `found`:
+///
+/// - a comparison, a function, `IN`, `ON` or a NATURAL join, in `FROM`, `LET` or `WHERE`
+/// - `FROM r AS x`, and a match that is not an item of a `FROM`
+/// - in a subquery also its columns, `SELECT *`, `DISTINCT`, `GROUP BY`, an aggregate and `ORDER BY`
+///
+/// The run's own columns only show the row. Its grouping is gone by now, and so is an order that
+/// could change what its `LIMIT` keeps.
+struct FindChanged<'a> {
+    graph: &'a str,
+    /// The run's own query.
+    top: *const ast::Query,
+    /// The matches that are only read by their columns.
+    by_column: Vec<*const ast::GraphMatch>,
+    found: bool,
+}
+
+impl FindChanged<'_> {
+    fn add_by_column(&mut self, source: &ast::FromSource, whole: &FindWhole) {
+        match source {
+            ast::FromSource::Join(join) => {
+                self.add_by_column(&join.node.left, whole);
+                self.add_by_column(&join.node.right, whole);
+            }
+            ast::FromSource::FromLet(from) => {
+                let from = &from.node;
+                let named = |name: &&ast::SymbolPrimitive| !name.value.starts_with(HIDDEN);
+                if let ast::Expr::GraphMatch(matched) = &*from.expr {
+                    let by_row = from.kind != ast::FromLetKind::Unpivot;
+                    if by_row && !whole.has(from.as_alias.as_ref().filter(named)) {
+                        self.by_column.push(&matched.node);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<'ast> Visitor<'ast> for FindChanged<'_> {
+    fn enter_query(&mut self, query: &'ast ast::Query) -> Traverse {
+        let ast::QuerySet::Select(select) = &query.set.node else {
+            return Traverse::Continue;
+        };
+        let select = &select.node;
+        let whole = if std::ptr::eq(query, self.top) {
+            FindWhole::of(query, false)
+        } else if matches!(select.project.node.kind, ast::ProjectionKind::ProjectStar) {
+            return Traverse::Continue;
+        } else {
+            let mut whole = FindWhole::default();
+            let _ = query.visit(&mut whole);
+            whole
+        };
+        if let Some(from) = &select.from {
+            self.add_by_column(&from.node.source, &whole);
+        }
+        Traverse::Continue
+    }
+
+    fn enter_graph_match(&mut self, matched: &'ast ast::GraphMatch) -> Traverse {
+        self.found |=
+            is_on(matched, self.graph) && !self.by_column.contains(&std::ptr::from_ref(matched));
         Traverse::Continue
     }
 }
@@ -495,7 +566,7 @@ impl QueryAgain {
         if rewrite.runs.is_empty() {
             return Err(match all.count {
                 0 => NoMatches::NoGraphPattern,
-                _ => NoMatches::InSubquery,
+                _ => NoMatches::NotFollowed,
             });
         }
         let run = |query| {
@@ -512,7 +583,22 @@ impl QueryAgain {
             }
         };
         let behind = rewrite.behind;
-        let runs = rewrite.runs.into_iter().map(run).collect();
+        let runs: Vec<_> = rewrite.runs.into_iter().map(run).collect();
+        for run in &runs {
+            let ast::Statement::Query(top) = &run.node else {
+                continue;
+            };
+            let mut changed = FindChanged {
+                graph,
+                top: &top.query.node,
+                by_column: Vec::new(),
+                found: false,
+            };
+            let _ = run.visit(&mut changed);
+            if changed.found {
+                return Err(NoMatches::NotFollowed);
+            }
+        }
         Ok(QueryAgain {
             runs,
             statement: statement.clone(),
@@ -920,6 +1006,10 @@ mod tests {
             // One arm has no pattern, so its rows are not in the second run
             "SELECT r.b.id FROM (g MATCH (a WHERE a.id = 'a')-[]->(b)) AS r OUTER UNION ALL \
              SELECT VALUE [[[2]]] FROM << 1 >> AS o",
+            "SELECT r.b.id FROM (g MATCH (a WHERE a.id = 'a')-[]->(b WHERE b.id = 'b')) AS r OUTER UNION ALL \
+             SELECT r.b.id FROM (g MATCH (a WHERE a.id = 'a')-[]->(b WHERE b.id = 'd')) AS r LIMIT 1",
+            "SELECT r.b.id FROM (g MATCH (a WHERE a.id = 'a')-[]->(b WHERE b.id = 'b')) AS r OUTER EXCEPT \
+             SELECT r.b.id FROM (g MATCH (a WHERE a.id = 'a')-[]->(b WHERE b.id = 'd')) AS r",
             // The elements would be part of what this sorts by
             "SELECT r.b.id FROM (g MATCH (a WHERE a.id = 'a')-[]->(b)) AS r ORDER BY r LIMIT 1",
             "SELECT r AS x FROM (g MATCH (a WHERE a.id = 'a')-[]->(b)) AS r ORDER BY x LIMIT 1",
@@ -986,6 +1076,65 @@ mod tests {
         assert_eq!(matches(&session, limited), Err(NoMatches::TooMuch));
     }
 
+    /// The hidden attribute is in the row of every match of a run, so using one as a whole could
+    /// give other rows than the user got.
+    #[test]
+    fn a_match_used_as_a_whole_beside_a_pattern_lights_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = open(dir.path());
+        let beside = "(g MATCH (b)) AS s";
+        let first = "FROM (g MATCH (a)) AS r";
+        let mut queries: Vec<String> = [
+            "WHERE r <> {'a': s.b}",
+            "WHERE CARDINALITY(r) = 1",
+            "WHERE r IN << {'a': s.b} >>",
+            "WHERE EXISTS (SELECT 1 AS x FROM << 1 >> AS o WHERE r = {'a': s.b})",
+        ]
+        .iter()
+        .map(|rest| format!("SELECT s.b.id {first}, {beside} {rest} LIMIT 1"))
+        .collect();
+        queries.extend([
+            format!("SELECT s.b.id {first} JOIN {beside} ON r = {{'a': s.b}}"),
+            format!("SELECT s.b.id {first} CROSS JOIN {beside}, UNPIVOT r AS v AT k"),
+            format!("SELECT s.b.id {first} NATURAL JOIN {beside}"),
+        ]);
+        let in_subquery = [
+            "SELECT r AS x FROM (g MATCH (a)) AS r",
+            "SELECT VALUE r FROM (g MATCH (a)) AS r",
+            "SELECT * FROM (g MATCH (a)) AS r",
+            "SELECT DISTINCT r AS x FROM (g MATCH (a)-[]->(b)) AS r",
+            "SELECT COUNT(DISTINCT r) AS x FROM (g MATCH (a)-[]->(b)) AS r",
+            "SELECT COUNT(*) AS x FROM (g MATCH (a)-[]->(b)) AS r GROUP BY r AS k",
+            "SELECT 1 AS x FROM (g MATCH (a)) AS r WHERE r = {'a': 1}",
+        ];
+        for subquery in in_subquery {
+            queries.push(format!(
+                "SELECT s.b.id FROM {beside}, ({subquery}) AS t WHERE t.x = 1"
+            ));
+            queries.push(format!(
+                "SELECT s.b.id FROM {beside} WHERE EXISTS ({subquery})"
+            ));
+        }
+        queries.push(format!(
+            "SELECT s.b.id FROM {beside}, \
+             (SELECT r.a.id AS x FROM (g MATCH (a)) AS r ORDER BY r LIMIT 1) AS t WHERE t.x = s.b.id"
+        ));
+        for query in queries {
+            assert_eq!(
+                matches(&session, &query),
+                Err(NoMatches::NotFollowed),
+                "{query}"
+            );
+        }
+        let not_an_item =
+            format!("SELECT s.b.id FROM {beside} WHERE CARDINALITY((g MATCH (a))) = 4");
+        assert_eq!(matches(&session, &not_an_item), Err(NoMatches::NotFollowed));
+        // Its value is only shown
+        let shown_whole = "SELECT r, s.b.id FROM (g MATCH (a WHERE a.id = 'a')) AS r, \
+                           (g MATCH (b WHERE b.id = 'b')) AS s";
+        assert_eq!(shown(&session, shown_whole), "a0 b0");
+    }
+
     /// A pattern that the second run does not follow is said to be missing.
     #[test]
     fn a_pattern_that_is_not_shown_is_said_to_be() {
@@ -997,7 +1146,7 @@ mod tests {
         ] {
             assert_eq!(
                 matches(&session, query),
-                Err(NoMatches::InSubquery),
+                Err(NoMatches::NotFollowed),
                 "{query}"
             );
         }

@@ -316,7 +316,7 @@ fn note_of(why: NoMatches) -> &'static str {
         NoMatches::ReadsMore => {
             "This query also reads something else, so its matches are not shown."
         }
-        NoMatches::InSubquery => "This query uses its pattern in a way that is not shown here.",
+        NoMatches::NotFollowed => "This query uses its pattern in a way that is not shown here.",
         NoMatches::TooMuch => TOO_MUCH,
         NoMatches::Failed => "The matches could not be shown.",
     }
