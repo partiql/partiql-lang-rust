@@ -6,6 +6,7 @@
 
 mod bootstrap;
 mod debug;
+mod engine_error;
 mod exec;
 mod ion_output;
 mod json_text;
@@ -19,6 +20,8 @@ pub(crate) mod value;
 
 use std::path::Path;
 use std::sync::Arc;
+
+use partiql_graph::DEFAULT_MAX_GRAPH_BINDINGS;
 
 pub use crate::session::debug::DebugFlags;
 pub use crate::session::exec::{QueryFooter, QueryHandle, RunOutcome};
@@ -45,6 +48,9 @@ use crate::graph_cache::{GraphCache, DEFAULT_GRAPH_CACHE_BYTES};
 use crate::row_codec::{GraphLimits, DEFAULT_MAX_QUERY_BUDGET, DEFAULT_STORED_GRAPH_BINDINGS};
 use crate::storage::HeedDB;
 
+/// The default of `--max-match-work`: the engine's own.
+pub const DEFAULT_MAX_MATCH_WORK: usize = DEFAULT_MAX_GRAPH_BINDINGS;
+
 /// A session's stored-graph settings: the caps a graph must fit when it is stored, the graph
 /// work budget, and the cache of graphs that the session's statements share.
 ///
@@ -57,6 +63,8 @@ pub struct GraphSettings {
     /// The graph work budget (`--max-graph-bindings`), at most `max_query_budget`. Decoding a
     /// stored graph charges one unit per node, edge and payload value, and must fit it.
     max_graph_bindings: usize,
+    /// The most work the graph matches of one statement may do together (`--max-match-work`).
+    max_match_work: usize,
     /// The most the budget may be raised to (`--max-query-budget`).
     max_query_budget: usize,
     /// Decoded stored graphs and built property graphs, kept between statements
@@ -76,6 +84,7 @@ impl GraphSettings {
             limits,
             max_graph_bindings: 0,
             max_query_budget,
+            max_match_work: DEFAULT_MAX_MATCH_WORK,
             cache: Arc::new(GraphCache::new(DEFAULT_GRAPH_CACHE_BYTES)),
         };
         settings.set_max_graph_bindings(max_graph_bindings)?;
@@ -85,6 +94,11 @@ impl GraphSettings {
     /// The graph work budget.
     pub fn max_graph_bindings(&self) -> usize {
         self.max_graph_bindings
+    }
+
+    /// The most work the graph matches of one statement may do together.
+    pub fn max_match_work(&self) -> usize {
+        self.max_match_work
     }
 
     /// The most the budget may be raised to.
@@ -116,6 +130,26 @@ impl GraphSettings {
         self.max_graph_bindings = budget;
         Ok(())
     }
+
+    /// The most the graph match limit may be raised to: the budget's cap, but at least the
+    /// default, so that a session with a low cap still matches graphs.
+    pub fn match_work_cap(&self) -> usize {
+        self.max_query_budget.max(DEFAULT_MAX_MATCH_WORK)
+    }
+
+    /// Sets the graph match limit. One above [`GraphSettings::match_work_cap`] is refused and
+    /// leaves the settings as they were.
+    pub fn set_max_match_work(&mut self, limit: usize) -> Result<(), String> {
+        let cap = self.match_work_cap();
+        if limit > cap {
+            return Err(format!(
+                "a graph match limit of {limit} units is above the cap of {cap} \
+                 (--max-query-budget, but at least {DEFAULT_MAX_MATCH_WORK})"
+            ));
+        }
+        self.max_match_work = limit;
+        Ok(())
+    }
 }
 
 impl Default for GraphSettings {
@@ -124,6 +158,7 @@ impl Default for GraphSettings {
             limits: GraphLimits::default(),
             max_graph_bindings: DEFAULT_STORED_GRAPH_BINDINGS,
             max_query_budget: DEFAULT_MAX_QUERY_BUDGET,
+            max_match_work: DEFAULT_MAX_MATCH_WORK,
             cache: Arc::new(GraphCache::new(DEFAULT_GRAPH_CACHE_BYTES)),
         }
     }
@@ -210,6 +245,11 @@ impl PqliteSession {
     /// Lowers the graph work budget for the statements that follow, or raises it up to the cap.
     pub fn set_max_graph_bindings(&mut self, budget: usize) -> Result<(), String> {
         self.graphs.set_max_graph_bindings(budget)
+    }
+
+    /// Sets the graph match limit for the statements that follow, up to the cap.
+    pub fn set_max_match_work(&mut self, limit: usize) -> Result<(), String> {
+        self.graphs.set_max_match_work(limit)
     }
 }
 

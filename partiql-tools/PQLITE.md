@@ -152,6 +152,14 @@ A name resolves as [PartiQL's scoping rules](https://partiql.org/concepts/scopes
 
 - In a FROM source, a table comes first: in `FROM t, t.arr AS v`, `t.arr` is the table's.
   `@` names the variable instead: `FROM t, @t.arr AS v` ranges over each row's `arr`.
+  The graph of a match works the same way. With a graph in each row's `g`,
+  `FROM t, GRAPH_TABLE (t.g MATCH ...)` reads `g` of the whole table, which is `MISSING`, and
+  gives one row with no error. Write `@t.g`, or give the table another name:
+
+  ```sql
+  SELECT r.id FROM t, GRAPH_TABLE (@t.g MATCH (a) COLUMNS (ELEMENT_ID(a) AS id)) AS r;
+  SELECT r.id FROM t AS s, GRAPH_TABLE (s.g MATCH (a) COLUMNS (ELEMENT_ID(a) AS id)) AS r;
+  ```
 - Elsewhere, a variable comes first: `SELECT u.a FROM t AS u` reads the variable `u`.
 - With a single FROM source, a name that is no variable is an attribute of it
   (`SELECT a FROM t` reads `t.a`), since pqlite's tables have no schema. With several, it is
@@ -188,9 +196,30 @@ It cannot hold an `$ion::` value, or a time or timestamp outside `$json` with mo
 fractional digits (`node 0's payload has a time with 9 fractional digits; the VM keeps 6`). A
 graph cannot be a top-level value of `read()` and friends.
 
-Graph queries (`GRAPH_TABLE` and `(g MATCH ...)`) run on the bytecode engine. Their matching
-has the engine's default budget of 1,000,000 units of graph work per query, apart from
-`--max-graph-bindings` below; a match past it stops the query with an error.
+Graph queries (`GRAPH_TABLE` and `(g MATCH ...)`) run on the bytecode engine. The matching of one
+statement may do 1,000,000 units of work, about one per node or edge it reads or keeps in a match.
+Past that, the query fails with `the query's graph matching reached its work limit
+(--max-match-work N)`. This limit is apart from `--max-graph-bindings` below. To raise it, pass
+`--max-match-work N`, or enter `.match-work N` in the REPL for the statements that follow.
+`.match-work` shows it. It may be raised to `--max-query-budget`, 536,870,912 by default. A
+`--max-query-budget` below 1,000,000 does not lower what it may be set to, which stays 1,000,000:
+
+```
+pqlite open --max-match-work 10000000 my.pqlite
+```
+
+A higher limit costs nothing until a query uses it, but it is also what bounds the memory of a
+query's matches. Measured on a property graph of 200,000 nodes and 399,012 edges, whose build alone
+peaks at about 0.54 GB:
+
+| Query | Units used | Peak memory |
+|---|---|---|
+| everything reachable from one node, counted | 1,539,412 | 0.55 GB |
+| every walk of 5 edges, one row each with all 11 elements | about 25,500,000 | 5.3 GB |
+
+The second query takes about 190 bytes per unit, so a limit of 100,000,000 can let a query like it
+take about 19 GB, and the cap about 100 GB. Raise the limit in steps, and lower `--max-query-budget`
+to bound what a REPL session may set, down to 1,000,000.
 
 Tables store graphs, as fields and as whole rows (`INSERT INTO t SELECT VALUE s.g FROM ...`).
 Three settings cap a graph when pqlite stores it, each at most 4,294,967,295:
@@ -239,7 +268,7 @@ cannot raise its budget past it:
 | Option | Default | Sets |
 |---|---|---|
 | `--max-graph-bindings` | 134,217,728 | the budget of each statement |
-| `--max-query-budget` | 536,870,912 (4 times the default) | the most the budget may be raised to |
+| `--max-query-budget` | 536,870,912 (4 times the default) | the most the budget, and `--max-match-work`, may be raised to |
 
 The default budget equals the byte cap: every unit reads at least one byte, so a graph within the
 default caps always fits when a statement reads it alone. A 1M-edge graph with 100,000 nodes and
@@ -249,7 +278,7 @@ raised budget. A budget may be lowered, or raised up to the cap. pqlite refuses 
 `--max-graph-bindings` above `--max-query-budget`. In the REPL, `.budget` shows the budget and
 `.budget N` sets it for the statements that follow, up to the cap. `--max-graph-bindings` and
 `.budget` bound the decode of stored graphs and the building of property graphs, not graph matching,
-which keeps the default of 1,000,000.
+which `--max-match-work` and `.match-work` bound.
 
 The first graph written stamps the file with schema version 2, and the first with more than
 65,536 nodes or edges stamps version 3, so an older pqlite refuses to open it rather than failing
@@ -473,6 +502,7 @@ partiql-tools/
 │   ├── session.rs              # re-export hub: PqliteSession, Commands, OutputFormat, DebugFlags
 │   ├── session/
 │   │   ├── bootstrap.rs        # schema versioning, _tables self-registration
+│   │   ├── engine_error.rs     # the text of an engine error, with how to raise the match limit
 │   │   ├── exec.rs             # dispatch, exec_ctas, exec_create_table
 │   │   ├── planner.rs          # compilation catalog, drain_source_rows
 │   │   ├── property_graph.rs   # CREATE PROPERTY GRAPH storage, and building graphs from tables

@@ -466,6 +466,7 @@ fn compile(
     let compiled = PlanCompiler::new(&context, EvaluationMode::Permissive).compile(&table.rows)?;
     let mut catalog = catalog.clone();
     catalog.prepare(&compiled.scans_for_catalog(id));
+    // It keeps the default graph match limit, since a definition cannot have a graph match
     let mut execution = ExecutionContext::new();
     execution.add_catalog(id, Box::new(catalog));
     Ok((compiled, execution))

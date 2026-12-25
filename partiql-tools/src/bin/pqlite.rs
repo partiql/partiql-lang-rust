@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::io::Write;
+use std::str::SplitWhitespace;
 
 use partiql_tools::graph_cache::DEFAULT_GRAPH_CACHE_BYTES;
 use partiql_tools::highlight::{color_enabled, PqliteHighlighter};
@@ -11,6 +12,7 @@ use partiql_tools::session::{
     flush_debug, normalize_query, parse_script, render_outcome_ion, render_outcome_text,
     render_query_ion, render_query_text, render_statement_timing, render_total_timing, DebugFlags,
     GraphSettings, OutputFormat, PqliteSession, RunOutcome, Script, StatementTiming,
+    DEFAULT_MAX_MATCH_WORK,
 };
 
 use clap::builder::{PossibleValue, PossibleValuesParser};
@@ -62,8 +64,15 @@ struct Cli {
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_STORED_GRAPH_BINDINGS)]
     max_graph_bindings: usize,
 
+    /// The most work the graph matches of one statement may do together, at most
+    /// --max-query-budget, or 1000000 if that is higher. Raise it when a query's graph matching reaches its work limit. The memory
+    /// a query may use grows with the limit, to about 200 bytes per unit; see PQLITE.md. In the
+    /// REPL, `.match-work N` changes it.
+    #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_MATCH_WORK)]
+    max_match_work: usize,
+
     /// The most the graph work budget may be raised to, by `--max-graph-bindings` or by `.budget N`
-    /// in the REPL.
+    /// in the REPL, and the graph match limit, by `--max-match-work` or by `.match-work N`.
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_QUERY_BUDGET)]
     max_query_budget: usize,
 
@@ -84,9 +93,13 @@ impl Cli {
             edges: self.max_graph_edges,
             bytes: self.max_graph_bytes,
         };
-        GraphSettings::new(limits, self.max_graph_bindings, self.max_query_budget)
-            .map(|g| g.with_graph_cache_bytes(self.graph_cache_bytes))
-            .map_err(|e| format!("Error: --max-graph-bindings: {e}"))
+        let mut settings =
+            GraphSettings::new(limits, self.max_graph_bindings, self.max_query_budget)
+                .map_err(|e| format!("Error: --max-graph-bindings: {e}"))?;
+        settings
+            .set_max_match_work(self.max_match_work)
+            .map_err(|e| format!("Error: --max-match-work: {e}"))?;
+        Ok(settings.with_graph_cache_bytes(self.graph_cache_bytes))
     }
 }
 
@@ -359,11 +372,13 @@ fn home_dir() -> Option<std::path::PathBuf> {
 
 fn print_help() {
     println!("PartiQL REPL — available commands:");
-    println!("  .help     Show this help message");
-    println!("  .budget   Show the graph work budget per statement; `.budget N` sets it,");
-    println!("            up to the cap (--max-query-budget)");
-    println!("  .quit     Exit the REPL (alias: .exit)");
-    println!("  .exit     Exit the REPL (alias: .quit)");
+    println!("  .help         Show this help message");
+    println!("  .budget       Show the graph work budget per statement; `.budget N` sets it,");
+    println!("                up to the cap (--max-query-budget)");
+    println!("  .match-work   Show the graph match limit per statement; `.match-work N` sets it,");
+    println!("                up to the same cap");
+    println!("  .quit         Exit the REPL (alias: .exit)");
+    println!("  .exit         Exit the REPL (alias: .quit)");
     println!();
     println!("To run a query, type any PartiQL statement ending in ';' and press Enter.");
     println!("Several ';'-separated statements in one entry run in order; the first");
@@ -383,6 +398,25 @@ enum MetaOutcome {
     Quit,
 }
 
+/// Reads the argument of `command`, a number of units, and passes it to `set`. With no argument,
+/// there is nothing to set.
+fn set_units(
+    command: &str,
+    mut words: SplitWhitespace<'_>,
+    set: impl FnOnce(usize) -> Result<(), String>,
+) -> Result<(), String> {
+    match (words.next(), words.next()) {
+        (None, _) => Ok(()),
+        (Some(n), None) => {
+            let units = n
+                .parse()
+                .map_err(|_| format!("Error: {command} takes a number of units, not '{n}'"))?;
+            set(units).map_err(|e| format!("Error: {e}"))
+        }
+        _ => Err(format!("Error: {command} takes one number")),
+    }
+}
+
 fn handle_meta_command(
     session: &mut PqliteSession,
     input: &str,
@@ -391,7 +425,8 @@ fn handle_meta_command(
 ) -> MetaOutcome {
     let mut words = input.split_whitespace();
     let first = words.next().unwrap_or_default();
-    // Only `.budget` takes an argument; the others with one are unrecognized, as before
+    // Only `.budget` and `.match-work` take an argument; the others with one are unrecognized, as
+    // before
     let bare = words.clone().next().is_none();
     match first {
         ".quit" | ".exit" if bare => MetaOutcome::Quit,
@@ -400,19 +435,7 @@ fn handle_meta_command(
             MetaOutcome::Handled
         }
         ".budget" => {
-            let set = match (words.next(), words.next()) {
-                (None, _) => Ok(()),
-                (Some(n), None) => n
-                    .parse::<usize>()
-                    .map_err(|_| format!("Error: .budget takes a number of units, not '{n}'"))
-                    .and_then(|n| {
-                        session
-                            .set_max_graph_bindings(n)
-                            .map_err(|e| format!("Error: {e}"))
-                    }),
-                _ => Err("Error: .budget takes one number".to_string()),
-            };
-            match set {
+            match set_units(first, words, |n| session.set_max_graph_bindings(n)) {
                 Ok(()) => {
                     let g = session.graph_settings();
                     let _ = writeln!(
@@ -420,6 +443,23 @@ fn handle_meta_command(
                         "graph work budget: {} units per statement (cap {})",
                         g.max_graph_bindings(),
                         g.max_query_budget()
+                    );
+                }
+                Err(e) => {
+                    let _ = writeln!(stderr, "{e}");
+                }
+            }
+            MetaOutcome::Handled
+        }
+        ".match-work" => {
+            match set_units(first, words, |n| session.set_max_match_work(n)) {
+                Ok(()) => {
+                    let g = session.graph_settings();
+                    let _ = writeln!(
+                        stdout,
+                        "graph match limit: {} units per statement (cap {})",
+                        g.max_match_work(),
+                        g.match_work_cap()
                     );
                 }
                 Err(e) => {
@@ -593,6 +633,58 @@ mod tests {
             );
         }
         assert_eq!(entry_in(&mut session, ".budget").0, shown(536_870_912));
+    }
+
+    /// `.match-work` shows the graph match limit; `.match-work N` sets it for the entries that
+    /// follow, up to the cap, and refuses a number above it or no number.
+    #[test]
+    fn match_work_meta_command_sets_the_limit_up_to_the_cap() {
+        let mut session = PqliteSession::open_without_db(DebugFlags::default());
+        let shown =
+            |n: usize| format!("graph match limit: {n} units per statement (cap 536870912)\n");
+        let query =
+            "SELECT r.id FROM exec('echo \"{g: \\$graph::{nodes: [{id: a}], edges: []}}\"') AS t, \
+                     GRAPH_TABLE (t.g MATCH (x) COLUMNS (ELEMENT_ID(x) AS id)) AS r;";
+        assert_eq!(entry_in(&mut session, ".match-work").0, shown(1_000_000));
+        assert_eq!(entry_in(&mut session, ".match-work 1").0, shown(1));
+        let (_, err) = entry_in(&mut session, query);
+        assert!(
+            err.contains(
+                "graph matching reached its work limit (--max-match-work 1) at path pattern 1 of 1. \
+                 Raise it, up to --max-query-budget, with --max-match-work N"
+            ),
+            "{err}"
+        );
+        assert_eq!(
+            entry_in(&mut session, ".match-work 536870912").0,
+            shown(536_870_912)
+        );
+        assert!(entry_in(&mut session, query).0.contains("'a'"));
+        let (out, err) = entry_in(&mut session, ".match-work 536870913");
+        assert_eq!(out, "");
+        assert!(
+            err.contains("above the cap of 536870912 (--max-query-budget, but at least 1000000)"),
+            "{err}"
+        );
+        for bad in [".match-work x", ".match-work 1 2"] {
+            let (out, err) = entry_in(&mut session, bad);
+            assert!(
+                out.is_empty() && err.starts_with("Error: .match-work takes"),
+                "{bad}: {err}"
+            );
+        }
+        assert_eq!(entry_in(&mut session, ".match-work").0, shown(536_870_912));
+        assert_eq!(session.graph_settings().max_graph_bindings(), 134_217_728);
+
+        // A cap below the default is not the cap of this limit: the default is
+        let low = GraphSettings::new(GraphLimits::default(), 100, 100).unwrap();
+        let mut session = session.with_graph_settings(low);
+        let shown =
+            |n: usize| format!("graph match limit: {n} units per statement (cap 1000000)\n");
+        assert_eq!(entry_in(&mut session, ".match-work").0, shown(1_000_000));
+        assert_eq!(entry_in(&mut session, ".match-work 500").0, shown(500));
+        let (_, err) = entry_in(&mut session, ".match-work 1000001");
+        assert!(err.contains("above the cap of 1000000"), "{err}");
     }
 
     fn complete(line: &str) -> bool {
