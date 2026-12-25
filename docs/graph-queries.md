@@ -1315,6 +1315,20 @@ not know, or a very long label expression or property name, is checked for each 
 kept. Otherwise the `WHERE` is evaluated as written. Either way the results, errors and work are
 the same.
 
+A path pattern with no quantified part may have a `WHERE` that only compares properties, with each
+other or with integer or string literals, joined with `AND`, such as `x.since < y.since`. Each path
+is tested as soon as the last variable that the `WHERE` reads is bound. A path that fails before
+its last step costs one kept path, and nothing for the paths it would have become. Every other path
+costs what it costs when the `WHERE` is evaluated at the end. From the first path where a
+comparison may raise an error, or reads a value other than an integer, a string or `NULL`, the
+`WHERE` is evaluated at the end for the paths not rejected before their last step.
+
+When the next node of a step is already bound, as the last `a` in `(a) -[:E]-> (b) -[:E]-> (a)`,
+the step may read the edges at either node. It reads those of the bound node, for one unit and one
+for each edge, only when that is less than reading the others. So such a query never needs a larger
+budget than matching whole paths first. The results, their order and the errors are the same,
+unless the budget runs out.
+
 A counted `COUNT(*)` over a path pattern with one quantified edge, such as
 `TRAIL (a WHERE a.id = 3) -[:E]->{1,3} (b)`, counts its paths level by level instead of
 searching them. That holds when the quantifier is `{m,n}` with `1 <= m <= n <= 4`, the path mode
