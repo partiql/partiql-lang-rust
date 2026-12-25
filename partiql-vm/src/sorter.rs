@@ -4,21 +4,25 @@ use crate::plan::{SortKeys, SortOrder};
 use crate::value::ValueRef;
 use std::cmp::Ordering;
 
-/// A record stored in the sorter. Fields are ValueRefs pointing into the sorter's bank.
-pub(crate) struct SorterRecord {
-    pub fields: Vec<ValueRef<'static>>,
-    /// GROUP BY: the `eqg` keys of the leading `Group(n)` fields, which the records are sorted
-    /// and grouped by, while the fields keep the values as written. Empty for ORDER BY.
-    pub group_keys: Vec<ValueRef<'static>>,
-}
+/// How many records a sorter keeps in one allocation.
+const BLOCK: usize = 1024;
 
 /// Sort-based grouping and ordering structure. Accumulates records during the insert
 /// phase, sorts them by their key fields, then iterates in sorted order.
 pub(crate) struct Sorter {
     /// Which bank in the VM this sorter's data lives in.
     pub bank_id: usize,
-    /// All inserted records (unsorted until `sort()` is called).
-    records: Vec<SorterRecord>,
+    /// The values of every record, one record after another in blocks of [`BLOCK`] records, so that a record needs
+    /// no allocation of its own and adding one copies no earlier block. A record is its GROUP BY keys' `eqg` keys,
+    /// which the records are sorted and grouped by, and then its fields, which keep the values as written. They
+    /// point into the sorter's bank.
+    blocks: Vec<Vec<ValueRef<'static>>>,
+    /// How many values a record has.
+    width: usize,
+    /// How many records there are; a record may have no values.
+    len: usize,
+    /// Which record is at each position, once sorted. Empty while the records are in insertion order.
+    order: Vec<usize>,
     /// How the leading fields order the records.
     keys: SortKeys,
     /// Current position during iteration (after sort).
@@ -36,7 +40,10 @@ impl Sorter {
     pub fn new(bank_id: usize, keys: SortKeys) -> Self {
         Sorter {
             bank_id,
-            records: Vec::new(),
+            blocks: vec![Vec::new()],
+            width: 0,
+            len: 0,
+            order: Vec::new(),
             keys,
             position: 0,
             group_starts: Vec::new(),
@@ -48,7 +55,10 @@ impl Sorter {
     /// Drop the records of a previous run, so that an operator can run again. The caller
     /// resets the sorter's bank with it.
     pub fn reset(&mut self) {
-        self.records.clear();
+        self.blocks.truncate(1);
+        self.blocks[0].clear();
+        self.len = 0;
+        self.order.clear();
         self.position = 0;
         self.group_starts.clear();
         self.json_keys = false;
@@ -82,14 +92,44 @@ impl Sorter {
         }
     }
 
-    /// Insert a record. The fields must already point into this sorter's bank.
-    pub fn insert(&mut self, record: SorterRecord) {
+    /// Add a value to the record being inserted: the `eqg` keys of its GROUP BY keys come first, then its fields.
+    /// The value must already point into this sorter's bank. After an error in the middle of a record, call
+    /// [`Self::reset`] before adding another: the values already added would shift every record after them.
+    pub fn push(&mut self, value: ValueRef<'static>) {
+        let last = self.blocks.len() - 1;
+        self.blocks[last].push(value);
+    }
+
+    /// End the record whose keys and `fields` fields were added. Every record has the same number of fields.
+    pub fn end_record(&mut self, fields: usize) {
+        self.width = self.group_key_fields() + fields;
         if let SortKeys::Order(orders) = &self.keys {
             // One tag check per scalar key, while the record is still in cache
-            self.json_keys =
-                self.json_keys || record.fields[..orders.len()].iter().any(contains_json);
+            self.json_keys = self.json_keys
+                || self.record(self.len)[..orders.len()]
+                    .iter()
+                    .any(contains_json);
         }
-        self.records.push(record);
+        self.len += 1;
+        debug_assert_eq!(
+            self.blocks[self.blocks.len() - 1].len(),
+            ((self.len - 1) % BLOCK + 1) * self.width
+        );
+        if self.len.is_multiple_of(BLOCK) {
+            self.blocks.push(Vec::with_capacity(BLOCK * self.width));
+        }
+    }
+
+    /// The fields of the record at `position`, in sorted order once sorted.
+    fn fields(&self, position: usize) -> &[ValueRef<'static>] {
+        // `order` is empty before a sort, and after one without keys
+        let record = self.order.get(position).copied().unwrap_or(position);
+        &self.record(record)[self.group_key_fields()..]
+    }
+
+    /// The values of the record inserted at `index`: its `eqg` keys, then its fields.
+    fn record(&self, index: usize) -> &[ValueRef<'static>] {
+        &self.blocks[index / BLOCK][index % BLOCK * self.width..][..self.width]
     }
 
     /// Sort all records by their key fields. The sort is stable: records with equal keys
@@ -102,60 +142,62 @@ impl Sorter {
     /// adjacent with NULL and MISSING at an end, and any comparison sort compares each pair that ends up adjacent.
     /// GROUP BY's keys are `eqg` keys, which already refuse JSON.
     pub fn sort(&mut self) -> Result<bool> {
-        if self.records.is_empty() {
+        if self.len == 0 {
             return Ok(false);
         }
+        let mut order: Vec<usize> = match &self.keys {
+            SortKeys::Group(0) => Vec::new(),
+            _ => (0..self.len).collect(),
+        };
         match &self.keys {
-            SortKeys::Group(_) => {
-                self.records.sort_by(|a, b| {
-                    a.group_keys
+            // One group, in insertion order
+            SortKeys::Group(0) => self.group_starts = vec![0],
+            SortKeys::Group(keys) => {
+                let key = |record: usize| &self.record(record)[..*keys];
+                order.sort_by(|&a, &b| {
+                    key(a)
                         .iter()
-                        .zip(&b.group_keys)
+                        .zip(key(b))
                         .map(|(x, y)| eqg_cmp(x, y))
                         .find(|cmp| cmp.is_ne())
                         .unwrap_or(Ordering::Equal)
                 });
                 // Equal keys are now adjacent: a group starts wherever they change
-                self.group_starts = (0..self.records.len())
-                    .filter(|&i| {
-                        i == 0
-                            || !eqg_rows(
-                                &self.records[i - 1].group_keys,
-                                &self.records[i].group_keys,
-                            )
-                    })
+                self.group_starts = (0..order.len())
+                    .filter(|&i| i == 0 || !eqg_rows(key(order[i - 1]), key(order[i])))
                     .collect();
             }
             SortKeys::Order(orders) => {
-                self.records.sort_by(|a, b| {
+                order.sort_by(|&a, &b| {
                     orders
                         .iter()
-                        .enumerate()
-                        .map(|(i, order)| order.compare(&a.fields[i], &b.fields[i]))
+                        .zip(self.record(a).iter().zip(self.record(b)))
+                        .map(|(order, (x, y))| order.compare(x, y))
                         .find(|cmp| cmp.is_ne())
                         .unwrap_or(Ordering::Equal)
                 });
-                if self.json_keys && self.records.windows(2).any(|w| compares_json(orders, w)) {
+                if self.json_keys
+                    && order
+                        .windows(2)
+                        .any(|w| compares_json(orders, self.record(w[0]), self.record(w[1])))
+                {
                     return Err(comparison_refused());
                 }
             }
         }
+        self.order = order;
         self.position = 0;
         Ok(true)
     }
 
     /// Every record's fields, in insertion order unless sorted since.
     pub fn records(&self) -> impl Iterator<Item = &[ValueRef<'static>]> {
-        self.records.iter().map(|r| r.fields.as_slice())
+        (0..self.len).map(|position| self.fields(position))
     }
 
     /// Get the current record's fields. Returns None if positioned past end.
     pub fn current(&self) -> Option<&[ValueRef<'static>]> {
-        if self.position < self.records.len() {
-            Some(&self.records[self.position].fields)
-        } else {
-            None
-        }
+        (self.position < self.len).then(|| self.fields(self.position))
     }
 
     /// Whether the current record starts a group: it is the first, or its GROUP BY keys are
@@ -167,30 +209,27 @@ impl Sorter {
     /// Field `field` of each record of the group that just ended, in input order: the group
     /// that ends before the current record (or at the end, once the sorter is exhausted).
     pub fn group_field(&self, field: usize) -> Vec<ValueRef<'static>> {
-        let end = self.position.min(self.records.len());
+        let end = self.position.min(self.len);
         // The last group to start before `end`
         let start = match self.group_starts.partition_point(|&start| start < end) {
             0 => return vec![],
             n => self.group_starts[n - 1],
         };
-        self.records[start..end]
-            .iter()
-            .map(|record| record.fields[field])
+        (start..end)
+            .map(|position| self.fields(position)[field])
             .collect()
     }
 
     /// Advance to the next record. Returns true if there is a next record.
     pub fn advance(&mut self) -> bool {
         self.position += 1;
-        self.position < self.records.len()
+        self.position < self.len
     }
 }
 
 /// Whether ordering a pair of adjacent records compares two keys that are not NULL or MISSING, one holding JSON.
-fn compares_json(orders: &[SortOrder], pair: &[SorterRecord]) -> bool {
-    let (a, b) = (&pair[0], &pair[1]);
-    for (i, order) in orders.iter().enumerate() {
-        let (x, y) = (&a.fields[i], &b.fields[i]);
+fn compares_json(orders: &[SortOrder], a: &[ValueRef<'_>], b: &[ValueRef<'_>]) -> bool {
+    for (order, (x, y)) in orders.iter().zip(a.iter().zip(b)) {
         if present(x) && present(y) && (contains_json(x) || contains_json(y)) {
             return true;
         }
@@ -204,4 +243,130 @@ fn compares_json(orders: &[SortOrder], pair: &[SorterRecord]) -> bool {
 /// Whether a sort key is a value, not NULL or MISSING, which ORDER BY compares.
 fn present(value: &ValueRef<'_>) -> bool {
     !matches!(value, ValueRef::Missing | ValueRef::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two keys and two more fields per record: a group keeps its records' fields as written, in insertion order.
+    #[test]
+    fn groups_read_each_field_of_their_records() {
+        let mut sorter = Sorter::new(0, SortKeys::Group(2));
+        for run in 0..2 {
+            for (i, (x, y)) in [(2, 1), (1, 1), (2, 1), (1, 0), (1, 1)]
+                .into_iter()
+                .enumerate()
+            {
+                // The keys as compared, then the fields: the keys as written, and the record's number
+                for value in [x, y, x * 10, y * 10, i as i64] {
+                    sorter.push(ValueRef::I64(value));
+                }
+                sorter.end_record(3);
+            }
+            assert!(sorter.sort().unwrap(), "run {run}");
+            let mut groups = vec![];
+            loop {
+                let new_group = sorter.new_group();
+                let keys = sorter.current().map(|fields| format!("{:?}", &fields[..2]));
+                let more = sorter.advance();
+                if new_group {
+                    groups.push((keys.unwrap(), vec![]));
+                }
+                let next_is_new = !more || sorter.new_group();
+                if next_is_new {
+                    groups.last_mut().unwrap().1 = sorter.group_field(2);
+                }
+                if !more {
+                    break;
+                }
+            }
+            assert_eq!(
+                format!("{groups:?}"),
+                r#"[("[I64(10), I64(0)]", [I64(3)]), ("[I64(10), I64(10)]", [I64(1), I64(4)]), ("[I64(20), I64(10)]", [I64(0), I64(2)])]"#,
+                "run {run}"
+            );
+            assert!(sorter.current().is_none());
+            sorter.reset();
+        }
+    }
+
+    /// Records on both sides of a block's end keep their values, and a second run starts at the first block.
+    #[test]
+    fn records_in_many_blocks() {
+        let mut sorter = Sorter::new(0, SortKeys::Group(1));
+        let records = 2 * BLOCK as i64 + 1;
+        for run in 0..2 {
+            for i in 0..records {
+                for value in [-i, i, i + 1] {
+                    sorter.push(ValueRef::I64(value));
+                }
+                sorter.end_record(2);
+            }
+            assert!(sorter.sort().unwrap(), "run {run}");
+            for i in (0..records).rev() {
+                let fields = sorter.current().unwrap();
+                assert!(
+                    matches!(fields, [ValueRef::I64(a), ValueRef::I64(b)] if *a == i && *b == i + 1),
+                    "run {run}, record {i}: {fields:?}"
+                );
+                assert_eq!(sorter.advance(), i > 0);
+            }
+            sorter.reset();
+        }
+    }
+
+    /// ORDER BY one key down and one up over several blocks: ties keep their insertion order, and a JSON key in a
+    /// later block is refused.
+    #[test]
+    fn orders_records_in_many_blocks() {
+        let order = |desc| SortOrder {
+            desc,
+            nulls_first: false,
+        };
+        let mut sorter = Sorter::new(0, SortKeys::Order(vec![order(true), order(false)]));
+        let records = 2 * BLOCK as i64 + 1;
+        // Seven values of the first key and three of the second, so that many records tie on both
+        let keys = |i: i64| (i % 7, i % 3);
+        let insert = |sorter: &mut Sorter, i: i64| {
+            let (a, b) = keys(i);
+            for value in [a, b, i] {
+                sorter.push(ValueRef::I64(value));
+            }
+            sorter.end_record(3);
+        };
+        (0..records).for_each(|i| insert(&mut sorter, i));
+        assert!(sorter.sort().unwrap());
+        let mut expected: Vec<i64> = (0..records).collect();
+        expected.sort_by_key(|&i| (-keys(i).0, keys(i).1, i));
+        for (i, fields) in expected.into_iter().zip(sorter.records()) {
+            let (a, b) = keys(i);
+            assert!(
+                matches!(fields, [ValueRef::I64(x), ValueRef::I64(y), ValueRef::I64(z)]
+                    if (*x, *y, *z) == (a, b, i)),
+                "record {i}: {fields:?}"
+            );
+        }
+
+        sorter.reset();
+        (0..records).for_each(|i| insert(&mut sorter, i));
+        for value in [ValueRef::Json(&[1]), ValueRef::I64(0), ValueRef::I64(0)] {
+            sorter.push(value);
+        }
+        sorter.end_record(3);
+        assert!(sorter.sort().is_err());
+    }
+
+    /// A record with no fields still counts.
+    #[test]
+    fn records_without_fields() {
+        let mut sorter = Sorter::new(0, SortKeys::Group(0));
+        assert!(!sorter.sort().unwrap());
+        sorter.end_record(0);
+        sorter.end_record(0);
+        assert!(sorter.sort().unwrap());
+        assert_eq!(sorter.records().count(), 2);
+        assert!(sorter.current().is_some_and(<[_]>::is_empty));
+        assert!(sorter.advance() && !sorter.advance());
+    }
 }

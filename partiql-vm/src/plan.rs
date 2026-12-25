@@ -1258,33 +1258,28 @@ impl<'vm> QueryIterator<'vm> {
                             copy_value_ref_to_bank(value, bank),
                         )
                     };
-                    let mut fields = Vec::with_capacity(count);
-                    let mut keys = Vec::with_capacity(group_keys);
-                    for (i, reg) in regs[start..start + count].iter().enumerate() {
-                        // A GROUP BY key is grouped by its `eqg` key (made in scratch, then
-                        // copied); an ORDER BY key has its variants decoded however nested,
-                        // and another value read as one its own; the VM has no type for some
-                        if i < group_keys {
-                            match crate::compare::eqg_key(*reg, &banks[1]) {
-                                Ok(key) => keys.push(copy(key)),
-                                Err(e) => return Some(Err(e)),
-                            }
+                    let row = &regs[start..start + count];
+                    // A GROUP BY key is grouped by its `eqg` key (made in scratch, then copied)
+                    for reg in &row[..group_keys] {
+                        match crate::compare::eqg_key(*reg, &banks[1]) {
+                            Ok(key) => sorter.push(copy(key)),
+                            Err(e) => return Some(Err(e)),
                         }
+                    }
+                    for (i, reg) in row.iter().enumerate() {
+                        // An ORDER BY key has its variants decoded however nested, and another
+                        // value read as one its own; the VM has no type for some
                         let value = match (i < order_keys, i < decoded) {
                             (true, _) => variant::lower_deep(*reg, &banks[1]),
                             (false, true) => variant::lower(*reg, &banks[1]),
                             (false, false) => Ok(*reg),
                         };
-                        let value = match value {
-                            Ok(value) => value,
+                        match value {
+                            Ok(value) => sorter.push(copy(value)),
                             Err(e) => return Some(Err(e)),
-                        };
-                        fields.push(copy(value));
+                        }
                     }
-                    sorter.insert(crate::sorter::SorterRecord {
-                        fields,
-                        group_keys: keys,
-                    });
+                    sorter.end_record(count);
                 }
 
                 Inst::SorterReset { sorter_id } => {
