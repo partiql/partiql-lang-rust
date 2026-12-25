@@ -727,11 +727,18 @@ picks others. If none are found (a container without a CA bundle), HTTPS fails w
 certificates found in the OS's store`: install one (`ca-certificates`) or set
 `SSL_CERT_FILE`. They are loaded once per process.
 
-A join reads its inner side once per outer row. `stdin()`, `exec()` and `curl()` read their
-source only once, and replay its bytes for a later read: `exec()` and `curl()` within the
-statement, `stdin()` for the whole process. They keep up to 64 MiB for this; past that, or
-if the first read stopped early (`LIMIT`), a second read is an error. Load such a source
-into a table first to read it more than once (`CREATE TABLE t AS (SELECT * FROM stdin())`).
+A `LEFT`, `INNER` or `RIGHT JOIN` whose `ON` has an equality between its two sides is a hash
+join, and reads each side a few times. The right side must not refer to the left one, and a
+condition before the equality must not read both sides or have a subquery. Every other join is
+a nested loop, which reads its inner side once per outer row and can take very long on large
+tables. That includes `FULL JOIN` and a join written as `FROM t, s WHERE t.a = s.a`, so write
+that one as `FROM t JOIN s ON t.a = s.a`.
+
+`stdin()`, `exec()` and `curl()` read their source only once, and replay its bytes for a later
+read: `exec()` and `curl()` within the statement, `stdin()` for the whole process. They keep up
+to 64 MiB for this; past that, or if the first read stopped early (`LIMIT`), a second read is
+an error. Load such a source into a table first to read it more than once (`CREATE TABLE t AS
+(SELECT * FROM stdin())`).
 
 ### Queries run commands
 
