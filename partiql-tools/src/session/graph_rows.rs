@@ -183,8 +183,8 @@ fn measure(row: &[u8], cursor: &mut usize, depth: u32) -> Option<Size> {
             Scalar::Str(s) => size.text += s.len(),
             Scalar::Bytes(b) => size.text += b.len(),
             Scalar::Json(json) => size.text += json.view().as_bytes().len(),
-            Scalar::Date(d) => drop(date_to_value(d)?),
-            Scalar::Timestamp(t) => drop(timestamp_to_value(t)?),
+            Scalar::Date(d) if date_to_value(d).is_none() => return None,
+            Scalar::Timestamp(t) if timestamp_to_value(t).is_none() => return None,
             _ => {}
         },
     }
