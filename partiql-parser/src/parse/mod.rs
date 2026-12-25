@@ -4426,38 +4426,67 @@ mod tests {
 
         #[test]
         fn drop_table() {
-            for (q, name, behavior) in [
-                ("DROP TABLE t", "t", None),
+            for (q, name, if_exists, behavior) in [
+                ("DROP TABLE t", "t", false, None),
                 (
                     "drop table t restrict",
                     "t",
+                    false,
                     Some(ast::DropBehavior::Restrict),
                 ),
                 (
                     "DROP TABLE t CASCADE",
                     "t",
+                    false,
                     Some(ast::DropBehavior::Cascade),
                 ),
-                ("DROP TABLE restrict", "restrict", None),
+                ("DROP TABLE restrict", "restrict", false, None),
                 (
                     "DROP TABLE drop RESTRICT",
                     "drop",
+                    false,
                     Some(ast::DropBehavior::Restrict),
                 ),
-                (r#"DROP TABLE "My t""#, "My t", None),
+                (r#"DROP TABLE "My t""#, "My t", false, None),
+                ("DROP TABLE IF EXISTS t", "t", true, None),
+                (
+                    "drop table if exists t restrict",
+                    "t",
+                    true,
+                    Some(ast::DropBehavior::Restrict),
+                ),
+                // Words of the statement that name a table
+                ("DROP TABLE if", "if", false, None),
+                ("DROP TABLE exists", "exists", false, None),
+                (
+                    "DROP TABLE if RESTRICT",
+                    "if",
+                    false,
+                    Some(ast::DropBehavior::Restrict),
+                ),
+                ("DROP TABLE IF EXISTS if", "if", true, None),
+                ("DROP TABLE IF EXISTS restrict", "restrict", true, None),
             ] {
                 let ast::Statement::Ddl(ast::DdlOp::DropTable(drop)) = parse!(q).node else {
                     panic!("{q}");
                 };
                 assert_eq!(
-                    (drop.table_name.value.as_str(), drop.behavior),
-                    (name, behavior)
+                    (
+                        drop.table_name.value.as_str(),
+                        drop.if_exists,
+                        drop.behavior
+                    ),
+                    (name, if_exists, behavior)
                 );
                 round_trip(q);
             }
             for q in [
                 "DROP TABLE",
-                "DROP TABLE IF EXISTS t",
+                "DROP TABLE IF EXISTS",
+                "DROP TABLE IF t",
+                "DROP TABLE IF NOT EXISTS t",
+                "DROP TABLE t IF EXISTS",
+                r#"DROP TABLE "IF" EXISTS t"#,
                 "DROP TABLE t, u",
                 "DROP TABLE s.t",
                 "DROP TABLE t RESTRICT CASCADE",
@@ -4465,7 +4494,7 @@ mod tests {
             ] {
                 assert!(parse_partiql(q).is_err(), "{q}");
             }
-            let script = "DROP TABLE t; SELECT drop, restrict FROM drop; DROP TABLE u RESTRICT";
+            let script = "DROP TABLE t; SELECT if, exists FROM drop; DROP TABLE IF EXISTS u";
             let parsed = super::super::parse_partiql_statements(script);
             assert_eq!(parsed.expect("a script").statements.len(), 3);
         }

@@ -503,14 +503,19 @@ cannot yet.
 
 #### DROP TABLE
 
-`DROP TABLE t [RESTRICT]` removes a table and its rows. `DROP TABLE t` means the same as with
-RESTRICT: a table that a property graph reads stays, and the error names the graph. Drop the graph
-first. `CASCADE` and `IF EXISTS` are not supported. The name is free for a new table. The file does
-not get smaller, as after a DELETE.
+`DROP TABLE [IF EXISTS] t [RESTRICT]` removes a table and its rows. `DROP TABLE t` means the same as
+with RESTRICT: a table that a property graph reads stays, and the error names the graph. Drop the
+graph first. `CASCADE` is not supported. The name is free for a new table. The file does not get
+smaller, as after a DELETE.
 
-The first DROP TABLE, or UPDATE or DELETE that changes a row, stamps the file with schema version 6,
-so an older pqlite refuses to open it. An older pqlite that already has the file open does not count
-the writes, so it can keep using a graph from before the change. Close it first.
+With `IF EXISTS`, a table that does not exist is not an error, and the file does not change. The Ion
+output is then `{dropped_table: null}`. A system table or the name of a property graph is still an
+error. `IF EXISTS` is an extension: SQL:2023 does not have it.
+
+The first DROP TABLE that removes a table, or UPDATE or DELETE that changes a row, stamps the file
+with schema version 6, so an older pqlite refuses to open it. An older pqlite that already has the
+file open does not count the writes, so it can keep using a graph from before the change. Close it
+first.
 
 ### Property graphs over tables
 
