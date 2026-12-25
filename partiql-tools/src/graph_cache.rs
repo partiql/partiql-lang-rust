@@ -5,10 +5,10 @@
 //!
 //! Decoding a stored graph parses its whole row and builds its index again, which takes most of a
 //! second at a million edges. The cache keeps each decoded graph by where it is stored: its open
-//! database, table and row, where it starts in the row, and the LMDB transaction whose snapshot
-//! the row was read from. Any commit to a database gives it a new transaction id, so a commit
-//! drops every entry of that database, made in this process or another one. A session also drops
-//! them itself when it commits a write.
+//! database, table and row, where it starts in the row, and how many times the table had been
+//! written to in the snapshot the row was read from ([`crate::storage::HeedDB::table_writes`]). So
+//! a write to a table, made in this process or another one, drops the entries of that table. A
+//! session also drops every entry itself when it commits a write.
 //!
 //! # Property graphs
 //!
@@ -78,18 +78,18 @@ impl GraphPlace {
     }
 }
 
-/// A stored graph as read in one snapshot: its place and the commit id the snapshot holds. A
-/// commit gives a new id, so it makes every key of the older snapshot unreachable.
+/// A stored graph as read in one snapshot: its place, and the write count of its table there. A
+/// write to the table makes every key with the older count unreachable.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GraphKey {
     place: GraphPlace,
-    txn: u64,
+    writes: u64,
 }
 
 impl GraphKey {
-    /// The graph at `place`, as read in the snapshot of commit `txn`.
-    pub fn new(place: GraphPlace, txn: u64) -> Self {
-        GraphKey { place, txn }
+    /// The graph at `place`, as read in a snapshot with `writes` writes to its table.
+    pub fn new(place: GraphPlace, writes: u64) -> Self {
+        GraphKey { place, writes }
     }
 }
 
@@ -178,10 +178,10 @@ struct Entry {
 
 #[derive(Default)]
 struct Inner {
-    /// Per database, the transaction every stored graph of it was read in; those of older ones
-    /// are gone. Each database counts its transactions on its own. One 16-byte entry stays per
-    /// database the cache has seen: a pqlite session opens one, so this does not grow with use.
-    txns: HashMap<u64, u64>,
+    /// The write count that every stored graph of a table was read at, by database and table.
+    /// Those of a lower count are gone. An entry stays for each table that a stored graph was
+    /// read from, until the database closes.
+    writes: HashMap<(u64, Arc<str>), u64>,
     entries: HashMap<Key, Entry>,
     /// Entries by last use, oldest first.
     by_use: BTreeMap<u64, Key>,
@@ -192,24 +192,22 @@ struct Inner {
 }
 
 impl Inner {
-    /// Drops every stored graph of `key`'s database if `key`'s transaction is newer than theirs.
-    /// Returns whether entries of that transaction may be kept: not for one older than the
-    /// database's entries.
-    fn at_txn(&mut self, key: &GraphKey) -> bool {
-        let (db, txn) = (key.place.db, key.txn);
-        let seen = self.txns.get(&db).copied().unwrap_or(0);
-        if txn > seen {
-            if seen > 0 {
-                self.drop_stored(db);
+    /// Drops every stored graph of `key`'s table if `key` was read after a later write than they
+    /// were. Returns whether `key`'s graph may be kept: not if it is older than they are.
+    fn at_writes(&mut self, key: &GraphKey) -> bool {
+        let GraphPlace { db, table, .. } = &key.place;
+        let seen = self.writes.insert((*db, Arc::clone(table)), key.writes);
+        match seen {
+            Some(seen) if seen > key.writes => {
+                self.writes.insert((*db, Arc::clone(table)), seen);
+                return false;
             }
-            self.txns.insert(db, txn);
+            Some(seen) if seen < key.writes => self.drop_where(
+                |k| matches!(k, Key::Stored(k) if k.place.db == *db && k.place.table == *table),
+            ),
+            _ => {}
         }
-        txn >= seen
-    }
-
-    /// Drops every stored graph of database `db`.
-    fn drop_stored(&mut self, db: u64) {
-        self.drop_where(|key| matches!(key, Key::Stored(k) if k.place.db == db));
+        true
     }
 
     fn drop_where(&mut self, gone: impl Fn(&Key) -> bool) {
@@ -323,7 +321,7 @@ impl GraphCache {
         let entry_key = Key::Stored(key.clone());
         let found = {
             let mut inner = self.lock();
-            match inner.at_txn(key) {
+            match inner.at_writes(key) {
                 true => inner.entries.get(&entry_key).and_then(|e| match &e.kept {
                     Kept::Stored { cached, head } => {
                         let same = stored.len() >= cached.stored_bytes
@@ -350,14 +348,14 @@ impl GraphCache {
 
     /// Keeps `cached`, decoded from `stored` (its bytes in the row), at `key`, dropping the least
     /// recently used entries to fit the cap. A graph larger than the cap is not kept, and neither
-    /// is one read in a transaction older than the entries'.
+    /// is one read before a write to its table that the entries were read after.
     pub fn insert(&self, key: GraphKey, stored: &[u8], cached: CachedGraph) {
         let size = estimated_bytes(cached.stored_bytes, cached.units);
         if size > self.cap {
             return;
         }
         let mut inner = self.lock();
-        if !inner.at_txn(&key) {
+        if !inner.at_writes(&key) {
             return;
         }
         let mut head = [0u8; HEAD_BYTES];
@@ -420,7 +418,7 @@ impl GraphCache {
     /// Drops every graph of database `db`, as when it closes.
     pub fn drop_db(&self, db: u64) {
         let mut inner = self.lock();
-        inner.txns.remove(&db);
+        inner.writes.retain(|(of, _), _| *of != db);
         inner.drop_where(|key| match key {
             Key::Stored(k) => k.place.db == db,
             Key::Built { db: of, .. } => *of == db,
@@ -493,8 +491,8 @@ mod tests {
         VmGraph::try_from_simple(&b.build().expect("graph")).expect("vm graph")
     }
 
-    fn key(row: u64, txn: u64) -> GraphKey {
-        GraphKey::new(GraphPlace::new(1, Arc::from("t"), row, 1), txn)
+    fn key(row: u64, writes: u64) -> GraphKey {
+        GraphKey::new(GraphPlace::new(1, Arc::from("t"), row, 1), writes)
     }
 
     fn cached(units: usize, stored_bytes: usize) -> CachedGraph {
@@ -532,16 +530,21 @@ mod tests {
         );
         assert!(
             cache.get(&at(2, "t", 1), STORED, |_| true).is_none(),
-            "another database, with the same table, row and commit id"
+            "another database, with the same table, row and write count"
         );
         assert_eq!(cache.hits_and_misses(), (1, 5));
         assert_eq!(cache.bytes(), estimated_bytes(STORED.len(), 3));
     }
 
-    /// A newer transaction drops every entry; an older one neither finds nor keeps any.
+    /// A later write drops the table's entries; an older snapshot neither finds nor keeps any. A
+    /// table that a pqlite without write counts made has 0.
     #[test]
-    fn a_newer_transaction_drops_entries() {
+    fn a_later_write_drops_entries() {
         let cache = GraphCache::new(1 << 20);
+        cache.insert(key(0, 0), STORED, cached(3, STORED.len()));
+        assert!(cache.get(&key(0, 0), STORED, |_| true).is_some());
+        assert!(cache.get(&key(0, 5), STORED, |_| true).is_none());
+        assert!(cache.is_empty());
         cache.insert(key(0, 5), STORED, cached(3, STORED.len()));
         cache.insert(key(1, 5), STORED, cached(3, STORED.len()));
         assert_eq!(cache.len(), 2);
@@ -602,26 +605,29 @@ mod tests {
         assert!(off.is_empty());
     }
 
-    /// Each database's commit ids are its own: a newer commit in one drops only its entries, and
-    /// a database at lower ids is still kept.
+    /// Each table's write count is its own: a write to one drops only its entries, and a table of
+    /// another database with a lower count is still kept.
     #[test]
-    fn commit_ids_are_per_database() {
+    fn write_counts_are_per_table() {
         let cache = GraphCache::new(1 << 20);
         let in_db =
-            |db: u64, txn: u64| GraphKey::new(GraphPlace::new(db, Arc::from("t"), 0, 1), txn);
+            |db: u64, writes: u64| GraphKey::new(GraphPlace::new(db, Arc::from("t"), 0, 1), writes);
+        let other_table = GraphKey::new(GraphPlace::new(2, Arc::from("u"), 0, 1), 1);
+        cache.insert(other_table.clone(), STORED, cached(3, STORED.len()));
         cache.insert(in_db(1, 50), STORED, cached(3, STORED.len()));
         cache.insert(in_db(2, 5), STORED, cached(3, STORED.len()));
-        assert_eq!(cache.len(), 2, "database 2's lower id is kept");
+        assert_eq!(cache.len(), 3, "database 2's lower count is kept");
         assert!(cache.get(&in_db(2, 6), STORED, |_| true).is_none());
         assert!(
             cache.get(&in_db(1, 50), STORED, |_| true).is_some(),
             "database 1 keeps its entry"
         );
-        assert_eq!(cache.len(), 1);
+        assert!(cache.get(&other_table, STORED, |_| true).is_some());
+        assert_eq!(cache.len(), 2);
         cache.insert(in_db(2, 4), STORED, cached(3, STORED.len()));
         assert_eq!(
             cache.len(),
-            1,
+            2,
             "an older snapshot of database 2 is not kept"
         );
     }

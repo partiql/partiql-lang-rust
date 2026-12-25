@@ -306,10 +306,9 @@ fn read_claimed(
     claim: Claim,
 ) -> Result<(Arc<VmGraph>, usize), DeserializeError> {
     let start = *cursor;
-    // Only a known snapshot can be cached
     let key = place
-        .zip(origin.and_then(|o| o.txn))
-        .map(|(p, t)| GraphKey::new(p, t));
+        .zip(origin)
+        .map(|(place, origin)| GraphKey::new(place, origin.writes));
     if let (Some(key), Some(cache)) = (&key, graphs.cache()) {
         let stored = bytes.get(start..).unwrap_or_default();
         // A hit that does not fit is a miss, counted as one, so the decode stops where it would
@@ -951,19 +950,19 @@ mod tests {
         );
     }
 
-    /// Reads `buf`'s graph as stored at row `row` of table `t` in snapshot `txn`.
+    /// Reads `buf`'s graph as stored at row `row` of table `t` with the write count `writes`.
     fn read_at(
         buf: &[u8],
         graphs: &GraphRead,
         row: u64,
-        txn: Option<u64>,
+        writes: u64,
     ) -> Result<Arc<VmGraph>, DeserializeError> {
         let table: Arc<str> = Arc::from("t");
         let origin = RowOrigin {
             db: 1,
             table: &table,
             row,
-            txn,
+            writes,
         };
         let mut cursor = 1;
         let g = read_graph(buf, &mut cursor, 0, graphs, Some(origin))?;
@@ -975,20 +974,20 @@ mod tests {
         Ok(g)
     }
 
-    /// Reads in one statement, each a row and a snapshot. A statement charges each stored graph
+    /// Reads in one statement, each a row and its table's write count. A statement charges each stored graph
     /// once, and `used()` and the stop point are the same with and without the cache.
     fn statement(
         buf: &[u8],
         budget: usize,
         cache: Option<&Arc<GraphCache>>,
-        reads: &[(u64, Option<u64>)],
+        reads: &[(u64, u64)],
     ) -> (usize, Option<usize>) {
         let mut graphs = GraphRead::new(budget);
         if let Some(cache) = cache {
             graphs = graphs.with_cache(Arc::clone(cache));
         }
-        let failed = reads.iter().position(|&(row, txn)| {
-            read_at(buf, &graphs, row, txn)
+        let failed = reads.iter().position(|&(row, writes)| {
+            read_at(buf, &graphs, row, writes)
                 .map(|g| assert_eq!(*g, *vm(&sample())))
                 .is_err()
         });
@@ -1001,8 +1000,7 @@ mod tests {
         let buf = encode(&vm(&sample()));
         let cache = Arc::new(GraphCache::new(1 << 20));
         // A join's inner side: rows 0 and 1, read again for each of 3 outer rows
-        let join: Vec<(u64, Option<u64>)> =
-            (0..3).flat_map(|_| [(0, Some(7)), (1, Some(7))]).collect();
+        let join: Vec<(u64, u64)> = (0..3).flat_map(|_| [(0, 7), (1, 7)]).collect();
         for budget in [
             usize::MAX,
             2 * SAMPLE_UNITS,
@@ -1031,7 +1029,7 @@ mod tests {
         // A hit whose units are more than what is left is a miss, with the decode's stop point
         let (hits, misses) = cache.hits_and_misses();
         assert_eq!(
-            statement(&buf, SAMPLE_UNITS - 1, Some(&cache), &[(0, Some(7))]),
+            statement(&buf, SAMPLE_UNITS - 1, Some(&cache), &[(0, 7)]),
             (SAMPLE_UNITS, Some(0))
         );
         assert_eq!(
@@ -1039,28 +1037,15 @@ mod tests {
             (hits, misses + 1),
             "found, but too large: counted as the miss it is"
         );
-        // A newer snapshot of the same place is charged once, as a commit from another process
+        // A newer snapshot of the same place is charged once, as a write from another process
         // between a join's rescans must not charge again, and is cached apart
         assert_eq!(
-            statement(
-                &buf,
-                usize::MAX,
-                Some(&cache),
-                &[(0, Some(7)), (0, Some(8))]
-            ),
+            statement(&buf, usize::MAX, Some(&cache), &[(0, 7), (0, 8)]),
             (SAMPLE_UNITS, None)
         );
-        // With no known snapshot, nothing is cached, and each place is still charged once
-        let none: Vec<(u64, Option<u64>)> = (0..3).flat_map(|_| [(0, None), (1, None)]).collect();
-        let fresh = Arc::new(GraphCache::new(1 << 20));
-        assert_eq!(
-            statement(&buf, 2 * SAMPLE_UNITS, Some(&fresh), &none),
-            (2 * SAMPLE_UNITS, None)
-        );
-        assert!(fresh.is_empty());
         let (hits, _) = cache.hits_and_misses();
         assert_eq!(
-            statement(&buf, usize::MAX, Some(&cache), &[(0, Some(7))]),
+            statement(&buf, usize::MAX, Some(&cache), &[(0, 7)]),
             (SAMPLE_UNITS, None)
         );
         assert_eq!(
@@ -1083,10 +1068,10 @@ mod tests {
             if let Some(cache) = &cache {
                 graphs = graphs.with_cache(Arc::clone(cache));
             }
-            read_at(&small, &graphs, 0, Some(7)).expect("first read");
-            read_at(&small, &graphs, 0, Some(7)).expect("a rescan of the same bytes");
+            read_at(&small, &graphs, 0, 7).expect("first read");
+            read_at(&small, &graphs, 0, 7).expect("a rescan of the same bytes");
             assert_eq!(graphs.used(), SAMPLE_UNITS);
-            let err = read_at(&big, &graphs, 0, Some(8)).expect_err("the row was rewritten");
+            let err = read_at(&big, &graphs, 0, 8).expect_err("the row was rewritten");
             assert!(matches!(err, DeserializeError::StoredGraphChanged), "{err}");
             assert_eq!(
                 err.to_string(),
@@ -1097,22 +1082,17 @@ mod tests {
                 SAMPLE_UNITS,
                 "a claimed place charges nothing new"
             );
-            // Also with no known snapshot, where nothing is cached
-            let graphs = GraphRead::new(usize::MAX);
-            read_at(&small, &graphs, 1, None).expect("first read");
-            let err = read_at(&big, &graphs, 1, None).expect_err("rewritten");
-            assert!(matches!(err, DeserializeError::StoredGraphChanged), "{err}");
         }
 
         // The rewritten graph is already cached, so the read finds it: the hit must fit the first
         // charge too, and is refused rather than returned
         let cache = Arc::new(GraphCache::new(1 << 20));
         let other = GraphRead::new(usize::MAX).with_cache(Arc::clone(&cache));
-        read_at(&big, &other, 0, Some(8)).expect("another statement caches the big graph");
+        read_at(&big, &other, 0, 8).expect("another statement caches the big graph");
         let graphs = GraphRead::new(usize::MAX).with_cache(Arc::clone(&cache));
-        read_at(&small, &graphs, 0, Some(7)).expect("first read, at the older snapshot");
+        read_at(&small, &graphs, 0, 7).expect("first read, at the older snapshot");
         let (hits, misses) = cache.hits_and_misses();
-        let err = read_at(&big, &graphs, 0, Some(8)).expect_err("the cached big graph is refused");
+        let err = read_at(&big, &graphs, 0, 8).expect_err("the cached big graph is refused");
         assert!(matches!(err, DeserializeError::StoredGraphChanged), "{err}");
         assert_eq!(
             cache.hits_and_misses(),
@@ -1140,7 +1120,7 @@ mod tests {
         assert!(!graphs.admit_hit(Claim::Pending, SAMPLE_UNITS + 1));
         assert_eq!(graphs.used(), 0, "a pending hit charges nothing");
         // A read that finds the place pending decodes and charges nothing
-        read_at(&buf, &graphs, 0, None).expect("pending read");
+        read_at(&buf, &graphs, 0, 0).expect("pending read");
         assert_eq!(graphs.used(), 0);
         graphs.settle(&place, Some(SAMPLE_UNITS));
         assert_eq!(graphs.claim(&place), Claim::Charged(SAMPLE_UNITS));
@@ -1155,15 +1135,15 @@ mod tests {
         let empty = encode(&vm(&ring(0)));
         let graphs = GraphRead::new(0);
         for row in 0..1000 {
-            read_at(&empty, &graphs, row, None).expect("an empty graph needs no units");
+            read_at(&empty, &graphs, row, 0).expect("an empty graph needs no units");
         }
         assert_eq!((graphs.used(), graphs.claimed()), (0, 0));
         let buf = encode(&vm(&sample()));
         let graphs = GraphRead::new(usize::MAX);
-        read_at(&buf, &graphs, 0, None).expect("decodes");
-        read_at(&buf, &graphs, 1, None).expect("decodes");
+        read_at(&buf, &graphs, 0, 0).expect("decodes");
+        read_at(&buf, &graphs, 1, 0).expect("decodes");
         assert_eq!(graphs.claimed(), 2, "graphs that charge are recorded");
-        read_at(&buf, &graphs, 0, None).expect("again");
+        read_at(&buf, &graphs, 0, 0).expect("again");
         assert_eq!(graphs.claimed(), 2);
     }
 
@@ -1173,9 +1153,9 @@ mod tests {
         let buf = encode(&vm(&sample()));
         let cache = Arc::new(GraphCache::new(1 << 20));
         let graphs = GraphRead::new(usize::MAX).with_cache(Arc::clone(&cache));
-        let first = read_at(&buf, &graphs, 0, Some(1)).expect("decodes");
+        let first = read_at(&buf, &graphs, 0, 1).expect("decodes");
         let graphs = GraphRead::new(usize::MAX).with_cache(Arc::clone(&cache));
-        let again = read_at(&buf, &graphs, 0, Some(1)).expect("hit");
+        let again = read_at(&buf, &graphs, 0, 1).expect("hit");
         assert!(Arc::ptr_eq(&first, &again), "the cached graph");
         assert_eq!(graphs.used(), SAMPLE_UNITS);
         assert_eq!(cache.hits_and_misses(), (1, 1));
@@ -1188,7 +1168,7 @@ mod tests {
             db: 1,
             table: &table,
             row: 0,
-            txn: Some(1),
+            writes: 1,
         };
         let mut cursor = field + 1;
         read_graph(&row, &mut cursor, 0, &graphs, Some(origin)).expect("decodes");
@@ -1197,7 +1177,7 @@ mod tests {
 
         let off = Arc::new(GraphCache::new(0));
         let graphs = GraphRead::new(usize::MAX).with_cache(Arc::clone(&off));
-        read_at(&buf, &graphs, 0, Some(1)).expect("decodes");
+        read_at(&buf, &graphs, 0, 1).expect("decodes");
         assert!(off.is_empty());
     }
 
