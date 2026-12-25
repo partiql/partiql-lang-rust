@@ -98,6 +98,9 @@ pub(crate) type PropertyGraphs = HashMap<EntryId, Arc<VmGraph>>;
 /// Reads one property graph: a single row that is the graph.
 struct PropertyGraphSource {
     graph: Arc<VmGraph>,
+    /// Keeps the statement's [`GraphRead`] until the query ends, since that is when the indexes
+    /// the query added to the graph are counted.
+    _graphs: Arc<GraphRead>,
     done: bool,
 }
 
@@ -199,6 +202,7 @@ impl ExecutionCatalog for HeedExecutionCatalog {
         if let Some(graph) = self.property_graphs.get(&entry_id) {
             return Ok(Box::new(PropertyGraphSource {
                 graph: Arc::clone(graph),
+                _graphs: Arc::clone(&self.graphs),
                 done: false,
             }));
         }

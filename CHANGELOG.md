@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- pqlite (EXPERIMENTAL): `--graph-cache-bytes` also counts the indexes that queries add to a kept graph, and counts a kept property graph at about the memory it takes.
 - partiql-value (EXPERIMENTAL): a graph finds the edges of a node with one label without a hash lookup, and usually keeps less memory. Results and `used()` are unchanged ([#994](https://github.com/partiql/partiql-lang-rust/pull/994)).
 - pqlite (EXPERIMENTAL): a session keeps the property graphs it builds within `--graph-cache-bytes`, and builds one again only when its tables or its definition change ([#993](https://github.com/partiql/partiql-lang-rust/pull/993)).
 - partiql-graph (EXPERIMENTAL): a count of the matches of a path pattern counts its last step as soon as a path reaches it, and no longer keeps those paths. Results and `used()` are unchanged ([#992](https://github.com/partiql/partiql-lang-rust/pull/992)).
@@ -147,6 +148,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- partiql-value, partiql-graph (EXPERIMENTAL): `GraphTopology::heap_bytes` and `SeedIndexes::heap_bytes` give about how much memory a graph's structure and its indexes take.
 - partiql-graph (EXPERIMENTAL): `plan::TripleStepMatch::has_no_where` tells an engine whether expanding a step evaluates no WHERE ([#994](https://github.com/partiql/partiql-lang-rust/pull/994)).
 - partiql-graph (EXPERIMENTAL): `GraphHost::proven_where` and `kernel::proven_where` give an engine one test for a proven WHERE, to run at every node of a scan ([#991](https://github.com/partiql/partiql-lang-rust/pull/991)).
 - partiql-value: `Tuple::attr_position`, `Tuple::value_at` and `GraphTopology::labeled_nodes` ([#987](https://github.com/partiql/partiql-lang-rust/pull/987)).

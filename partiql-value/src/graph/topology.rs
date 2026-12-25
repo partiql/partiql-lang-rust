@@ -284,6 +284,22 @@ impl GraphTopology {
     pub(super) fn order(&self) -> &CanonicalOrder {
         &self.order
     }
+
+    /// The heap memory it holds, in bytes, without what the allocator adds (EXPERIMENTAL).
+    pub fn heap_bytes(&self) -> usize {
+        size_of_val(&*self.ids)
+            + size_of_val(&*self.id_offsets)
+            + size_of_val(&*self.label_names)
+            + size_of_val(&*self.label_offsets)
+            + size_of_val(&*self.elem_label_offsets)
+            + size_of_val(&*self.elem_labels)
+            + size_of_val(&*self.label_node_offsets)
+            + size_of_val(&*self.label_nodes)
+            + size_of_val(&*self.ends)
+            + self.index.heap_bytes()
+            + self.order.heap_bytes()
+            + self.tally.heap_bytes()
+    }
 }
 
 impl Debug for GraphTopology {

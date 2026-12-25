@@ -136,6 +136,15 @@ pub struct PqliteSession {
     graphs: GraphSettings,
 }
 
+/// No other session can use the graphs kept from this one's open database, so they go with it.
+impl Drop for PqliteSession {
+    fn drop(&mut self) {
+        if let Some(db) = &self.db {
+            self.graphs.graph_cache().drop_db(db.id());
+        }
+    }
+}
+
 impl PqliteSession {
     /// Open the database at `db_path`, bootstrapping it to the current schema.
     pub fn open(db_path: &Path, debug: DebugFlags) -> Result<Self, Box<dyn std::error::Error>> {

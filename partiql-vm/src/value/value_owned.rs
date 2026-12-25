@@ -47,6 +47,47 @@ pub(crate) enum ValueOwned {
     Json(Box<[u8]>),
 }
 
+/// The memory of an allocation of `bytes`, with room for what an allocator adds.
+fn allocated(bytes: usize) -> usize {
+    match bytes {
+        0 => 0,
+        _ => bytes + bytes / 8 + 16,
+    }
+}
+
+impl ValueOwned {
+    /// About how much heap memory it holds, in bytes. A graph is shared, so it counts nothing.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            ValueOwned::Missing
+            | ValueOwned::Null
+            | ValueOwned::Bool(_)
+            | ValueOwned::I64(_)
+            | ValueOwned::F64(_)
+            | ValueOwned::Decimal(_)
+            | ValueOwned::Date(_)
+            | ValueOwned::Time(_)
+            | ValueOwned::Timestamp(_)
+            | ValueOwned::Interval(_)
+            | ValueOwned::Graph(_) => 0,
+            ValueOwned::String(s) => allocated(s.capacity()),
+            ValueOwned::Bytes(b) => allocated(b.capacity()),
+            ValueOwned::Variant(b, name) => allocated(b.capacity()) + allocated(name.capacity()),
+            ValueOwned::Json(b) => allocated(b.len()),
+            ValueOwned::List(items) | ValueOwned::Bag(items) => {
+                let own = allocated(items.capacity() * size_of::<ValueOwned>());
+                own + items.iter().map(ValueOwned::heap_bytes).sum::<usize>()
+            }
+            ValueOwned::Tuple(t) => {
+                let own = allocated(t.fields.capacity() * size_of::<TupleFieldOwned>());
+                let field =
+                    |f: &TupleFieldOwned| allocated(f.name.capacity()) + f.value.heap_bytes();
+                own + t.fields.iter().map(field).sum::<usize>()
+            }
+        }
+    }
+}
+
 impl fmt::Display for ValueOwned {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

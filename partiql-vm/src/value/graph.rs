@@ -21,6 +21,7 @@ use crate::arena::Arena;
 use crate::error::{EngineError, Result};
 use ordered_float::OrderedFloat;
 use partiql_graph::kernel::{NodePayloads, NodeProperty};
+use partiql_graph::seed::SeedIndexes;
 use partiql_graph_store::GraphStoreHandle;
 use partiql_value::{
     BindingsName, Derived, GElemRef, GNodeId, Graph, GraphPayload, GraphTopology, SimpleGraph,
@@ -115,6 +116,22 @@ impl VmGraph {
     /// The graph's ids, labels, edge ends, adjacency index and order.
     pub fn topology(&self) -> &Arc<GraphTopology> {
         &self.topology
+    }
+
+    /// About how much heap memory the graph holds, in bytes, without its
+    /// [`Self::index_bytes`]. This reads every payload.
+    pub fn heap_bytes(&self) -> usize {
+        let payloads = self.payloads.iter().flatten().map(ValueOwned::heap_bytes);
+        // The topology's large arrays grow and then shrink, and an allocator can keep one in a
+        // block of up to twice its size. That was measured at a third more over all of them.
+        let topology = self.topology.heap_bytes();
+        topology + topology / 2 + size_of_val(&*self.payloads) + payloads.sum::<usize>()
+    }
+
+    /// About how much heap memory the indexes that queries have built over this graph hold, in
+    /// bytes. They are kept with the graph, so this can grow with each query of it.
+    pub fn index_bytes(&self) -> usize {
+        SeedIndexes::heap_bytes(self)
     }
 
     /// Calls `f` with each element's position (the nodes, then the edges) and a view of its

@@ -25,7 +25,7 @@ use partiql_common::quote::quoted_name;
 use partiql_common::syntax::line_offset_tracker::LineOffsetTracker;
 use partiql_graph::materialize::{MaterializeError, Materializer};
 use partiql_logical::{ElementTableDef, LogicalStatement, PropertyGraphDef};
-use partiql_value::{BindingsName, GElemRef};
+use partiql_value::BindingsName;
 use partiql_vm::value::VmGraph;
 use partiql_vm::{
     CompilationContext, CompiledPlan, EngineError, EvaluationMode, ExecutionCatalog,
@@ -64,12 +64,6 @@ const ROW_BYTES_PER_UNIT: usize = 64;
 
 /// The word that a definition needs for its graph to depend on the clock, see [`reads_clock`].
 const CLOCK_WORD: &str = "timestamp";
-
-/// The memory a kept graph is counted at: this much for each unit its build charged, which covers
-/// an element, or one value and up to 64 bytes of text. A tuple in a tuple takes the most.
-const KEPT_BYTES_PER_UNIT: usize = 192;
-/// ... and this much for each label of each element, which units do not cover.
-const KEPT_BYTES_PER_LABEL: usize = 64;
 
 /// The name both the planner's and the VM's catalog have.
 const CATALOG_NAME: &str = "default";
@@ -386,7 +380,8 @@ fn built_bytes(text: &str, row: usize) -> usize {
 /// kept. The only clock that a definition reaches is today's date, which `JSON_VALUE ... RETURNING
 /// TIMESTAMP`, with or without a time zone, gives to a TIME: from the path when the query runs, or
 /// from a DEFAULT when it is planned. Both need the word TIMESTAMP in the text, so any definition
-/// with that word, in a string or a name too, counts.
+/// with that word, in a string or a name too, counts. The test
+/// `the_engine_reads_the_clock_in_known_places` lists the places that read a clock.
 fn reads_clock(text: &str) -> bool {
     text.to_ascii_lowercase().contains(CLOCK_WORD)
 }
@@ -688,24 +683,12 @@ impl Wanted {
                     units,
                     needed,
                 },
-                bytes: kept_bytes(&graph, units),
+                bytes: graph.heap_bytes(),
             };
             cache.insert_built(db.id(), name, built);
         }
         Ok(graph)
     }
-}
-
-/// The memory that `graph`, whose build charged `units`, is counted at while it is kept, with the
-/// indexes that matching adds to it. An estimate at or above what each shape of small rows was
-/// measured to take.
-fn kept_bytes(graph: &VmGraph, units: usize) -> usize {
-    let topology = graph.topology();
-    let elements = topology.nodes().map(GElemRef::Node);
-    let elements = elements.chain(topology.edges().map(GElemRef::Edge));
-    let labels: usize = elements.map(|e| topology.labels(e).len()).sum();
-    let labels = labels.saturating_mul(KEPT_BYTES_PER_LABEL);
-    labels.saturating_add(units.saturating_mul(KEPT_BYTES_PER_UNIT))
 }
 
 fn in_graph(name: &str, what: &str) -> Box<dyn std::error::Error> {
@@ -809,7 +792,11 @@ mod tests {
     };
     use crate::storage::PROPERTY_GRAPH_SCHEMA_VERSION;
     use partiql_json_item::ClockDate;
+    use partiql_parser::Parser;
     use partiql_value::DateTime;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
 
     /// Data that no message may repeat.
     const SECRET: &str = "sentinel-7f3a";
@@ -1480,11 +1467,14 @@ mod tests {
         let session = open("a.pqlite");
         assert_eq!(rows(&session, IDS), "[ 1 ]");
         assert_eq!(cache.hits_and_misses(), (0, 2));
+        drop(session);
 
         let session = open("b.pqlite");
         make(&session, 2);
         assert_eq!(rows(&session, IDS), "[ 2 ]");
-        assert_eq!(cache.hits_and_misses(), (0, 3));
+        assert_eq!((cache.hits_and_misses(), cache.len()), ((0, 3), 1));
+        drop(session);
+        assert!(cache.is_empty(), "a closed session leaves nothing");
     }
 
     #[test]
@@ -1698,13 +1688,16 @@ mod tests {
     }
 
     /// A kept graph's key says which rows its tables have only because no statement changes or
-    /// removes a row. If one of these runs now, [`TableVersion`](crate::storage::TableVersion)
-    /// must change with it.
+    /// removes a row. None of these parse. If one does now, even if it is then refused,
+    /// [`TableVersion`](crate::storage::TableVersion) may have to change with it.
     #[test]
     fn no_statement_changes_or_removes_rows() {
         let (_dir, session) = open_people();
         for statement in [
             "DROP TABLE person",
+            "DROP TABLE person RESTRICT",
+            "DROP TABLE person CASCADE",
+            "DROP TABLE IF EXISTS person",
             "DELETE FROM person",
             "DELETE FROM person AS p WHERE p.id = 1",
             "UPDATE person AS p SET p.id = 3 WHERE p.id = 1",
@@ -1714,11 +1707,120 @@ mod tests {
             "TRUNCATE TABLE person",
             "ALTER TABLE person RENAME TO people",
         ] {
+            assert!(
+                Parser::default().parse(statement).is_err(),
+                "{statement} parses now"
+            );
             assert!(run(&session, statement).is_err(), "{statement} runs now");
         }
-        assert_eq!(
-            rows(&session, "SELECT VALUE p.id FROM person AS p"),
-            "<< 1, 2 >>"
+    }
+
+    /// The places that can read a clock, by file: a statement that reaches a new one may give
+    /// another graph each time. If this fails, check that [`reads_clock`] is true for every
+    /// definition that reaches the new place, add a case to
+    /// `a_graph_that_reads_the_clock_is_not_kept`, and then change the list.
+    #[test]
+    fn the_engine_reads_the_clock_in_known_places() {
+        // Every crate that a query runs through
+        const CRATES: [&str; 13] = [
+            "partiql-parser",
+            "partiql-ast",
+            "partiql-ast-passes",
+            "partiql-catalog",
+            "partiql-common",
+            "partiql-logical",
+            "partiql-logical-planner",
+            "partiql-value",
+            "partiql-vm",
+            "partiql-graph",
+            "partiql-json",
+            "partiql-json-item",
+            "partiql-types",
+        ];
+        // Reads of the system's clock, and uses of the two functions and the field that hold one
+        const READS: [&str; 7] = [
+            "now_utc(",
+            "now_local(",
+            "current_local_offset(",
+            "SystemTime",
+            "UNIX_EPOCH",
+            "today_utc(",
+            "json_today",
+        ];
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut dirs: Vec<PathBuf> = CRATES.iter().map(|c| root.join(c).join("src")).collect();
+        let mut found = BTreeMap::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = fs::read_to_string(&path).unwrap();
+                    let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+                    let lines = code.lines().filter(|l| !l.trim_start().starts_with("//"));
+                    let count = lines
+                        .filter(|l| READS.iter().any(|r| l.contains(r)))
+                        .count();
+                    if count > 0 {
+                        let name = path.strip_prefix(&root).unwrap();
+                        found.insert(name.to_string_lossy().replace('\\', "/"), count);
+                    }
+                }
+            }
+        }
+        // `partiql-json` and `partiql-vm/src/json.rs` turn the clock's time into a date. Lowering
+        // reads it for a DEFAULT, and the plan's run for a path's TIME.
+        let known = [
+            ("partiql-json/src/ops/run.rs", 1),
+            ("partiql-logical-planner/src/lower/json.rs", 1),
+            ("partiql-logical/src/json.rs", 2),
+            ("partiql-value/src/datetime.rs", 2),
+            ("partiql-vm/src/json.rs", 1),
+            ("partiql-vm/src/plan.rs", 5),
+        ];
+        assert_eq!(found, known.map(|(f, n)| (f.to_string(), n)).into());
+    }
+
+    /// The indexes that queries add to a kept graph count, and the limit holds with them. A graph
+    /// that no longer fits is dropped, and the queries give the same rows.
+    #[test]
+    fn a_kept_graph_counts_the_indexes_that_queries_add() {
+        let (_dir, session) = open();
+        let row = |i: u32| format!("{{'id': {i}, 'name': 'person number {i}'}}");
+        let people: Vec<_> = (0..200).map(row).collect();
+        let create = format!(
+            "CREATE TABLE t AS (SELECT * FROM << {} >>)",
+            people.join(", ")
         );
+        run_each(&session, &[&create, CREATE_G]);
+        let by_name = "SELECT VALUE v.id FROM GRAPH_TABLE \
+                       (g MATCH (a WHERE a.name = 'person number 7') COLUMNS (a.id AS id)) AS v";
+        let cache = session.graphs.graph_cache();
+        assert_eq!(rows(&session, by_name), "<< 7 >>");
+        let graph = cache.bytes();
+        // the second query with a WHERE builds its index
+        assert_eq!(rows(&session, by_name), "<< 7 >>");
+        let with_index = cache.bytes();
+        assert!(
+            with_index > graph + 200 * "person number 7".len(),
+            "{with_index}"
+        );
+        assert_eq!(rows(&session, by_name), "<< 7 >>");
+        assert_eq!((cache.bytes(), cache.len()), (with_index, 1));
+
+        for (limit, kept) in [(with_index, 1), (with_index - 1, 0)] {
+            let session = PqliteSession {
+                db: session.db.clone(),
+                debug: DebugFlags::default(),
+                graphs: GraphSettings::default().with_graph_cache_bytes(limit),
+            };
+            for _ in 0..2 {
+                assert_eq!(rows(&session, by_name), "<< 7 >>");
+            }
+            assert_eq!(session.graphs.graph_cache().len(), kept, "{limit}");
+            assert_eq!(rows(&session, by_name), "<< 7 >>");
+            assert!(session.graphs.graph_cache().bytes() <= limit);
+        }
     }
 }
