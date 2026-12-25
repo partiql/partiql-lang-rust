@@ -336,6 +336,7 @@ fn several_batches_are_the_same() {
     for query in queries
         .iter()
         .chain([&IN_QUERIES[2], &IN_QUERIES[8], &FROM_QUERIES[0]])
+        .chain([&"SELECT VALUE [t.id, r.id, s.id] FROM t, r, r AS s WHERE <on>t.k = r.k AND r.v = s.v<no>"])
     {
         assert_same(query, &tables[..]);
     }
@@ -393,6 +394,24 @@ fn errors_are_the_same() {
         "SELECT VALUE [t.id, r.k] FROM t FULL JOIN r ON <on>1 / r.v = 1 AND r.k = t.id<no>",
         "SELECT VALUE [t.id, r.k] FROM t FULL JOIN r ON <on>4 / (t.id - 3) < 100 AND r.k = t.id<no>",
         "SELECT VALUE [t.id, r.k] FROM t FULL JOIN r ON <on>r.k = t.id AND 1 / r.v = 1<no>",
+        // The equality is in the WHERE
+        "SELECT VALUE [t.id, r.k] FROM t, r WHERE <on>r.k = t.id AND 1 / r.v = 1<no>",
+        "SELECT VALUE [t.id, r.k] FROM t, r WHERE <on>1 / r.v = 1 AND r.k = t.id<no>",
+        "SELECT VALUE [t.id, r.k] FROM t, r WHERE <on>r.k = 4 / (t.id - 3)<no>",
+        "SELECT VALUE [t.id, r.k, s.k] FROM t, r, r AS s WHERE <on>r.k = t.id AND 1 / s.v = 1<no>",
+        "SELECT VALUE [t.id, r.k, s.k] FROM t, r, r AS s WHERE <on>r.k = t.id AND s.k = 6 / r.v<no>",
+        // No row of the last source, so nothing evaluates the WHERE
+        "SELECT VALUE [t.id, r.k] FROM t, r, none AS s WHERE <on>t.k + 1 = r.k<no>",
+        "SELECT VALUE [t.id, r.k] FROM t, r, none AS s WHERE <on>1 / r.v = 1 AND r.k = t.id<no>",
+        "SELECT VALUE [t.id, r.k] FROM t, r, none AS s WHERE <on>4 / (t.id - 3) < 100 AND r.k = t.id<no>",
+        // No pair of the first two sources is left, and strict mode refuses what reads the last one
+        "SELECT VALUE [t.id, i] FROM t, r, t AS s AT i WHERE <on>r.k = t.id + 100<no>",
+        "SELECT VALUE [t.id, s.absent] FROM t, r, r AS s WHERE <on>r.k = t.id + 100<no>",
+        "SELECT VALUE [t.id, s.k] FROM t, r, r AS s WHERE <on>r.k = t.id + 100 AND s.absent = 1<no>",
+        "SELECT VALUE [t.absent, s.k] FROM t, r, r AS s WHERE <on>r.k = t.id + 100<no>",
+        "SELECT VALUE [r.absent, s.k] FROM t, r, r AS s WHERE <on>r.k = t.id + 100<no>",
+        "SELECT VALUE [t.absent, r.k] FROM t, r WHERE <on>r.k = t.id + 100<no>",
+        "SELECT VALUE [t.id, r.absent] FROM t, r WHERE <on>r.k = t.id + 100<no>",
         // The same with an `IN`, whose sides fail too
         "SELECT VALUE t.id FROM t WHERE t.k IN <in>(SELECT VALUE 1 / r.v FROM r WHERE r.k = t.id)<ni>",
         "SELECT VALUE t.id FROM t WHERE t.k IN <in>(SELECT VALUE r.k FROM r WHERE 1 / r.v = t.id)<ni>",

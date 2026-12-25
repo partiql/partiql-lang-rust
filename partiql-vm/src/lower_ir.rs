@@ -159,7 +159,7 @@ impl RowJoinPlan {
     }
 }
 
-/// Whether `join` has no ON, and is a hash join by an equality in the WHERE.
+/// Whether `join` is a hash join by an equality in the WHERE: without an ON, `lower_from_join` takes one from there only.
 fn is_joined_by_filter(join: &Join) -> bool {
     join.on.is_none() && join.hash.is_some()
 }
@@ -996,7 +996,8 @@ impl<'a> Lowerer<'a> {
                 let input = self.batch(input, &resolver, read)?;
                 let key = self.join_key(&filter.expr, &cond, &resolver, subqueries)?;
                 let op = match input {
-                    // `FROM t, s WHERE t.a = s.a` is `FROM t JOIN s ON t.a = s.a`
+                    // `FROM t, s WHERE t.a = s.a` is `FROM t JOIN s ON t.a = s.a`. With a key, the filter
+                    // stays, and the join only leaves out pairs, as a join before the last one does.
                     Op::Join(mut join) if is_joined_by_filter(&join) && key.is_none() => {
                         join.on = Some(cond);
                         Op::Join(join)
@@ -1543,8 +1544,8 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Op> {
         let before = left.len();
         let filter = filter.filter(|_| join.kind == JoinType::Inner && join.on.is_none());
-        // Without a pair of the left side's rows, the right side is not read. So it must be one whose rows no
-        // expression computes: only an error of the storage itself can then go unseen.
+        // Without a pair of the left side's rows, the right side is not read. The first row of the left side makes
+        // all its pairs, so an error of reading a table still shows. A computed source can fail on a later pair only.
         let left_filter = filter.filter(|_| self.is_table(&join.right));
         let left_op = self.lower_from(&join.left, left, left_filter)?;
         let read_before = self.slots_read.borrow().len();
@@ -1560,7 +1561,22 @@ impl<'a> Lowerer<'a> {
             }
             JoinType::Inner | JoinType::Left => self.lower_from(&join.right, left, None)?,
         };
-        let resolver = scope_of(left.clone());
+        self.lower_join_over(join, (left_op, right_op), read_before, left, filter)
+    }
+
+    /// Lower `join`, whose sides are lowered: `sides`. The right one's code starts at `read_before` in
+    /// `slots_read`. This is apart from [`Self::lower_from_join`], which recurses once per source, so that what
+    /// one join needs is on the stack once.
+    #[inline(never)]
+    fn lower_join_over(
+        &mut self,
+        join: &JoinLayout<'_>,
+        (left_op, right_op): (Op, Op),
+        read_before: usize,
+        left: &[PipelineSlotResolver],
+        filter: Option<&FromFilter<'_>>,
+    ) -> Result<Op> {
+        let resolver = scope_of(left.to_vec());
         // The left side's registers were assigned before the right side's
         let left_regs = join.left.registers();
         let is_left = |slot: &SlotId| left_regs.contains(slot);
@@ -1611,6 +1627,8 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Whether `layout` is a table of the catalog, or a literal collection.
+    ///
+    /// In strict mode, a FROM source that is no collection is an error of the compilation for these two.
     fn is_table(&self, layout: &Layout<'_>) -> bool {
         match layout {
             Layout::Scan(scan) => matches!(self.scans[&scan.scan_id], ScanKind::Bound),
