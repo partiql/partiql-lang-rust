@@ -178,4 +178,20 @@ mod tests {
         db.drop_table("t", |_, _| Ok(false)).unwrap();
         assert_eq!((first_row(&t), first_row(&u)), (b"t".into(), b"u".into()));
     }
+
+    /// A scan can outlive every other use of the file, and the file still closes after it.
+    #[test]
+    fn a_table_keeps_the_file_open() {
+        let (dir, db) = db_with(&["_tables", "t"]);
+        let path = dir.path().join("s.pqlite");
+        let table = Snapshot::new(&db).unwrap().table("t").unwrap();
+        drop(db);
+        let again = HeedDB::open(&path).unwrap();
+        assert_eq!(first_row(&table), b"t");
+        drop(again);
+        assert_eq!(first_row(&table), b"t");
+        drop(table);
+        let closing = heed::env_closing_event(path.canonicalize().unwrap());
+        assert!(closing.is_none());
+    }
 }

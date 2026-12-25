@@ -304,7 +304,8 @@ fn main() {
             clap_complete::generate(shell, &mut command, bin_name, &mut std::io::stdout());
         }
     }
-    // The REPL ends without an error, also then
+    // The REPL can stop on a closed pipe without failing. Each arm has dropped its session by now, so
+    // the database is closed
     if nothing_reads() {
         std::process::exit(SIGPIPE_STATUS);
     }

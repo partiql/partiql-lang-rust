@@ -2674,13 +2674,17 @@ fn rows_print_as_json_and_csv() {
 #[cfg(unix)]
 fn a_closed_pipe_is_no_error() {
     let query = "SELECT * FROM mem(1000000, 2)";
+    // A command of the shell that writes more than a pipe holds
+    let wide = "CREATE TABLE t AS (SELECT * FROM mem(1, 10000));\n.schema";
     let exec = |format| vec!["exec", "--db", "t.pqlite", "--format", format, query];
     for (args, stdin) in [
         (exec("text"), ""),
         (exec("ion"), ""),
         (exec("json"), ""),
         (exec("csv"), ""),
+        (vec!["exec", query], ""),
         (vec!["open", "t.pqlite"], query),
+        (vec!["open", "t.pqlite"], wide),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut child = Command::new(PQLITE)
@@ -2704,7 +2708,9 @@ fn a_closed_pipe_is_no_error() {
             "{args:?}"
         );
         #[cfg(target_os = "macos")]
-        assert_no_semaphores(dir.path(), &format!("{args:?}"));
+        if args.contains(&"t.pqlite") {
+            assert_no_semaphores(dir.path(), &format!("{args:?}"));
+        }
     }
 }
 
