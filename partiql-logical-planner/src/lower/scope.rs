@@ -213,6 +213,8 @@ impl<'s> Cx<'s> {
     }
 
     /// The expression of the first SELECT-list item whose alias is `name`, in ORDER BY.
+    ///
+    /// TODO: partiql-lang-kotlin reports `VAR_REF_AMBIGUOUS` when several items have the alias.
     pub fn select_alias(&self, name: &SymbolPrimitive) -> Option<&'s ValueExpr> {
         self.select_aliases
             .into_iter()
@@ -256,6 +258,11 @@ impl Lowerer<'_> {
     /// expression, and for nothing else: a row where that is `MISSING` does not read an attribute
     /// of the same name. An alias that is the whole sort key is not shadowed
     /// ([`Self::lower_sort_key`]).
+    ///
+    /// Reading an alias inside a larger key, as in `ORDER BY -x`, is a deliberate extension: the
+    /// spec defines only a key that is the whole alias, and partiql-lang-kotlin expands only that.
+    /// So in `SELECT -t.a AS a ... ORDER BY a + 0`, `a` is the alias, not the attribute `t.a`:
+    /// without a schema, lowering does not know that `t` has it.
     pub(super) fn resolve_var(&self, var: &VarRef, cx: &Cx<'_>) -> Result<ValueExpr> {
         if let Some(expr) = cx.select_alias(&var.name) {
             if !cx.scope.binds(&var.name) {

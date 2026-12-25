@@ -216,10 +216,23 @@ fn alias_that_is_the_whole_key_wins() {
         &format!("SELECT SUM(t.v) AS k, k AS o FROM {G} GROUP BY t.k AS k ORDER BY k LIMIT 3"),
         "[{'k': 10, 'o': 2}, {'k': 20, 'o': 4}, {'k': 30, 'o': 6}]",
     );
-    // `@t` is the variable.
+    // `@t` is the variable. `@x` is the alias, since nothing else has the name.
+    check(
+        &format!("SELECT t.a AS x FROM {T} ORDER BY @x"),
+        "[{'x': 1}, {'x': 2}, {'x': 3}]",
+    );
     check(
         "SELECT -t AS t FROM << 1, 3, 2 >> AS t ORDER BY @t",
         "[{'t': -1}, {'t': -2}, {'t': -3}]",
+    );
+}
+
+/// An item without a name has one from its position, which ORDER BY can use.
+#[test]
+fn name_from_the_position() {
+    check(
+        "SELECT t.a, -t.a FROM << {'a': 1, '_2': 1}, {'a': 2, '_2': 2} >> AS t ORDER BY _2",
+        "[{'a': 2, '_2': -2}, {'a': 1, '_2': -1}]",
     );
 }
 

@@ -707,7 +707,7 @@ impl<'a> Lowerer<'a> {
     /// Lowers a sort key, a single-value context (spec section 9.1). A key that is one name and a
     /// SELECT alias stands for the projected expression, even where a variable or a GROUP BY key
     /// has that name: `SELECT e AS a ... ORDER BY a` is `ORDER BY e` (spec, "Use of `SELECT`
-    /// variables in `ORDER BY`"). `@a` still names the variable.
+    /// variables in `ORDER BY`"). `@a` names the variable or key `a`, if there is one.
     fn lower_sort_key(&mut self, key: &Expr, cx: Cx<'_>) -> Result<ValueExpr> {
         if let Expr::VarRef(var) = key {
             if var.node.qualifier == ScopeQualifier::Unqualified {
