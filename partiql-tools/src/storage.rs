@@ -154,6 +154,10 @@ pub enum StorageError {
     },
 }
 
+/// The "Input/output error" of every Unix.
+#[cfg(unix)]
+const EIO: i32 = 5;
+
 impl std::fmt::Display for StorageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -166,6 +170,12 @@ impl std::fmt::Display for StorageError {
             StorageError::Heed(heed::Error::Mdb(heed::MdbError::DbsFull)) => write!(
                 f,
                 "the database is full: it holds at most {MAX_DBS} tables, its system tables included"
+            ),
+            // LMDB reports a write that a full disk cut short as EIO, the code of a failing disk.
+            #[cfg(unix)]
+            StorageError::Heed(heed::Error::Io(e)) if e.raw_os_error() == Some(EIO) => write!(
+                f,
+                "cannot read or write the database file, the disk may be full: {e}"
             ),
             StorageError::Heed(e) => write!(f, "storage engine error: {e}"),
             StorageError::TableExists(name) => write!(f, "table already exists: {name}"),
@@ -753,6 +763,14 @@ mod tests {
         let mut v = Vec::new();
         crate::row_codec::serialize_name_row(&[name], &mut v).unwrap();
         v
+    }
+
+    /// On a full disk LMDB's write is cut short, which it reports as EIO.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_cut_short_says_that_the_disk_may_be_full() {
+        let e = StorageError::Heed(heed::Error::Io(std::io::Error::from_raw_os_error(EIO)));
+        assert!(e.to_string().contains("the disk may be full"), "{e}");
     }
 
     /// Open a DB and bootstrap `_tables` so user-table creates can proceed.
