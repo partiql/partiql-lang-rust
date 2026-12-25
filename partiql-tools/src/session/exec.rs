@@ -20,6 +20,7 @@ use crate::session::naming::{canonical_table_key, normalize_query};
 use crate::session::outcome::{DebugCapture, StatementOutcome, StatementTiming};
 use crate::session::planner;
 use crate::session::property_graph;
+use crate::session::syntax_error::syntax_errors;
 use crate::session::GraphSettings;
 use crate::storage::{self, HeedDB};
 
@@ -163,10 +164,7 @@ pub(super) fn run(
     let parsed = match common::parse(sql) {
         Ok(p) => p,
         Err(e) => {
-            return (
-                Err(format!("Parse error: {:?}", e).into()),
-                DebugCapture::default(),
-            );
+            return (Err(syntax_errors(&e).into()), DebugCapture::default());
         }
     };
     let parse_time = parse_start.elapsed();

@@ -2171,7 +2171,14 @@ fn syntax_error_in_any_statement_runs_nothing() {
     let (ok, stdout, stderr) = run_exec("CREATE TABLE a; SELECT FROM; CREATE TABLE c", Some(&db));
     assert!(!ok);
     assert!(stdout.is_empty(), "stdout: {stdout}");
-    assert!(stderr.contains("Parse error"), "stderr: {stderr}");
+    assert!(
+        stderr.starts_with(
+            "Parse error: line 1, column 24: unexpected `FROM`\n  \
+             CREATE TABLE a; SELECT FROM; CREATE TABLE c\n                         \
+             ^^^^\n"
+        ),
+        "stderr: {stderr}"
+    );
     assert!(
         !db.exists(),
         "a script that fails to parse must not create the db"

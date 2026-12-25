@@ -104,7 +104,15 @@ In the REPL an entry runs once it ends with `;`, so a script can span several li
 - Splitting is done by the PartiQL parser, so a `;` inside a string, quoted
   identifier, or comment does not split. A trailing `;` is optional; an empty
   statement (`;;`) is a parse error.
-- A syntax error anywhere rejects the whole input before any statement runs.
+- A syntax error anywhere rejects the whole input before any statement runs. Each error shows its
+  line and column in the input, and its source line with the spot underlined:
+
+  ```
+  Parse error: line 1, column 14: unexpected `tables`
+    CREATE TABLE tables AS (SELECT 1 AS a)
+                 ^^^^^^
+    `tables` is a keyword. To use it as a name, put it in double quotes: "tables"
+  ```
 - Otherwise statements run in order. The first failing statement stops the run
   and its error is labeled `Statement N: ...`. Earlier statements' output and
   writes are kept. `exec` then exits 1; the REPL skips the rest of that entry and
@@ -462,6 +470,7 @@ partiql-tools/
 │   │   ├── value.rs            # VM register rows -> partiql_value::Value; Ion encoder adapter
 │   │   ├── debug.rs            # --debug ast|plan|program capture
 │   │   ├── script.rs           # parse `;`-separated input once into a Script (via the parser)
+│   │   ├── syntax_error.rs     # the text of a syntax error: its place, source line and cause
 │   │   └── naming.rs           # table-name canonicalization
 │   ├── bootstrap/
 │   │   └── v1.pql              # v1 DDL script, embedded via include_str!

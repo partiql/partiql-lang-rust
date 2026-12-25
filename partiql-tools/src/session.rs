@@ -15,6 +15,7 @@ mod planner;
 mod property_graph;
 mod render;
 mod script;
+mod syntax_error;
 pub(crate) mod value;
 
 use std::path::Path;
