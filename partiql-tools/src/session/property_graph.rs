@@ -969,6 +969,7 @@ mod tests {
         let mut graphs = GraphSettings::default();
         graphs.set_max_graph_bindings(budget).unwrap();
         PqliteSession {
+            _one_thread: std::marker::PhantomData,
             db: session.db.clone(),
             debug: DebugFlags::default(),
             graphs,
@@ -1617,6 +1618,7 @@ mod tests {
         assert!(bytes > 0);
         for (limit, hits) in [(0, 0), (bytes - 1, 0), (bytes, 1)] {
             let session = PqliteSession {
+                _one_thread: std::marker::PhantomData,
                 db: session.db.clone(),
                 debug: DebugFlags::default(),
                 graphs: GraphSettings::default().with_graph_cache_bytes(limit),
@@ -2182,6 +2184,7 @@ mod tests {
 
         for (limit, kept) in [(with_index, 1), (with_index - 1, 0)] {
             let session = PqliteSession {
+                _one_thread: std::marker::PhantomData,
                 db: session.db.clone(),
                 debug: DebugFlags::default(),
                 graphs: GraphSettings::default().with_graph_cache_bytes(limit),
@@ -2422,6 +2425,7 @@ mod tests {
     fn updates_and_deletes_change_the_graph_on_any_number_of_threads() {
         let (_dir, session) = open();
         let on = |threads| PqliteSession {
+            _one_thread: std::marker::PhantomData,
             db: session.db.clone(),
             debug: DebugFlags::default(),
             graphs: GraphSettings::default().with_build_threads(threads),
