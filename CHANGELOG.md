@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Changed
 - partiql-value (EXPERIMENTAL): building a graph takes less time and memory. Its index is built without a sort of all its edges, and its elements are sorted by id only when it is first compared or hashed ([#1005](https://github.com/partiql/partiql-lang-rust/pull/1005)).
-- *BREAKING* `x IN (SELECT a ...)` compares `x` with the values of `a`, and `(x, y) IN (SELECT a, b ...)` with each row's values, not with structs. For whole rows, use `SELECT VALUE`.
+- *BREAKING* `x IN (SELECT a ...)` compares `x` with the values of `a`, and `(x, y) IN (SELECT a, b ...)` with each row's values, not with structs. For whole rows, use `SELECT VALUE` ([#1011](https://github.com/partiql/partiql-lang-rust/pull/1011)).
 - partiql-value (EXPERIMENTAL): a graph finds the edges of a node with one label without a hash lookup, and usually keeps less memory. Results and `used()` are unchanged ([#994](https://github.com/partiql/partiql-lang-rust/pull/994)).
 - pqlite (EXPERIMENTAL): a session keeps the property graphs it builds within `--graph-cache-bytes`, which counts the indexes that queries add too, and builds one again only when its tables or its definition change ([#993](https://github.com/partiql/partiql-lang-rust/pull/993), [#997](https://github.com/partiql/partiql-lang-rust/pull/997)).
 - pqlite (EXPERIMENTAL): the file counts the writes to each table, and a kept graph is used only while the counts of its tables stay the same ([#1002](https://github.com/partiql/partiql-lang-rust/pull/1002)).
