@@ -209,6 +209,7 @@ impl QueryIterator<'_> {
     ) -> Result<ValueRef<'static>> {
         let work = Rc::clone(&self.vm.graph_work);
         let strict = self.vm.compiled.mode == EvaluationMode::Strict;
+        let whole_paths = self.vm.match_elements;
         let cx = RefCell::new(Cx {
             it: &mut *self,
             regs: &mut *regs,
@@ -230,7 +231,7 @@ impl QueryIterator<'_> {
             strict,
         };
         let mut evaluator = GraphEvaluator::new(StoreEngine::new(store, &host));
-        if self.vm.match_elements {
+        if whole_paths {
             evaluator = evaluator.with_whole_paths();
         }
         let mut rows: Vec<ValueRef<'static>> = vec![];
