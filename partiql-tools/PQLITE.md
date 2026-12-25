@@ -152,6 +152,14 @@ A name resolves as [PartiQL's scoping rules](https://partiql.org/concepts/scopes
 
 - In a FROM source, a table comes first: in `FROM t, t.arr AS v`, `t.arr` is the table's.
   `@` names the variable instead: `FROM t, @t.arr AS v` ranges over each row's `arr`.
+  The graph of a match works the same way. With a graph in each row's `g`,
+  `FROM t, GRAPH_TABLE (t.g MATCH ...)` reads `g` of the whole table, which is `MISSING`, and
+  gives one row with no error. Write `@t.g`, or give the table another name:
+
+  ```sql
+  SELECT r.id FROM t, GRAPH_TABLE (@t.g MATCH (a) COLUMNS (ELEMENT_ID(a) AS id)) AS r;
+  SELECT r.id FROM t AS s, GRAPH_TABLE (s.g MATCH (a) COLUMNS (ELEMENT_ID(a) AS id)) AS r;
+  ```
 - Elsewhere, a variable comes first: `SELECT u.a FROM t AS u` reads the variable `u`.
 - With a single FROM source, a name that is no variable is an attribute of it
   (`SELECT a FROM t` reads `t.a`), since pqlite's tables have no schema. With several, it is
@@ -190,10 +198,11 @@ graph cannot be a top-level value of `read()` and friends.
 
 Graph queries (`GRAPH_TABLE` and `(g MATCH ...)`) run on the bytecode engine. The matching of one
 statement may do 1,000,000 units of work, about one per node or edge it reads or keeps in a match.
-Past that, the query fails with `the query's graph matching reached its work limit of N
-units`. This limit is apart from `--max-graph-bindings` below. To raise it, pass
+Past that, the query fails with `the query's graph matching reached its work limit
+(--max-match-work N)`. This limit is apart from `--max-graph-bindings` below. To raise it, pass
 `--max-match-work N`, or enter `.match-work N` in the REPL for the statements that follow.
-`.match-work` shows it. It may be raised to `--max-query-budget`, 536,870,912 by default:
+`.match-work` shows it. It may be raised to `--max-query-budget`, 536,870,912 by default. A
+`--max-query-budget` below 1,000,000 does not lower what it may be set to, which stays 1,000,000:
 
 ```
 pqlite open --max-match-work 10000000 my.pqlite
@@ -210,7 +219,7 @@ peaks at about 0.54 GB:
 
 The second query takes about 190 bytes per unit, so a limit of 100,000,000 can let a query like it
 take about 19 GB, and the cap about 100 GB. Raise the limit in steps, and lower `--max-query-budget`
-to bound what a REPL session may set.
+to bound what a REPL session may set, down to 1,000,000.
 
 Tables store graphs, as fields and as whole rows (`INSERT INTO t SELECT VALUE s.g FROM ...`).
 Three settings cap a graph when pqlite stores it, each at most 4,294,967,295:

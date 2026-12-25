@@ -65,7 +65,7 @@ struct Cli {
     max_graph_bindings: usize,
 
     /// The most work the graph matches of one statement may do together, at most
-    /// --max-query-budget. Raise it when a query's graph matching reaches its work limit. The memory
+    /// --max-query-budget, or 1000000 if that is higher. Raise it when a query's graph matching reaches its work limit. The memory
     /// a query may use grows with the limit, to about 200 bytes per unit; see PQLITE.md. In the
     /// REPL, `.match-work N` changes it.
     #[arg(long, global = true, value_name = "N", default_value_t = DEFAULT_MAX_MATCH_WORK)]
@@ -459,7 +459,7 @@ fn handle_meta_command(
                         stdout,
                         "graph match limit: {} units per statement (cap {})",
                         g.max_match_work(),
-                        g.max_query_budget()
+                        g.match_work_cap()
                     );
                 }
                 Err(e) => {
@@ -650,8 +650,8 @@ mod tests {
         let (_, err) = entry_in(&mut session, query);
         assert!(
             err.contains(
-                "graph matching reached its work limit of 1 units. Raise it with \
-                 --max-match-work N, or with .match-work N in the REPL"
+                "graph matching reached its work limit (--max-match-work 1) at path pattern 1 of 1. \
+                 Raise it, up to --max-query-budget, with --max-match-work N"
             ),
             "{err}"
         );
@@ -663,7 +663,7 @@ mod tests {
         let (out, err) = entry_in(&mut session, ".match-work 536870913");
         assert_eq!(out, "");
         assert!(
-            err.contains("above the cap of 536870912 (--max-query-budget)"),
+            err.contains("above the cap of 536870912 (--max-query-budget, but at least 1000000)"),
             "{err}"
         );
         for bad in [".match-work x", ".match-work 1 2"] {
@@ -675,6 +675,16 @@ mod tests {
         }
         assert_eq!(entry_in(&mut session, ".match-work").0, shown(536_870_912));
         assert_eq!(session.graph_settings().max_graph_bindings(), 134_217_728);
+
+        // A cap below the default is not the cap of this limit: the default is
+        let low = GraphSettings::new(GraphLimits::default(), 100, 100).unwrap();
+        let mut session = session.with_graph_settings(low);
+        let shown =
+            |n: usize| format!("graph match limit: {n} units per statement (cap 1000000)\n");
+        assert_eq!(entry_in(&mut session, ".match-work").0, shown(1_000_000));
+        assert_eq!(entry_in(&mut session, ".match-work 500").0, shown(500));
+        let (_, err) = entry_in(&mut session, ".match-work 1000001");
+        assert!(err.contains("above the cap of 1000000"), "{err}");
     }
 
     fn complete(line: &str) -> bool {

@@ -858,8 +858,8 @@ fn graph_match_limit_is_set_up_to_its_cap() {
     let into_table = format!("CREATE TABLE u AS ({matches})");
     let reached = |limit: &str| {
         format!(
-            "the query's graph matching reached its work limit of {limit} units. Raise it with \
-             --max-match-work N, or with .match-work N in the REPL"
+            "the query's graph matching reached its work limit (--max-match-work {limit}) at path \
+             pattern"
         )
     };
     for statement in [matches, &into_table] {
@@ -870,6 +870,11 @@ fn graph_match_limit_is_set_up_to_its_cap() {
     assert!(!ok && err.contains(&reached("5")), "{err}");
     let (ok, out, err) = run(&["--max-match-work", "10000000"], matches, b"");
     assert!(ok && out.contains("1000000"), "{out}{err}");
+
+    // `@` names the row, as PQLITE.md says: without it, `t.g` reads the whole table
+    let of_row = "SELECT COUNT(*) AS n FROM t, GRAPH_TABLE (@t.g MATCH (a) COLUMNS (1 AS k)) AS r";
+    let (ok, out, err) = run(&[], of_row, b"");
+    assert!(ok && out.contains("10"), "{out}{err}");
 
     // The cap bounds raising the limit. A cap below the default leaves the default as it is
     let pairs =
@@ -882,7 +887,7 @@ fn graph_match_limit_is_set_up_to_its_cap() {
     assert!(
         !ok && err.contains(
             "Error: --max-match-work: a graph match limit of 1000001 units is above the cap of \
-             100 (--max-query-budget)"
+             1000000 (--max-query-budget, but at least 1000000)"
         ),
         "{err}"
     );

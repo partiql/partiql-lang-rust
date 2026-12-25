@@ -131,13 +131,20 @@ impl GraphSettings {
         Ok(())
     }
 
-    /// Sets the graph match limit. One above both the default and the cap is refused and leaves
-    /// the settings as they were: the cap bounds raising the limit, not the default.
+    /// The most the graph match limit may be raised to: the budget's cap, but at least the
+    /// default, so that a session with a low cap still matches graphs.
+    pub fn match_work_cap(&self) -> usize {
+        self.max_query_budget.max(DEFAULT_MAX_MATCH_WORK)
+    }
+
+    /// Sets the graph match limit. One above [`GraphSettings::match_work_cap`] is refused and
+    /// leaves the settings as they were.
     pub fn set_max_match_work(&mut self, limit: usize) -> Result<(), String> {
-        if limit > self.max_query_budget.max(DEFAULT_MAX_MATCH_WORK) {
+        let cap = self.match_work_cap();
+        if limit > cap {
             return Err(format!(
-                "a graph match limit of {limit} units is above the cap of {} (--max-query-budget)",
-                self.max_query_budget
+                "a graph match limit of {limit} units is above the cap of {cap} \
+                 (--max-query-budget, but at least {DEFAULT_MAX_MATCH_WORK})"
             ));
         }
         self.max_match_work = limit;
