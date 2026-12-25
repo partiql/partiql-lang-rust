@@ -414,28 +414,48 @@ fn a_strict_filter_does_not_hide_an_absent_field() {
     for (query, expected) in [
         (
             "SELECT t.s FROM t WHERE t.k <> 2 AND t.k <> 4",
-            Some(&["s1", "s3"][..]),
+            Ok(&["s1", "s3"][..]),
         ),
         (
             "SELECT t.s FROM t WHERE t.k <> 2 AND t.k < 4",
-            Some(&["s1", "s3"][..]),
+            Ok(&["s1", "s3"][..]),
         ),
-        ("SELECT t.s FROM t WHERE t.k = 1", Some(&["s1"][..])),
-        ("SELECT t.s FROM t WHERE t.k >= 1", None),
-        ("SELECT t.s FROM t WHERE t.k = 2", None),
-        ("SELECT t.s, t.n FROM t WHERE t.k = 1", Some(&["s1 7"][..])),
-        ("SELECT t.s, t.n FROM t WHERE t.k = 3", None),
-        ("SELECT t.n, t.s FROM t WHERE t.k > 1 AND t.k < 4", None),
+        ("SELECT t.s FROM t WHERE t.k = 1", Ok(&["s1"][..])),
+        (
+            "SELECT t.s FROM t WHERE t.k >= 1",
+            Err("path step `.s` found no value"),
+        ),
+        (
+            "SELECT t.s FROM t WHERE t.k = 2",
+            Err("path step `.s` found no value"),
+        ),
+        ("SELECT t.s, t.n FROM t WHERE t.k = 1", Ok(&["s1 7"][..])),
+        (
+            "SELECT t.s, t.n FROM t WHERE t.k = 3",
+            Err("path step `.n` found no value"),
+        ),
+        (
+            "SELECT t.n, t.s FROM t WHERE t.k > 1 AND t.k < 4",
+            Err("path step `.n` found no value"),
+        ),
         // The absent field is read by a comparison: only a row that an earlier one refuses may lack it
         (
             "SELECT t.k FROM t WHERE t.k = 1 AND t.n = 7",
-            Some(&["1"][..]),
+            Ok(&["1"][..]),
         ),
-        ("SELECT t.k FROM t WHERE t.k >= 1 AND t.n = 7", None),
-        ("SELECT t.k FROM t WHERE t.n = 7", None),
+        (
+            "SELECT t.k FROM t WHERE t.k >= 1 AND t.n = 7",
+            Err("path step `.n` found no value"),
+        ),
+        (
+            "SELECT t.k FROM t WHERE t.n = 7",
+            Err("path step `.n` found no value"),
+        ),
     ] {
-        let rows = try_run(query, EvaluationMode::Strict).ok();
-        let expected = expected.map(|rows| rows.iter().map(ToString::to_string).collect());
-        assert_eq!(rows, expected, "{query}");
+        match (try_run(query, EvaluationMode::Strict), expected) {
+            (Ok(rows), Ok(expected)) => assert_eq!(rows, expected, "{query}"),
+            (Err(crate::EngineError::TypeError(m)), Err(expected)) if m.starts_with(expected) => {}
+            (rows, expected) => panic!("{query} gives {rows:?}, not {expected:?}"),
+        }
     }
 }
