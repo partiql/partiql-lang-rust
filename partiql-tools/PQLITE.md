@@ -124,7 +124,7 @@ In the REPL an entry runs once it ends with `;`, so a script can span several li
   keeps the session open.
 - When stdin is not a terminal, `pqlite open` runs it as a script and exits, with 1 at the first
   failure. A REPL command such as `.match-work 5000000` goes on a line of its own, after a `;`.
-  `.graph` works only in the REPL.
+  `.graph` works only in the REPL. `Statement N` counts from the last REPL command.
 
 **Output formats** (`exec --format`)
 
@@ -618,10 +618,11 @@ the writes, so it can keep using a graph from before the change. Close it first.
 
 **Size of a database**
 
-A database file grows as it is used, up to `--max-db-size`: 64 GiB by default on 64-bit Unix,
-such as macOS and Linux, and 1 GiB elsewhere. pqlite reserves this much address space, not disk space or memory. A
-write that would pass the limit, or that fills the disk, fails as a whole, and the rows from before
-stay. The size is not stored in the file, so give the option each time, as in
+A database file grows as it is used, up to `--max-db-size`: 1 GiB by default, and 64 GiB on 64-bit
+Unix, such as macOS and Linux. On 64-bit Unix, pqlite reserves this much address space, not disk
+space or memory. On other systems the file may take the whole size at once. A write that would
+pass the limit, or that fills the disk, fails as a whole, and the rows from before stay. The size is
+not stored in the file, so give the option each time, as in
 `pqlite --max-db-size 200G open big.pqlite`. A file larger than the limit still opens for reading.
 A session can use at most 512 tables, the system tables and the tables it dropped
 included. The file can hold more: open it again to use others.

@@ -84,8 +84,8 @@ struct Cli {
     #[arg(long, global = true, value_name = "BYTES", default_value_t = DEFAULT_GRAPH_CACHE_BYTES)]
     graph_cache_bytes: usize,
 
-    /// The most bytes the database file may grow to, or a number with K, M, G or T. The file only
-    /// takes the space it uses. Lower it where a process may reserve little memory address space.
+    /// The most bytes the database file may grow to, or a number with K, M, G or T. On 64-bit
+    /// Unix, the file only takes the space it uses. Lower it where a process may reserve little memory address space.
     #[arg(long, global = true, value_name = "SIZE", default_value = DEFAULT_MAX_DB_SIZE,
           value_parser = parse_size)]
     max_db_size: usize,
@@ -768,7 +768,8 @@ fn handle_entry(
         return EntryOutcome::Continue;
     }
 
-    let script = match parse_script(trimmed, session.debug_flags()) {
+    // With what comes before it, so that an error counts its line from the start
+    let script = match parse_script(buffer.trim_end(), session.debug_flags()) {
         Ok(script) => script,
         Err(e) => {
             let _ = writeln!(stderr, "{e}");
@@ -824,12 +825,16 @@ fn run_stdin(session: &mut PqliteSession) -> bool {
         return false;
     }
     let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
+    let mut lines = 0;
     for entry in script_entries(&script, is_command_line) {
         if entry.split_whitespace().next() == Some(".graph") {
             eprintln!("Error: .graph works only in the REPL, not in a script");
             return false;
         }
-        match handle_entry(session, &mut None, entry, &mut stdout, &mut stderr) {
+        // An error in it then names the line of the script
+        let entry_at_line = "\n".repeat(lines) + entry;
+        lines += entry.matches('\n').count();
+        match handle_entry(session, &mut None, &entry_at_line, &mut stdout, &mut stderr) {
             EntryOutcome::Continue => {}
             EntryOutcome::Failed => return false,
             EntryOutcome::Quit => break,

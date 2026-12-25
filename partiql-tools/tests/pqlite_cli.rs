@@ -2491,6 +2491,10 @@ fn scripts_run_from_a_file_and_from_stdin() {
     let (code, out, err) = run_in(dir.path(), &open, "SELECT * FROM ghost;\n.budget\n");
     assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
     assert!(err.contains("Table 'ghost' not found"), "{err}");
+    // A line number is the script's, not the entry's
+    let (code, _, err) = run_in(dir.path(), &open, "\n.budget\n\nSELECT 1 FROM;\n");
+    assert_eq!(code, Some(1));
+    assert!(err.starts_with("Parse error: line 4, column 14"), "{err}");
     // A setting that does not take effect stops the script too, before a query runs without it
     for bad in [
         ".budget abc",
