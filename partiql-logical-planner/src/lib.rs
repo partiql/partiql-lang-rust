@@ -1,6 +1,7 @@
 #![deny(rust_2018_idioms)]
 #![deny(clippy::all)]
 
+use crate::dml::{dml_target, lower_targets};
 use crate::lower::{symprim_to_binding, Lowerer};
 
 use partiql_ast::ast;
@@ -11,6 +12,7 @@ use partiql_parser::Parsed;
 use partiql_catalog::catalog::SharedCatalog;
 
 mod builtins;
+mod dml;
 mod functions;
 mod graph;
 mod graph_ddl;
@@ -127,9 +129,11 @@ impl<'c> LogicalPlanner<'c> {
                     };
                     Ok(logical::LogicalStatement::InsertInto { table_name, query })
                 }
+                ast::DmlOp::Delete(_) => self.lower_delete(dml),
+                ast::DmlOp::Set(set) => self.lower_update(dml, set),
                 _ => Err(AstTransformationError {
                     errors: vec![AstTransformError::NotYetImplemented(
-                        "non-INSERT DML".to_string(),
+                        "this DML statement".to_string(),
                     )],
                 }),
             },
@@ -187,6 +191,39 @@ impl<'c> LogicalPlanner<'c> {
             // is a defensive fallback.
             _ => Err(ddl_not_yet_implemented()),
         }
+    }
+
+    fn lower_delete(
+        &self,
+        dml: &ast::Dml,
+    ) -> Result<logical::LogicalStatement, AstTransformationError> {
+        let (table_name, target) = dml_target("DELETE", dml)?;
+        let query = Lowerer::new(self.catalog, self.var_resolution).lower_row_changes(
+            target,
+            None,
+            dml.where_clause.as_deref(),
+        )?;
+        Ok(logical::LogicalStatement::Delete { table_name, query })
+    }
+
+    fn lower_update(
+        &self,
+        dml: &ast::Dml,
+        set: &ast::Set,
+    ) -> Result<logical::LogicalStatement, AstTransformationError> {
+        let (table_name, target) = dml_target("UPDATE", dml)?;
+        let targets = lower_targets(&set.assignments)
+            .map_err(|e| AstTransformationError { errors: vec![e] })?;
+        let query = Lowerer::new(self.catalog, self.var_resolution).lower_row_changes(
+            target,
+            Some(&set.assignments),
+            dml.where_clause.as_deref(),
+        )?;
+        Ok(logical::LogicalStatement::Update {
+            table_name,
+            targets,
+            query,
+        })
     }
 
     /// Shared lowering of a `TopLevelQuery`.

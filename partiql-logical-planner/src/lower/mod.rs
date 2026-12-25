@@ -165,6 +165,89 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
+    /// The query of a DELETE from `target`, or of an UPDATE of it with `assignments`: for each row
+    /// for which `condition` is true, its position and the values of the assignments. See
+    /// [`logical::LogicalStatement::Delete`] and [`logical::LogicalStatement::Update`].
+    pub fn lower_row_changes(
+        mut self,
+        target: &FromLet,
+        assignments: Option<&[ast::Assignment]>,
+        condition: Option<&Expr>,
+    ) -> std::result::Result<LogicalPlan<BindingsOp>, AstTransformationError> {
+        if let Err(err) = self.add_row_changes(target, assignments, condition) {
+            self.errors.push(err);
+        }
+        if self.errors.is_empty() {
+            Ok(self.plan)
+        } else {
+            Err(AstTransformationError {
+                errors: self.errors,
+            })
+        }
+    }
+
+    fn add_row_changes(
+        &mut self,
+        target: &FromLet,
+        assignments: Option<&[ast::Assignment]>,
+        condition: Option<&Expr>,
+    ) -> Result<()> {
+        let source = self.lower_from_expr(target, &Scope::new(None))?;
+        let as_key = match target.as_alias.clone().or_else(|| infer_id(&source)) {
+            Some(name) => name,
+            None => self.fresh_name(),
+        };
+        let mut ops = vec![self.plan.add_operator(BindingsOp::Scan(logical::Scan {
+            expr: source,
+            as_key: as_key.value.clone(),
+            at_key: Some(logical::ROW_POSITION.to_string()),
+        }))];
+        // The position is not bound: it is not a name of the statement
+        let mut scope = Scope::new(None);
+        scope.bind(as_key, false, BindingKind::FromAs);
+
+        // An aggregate resolves its argument in a scope, and is refused below
+        if let Some(condition) = condition {
+            let cx = Cx::new(&scope, Clause::Where)
+                .coerce(true)
+                .aggregates_over(&scope);
+            ops.push(self.lower_filter(condition, cx)?);
+        }
+        let position = ValueExpr::VarRef(
+            BindingsName::CaseSensitive(logical::ROW_POSITION.into()),
+            VarRefType::Local,
+        );
+        let projection = match assignments {
+            None => BindingsOp::ProjectValue(logical::ProjectValue { expr: position }),
+            Some(assignments) => {
+                let mut exprs = vec![("0".to_string(), position)];
+                let cx = Cx::new(&scope, Clause::Select)
+                    .coerce(true)
+                    .aggregates_over(&scope);
+                for (i, assignment) in assignments.iter().enumerate() {
+                    let value = self.lower_expr(&assignment.value, cx)?;
+                    exprs.push(((i + 1).to_string(), value));
+                }
+                BindingsOp::Project(logical::Project { exprs })
+            }
+        };
+        if !self.aggs.is_empty() {
+            let clauses = match assignments {
+                None => "the WHERE of a DELETE",
+                Some(_) => "the WHERE and SET of an UPDATE",
+            };
+            return Err(AstTransformError::InvalidDml(format!(
+                "{clauses} cannot have an aggregate function outside a subquery"
+            )));
+        }
+        ops.push(self.plan.add_operator(projection));
+        ops.push(self.plan.add_operator(BindingsOp::Sink));
+        for pair in ops.windows(2) {
+            self.plan.add_flow(pair[0], pair[1]);
+        }
+        Ok(())
+    }
+
     /// Lowers `query` into the current plan; returns the operator producing its result.
     fn lower_query(&mut self, query: &Query, outer: Option<&Scope<'_>>) -> Result<OpId> {
         let order_by = query.order_by.as_deref().map(|o| &o.node);

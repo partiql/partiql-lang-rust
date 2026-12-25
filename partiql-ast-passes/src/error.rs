@@ -60,6 +60,10 @@ pub enum AstTransformError {
     #[error("{0}")]
     InvalidPropertyGraph(String),
 
+    /// Indicates a `DELETE` or an `UPDATE` that breaks a rule of SQL.
+    #[error("{0}")]
+    InvalidDml(String),
+
     /// Indicates that a `HAVING` clause was provided without a `GROUP BY`
     #[error("HAVING clause provided without GROUP BY")]
     HavingWithoutGroupBy,
