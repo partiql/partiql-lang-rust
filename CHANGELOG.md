@@ -172,7 +172,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-eval: an `EvalContext` that wraps another must pass on the new `EvalContext::session_binding` ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
 
 ### Added
-- partiql-graph (EXPERIMENTAL): `GraphHost::property` lets a host give a property for a comparison in a path `WHERE`, `ValueFilter::Compare`. The default gives none ([#1030](https://github.com/partiql/partiql-lang-rust/pull/1030)).
+- partiql-graph (EXPERIMENTAL): `GraphHost::property` gives a host's property to the new `ValueFilter::Compare`, a comparison in a path `WHERE`. By default it gives none ([#1030](https://github.com/partiql/partiql-lang-rust/pull/1030)).
 - pqlite (EXPERIMENTAL): `read()` reads CSV and TSV files. Each column gets one type from all of its values, and a second argument has the options ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022)).
 - pqlite (EXPERIMENTAL): `exec --format json` writes JSON Lines and `--format csv` writes CSV. A closed output pipe ends pqlite quietly ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022)).
 - pqlite (EXPERIMENTAL): `.tables`, `.schema` and `.graphs` show what is in a database. A script stops at a REPL command that fails. A terminal shows a control character as `�` ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022)).
