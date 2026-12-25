@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::thread::ThreadId;
 
 use partiql_common::quote::quoted_name;
 
@@ -130,6 +132,8 @@ pub struct TableWriter<'env> {
     table: RowDb,
     row_id: u64,
     key_buf: [u8; 8],
+    /// Neither `Send` nor `Sync`: see [`HeedDB`].
+    _one_thread: PhantomData<*const ()>,
 }
 
 // `heed::RwTxn` is not `Debug`, so derive can't be used.
@@ -158,6 +162,7 @@ impl<'env> TableWriter<'env> {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum StorageError {
     Io(std::io::Error),
     Heed(heed::Error),
@@ -174,6 +179,10 @@ pub enum StorageError {
     TableMissing(String),
     /// The file is not a pqlite database.
     NotADatabase,
+    /// The file belongs to another thread of this process.
+    OtherThread,
+    /// This process has the file open with another size limit.
+    OtherSizeLimit,
     Execution(String),
     Codec(String),
     /// A statement cannot change a row: why, without the row's data.
@@ -206,6 +215,11 @@ impl std::fmt::Display for StorageError {
                 "the database is full: it reached the size limit that --max-db-size sets. Start \
                  pqlite with a larger one, such as --max-db-size 200G. If a query on this \
                  file is still open, such as one in a pager, end it first: it holds freed space"
+            ),
+            StorageError::Heed(heed::Error::Mdb(heed::MdbError::ReadersFull)) => write!(
+                f,
+                "too many statements are open on this database file, in all processes together. End \
+                 a query, or quit one that waits in a pager"
             ),
             StorageError::Heed(heed::Error::Mdb(heed::MdbError::DbsFull)) => write!(
                 f,
@@ -242,6 +256,16 @@ impl std::fmt::Display for StorageError {
                 write!(f, "invalid table name {name:?}: contains a NUL byte")
             }
             StorageError::TableMissing(name) => write!(f, "table not found: {name}"),
+            StorageError::OtherThread => write!(
+                f,
+                "a database file is used from one thread, and another thread of this process has this \
+                 one open. Keep the database on that thread and send it the work"
+            ),
+            StorageError::OtherSizeLimit => write!(
+                f,
+                "this process has the database file open with another size limit. Open it with the \
+                 same one, or close it first"
+            ),
             StorageError::NotADatabase => write!(f, "the file is not a pqlite database"),
             StorageError::Execution(msg) => write!(f, "execution error: {msg}"),
             StorageError::Codec(msg) | StorageError::CannotChange(msg) => write!(f, "{msg}"),
@@ -274,6 +298,8 @@ impl std::error::Error for StorageError {
             | StorageError::InvalidName(_)
             | StorageError::TableMissing(_)
             | StorageError::NotADatabase
+            | StorageError::OtherThread
+            | StorageError::OtherSizeLimit
             | StorageError::Execution(_)
             | StorageError::Codec(_)
             | StorageError::CannotChange(_)
@@ -320,8 +346,8 @@ fn is_another_file(path: &Path) -> bool {
         && start.get(12..16) != Some(&MAGIC)
 }
 
-/// How many [`OpenEnv`]s each file has in this process.
-static OPEN_ENVS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+/// How many [`OpenEnv`]s each file has in this process, and the thread that they belong to.
+static OPEN_ENVS: Mutex<BTreeMap<PathBuf, (usize, ThreadId)>> = Mutex::new(BTreeMap::new());
 
 /// An open LMDB environment, which the last one for its file closes. heed keeps every environment
 /// open until it is told to close it. On macOS one that is never closed leaves two of the system's
@@ -329,19 +355,53 @@ static OPEN_ENVS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
 ///
 /// Never keep a clone of the [`heed::Env`] in it: the file would stay open after the last drop, and
 /// heed would refuse to open it again.
+///
+/// It belongs to the thread that opened it: LMDB lets a process open tables from one thread at a time.
+/// Every transaction starts and ends on that thread. A handle without one can go to any thread and end
+/// there.
 #[derive(Debug)]
-struct OpenEnv(Option<heed::Env>);
+struct OpenEnv {
+    env: Option<heed::Env>,
+    thread: ThreadId,
+}
 
 impl OpenEnv {
     /// # Safety
     /// As for [`heed::EnvOpenOptions::open`].
-    unsafe fn open(options: &heed::EnvOpenOptions, path: &Path) -> Result<OpenEnv, heed::Error> {
+    unsafe fn open(options: &heed::EnvOpenOptions, path: &Path) -> Result<OpenEnv, StorageError> {
         // Held while heed opens, so that no other thread closes the environment meanwhile
         let mut open = OPEN_ENVS.lock().unwrap_or_else(PoisonError::into_inner);
+        let thread = std::thread::current().id();
         // SAFETY: the caller's
-        let env = unsafe { options.open(path)? };
-        *open.entry(env.path().to_path_buf()).or_default() += 1;
-        Ok(OpenEnv(Some(env)))
+        let env = match unsafe { options.open(path) } {
+            Ok(env) => env,
+            // The error holds the environment, so it ends here
+            Err(heed::Error::BadOpenOptions { env, .. }) => {
+                return Err(match open.get(env.path()) {
+                    Some((_, owner)) if *owner != thread => StorageError::OtherThread,
+                    _ => StorageError::OtherSizeLimit,
+                });
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let (count, owner) = open.entry(env.path().to_path_buf()).or_insert((0, thread));
+        if *owner != thread {
+            return Err(StorageError::OtherThread);
+        }
+        *count += 1;
+        Ok(OpenEnv {
+            env: Some(env),
+            thread,
+        })
+    }
+
+    /// An error on a thread that it does not belong to. Every start of a transaction and every opening
+    /// of a table asks this first.
+    fn check_thread(&self) -> Result<(), StorageError> {
+        match std::thread::current().id() == self.thread {
+            true => Ok(()),
+            false => Err(StorageError::OtherThread),
+        }
     }
 }
 
@@ -349,7 +409,7 @@ impl std::ops::Deref for OpenEnv {
     type Target = heed::Env;
 
     fn deref(&self) -> &heed::Env {
-        self.0
+        self.env
             .as_ref()
             .expect("the environment is here until the drop")
     }
@@ -358,10 +418,10 @@ impl std::ops::Deref for OpenEnv {
 impl Drop for OpenEnv {
     fn drop(&mut self) {
         let mut open = OPEN_ENVS.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(env) = self.0.take() else { return };
+        let Some(env) = self.env.take() else { return };
         match open.remove(env.path()) {
-            Some(count) if count > 1 => {
-                open.insert(env.path().to_path_buf(), count - 1);
+            Some((count, thread)) if count > 1 => {
+                open.insert(env.path().to_path_buf(), (count - 1, thread));
             }
             // This was the last use, so it closes here
             _ => {
@@ -374,8 +434,9 @@ impl Drop for OpenEnv {
 /// The named-database handles are valid only while the env is alive, so they
 /// live together with it.
 ///
-/// Use all `HeedDB`s of one file from one thread at a time. LMDB can mix up the tables that two
-/// threads open at once.
+/// All `HeedDB`s of one file belong to the thread that opened the first of them, until the last one is
+/// gone. On another thread, opening the file and every read and write give
+/// [`StorageError::OtherThread`].
 #[derive(Debug)]
 pub struct HeedDB {
     env: OpenEnv,
@@ -438,6 +499,7 @@ impl HeedDB {
     /// Open `_tables` for reading if it exists yet. `None` on a fresh DB whose
     /// catalog the bootstrap has not created.
     fn tables_ro(&self, txn: &heed::RoTxn<'_>) -> Result<Option<TablesDb>, StorageError> {
+        self.env.check_thread()?;
         Ok(self.env.open_database(txn, Some(TABLES_DB))?)
     }
 
@@ -489,12 +551,14 @@ impl HeedDB {
             table,
             row_id: 0,
             key_buf: [0u8; 8],
+            _one_thread: PhantomData,
         })
     }
 
     /// Open `_property_graphs` for reading. `None` if the file has never had a property graph; an
     /// older file can have a user table of that name.
     fn property_graphs_ro(&self, txn: &heed::RoTxn<'_>) -> Result<Option<TablesDb>, StorageError> {
+        self.env.check_thread()?;
         if self.default_db.get(txn, PROPERTY_GRAPHS_KEY)?.is_none() {
             return Ok(None);
         }
@@ -502,7 +566,7 @@ impl HeedDB {
     }
 
     /// The definition row of the property graph `name`, if there is one.
-    pub fn property_graph_row<'t>(
+    pub(crate) fn property_graph_row<'t>(
         &self,
         txn: &'t heed::RoTxn<'_>,
         name: &str,
@@ -515,7 +579,7 @@ impl HeedDB {
     }
 
     /// The name of every property graph, in key order.
-    pub fn list_property_graph_names(
+    pub(crate) fn list_property_graph_names(
         &self,
         txn: &heed::RoTxn<'_>,
     ) -> Result<Vec<String>, StorageError> {
@@ -646,6 +710,7 @@ impl HeedDB {
             table,
             row_id: next_row_id,
             key_buf: [0u8; 8],
+            _one_thread: PhantomData,
         })
     }
 
@@ -766,17 +831,21 @@ impl HeedDB {
     /// A write transaction. First it frees the reads that a process left open when it died, since
     /// LMDB can't use the pages again that were freed after them.
     fn write_txn(&self) -> Result<heed::RwTxn<'_>, StorageError> {
+        self.env.check_thread()?;
         self.env.clear_stale_readers()?;
         Ok(self.env.write_txn()?)
     }
 
     /// A read transaction that keeps the environment open, for [`crate::snapshot::Snapshot`].
     pub(crate) fn owned_read_txn(&self) -> Result<heed::RoTxn<'static>, StorageError> {
+        self.env.check_thread()?;
         Ok(self.env.clone().static_read_txn()?)
     }
 
-    /// Drop the returned txn to release the read snapshot.
-    pub fn read_txn(&self) -> Result<heed::RoTxn<'_>, StorageError> {
+    /// Drop the returned txn to release the read snapshot, on this thread. The type of the txn does not
+    /// keep it here, so this is not for users of the crate.
+    pub(crate) fn read_txn(&self) -> Result<heed::RoTxn<'_>, StorageError> {
+        self.env.check_thread()?;
         Ok(self.env.read_txn()?)
     }
 
@@ -788,7 +857,11 @@ impl HeedDB {
     /// Open the named table for read. Returns `TableMissing` if no named
     /// database called `name` exists in the env (i.e., the table was never
     /// created or was dropped).
-    pub fn open_table(&self, txn: &heed::RoTxn<'_>, name: &str) -> Result<RowDb, StorageError> {
+    pub(crate) fn open_table(
+        &self,
+        txn: &heed::RoTxn<'_>,
+        name: &str,
+    ) -> Result<RowDb, StorageError> {
         match self.tables_ro(txn)? {
             Some(tables) if tables.get(txn, name)?.is_some() => {}
             _ => return Err(StorageError::TableMissing(name.to_string())),
@@ -800,7 +873,11 @@ impl HeedDB {
 
     /// How many times the table `name` was written to, as `txn` sees it: 0 if only by a pqlite from
     /// before the count, which leaves it as it is. A row never changes while the count stays.
-    pub fn table_writes(&self, txn: &heed::RoTxn<'_>, name: &str) -> Result<u64, StorageError> {
+    pub(crate) fn table_writes(
+        &self,
+        txn: &heed::RoTxn<'_>,
+        name: &str,
+    ) -> Result<u64, StorageError> {
         let counts = self.default_db.remap_key_type::<heed::types::Bytes>();
         let Some(count) = counts.get(txn, &writes_key(name))? else {
             return Ok(0);
@@ -837,7 +914,7 @@ impl HeedDB {
 
     /// The version of the table `name` in the snapshot of `txn`. In a write transaction that has
     /// changed the table, this is no version of it, since the changes can still roll back.
-    pub fn table_version(
+    pub(crate) fn table_version(
         &self,
         txn: &heed::RoTxn<'_>,
         name: &str,
@@ -853,7 +930,10 @@ impl HeedDB {
     /// Enumerate every table name in `_tables`, in lexicographic key order.
     /// A fresh DB whose catalog the bootstrap has not created yields an empty
     /// list.
-    pub fn list_table_names(&self, txn: &heed::RoTxn<'_>) -> Result<Vec<String>, StorageError> {
+    pub(crate) fn list_table_names(
+        &self,
+        txn: &heed::RoTxn<'_>,
+    ) -> Result<Vec<String>, StorageError> {
         let Some(tables) = self.tables_ro(txn)? else {
             return Ok(Vec::new());
         };
@@ -866,7 +946,7 @@ impl HeedDB {
     }
 
     pub fn read_schema_version(&self) -> Result<u32, StorageError> {
-        self.schema_version_in(&self.env.read_txn()?)
+        self.schema_version_in(&self.read_txn()?)
     }
 
     /// The schema version that `txn` sees, 0 if none is stamped.
@@ -905,7 +985,7 @@ impl HeedDB {
     }
 
     pub fn tables_has_self_entry(&self) -> Result<bool, StorageError> {
-        let rtxn = self.env.read_txn()?;
+        let rtxn = self.read_txn()?;
         match self.tables_ro(&rtxn)? {
             Some(tables) => Ok(tables.get(&rtxn, TABLES_DB)?.is_some()),
             None => Ok(false),
@@ -928,7 +1008,7 @@ impl HeedDB {
     /// Test-only: write `payload` at `row_id` bypassing the encoder, so tests
     /// can inject malformed rows.
     pub fn inject_row_for_tests(&self, table: &str, row_id: u64, payload: &[u8]) {
-        let mut wtxn = self.env.write_txn().unwrap();
+        let mut wtxn = self.write_txn().unwrap();
         let tbl: heed::Database<heed::types::Bytes, heed::types::Bytes> = self
             .env
             .open_database(&wtxn, Some(table))
@@ -943,7 +1023,7 @@ impl HeedDB {
     /// List `name` as a table, without the table.
     #[cfg(test)]
     pub fn inject_name_for_tests(&self, name: &str) {
-        let mut wtxn = self.env.write_txn().unwrap();
+        let mut wtxn = self.write_txn().unwrap();
         let tables = self.tables_ro(&wtxn).unwrap().unwrap();
         tables.put(&mut wtxn, name, &[]).unwrap();
         wtxn.commit().unwrap();
@@ -954,7 +1034,7 @@ impl HeedDB {
     pub fn inject_table_for_tests(&self, name: &str) {
         let mut row = Vec::new();
         crate::row_codec::serialize_name_row(&[name], &mut row).unwrap();
-        let mut wtxn = self.env.write_txn().unwrap();
+        let mut wtxn = self.write_txn().unwrap();
         self.env
             .create_database::<heed::types::Bytes, heed::types::Bytes>(&mut wtxn, Some(name))
             .unwrap();
@@ -966,7 +1046,7 @@ impl HeedDB {
     /// Remove every row of `table` and write `rows` to it, as if it was dropped and made again.
     #[cfg(test)]
     pub fn replace_table_for_tests(&self, table: &str, rows: &[&[u8]]) {
-        let mut wtxn = self.env.write_txn().unwrap();
+        let mut wtxn = self.write_txn().unwrap();
         let db: RowDb = self.env.open_database(&wtxn, Some(table)).unwrap().unwrap();
         db.clear(&mut wtxn).unwrap();
         for (id, row) in (0u64..).zip(rows) {
@@ -979,7 +1059,7 @@ impl HeedDB {
     /// Write the row of a property graph, whatever it holds.
     #[cfg(test)]
     pub fn inject_property_graph_for_tests(&self, key: &str, row: &[u8]) {
-        let mut wtxn = self.env.write_txn().unwrap();
+        let mut wtxn = self.write_txn().unwrap();
         let graphs = self
             .property_graphs_ro(&wtxn)
             .unwrap()
@@ -990,7 +1070,7 @@ impl HeedDB {
 
     /// Test-only: read raw payload at `row_id`. Row keys are 8-byte BE `u64`.
     pub fn read_row_for_tests(&self, table: &str, row_id: u64) -> Vec<u8> {
-        let rtxn = self.env.read_txn().unwrap();
+        let rtxn = self.read_txn().unwrap();
         let tbl: heed::Database<heed::types::Bytes, heed::types::Bytes> = self
             .env
             .open_database(&rtxn, Some(table))
@@ -1043,13 +1123,68 @@ mod tests {
         second.read_txn().unwrap();
         drop(second);
         assert!(!is_open());
-        // Threads that open and close one file never find it closing
+        // Threads that open and close one file never find it closing. One has it at a time, and each
+        // gets it 50 times
+        let refused = || match HeedDB::open(&path) {
+            Ok(_) => false,
+            Err(StorageError::OtherThread) => true,
+            Err(e) => panic!("{e}"),
+        };
         std::thread::scope(|threads| {
             for _ in 0..4 {
-                threads.spawn(|| (0..50).for_each(|_| drop(HeedDB::open(&path).unwrap())));
+                threads.spawn(|| {
+                    for _ in 0..50 {
+                        while refused() {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
             }
         });
         assert!(!is_open());
+    }
+
+    /// Any other thread gets an error, whatever it tries, until the last handle is gone.
+    #[test]
+    fn a_file_belongs_to_the_thread_that_opened_it() {
+        #[track_caller]
+        fn refused<T>(result: Result<T, StorageError>) {
+            match result {
+                Err(StorageError::OtherThread) => {}
+                Err(e) => panic!("another error: {e}"),
+                Ok(_) => panic!("not refused"),
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.pqlite");
+        let db = open_bootstrapped(&path);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                refused(HeedDB::open(&path));
+                refused(HeedDB::open_sized(&path, 2 * DEFAULT_MAX_DB_BYTES));
+                refused(db.read_txn());
+                refused(db.owned_read_txn());
+                refused(db.create_table("t", &tables_value("t")));
+                refused(db.open_table_for_append("t"));
+                refused(db.drop_property_graph("g"));
+                refused(db.read_schema_version());
+                refused(db.set_schema_version(9));
+                refused(db.tables_has_self_entry());
+                assert!(HeedDB::open(&dir.path().join("own.pqlite")).is_ok());
+            });
+        });
+        db.create_table("t", &tables_value("t"))
+            .unwrap()
+            .commit()
+            .unwrap();
+        // A handle may end on any thread, also as the last one of the file
+        let second = HeedDB::open(&path).unwrap();
+        std::thread::scope(|threads| threads.spawn(|| drop(second)).join().unwrap());
+        assert!(db.read_txn().is_ok());
+        std::thread::scope(|threads| threads.spawn(|| drop(db)).join().unwrap());
+        assert!(heed::env_closing_event(path.canonicalize().unwrap()).is_none());
+        let open = || HeedDB::open(&path).map(drop);
+        std::thread::scope(|threads| threads.spawn(open).join().unwrap()).unwrap();
     }
 
     #[test]
@@ -1058,12 +1193,8 @@ mod tests {
         let path = dir.path().join("t.pqlite");
         let first = HeedDB::open_sized(&path, MAP_SIZE_STEP).unwrap();
         let refused = HeedDB::open_sized(&path, 2 * MAP_SIZE_STEP);
-        assert!(matches!(
-            refused,
-            Err(StorageError::Heed(heed::Error::BadOpenOptions { .. }))
-        ));
-        // The error holds the environment too
-        drop(refused);
+        assert!(matches!(refused, Err(StorageError::OtherSizeLimit)));
+        // The error does not keep the file open
         drop(first);
         let again = HeedDB::open_sized(&path, 2 * MAP_SIZE_STEP).unwrap();
         assert_eq!(again.env().info().map_size, 2 * MAP_SIZE_STEP);

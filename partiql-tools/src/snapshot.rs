@@ -37,7 +37,9 @@ impl Deref for OwnedTxn {
 /// That is enough: LMDB looks at a number's name and state only for a table's first read, which
 /// [`Snapshot::table`] does, and the transaction itself then keeps where the table's pages are.
 ///
-/// Another thread could break this, so one thread at a time may use a [`HeedDB`]'s file.
+/// This needs all of them on one thread, so a [`HeedDB`] starts transactions and opens tables only on
+/// the thread that opened it. The engine asks for catalogs that are `Send`, so this type is too. What
+/// a user of the crate gets of it, a [`crate::session::QueryHandle`], is not.
 pub(crate) struct Snapshot {
     db: Arc<HeedDB>,
     txn: Arc<Mutex<OwnedTxn>>,
@@ -196,5 +198,24 @@ mod tests {
         drop(table);
         let closing = heed::env_closing_event(path.canonicalize().unwrap());
         assert!(closing.is_none());
+    }
+
+    /// LMDB's default for the reads that can be open on one file. The guide gives this number.
+    const MOST_SNAPSHOTS: usize = 126;
+
+    #[test]
+    fn too_many_open_snapshots_say_what_to_do() {
+        let (_dir, db) = db_with(&["_tables"]);
+        let mut open = Vec::new();
+        let error = loop {
+            match Snapshot::new(&db) {
+                Ok(snapshot) => open.push(snapshot),
+                Err(e) => break e.to_string(),
+            }
+        };
+        assert_eq!(open.len(), MOST_SNAPSHOTS);
+        assert!(error.contains("too many statements are open"), "{error}");
+        open.pop();
+        assert!(Snapshot::new(&db).is_ok());
     }
 }
