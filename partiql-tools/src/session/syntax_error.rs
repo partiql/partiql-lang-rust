@@ -20,8 +20,9 @@ const MAX_ERRORS: usize = 10;
 /// What ends a line, as in the parser's lexer.
 const LINE_BREAKS: [char; 4] = ['\n', '\u{85}', '\u{2028}', '\u{2029}'];
 
-/// The clauses that may follow a missing item, as in `SELECT a, FROM t`. Quotes do not help there.
-const CLAUSES: [&str; 8] = [
+/// The words that may follow a missing item, as in `SELECT a, FROM t` and `FROM t, JOIN u ON b`.
+/// Quotes do not help there.
+const CLAUSES: [&str; 9] = [
     "FROM",
     "WHERE",
     "HAVING",
@@ -30,7 +31,12 @@ const CLAUSES: [&str; 8] = [
     "UNION",
     "INTERSECT",
     "EXCEPT",
+    "JOIN",
 ];
+
+/// The words that make the word before them a clause too, as in `ORDER BY` and `LEFT JOIN`. Alone,
+/// `order` and `left` are common names.
+const CLAUSE_ENDS: [&str; 3] = ["BY", "JOIN", "OUTER"];
 
 /// The text of the first [`MAX_ERRORS`] errors in `error`, each starting with `Parse error:`.
 pub(super) fn syntax_errors(error: &ParserError<'_>) -> String {
@@ -90,7 +96,8 @@ fn describe(text: &str, error: &ParseError<'_>) -> String {
     let shown: String = rest.by_ref().take(SHOWN).collect();
     let before = if skipped > 0 { CUT } else { "" };
     let after = if rest.next().is_some() { CUT } else { "" };
-    // Tabs stay tabs, so that the underline starts below its token
+    // Tabs stay tabs, so that the underline starts below its token. A character that takes two
+    // columns still moves it to the left: that needs a table of widths
     let indent: String = before
         .chars()
         .chain(shown.chars())
@@ -117,13 +124,15 @@ fn quote_hint(text: &str, error: &ParseError<'_>) -> Option<String> {
     if !word.starts_with(|c: char| c.is_ascii_alphabetic()) || !word.chars().all(is_word) {
         return None;
     }
-    if CLAUSES.iter().any(|c| word.eq_ignore_ascii_case(c)) {
+    let rest = &text[span.end..];
+    let next_word = rest.split_whitespace().next().unwrap_or_default();
+    let is_in = |words: &[&str], word: &str| words.iter().any(|w| word.eq_ignore_ascii_case(w));
+    if is_in(&CLAUSES, word) || is_in(&CLAUSE_ENDS, next_word) {
         return None;
     }
     // The quoted name must fit, and so must what comes right after it: in `SELECT 1 SELECT 2` a
     // `;` is missing, not quotes. A single statement is parsed by the same grammar rule as each
     // statement of a script.
-    let rest = &text[span.end..];
     let quoted = format!("{}\"{word}\"{rest}", &text[..span.start]);
     let next = quoted.len() - rest.trim_start().len();
     let fits = match parse_statements(&quoted) {
@@ -143,11 +152,15 @@ fn quote_hint(text: &str, error: &ParseError<'_>) -> Option<String> {
 
 /// Whether the parser failed at or before `at`.
 fn starts_by(error: &ParseError<'_>, at: usize) -> bool {
-    match error {
-        ParseError::UnexpectedToken(token) => bytes(&token.location).start <= at,
-        ParseError::UnexpectedEndOfInput(end) => end.0.to_usize() <= at,
-        _ => false,
-    }
+    let start = match error {
+        ParseError::UnexpectedToken(token) => bytes(&token.location).start,
+        ParseError::UnexpectedEndOfInput(end) => end.0.to_usize(),
+        ParseError::SyntaxError(e) => bytes(&e.location).start,
+        ParseError::LexicalError(e) => bytes(&e.location).start,
+        ParseError::Unknown(at) => at.0.to_usize(),
+        _ => return false,
+    };
+    start <= at
 }
 
 fn bytes(location: &Location<BytePosition>) -> Range<usize> {
@@ -194,6 +207,10 @@ mod tests {
              `tables` is a keyword. To use it as a name, put it in double quotes: \"tables\""
         );
         assert!(errors("SELECT 1 AS order FROM t").contains("quotes: \"order\""));
+        for name in ["left", "right", "full", "inner", "group"] {
+            let error = errors(&format!("SELECT 1 AS {name} FROM t"));
+            assert!(error.contains(&format!("quotes: \"{name}\"")), "{error}");
+        }
         // A later error is another mistake
         assert!(errors("SELECT 1 AS order; SELECT 1 AS order").contains("quotes: \"order\""));
         assert!(parse_statements("CREATE TABLE \"tables\" AS (SELECT 1 AS a)").is_ok());
@@ -211,7 +228,15 @@ mod tests {
             ("SELECT FROM", "FROM"),
             ("SELECT a, from t", "from"),
             ("SELECT a, ORDER BY a", "ORDER"),
+            ("SELECT * FROM t, LEFT JOIN u ON TRUE", "LEFT"),
+            ("SELECT * FROM t, full outer JOIN u ON TRUE", "full"),
+            ("SELECT * FROM t, CROSS JOIN u", "CROSS"),
+            ("SELECT * FROM t, join u ON TRUE", "join"),
+            ("SELECT * FROM t, GROUP BY a", "GROUP"),
             ("SELECT 1 SELECT 2", "SELECT"),
+            // What follows fails in the lexer, and in a check of the grammar
+            ("SELECT 1 AS order 'abc", "order"),
+            ("SELECT order(a) IGNORE NULLS OVER (w)", "order"),
             ("SELECT * FROM t CREATE TABLE u", "CREATE"),
         ] {
             let error = errors(text);
