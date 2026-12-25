@@ -60,13 +60,14 @@ pub enum AstTransformError {
     #[error("{0}")]
     InvalidPropertyGraph(String),
 
-    /// Indicates an aggregate, such as `SUM(x)`, where SQL allows none: in `FROM`, `ON`, `WHERE`, `GROUP BY`,
-    /// `LIMIT` or the argument of another aggregate.
-    #[error(
-        "{0} is an aggregate, which can only be in the SELECT, HAVING or ORDER BY of a SELECT query, \
-         and not in another aggregate"
-    )]
-    AggregateNotAllowed(String),
+    /// Indicates an aggregate, such as `SUM(x)`, where SQL allows none, or where it is not supported yet.
+    #[error("the aggregate {aggregate} is not allowed in {place}")]
+    AggregateNotAllowed {
+        /// The aggregate's name as the query wrote it, in double quotes.
+        aggregate: String,
+        /// Where it is, such as `WHERE`.
+        place: String,
+    },
 
     /// Indicates a `DELETE` or an `UPDATE` that breaks a rule of SQL.
     #[error("{0}")]

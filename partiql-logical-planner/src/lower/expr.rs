@@ -532,14 +532,16 @@ impl Lowerer<'_> {
     fn lower_call_agg(&mut self, call: &CallAgg, cx: Cx<'_>) -> Result<ValueExpr> {
         // The argument is evaluated per input row: it sees the names from before GROUP BY,
         // and no SELECT aliases. A clause that can hold an aggregate (SELECT, HAVING, ORDER BY)
-        // sets `aggregate_scope` via `Cx::aggregates_over`. It is unset in the others, and in the
-        // argument of an aggregate.
+        // sets `aggregate_scope` via `Cx::aggregates_over`. It is unset everywhere else.
         let Some(scope) = cx.aggregate_scope else {
-            let name = call.func_name.value.to_uppercase();
-            return Err(AstTransformError::AggregateNotAllowed(name));
+            return Err(AstTransformError::AggregateNotAllowed {
+                aggregate: quoted(&call.func_name),
+                place: cx.aggregate_place(),
+            });
         };
         let arg_cx = Cx {
             scope,
+            clause: Clause::AggregateArgument,
             aggregate_scope: None,
             select_aliases: None,
             ..cx

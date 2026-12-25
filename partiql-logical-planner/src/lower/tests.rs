@@ -782,11 +782,11 @@ fn test_dml_forms_that_are_refused() {
         ),
         (
             "DELETE FROM t WHERE COUNT(*) > 1",
-            "cannot have an aggregate function",
+            "the aggregate \"COUNT\" is not allowed in WHERE",
         ),
         (
             "UPDATE t SET a = MAX(b)",
-            "cannot have an aggregate function",
+            "the aggregate \"MAX\" is not allowed in an expression outside a SELECT query",
         ),
     ] {
         let message = lower_dml(sql).expect_err(sql);
@@ -1361,25 +1361,39 @@ fn test_aggregate_arguments_resolve_before_group_by() {
 
 #[test]
 fn test_an_aggregate_outside_select_having_and_order_by_is_an_error() {
-    for query in [
-        "SELECT t.a FROM t WHERE SUM(t.b) = 1",
-        "SELECT t.a FROM t JOIN u ON SUM(t.b) = u.b",
-        "SELECT 1 AS x FROM t GROUP BY SUM(t.b)",
-        "SELECT SUM(MAX(t.b)) FROM t",
-        "SELECT t.a FROM t LIMIT SUM(1)",
-        "SELECT x FROM SUM(1) AS x",
-        "SUM(1)",
-        // The WHERE of a subquery takes none of the outer query's either
-        "SELECT t.a FROM t GROUP BY t.a HAVING EXISTS (SELECT u.b FROM u WHERE u.b = SUM(t.b))",
+    for (query, aggregate, place) in [
+        ("SELECT t.a FROM t WHERE sum(t.b) = 1", "sum", "WHERE"),
+        ("SELECT t.a FROM t JOIN u ON SUM(t.b) = u.b", "SUM", "ON"),
+        ("SELECT 1 AS x FROM t GROUP BY SUM(t.b)", "SUM", "GROUP BY"),
+        (
+            "SELECT SUM(MAX(t.b)) FROM t",
+            "MAX",
+            "the argument of another aggregate",
+        ),
+        ("SELECT t.a FROM t LIMIT SUM(1)", "SUM", "LIMIT or OFFSET"),
+        ("SELECT x FROM SUM(1) AS x", "SUM", "FROM"),
+        ("SUM(1)", "SUM", "an expression outside a SELECT query"),
+        (
+            "SELECT t.a FROM t UNION SELECT u.a FROM u ORDER BY SUM(a)",
+            "SUM",
+            "the ORDER BY of a query that is not a SELECT",
+        ),
+        (
+            "SELECT t.a FROM t UNION SELECT u.a FROM u LIMIT SUM(1)",
+            "SUM",
+            "LIMIT or OFFSET",
+        ),
+        // SQL allows this one
+        (
+            "SELECT t.a FROM t GROUP BY t.a HAVING EXISTS (SELECT u.b FROM u WHERE u.b = SUM(t.b))",
+            "SUM",
+            "the WHERE of a subquery, and one over the outer query is not supported there",
+        ),
     ] {
         let errors = lower_static(query).expect_err(query).errors;
-        assert!(
-            matches!(
-                errors.as_slice(),
-                [AstTransformError::AggregateNotAllowed(_)]
-            ),
-            "{query}: {errors:?}"
-        );
+        let texts: Vec<_> = errors.iter().map(ToString::to_string).collect();
+        let expected = format!("the aggregate \"{aggregate}\" is not allowed in {place}");
+        assert_eq!(texts, [expected], "{query}");
     }
     for query in [
         "SELECT t.a FROM t WHERE t.b = (SELECT MAX(u.b) FROM u WHERE u.a = t.a)",
