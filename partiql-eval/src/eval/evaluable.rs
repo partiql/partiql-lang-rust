@@ -1025,8 +1025,8 @@ impl EvalGroupBy {
         self.group
             .iter()
             .map(|expr| match expr.evaluate(bindings, ctx).as_ref() {
-                Missing => Row(Value::Null),
-                val => Row(val.clone()),
+                Missing => Row::new(Value::Null),
+                val => Row::new(val.clone()),
             })
             .collect()
     }
@@ -1058,7 +1058,7 @@ impl Evaluable for EvalGroupBy {
                     let v_as_tuple = v.as_datum_tuple_ref();
                     let group_key = self.group_key(&v_as_tuple, ctx);
                     // A key that holds a value of type JSON would be compared with the others
-                    if refuse_json_rows(group_key.iter().map(|key| &key.0), ctx) {
+                    if refuse_json_rows(group_key.iter().map(|key| &key.value), ctx) {
                         return Missing;
                     }
                     let weight = match &self.weight {
@@ -1126,7 +1126,7 @@ impl Evaluable for EvalGroupBy {
                     .into_iter()
                     .map(|(group_key, state)| {
                         let CombinedState(agg_state, distinct_state, group_as) = state;
-                        let keys = group_key.into_iter().map(|key| key.0);
+                        let keys = group_key.into_iter().map(|key| key.value);
                         let group = self.aliases.iter().cloned().zip(keys);
 
                         // finalize all aggregates
@@ -1704,7 +1704,9 @@ impl Evaluable for EvalDistinct {
         if refuse_json_rows(input_value.iter(), ctx) {
             return Missing;
         }
-        let values = input_value.into_iter().unique_by(|row| Row(row.clone()));
+        let values = input_value
+            .into_iter()
+            .unique_by(|row| Row::new(row.clone()));
         match ordered {
             true => Value::from(values.collect::<List>()),
             false => Value::from(values.collect::<Bag>()),
@@ -1843,7 +1845,7 @@ impl Evaluable for EvalOuterUnion {
                     return Missing;
                 }
                 rows.into_iter()
-                    .unique_by(|row| Row(row.clone()))
+                    .unique_by(|row| Row::new(row.clone()))
                     .collect_vec()
             }
         };
@@ -1883,20 +1885,22 @@ impl Evaluable for EvalOuterIntersect {
         }
         let bag: Bag = match self.setq {
             SetQuantifier::All => {
-                let mut lhs = lhs.iter().map(Row).counts();
-                let both = rhs.iter().filter(|elem| match lhs.get_mut(&Row(*elem)) {
-                    Some(count) if *count > 0 => {
-                        *count -= 1;
-                        true
-                    }
-                    _ => false,
-                });
+                let mut lhs = lhs.iter().map(Row::new).counts();
+                let both = rhs
+                    .iter()
+                    .filter(|elem| match lhs.get_mut(&Row::new(*elem)) {
+                        Some(count) if *count > 0 => {
+                            *count -= 1;
+                            true
+                        }
+                        _ => false,
+                    });
                 both.cloned().collect()
             }
             SetQuantifier::Distinct => {
-                let lhs: FxHashSet<_> = lhs.iter().map(Row).collect();
-                let both = rhs.iter().filter(|elem| lhs.contains(&Row(*elem)));
-                both.unique_by(|elem| Row(*elem)).cloned().collect()
+                let lhs: FxHashSet<_> = lhs.iter().map(Row::new).collect();
+                let both = rhs.iter().filter(|elem| lhs.contains(&Row::new(*elem)));
+                both.unique_by(|elem| Row::new(*elem)).cloned().collect()
             }
         };
         Value::from(bag)
@@ -1933,12 +1937,12 @@ impl Evaluable for EvalOuterExcept {
         if refuse_json_rows(lhs.iter().chain(&rhs), ctx) {
             return Missing;
         }
-        let mut exclude = rhs.iter().map(Row).counts();
+        let mut exclude = rhs.iter().map(Row::new).counts();
         let vals = match self.setq {
             // Each row of `rhs` takes away one that is equal
             SetQuantifier::All => lhs
                 .iter()
-                .filter(|elem| match exclude.get_mut(&Row(*elem)) {
+                .filter(|elem| match exclude.get_mut(&Row::new(*elem)) {
                     Some(count) if *count > 0 => {
                         *count -= 1;
                         false
@@ -1950,8 +1954,8 @@ impl Evaluable for EvalOuterExcept {
             // and here all of them (SQL:2023 part 2, 7.17)
             SetQuantifier::Distinct => lhs
                 .iter()
-                .filter(|elem| !exclude.contains_key(&Row(*elem)))
-                .unique_by(|elem| Row(*elem))
+                .filter(|elem| !exclude.contains_key(&Row::new(*elem)))
+                .unique_by(|elem| Row::new(*elem))
                 .cloned()
                 .collect_vec(),
         };

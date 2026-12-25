@@ -216,7 +216,7 @@ trait CollIterator<'a>: Iterator<Item = &'a Value> {
     {
         match setq {
             SetQuantifier::All => Either::Left(self),
-            SetQuantifier::Distinct => Either::Right(self.unique_by(|v| Row(*v))),
+            SetQuantifier::Distinct => Either::Right(self.unique_by(|v| Row::new(*v))),
         }
     }
 

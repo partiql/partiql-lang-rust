@@ -9,9 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Changed
 - *BREAKING* partiql-eval: `DISTINCT`, `GROUP BY`, `UNION`, `INTERSECT` and `EXCEPT` take a NULL and a MISSING as one value, bare or nested, as PartiQL Kotlin does ([#1042](https://github.com/partiql/partiql-lang-rust/pull/1042)).
-- *BREAKING* partiql-eval: arithmetic on a datetime or interval and NULL is NULL. It was MISSING, or an error in strict mode ([#1042](https://github.com/partiql/partiql-lang-rust/pull/1042)).
+- *BREAKING* partiql-eval: arithmetic and `&` on a datetime or interval and NULL is NULL. It was MISSING, or an error in strict mode ([#1042](https://github.com/partiql/partiql-lang-rust/pull/1042)).
 - *BREAKING* partiql-eval: `OUTER EXCEPT` without `ALL` drops every row that is in the right side, not one row for each ([#1042](https://github.com/partiql/partiql-lang-rust/pull/1042)).
-- *BREAKING* partiql-logical-planner: a path that is a `GROUP BY` key reads the key in `HAVING`, `ORDER BY`, `SELECT VALUE` and inside larger expressions. It was MISSING there ([#1042](https://github.com/partiql/partiql-lang-rust/pull/1042)).
+- *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): an expression that is a `GROUP BY` key reads the key in `HAVING`, `ORDER BY`, `SELECT VALUE` and larger expressions. It read the `FROM` variable, which a group does not have ([#1042](https://github.com/partiql/partiql-lang-rust/pull/1042)).
 - partiql-graph, partiql-vm (EXPERIMENTAL): `EXISTS`, `NOT EXISTS` and `IN` over a graph match run the match once. An `EXISTS` that reads only one of its elements reads each element once. Results are unchanged, and the work charged can drop ([#1038](https://github.com/partiql/partiql-lang-rust/pull/1038)).
 - partiql-graph (EXPERIMENTAL): a query that reads only the two ends of its paths, such as `COUNT(DISTINCT b.id)`, no longer rebuilds each path. `used()` drops ([#1039](https://github.com/partiql/partiql-lang-rust/pull/1039)).
 - *BREAKING* partiql-vm (EXPERIMENTAL): a NULL and a MISSING are one value for `DISTINCT`, `GROUP BY` and set operations, and inside a list or bag for `=`, `<=` and the like: `[NULL] = [MISSING]` is true ([#1031](https://github.com/partiql/partiql-lang-rust/pull/1031)).

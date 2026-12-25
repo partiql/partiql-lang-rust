@@ -8,6 +8,7 @@ use partiql_value::Value;
 
 #[allow(dead_code)]
 mod common;
+use common::TestError;
 
 /// Whether to run in strict mode.
 const BOTH: [bool; 2] = [false, true];
@@ -26,7 +27,8 @@ fn eval(query: &str, strict: bool) -> String {
             format!("<<{}>>", rows.format(", "))
         }
         Ok(value) => format!("{value:?}"),
-        Err(_) => "error".to_string(),
+        Err(TestError::Eval(_)) => "error".to_string(),
+        Err(err) => panic!("{query}: {err}"),
     }
 }
 
@@ -176,6 +178,7 @@ fn a_path_that_is_a_group_key_reads_the_key() {
         ("SELECT VALUE [v.k]", "v.k", "<<[1], [2], [NULL]>>"),
         ("SELECT VALUE v.k + 1", "v.k", "<<2, 3, NULL>>"),
         ("SELECT VALUE v.k + 1", "v.k + 1", "<<2, 3, NULL>>"),
+        ("SELECT VALUE v.k + 1 + 1", "v.k + 1", "<<3, 4, NULL>>"),
         (
             "SELECT VALUE v.k + v.v",
             "v.k, v.v",
@@ -266,7 +269,7 @@ fn arithmetic_on_a_datetime_or_interval_and_null_is_null() {
         "INTERVAL '2 4:5:10.5' DAY TO SECOND",
     ];
     for operand in operands {
-        for op in ["+", "-", "*", "/", "%"] {
+        for op in ["+", "-", "*", "/", "%", "&"] {
             for absent in ["NULL", "MISSING"] {
                 for query in [
                     format!("{operand} {op} {absent}"),

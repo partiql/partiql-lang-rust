@@ -10,11 +10,30 @@ use std::hash::{Hash, Hasher};
 /// The PartiQL specification puts NULL and MISSING in one group (section 11.1), and does not say whether `eqg` tells
 /// them apart inside a collection (section 7.1.1). This follows PartiQL Kotlin 1.9.0.
 #[derive(Debug, Clone)]
-pub(crate) struct Row<V>(pub(crate) V);
+pub(crate) struct Row<V> {
+    pub(crate) value: V,
+    /// What `value` is compared as, if that is another value. It is made once, as a hash table hashes and compares a
+    /// row more than once.
+    key: Option<Value>,
+}
+
+impl<V: Borrow<Value>> Row<V> {
+    pub(crate) fn new(value: V) -> Self {
+        let key = match without_missing(value.borrow()) {
+            Cow::Owned(key) => Some(key),
+            Cow::Borrowed(_) => None,
+        };
+        Row { value, key }
+    }
+
+    fn key(&self) -> &Value {
+        self.key.as_ref().unwrap_or(self.value.borrow())
+    }
+}
 
 impl<V: Borrow<Value>> PartialEq for Row<V> {
     fn eq(&self, other: &Self) -> bool {
-        without_missing(self.0.borrow()) == without_missing(other.0.borrow())
+        self.key() == other.key()
     }
 }
 
@@ -22,7 +41,7 @@ impl<V: Borrow<Value>> Eq for Row<V> {}
 
 impl<V: Borrow<Value>> Hash for Row<V> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        without_missing(self.0.borrow()).hash(state);
+        self.key().hash(state);
     }
 }
 
@@ -96,9 +115,9 @@ mod tests {
                     .iter()
                     .flat_map(|a| b_class.iter().map(move |b| (a, b)))
                 {
-                    assert_eq!(Row(a) == Row(b), i == j, "{a:?} and {b:?}");
+                    assert_eq!(Row::new(a) == Row::new(b), i == j, "{a:?} and {b:?}");
                     if i == j {
-                        let hashes = (hasher.hash_one(Row(a)), hasher.hash_one(Row(b)));
+                        let hashes = (hasher.hash_one(Row::new(a)), hasher.hash_one(Row::new(b)));
                         assert_eq!(hashes.0, hashes.1, "{a:?} and {b:?}");
                     }
                 }

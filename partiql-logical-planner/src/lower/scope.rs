@@ -218,6 +218,9 @@ impl<'s> Cx<'s> {
     /// `expr`, or a reference to the GROUP BY key that it is (spec section 11.2.1, "Direct Use of
     /// Grouping Expressions"): after `GROUP BY t.a AS k`, `t.a + 1` is `k + 1`. A group has no `t`.
     ///
+    /// The parts of `expr` were replaced before it, so with the keys `t.a` and `t.a IS NULL`, `t.a IS NULL` tests the
+    /// first key and nothing reads the second one directly. PartiQL Kotlin 1.9.0 does the same.
+    ///
     /// TODO: also in a subquery, which has a `Cx` of its own.
     pub fn key_or(&self, expr: ValueExpr) -> ValueExpr {
         match self.group_keys.iter().find(|(_, key)| *key == expr) {
@@ -472,7 +475,8 @@ impl Lowerer<'_> {
             lookups.push(local(name)?);
         } else {
             if cx.select_aliases.is_some() {
-                // In ORDER BY, a variable comes before an attribute of another variable.
+                // In ORDER BY, a variable comes before an attribute of another variable. Above, `name` is a variable
+                // of this query level, which is the only lookup, and lowers as it does in a GROUP BY key.
                 lookups.push(ValueExpr::DynamicLookup(Box::new(vec![local(name)?])));
             }
             for b in bindings {

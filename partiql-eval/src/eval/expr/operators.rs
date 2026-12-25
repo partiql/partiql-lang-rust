@@ -262,7 +262,7 @@ impl<const STRICT: bool, OnMissing: ArgShortCircuit> ArgChecker
     }
 }
 
-/// An [`ArgChecker`] for arithmetic. The types it takes are numbers, but a datetime or an interval with a NULL is NULL,
+/// An [`ArgChecker`] for arithmetic, `&` too. The types it takes are numbers, but a datetime or an interval with a NULL is NULL,
 /// and with a MISSING is MISSING, as in PartiQL Kotlin 1.9.0 (SQL:2023 part 2, 6.42 and 6.44).
 ///
 /// TODO: arithmetic on datetimes and intervals. Without a NULL or MISSING it is a type mismatch here.

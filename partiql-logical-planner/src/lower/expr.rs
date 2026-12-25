@@ -217,6 +217,18 @@ impl Lowerer<'_> {
         let coerce = |op: &BinOp| op.kind != BinOpKind::Is;
         let innermost = chain.last().is_none_or(|op| coerce(op));
         let mut lhs = self.lower_expr(first, cx.coerce(innermost))?;
+        // The operators before the last can be a GROUP BY key, as `a + b` in `a + b + c`. Only those with as many
+        // operators as a key are compared with the keys, as to compare each takes quadratic time.
+        let operators = |expr: &ValueExpr| expr.operator_chain().1.len();
+        let key_lengths: Vec<usize> = match chain.len() {
+            1 => vec![],
+            _ => cx
+                .group_keys
+                .iter()
+                .map(|(_, key)| operators(key))
+                .collect(),
+        };
+        let mut length = operators(&lhs);
         while let Some(op) = chain.pop() {
             if let (BinOpKind::Is, Some(is_type)) = (&op.kind, named_type_test(&op.rhs)) {
                 lhs = ValueExpr::IsTypeExpr(IsTypeExpr {
@@ -224,10 +236,18 @@ impl Lowerer<'_> {
                     expr: Box::new(lhs),
                     is_type,
                 });
-                continue;
+            } else {
+                let rhs = self.lower_expr(&op.rhs, cx.coerce(coerce(op)))?;
+                lhs = bin_op_expr(&op.kind, lhs, rhs)?;
             }
-            let rhs = self.lower_expr(&op.rhs, cx.coerce(coerce(op)))?;
-            lhs = bin_op_expr(&op.kind, lhs, rhs)?;
+            let is_chain = matches!(lhs, ValueExpr::BinaryExpr(..));
+            length = if is_chain { length + 1 } else { 0 };
+            if !chain.is_empty() && key_lengths.contains(&length) {
+                lhs = cx.key_or(lhs);
+                if matches!(lhs, ValueExpr::VarRef(..)) {
+                    length = 0;
+                }
+            }
         }
         Ok(lhs)
     }
