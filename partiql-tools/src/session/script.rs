@@ -8,6 +8,7 @@ use partiql_parser::Parsed;
 use crate::common::parse_statements;
 use crate::session::debug::DebugFlags;
 use crate::session::outcome::DebugCapture;
+use crate::session::syntax_error::syntax_errors;
 
 /// A parsed `;`-separated script, ready to run statement by statement via
 /// `PqliteSession::run_statement`.
@@ -35,7 +36,7 @@ pub fn parse_script<'a>(
     debug: &DebugFlags,
 ) -> Result<Script<'a>, Box<dyn std::error::Error>> {
     let parse_start = Instant::now();
-    let parsed = parse_statements(text).map_err(|e| format!("Parse error: {:?}", e))?;
+    let parsed = parse_statements(text).map_err(|e| syntax_errors(&e))?;
     let parse_time = parse_start.elapsed();
 
     let mut capture = DebugCapture::default();

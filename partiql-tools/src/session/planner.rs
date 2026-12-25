@@ -12,6 +12,7 @@ use crate::catalog::{HeedCompilationCatalog, HeedExecutionCatalog};
 use crate::common;
 use crate::row_codec::{GraphRead, GraphWrite};
 use crate::session::debug::DebugFlags;
+use crate::session::engine_error::engine_error;
 use crate::session::outcome::DebugCapture;
 use crate::session::property_graph;
 use crate::session::GraphSettings;
@@ -114,7 +115,7 @@ pub(super) fn build_exec_context(
     compiled: &partiql_vm::CompiledPlan,
     graphs: &GraphSettings,
 ) -> Result<ExecutionContext, Box<dyn std::error::Error>> {
-    let mut exec_context = ExecutionContext::new();
+    let mut exec_context = ExecutionContext::new().with_max_graph_bindings(graphs.max_match_work());
     exec_context.register_table_function("mem", Arc::new(common::MemTableFunction));
     exec_context.register_table_function(
         "read",
@@ -190,15 +191,14 @@ pub(super) fn drain_source_rows(
     match vm.execute() {
         Ok(partiql_vm::ExecutionResult::Query(mut source)) => {
             while let Some(r) = source.next() {
-                let row = r.map_err(|e| {
-                    format!("Error: {}", StorageError::Execution(format!("{:?}", e)))
-                })?;
+                let row =
+                    r.map_err(|e| format!("Error: {}", StorageError::Execution(engine_error(&e))))?;
                 crate::row_codec::serialize_row(&row, &row_shape, &write, &mut scratch)
                     .map_err(|e| format!("Error: {}", StorageError::Codec(format!("{e}"))))?;
                 rows.push(scratch.clone());
             }
         }
-        Err(e) => return Err(format!("Execution setup error: {:?}", e).into()),
+        Err(e) => return Err(format!("Execution setup error: {}", engine_error(&e)).into()),
     }
     let schema = crate::row_codec::take_schema();
     Ok((rows, compile_time, exec_start, schema))

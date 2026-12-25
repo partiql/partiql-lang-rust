@@ -16,10 +16,12 @@ use partiql_vm::value::{RegisterReader, Shape};
 
 use crate::common;
 use crate::session::debug::DebugFlags;
+use crate::session::engine_error::engine_error;
 use crate::session::naming::{canonical_table_key, normalize_query};
 use crate::session::outcome::{DebugCapture, StatementOutcome, StatementTiming};
 use crate::session::planner;
 use crate::session::property_graph;
+use crate::session::syntax_error::syntax_errors;
 use crate::session::GraphSettings;
 use crate::storage::{self, HeedDB};
 
@@ -71,7 +73,7 @@ impl QueryHandle {
         let exec_start = Instant::now();
         let iter = match self.vm.execute() {
             Ok(partiql_vm::ExecutionResult::Query(it)) => it,
-            Err(e) => return Err(format!("Execution setup error: {:?}", e).into()),
+            Err(e) => return Err(format!("Execution setup error: {}", engine_error(&e)).into()),
         };
         let mut counter = CountingRows {
             inner: iter,
@@ -81,7 +83,7 @@ impl QueryHandle {
         // Post-drain: if the renderer stopped early, finish consuming the
         // iterator so row_count is complete and any late row error surfaces.
         while let Some(row) = counter.next() {
-            row.map_err(|e| format!("Execution error: {:?}", e))?;
+            row.map_err(|e| format!("Execution error: {}", engine_error(&e)))?;
         }
         let row_count = counter.count;
         Ok((
@@ -163,10 +165,7 @@ pub(super) fn run(
     let parsed = match common::parse(sql) {
         Ok(p) => p,
         Err(e) => {
-            return (
-                Err(format!("Parse error: {:?}", e).into()),
-                DebugCapture::default(),
-            );
+            return (Err(syntax_errors(&e).into()), DebugCapture::default());
         }
     };
     let parse_time = parse_start.elapsed();

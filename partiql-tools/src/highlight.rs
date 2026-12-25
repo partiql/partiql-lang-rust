@@ -16,7 +16,7 @@ use crate::error::LexError;
 use crate::lexer::{PartiqlLexer, Token};
 
 /// REPL meta-commands; anything else starting with `.` is highlighted as invalid.
-pub const META_COMMANDS: &[&str] = &[".help", ".quit", ".exit"];
+pub const META_COMMANDS: &[&str] = &[".help", ".budget", ".match-work", ".quit", ".exit"];
 
 /// Coarse lexical category of a span of PartiQL text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -463,6 +463,15 @@ mod tests {
             .find(|(_, s)| s.contains(needle))
             .unwrap_or_else(|| panic!("{needle:?} not in {text:?}"))
             .0
+    }
+
+    #[test]
+    fn commands_with_a_number_are_not_invalid() {
+        let help = style_of(".help", ".help");
+        for (text, command) in [(".budget 10", ".budget"), (".match-work 10", ".match-work")] {
+            assert_eq!(style_of(text, command), help, "{text}");
+        }
+        assert_ne!(style_of(".nope 10", ".nope"), help);
     }
 
     #[test]

@@ -104,7 +104,16 @@ In the REPL an entry runs once it ends with `;`, so a script can span several li
 - Splitting is done by the PartiQL parser, so a `;` inside a string, quoted
   identifier, or comment does not split. A trailing `;` is optional; an empty
   statement (`;;`) is a parse error.
-- A syntax error anywhere rejects the whole input before any statement runs.
+- A syntax error anywhere rejects the whole input before any statement runs. Each error shows its
+  line and column in the input, and its source line with the spot underlined:
+
+  ```
+  Parse error: line 1, column 14: unexpected `tables`
+    CREATE TABLE tables AS (SELECT 1 AS a)
+                 ^^^^^^
+    `tables` is a keyword. To use it as a name, put it in double quotes: "tables"
+  ```
+  At most 10 errors are shown. A control character in the source line is shown as `�`.
 - Otherwise statements run in order. The first failing statement stops the run
   and its error is labeled `Statement N: ...`. Earlier statements' output and
   writes are kept. `exec` then exits 1; the REPL skips the rest of that entry and
@@ -135,8 +144,9 @@ A single statement prints only the `Total Timing:` line.
 
 ```
 .help
-.budget [N]   show the graph work budget per statement, or set it up to --max-query-budget
-.quit    (alias .exit)
+.budget [N]       show the graph work budget per statement, or set it up to --max-query-budget
+.match-work [N]   show the graph match limit per statement, or set it up to its cap
+.quit             (alias .exit)
 ```
 
 **REPL syntax highlighting**
@@ -152,6 +162,14 @@ A name resolves as [PartiQL's scoping rules](https://partiql.org/concepts/scopes
 
 - In a FROM source, a table comes first: in `FROM t, t.arr AS v`, `t.arr` is the table's.
   `@` names the variable instead: `FROM t, @t.arr AS v` ranges over each row's `arr`.
+  The graph of a match works the same way. With a graph in each row's `g`,
+  `FROM t, GRAPH_TABLE (t.g MATCH ...)` reads `g` of the whole table, which is `MISSING`, and
+  gives one row with no error. Write `@t.g`, or give the table another name:
+
+  ```sql
+  SELECT r.id FROM t, GRAPH_TABLE (@t.g MATCH (a) COLUMNS (ELEMENT_ID(a) AS id)) AS r;
+  SELECT r.id FROM t AS s, GRAPH_TABLE (s.g MATCH (a) COLUMNS (ELEMENT_ID(a) AS id)) AS r;
+  ```
 - Elsewhere, a variable comes first: `SELECT u.a FROM t AS u` reads the variable `u`.
 - With a single FROM source, a name that is no variable is an attribute of it
   (`SELECT a FROM t` reads `t.a`), since pqlite's tables have no schema. With several, it is
@@ -188,9 +206,30 @@ It cannot hold an `$ion::` value, or a time or timestamp outside `$json` with mo
 fractional digits (`node 0's payload has a time with 9 fractional digits; the VM keeps 6`). A
 graph cannot be a top-level value of `read()` and friends.
 
-Graph queries (`GRAPH_TABLE` and `(g MATCH ...)`) run on the bytecode engine. Their matching
-has the engine's default budget of 1,000,000 units of graph work per query, apart from
-`--max-graph-bindings` below; a match past it stops the query with an error.
+Graph queries (`GRAPH_TABLE` and `(g MATCH ...)`) run on the bytecode engine. The matching of one
+statement may do 1,000,000 units of work, about one per node or edge it reads or keeps in a match.
+Past that, the query fails with `the query's graph matching reached its work limit
+(--max-match-work N)`. This limit is apart from `--max-graph-bindings` below. To raise it, pass
+`--max-match-work N`, or enter `.match-work N` in the REPL for the statements that follow.
+`.match-work` shows it. Its cap is `--max-query-budget` (536,870,912 by
+default), but at least 1,000,000:
+
+```
+pqlite open --max-match-work 10000000 my.pqlite
+```
+
+A higher limit costs nothing until a query uses it, but it is also what bounds the memory of a
+query's matches. Measured on a property graph of 200,000 nodes and 399,012 edges, whose build alone
+peaks at about 0.54 GB:
+
+| Query | Units used | Peak memory |
+|---|---|---|
+| everything reachable from one node, counted | 1,539,412 | 0.55 GB |
+| every walk of 5 edges, one row each with all 11 elements | about 25,500,000 | 5.3 GB |
+
+The second query takes about 190 bytes per unit, so a limit of 100,000,000 can let a query like it
+take about 19 GB, and the cap about 100 GB. Raise the limit in steps, and lower `--max-query-budget`
+to bound what a REPL session may set, down to 1,000,000.
 
 Tables store graphs, as fields and as whole rows (`INSERT INTO t SELECT VALUE s.g FROM ...`).
 Three settings cap a graph when pqlite stores it, each at most 4,294,967,295:
@@ -239,7 +278,7 @@ cannot raise its budget past it:
 | Option | Default | Sets |
 |---|---|---|
 | `--max-graph-bindings` | 134,217,728 | the budget of each statement |
-| `--max-query-budget` | 536,870,912 (4 times the default) | the most the budget may be raised to |
+| `--max-query-budget` | 536,870,912 (4 times the default) | the most the budget, and `--max-match-work`, may be raised to |
 
 The default budget equals the byte cap: every unit reads at least one byte, so a graph within the
 default caps always fits when a statement reads it alone. A 1M-edge graph with 100,000 nodes and
@@ -249,7 +288,7 @@ raised budget. A budget may be lowered, or raised up to the cap. pqlite refuses 
 `--max-graph-bindings` above `--max-query-budget`. In the REPL, `.budget` shows the budget and
 `.budget N` sets it for the statements that follow, up to the cap. `--max-graph-bindings` and
 `.budget` bound the decode of stored graphs and the building of property graphs, not graph matching,
-which keeps the default of 1,000,000.
+which `--max-match-work` and `.match-work` bound.
 
 The first graph written stamps the file with schema version 2, and the first with more than
 65,536 nodes or edges stamps version 3, so an older pqlite refuses to open it rather than failing
@@ -300,23 +339,30 @@ element table can also be a query, `(SELECT ...) AS v KEY (id)`. A definition re
 It cannot call `read()`, `exec()`, `curl()`, `stdin()` or `mem()`, match a graph or name a system
 table. A table and a property graph cannot share a name.
 
-pqlite stores the definition, not the graph. A statement that names the graph matches the graph
-that its tables' rows make at that time, and has it before the statement runs. The property graphs
-of one statement all see one snapshot of the tables. A table that the statement also reads directly
+pqlite stores the definition, not the graph. A statement that names the graph uses the graph that
+its tables' rows make in the statement's snapshot, and has it before it runs. The property graphs of
+one statement all see one snapshot of the tables. A table that the statement also reads directly
 is read later, so it can have rows that another process added in between.
 
 A session keeps the graphs it builds, so in the REPL the second query of a graph costs only its
 match. Each statement checks a kept graph in its own snapshot. It builds the graph again if the
 definition is another one, or if a table that the definition reads, in a subquery too, has another
-number of rows or another last row id. Rows are only ever appended, so nothing else can change them.
-A write to any other table keeps the graph, and it does not matter which process wrote. These graphs
-are built for every statement:
+number of rows or another last row id. pqlite only ever appends rows, so this finds every change
+that pqlite makes, in this process or another one. If something else replaces a table with one that
+has as many rows and the same last row id, the kept graph is out of date and pqlite does not notice.
+A write to any other table keeps the graph. These graphs are built for every statement:
 
-- One that is larger than `--graph-cache-bytes`. A kept property graph counts as 192 bytes per unit
-  its build charged and 64 per label of each vertex and edge. That is at or above what each measured
-  shape takes, and about twice what one with a few numbers per row takes.
-- One whose definition has the word `TIMESTAMP` anywhere, since `JSON_VALUE(... RETURNING TIMESTAMP)`
-  gives a TIME today's date.
+- One that is larger than `--graph-cache-bytes`. A kept property graph counts about the memory it
+  takes, and so do the indexes that later queries add to a kept graph of either kind. This is an
+  estimate that was measured on macOS, so leave some room elsewhere. The indexes count when each
+  statement ends, so a statement can go past the limit while it runs. Then a graph that does not fit
+  with its own indexes goes, and the least recently used graphs go until the others fit. If a graph
+  fits only without its indexes, the queries that add them build it again and again. Raise
+  `--graph-cache-bytes` to avoid that.
+- One whose definition has the word `TIMESTAMP` anywhere: as a type, in `CAST(... AS TIMESTAMP)`,
+  in a literal such as `TIMESTAMP '2024-01-31 10:00:00'`, or in a name or a string. Only
+  `JSON_VALUE(... RETURNING TIMESTAMP)` reads the clock, for the date it gives a TIME, but pqlite
+  looks for the word alone.
 - One whose tables have graph values in the rows it reads.
 
 The rows must make a graph, and an error names the graph, the table and the row, not its data:
@@ -468,6 +514,7 @@ partiql-tools/
 │   ├── session.rs              # re-export hub: PqliteSession, Commands, OutputFormat, DebugFlags
 │   ├── session/
 │   │   ├── bootstrap.rs        # schema versioning, _tables self-registration
+│   │   ├── engine_error.rs     # the text of an engine error, with how to raise the match limit
 │   │   ├── exec.rs             # dispatch, exec_ctas, exec_create_table
 │   │   ├── planner.rs          # compilation catalog, drain_source_rows
 │   │   ├── property_graph.rs   # CREATE PROPERTY GRAPH storage, and building graphs from tables
@@ -477,6 +524,7 @@ partiql-tools/
 │   │   ├── value.rs            # VM register rows -> partiql_value::Value; Ion encoder adapter
 │   │   ├── debug.rs            # --debug ast|plan|program capture
 │   │   ├── script.rs           # parse `;`-separated input once into a Script (via the parser)
+│   │   ├── syntax_error.rs     # the text of a syntax error: its place, source line and cause
 │   │   └── naming.rs           # table-name canonicalization
 │   ├── bootstrap/
 │   │   └── v1.pql              # v1 DDL script, embedded via include_str!
