@@ -670,10 +670,10 @@ pqlite> SELECT r.name FROM GRAPH_TABLE (lineage
   when a subquery returns, groups or sorts by one, or when it uses a match outside a `FROM`. The
   columns of the query itself may show one, as in `SELECT r`. A subquery that is the first item in
   `FROM` may group by one or return it as `SELECT VALUE r`, if no other pattern is beside it.
-- A picture has at most 200 nodes and 400 edges, and says how many the graph has. When nodes are close
-  together only some show their names. Hover over a node or zoom in to see the others. It starts from
-  the nodes that the last query matched, or from a sample. Click a node to see its properties and add
-  up to 100 of its neighbors, until the page has 400 nodes.
+- A picture has at most 200 nodes and 400 edges, and says how many the graph has. When nodes are
+  close together only some show their names. Hover over a node or zoom in to see the others. The
+  picture starts from the nodes that the last query matched, or from a sample. Click a node to see
+  its properties and add up to 100 of its neighbors, until the page has 400 nodes.
 - After a write the page draws the graph again if its tables have at most 250,000 rows. Otherwise
   `.graph` does, and so does the next query on the graph if its graph is kept.
 - The terminal never waits for the page. The page keeps the graph in memory until it shows another.
