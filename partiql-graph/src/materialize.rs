@@ -25,12 +25,12 @@
 use partiql_common::quote::quoted_name;
 use partiql_logical::{EdgeEndDef, ElementTableDef, PropertyGraphDef};
 use partiql_value::{
-    BindingsName, DateTime, EdgeDirection, Graph, GraphBuilder, List, SimpleGraph, Tuple, Value,
+    BindingsName, DateTime, EdgeDirection, GNodeId, Graph, List, SimpleGraph, TopologyBuilder,
+    Tuple, Value,
 };
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::rc::Rc;
 use thiserror::Error;
 
 /// The longest element id, in bytes. An id holds its row's whole key, so a limit keeps long key
@@ -66,8 +66,13 @@ pub enum MaterializeError {
     InvalidRows(&'static str),
 }
 
-/// The vertices of one vertex table by key: the number of each one's row, and its id.
-type Vertices = HashMap<List, (u64, Rc<str>)>;
+/// The vertices of one vertex table.
+#[derive(Default)]
+struct Vertices {
+    by_key: HashMap<List, GNodeId>,
+    /// How many vertices the tables before it have. A table's rows are its vertices, in order.
+    before: usize,
+}
 
 /// The edges of the current table that match no vertex.
 struct Unmatched {
@@ -83,7 +88,11 @@ pub struct Materializer<'a> {
     def: &'a PropertyGraphDef,
     /// Spends units of the statement's graph work, and returns whether it had them.
     charge: &'a dyn Fn(usize) -> bool,
-    builder: GraphBuilder,
+    /// It gets every element's id, which are distinct, since aliases and keys are.
+    topology: TopologyBuilder,
+    /// One for each element.
+    payloads: Vec<Option<Value>>,
+    /// The vertex tables so far.
     vertices: Vec<Vertices>,
     /// The keys of the current edge table, with the number of each one's row.
     edges: HashMap<List, u64>,
@@ -109,15 +118,32 @@ impl<'a> Materializer<'a> {
     /// one, nested values included, and so do each attribute that `EXCEPT` leaves out and each
     /// full 64 bytes of text of an element: its strings, attribute names and ids.
     pub fn new(def: &'a PropertyGraphDef, charge: &'a dyn Fn(usize) -> bool) -> Self {
-        Materializer {
+        let mut materializer = Materializer {
             def,
             charge,
-            builder: GraphBuilder::new(),
-            vertices: vec![Vertices::new(); def.vertex_tables.len()],
+            topology: TopologyBuilder::new(),
+            payloads: vec![],
+            vertices: vec![],
             edges: HashMap::new(),
             unmatched: None,
             table: 0,
             row: 0,
+        };
+        materializer.start_table();
+        materializer
+    }
+
+    /// Makes room for the elements of the current table, if there is one.
+    fn start_table(&mut self) {
+        let Some(table) = self.current() else {
+            return;
+        };
+        self.topology.table(&table.labels);
+        if self.table < self.def.vertex_tables.len() {
+            self.vertices.push(Vertices {
+                by_key: HashMap::new(),
+                before: self.topology.node_count(),
+            });
         }
     }
 
@@ -171,11 +197,11 @@ impl<'a> Materializer<'a> {
         let whole_row = columns.next();
         let key: Vec<Value> = columns.by_ref().take(table.key.len()).collect();
 
-        let mut ends: [Option<Rc<str>>; 2] = [None, None];
+        let mut ends: [Option<GNodeId>; 2] = [None, None];
         for (i, end) in table.ends.iter().flatten().enumerate() {
             let end_key: Vec<Value> = columns.by_ref().take(end.key.len()).collect();
             match self.find_vertex(end, end_key) {
-                Ok(id) => ends[i] = Some(id),
+                Ok(vertex) => ends[i] = Some(vertex),
                 Err(why) => {
                     self.edge_unmatched(table, end, i, why);
                     return Ok(());
@@ -194,7 +220,11 @@ impl<'a> Materializer<'a> {
         };
         let (key, id) = self.element_key(table, key)?;
         let (payload, left_out) = payload(table, *whole_row, columns);
-        let ends_text: usize = ends.iter().flatten().map(|id| id.len()).sum();
+        let end_ids = ends
+            .iter()
+            .flatten()
+            .filter_map(|end| self.topology.node_id(*end));
+        let ends_text: usize = end_ids.map(str::len).sum();
         let mut cost = Cost {
             units: 1 + left_out,
             text: id.len() + ends_text,
@@ -209,46 +239,40 @@ impl<'a> Materializer<'a> {
             return Err(MaterializeError::LimitExceeded);
         }
 
-        let row = self.row;
-        let payload = Some(Value::from(payload));
-        let builder = std::mem::take(&mut self.builder);
+        // The builder's own texts hold ids, which hold data
         let first = match ends {
             [Some(source), Some(target)] => {
-                self.builder = builder.edge(
-                    &*id,
-                    &*source,
-                    &*target,
-                    &table.labels,
-                    payload,
-                    // §9.5 GR 6)b)iii)3)A)
-                    EdgeDirection::Directed,
-                );
+                // §9.5 GR 6)b)iii)3)A)
+                let direction = EdgeDirection::Directed;
+                let added = self.topology.edge(&id, source, target, direction);
+                added.map_err(|_| too_large())?;
                 match self.edges.entry(key) {
                     Entry::Occupied(first) => Some(*first.get()),
                     Entry::Vacant(new) => {
-                        new.insert(row);
+                        new.insert(self.row);
                         None
                     }
                 }
             }
             _ => {
-                self.builder = builder.node(&*id, &table.labels, payload);
-                let Some(vertices) = self.vertices.get_mut(self.table) else {
+                let Some(Vertices { by_key, before }) = self.vertices.get_mut(self.table) else {
                     return Err(MaterializeError::InvalidRows("an edge table without ends"));
                 };
-                match vertices.entry(key) {
-                    Entry::Occupied(first) => Some(first.get().0),
+                let vertex = self.topology.node(&id).map_err(|_| too_large())?;
+                match by_key.entry(key) {
+                    Entry::Occupied(first) => Some((first.get().index() - *before) as u64 + 1),
                     Entry::Vacant(new) => {
-                        new.insert((row, id));
+                        new.insert(vertex);
                         None
                     }
                 }
             }
         };
+        self.payloads.push(Some(Value::from(payload)));
         match first {
             None => Ok(()),
             Some(first) => {
-                let name = self.table_name(table);
+                let (row, name) = (self.row, self.table_name(table));
                 let message = format!(
                     "rows {first} and {row} of {name} have the same KEY: element ids come from \
                      keys, so keys must be unique"
@@ -263,7 +287,7 @@ impl<'a> Materializer<'a> {
         &self,
         table: &ElementTableDef,
         key: Vec<Value>,
-    ) -> Result<(List, Rc<str>), MaterializeError> {
+    ) -> Result<(List, String), MaterializeError> {
         let refuse = |sqlstate, what: String| {
             let (row, table) = (self.row, self.table_name(table));
             Err(self.data_error(sqlstate, format!("row {row} of {table} has a {what}")))
@@ -294,11 +318,11 @@ impl<'a> Materializer<'a> {
             }
         }
         id.push(']');
-        Ok((List::from(canonical), id.into()))
+        Ok((List::from(canonical), id))
     }
 
-    /// The id of the vertex that an edge's `end` references, or how its key fails to match one.
-    fn find_vertex(&self, end: &EdgeEndDef, key: Vec<Value>) -> Result<Rc<str>, NoVertex> {
+    /// The vertex that an edge's `end` references, or how its key fails to match one.
+    fn find_vertex(&self, end: &EdgeEndDef, key: Vec<Value>) -> Result<GNodeId, NoVertex> {
         let mut parts = Vec::with_capacity(key.len());
         for value in key {
             match key_part(value) {
@@ -318,8 +342,8 @@ impl<'a> Materializer<'a> {
             .collect();
         self.vertices
             .get(end.vertex_table)
-            .and_then(|vertices| vertices.get(&List::from(key)))
-            .map(|(_, id)| Rc::clone(id))
+            .and_then(|vertices| vertices.by_key.get(&List::from(key)))
+            .copied()
             .ok_or(NoVertex::NoMatch)
     }
 
@@ -365,6 +389,7 @@ impl<'a> Materializer<'a> {
         self.edges.clear();
         self.row = 0;
         self.table += 1;
+        self.start_table();
         Ok(())
     }
 
@@ -373,14 +398,20 @@ impl<'a> Materializer<'a> {
         if self.current().is_some() {
             return Err(MaterializeError::InvalidRows("a table has not ended"));
         }
-        let builder = self.builder;
         // `row` checks the ids and the ends, so what is left is a graph too large for a graph
         // value. The builder's own texts hold ids, which hold data.
-        builder.build().map_err(|_| MaterializeError::Data {
-            sqlstate: DATA_EXCEPTION,
-            message: "a property graph has more elements or text than a graph value can hold"
-                .to_string(),
-        })
+        let topology = self.topology.build().map_err(|_| too_large())?;
+        SimpleGraph::try_from_parts(topology, self.payloads.into_boxed_slice())
+            .map_err(|_| MaterializeError::InvalidRows("a row without an element"))
+    }
+}
+
+/// The error of a graph past a limit of graph values.
+fn too_large() -> MaterializeError {
+    MaterializeError::Data {
+        sqlstate: DATA_EXCEPTION,
+        message: "a property graph has more elements or text than a graph value can hold"
+            .to_string(),
     }
 }
 
@@ -629,8 +660,10 @@ fn write_datetime(id: &mut String, d: &DateTime) -> std::fmt::Result {
 mod tests {
     use super::*;
     use partiql_logical::LogicalPlan;
+    use partiql_value::GraphBuilder;
     use partiql_value::{list, tuple};
     use std::cell::Cell;
+    use std::rc::Rc;
 
     /// Data that no message may repeat.
     const SECRET: &str = "sentinel-7f3a";

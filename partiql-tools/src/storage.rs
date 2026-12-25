@@ -23,6 +23,23 @@ const PROPERTY_GRAPHS_KEY: &str = "\0property_graphs";
 /// The schema version that first has property graphs.
 pub(crate) const PROPERTY_GRAPH_SCHEMA_VERSION: u32 = 5;
 
+/// The schema version that first has tables that are not append-only, so that a pqlite that has no
+/// other way to see that rows changed refuses the file.
+pub(crate) const ROW_CHANGES_SCHEMA_VERSION: u32 = 6;
+
+/// The schema version this binary bootstraps to and requires.
+///
+/// Version 2 adds graph columns (`TAG_GRAPH`), version 3 graphs with more than
+/// `V2_MAX_GRAPH_ELEMENTS` nodes or edges, in the same layout, version 4 values of type JSON
+/// (`TAG_JSON`), version 5 property graphs (`_property_graphs`), and version 6 tables whose rows
+/// changed or were removed. Each is a valid file of the next version, so opening one migrates
+/// nothing. The first value written that needs a version stamps the file with it (see
+/// `bootstrap::require_schema`), and so do the first property graph (see
+/// [`HeedDB::create_property_graph`]) and the first `DELETE`, `UPDATE` (see
+/// [`HeedDB::change_rows`]) or `DROP TABLE` (see [`HeedDB::drop_table`]). An older binary then
+/// refuses the file at open rather than failing per row.
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = ROW_CHANGES_SCHEMA_VERSION;
+
 /// NUL-prefixed so a user table (names can't contain NUL) can't collide.
 const SCHEMA_VERSION_KEY: &str = "\0schema_version";
 
@@ -46,14 +63,15 @@ type RowDb = heed::Database<RowKey, heed::types::Bytes>;
 /// The key of a table's write count is this and the table's name, in the unnamed database.
 const WRITES_KEY_PREFIX: &[u8] = b"\0w";
 
-/// LMDB's longest key, and so the longest table name.
+/// LMDB's longest key, and so the longest table name. It is a setting of the LMDB build
+/// (`MDB_MAXKEYSIZE`), and this must be its value.
 const MAX_KEY_BYTES: usize = 511;
 
 /// Which rows a table has in one snapshot. Two snapshots of one file that give a table the same
 /// version hold the same rows of it, whichever process wrote them.
 ///
-/// Every write to a table adds one to its `writes` in the same transaction, and the count never
-/// starts again. A write that rolls back takes its count with it, but no snapshot has its rows.
+/// Every write to the rows of a user table adds one to its `writes` in the same transaction, and the
+/// count never starts again. A write that rolls back takes its count with it, but no snapshot has its rows.
 ///
 /// The rest of the version is for the files of a pqlite from before the count, which can also still
 /// open a file that has counts, and does not add to them. All it can do to a table's rows is append
@@ -61,11 +79,28 @@ const MAX_KEY_BYTES: usize = 511;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableVersion {
     /// See [`HeedDB::table_writes`].
-    pub writes: u64,
+    writes: u64,
     /// The number of rows.
-    pub rows: u64,
+    rows: u64,
     /// The key of the last row.
-    pub last_key: Option<Vec<u8>>,
+    last_key: Option<Vec<u8>>,
+}
+
+/// The error for the file of a newer pqlite, at schema `version`.
+pub(crate) fn newer_schema_error(version: u32) -> String {
+    format!(
+        "database schema version {version} is newer than this binary supports \
+         ({CURRENT_SCHEMA_VERSION}); upgrade pqlite"
+    )
+}
+
+/// What [`HeedDB::change_rows`] does with a row.
+#[non_exhaustive]
+pub enum RowChange {
+    /// Removes the row.
+    Delete,
+    /// Stores the bytes the caller wrote.
+    Replace,
 }
 
 /// The key of the write count of the table `name`. Names that differ only past the longest key
@@ -126,6 +161,8 @@ pub enum StorageError {
     TableMissing(String),
     Execution(String),
     Codec(String),
+    /// A statement cannot change a row: why, without the row's data.
+    CannotChange(String),
     /// Table scan exceeded 4 GiB; row offsets do not fit in `u32`.
     /// Carries the offending table name and the byte count observed so far.
     ScanTooLarge {
@@ -170,7 +207,7 @@ impl std::fmt::Display for StorageError {
             }
             StorageError::TableMissing(name) => write!(f, "table not found: {name}"),
             StorageError::Execution(msg) => write!(f, "execution error: {msg}"),
-            StorageError::Codec(msg) => write!(f, "{msg}"),
+            StorageError::Codec(msg) | StorageError::CannotChange(msg) => write!(f, "{msg}"),
             StorageError::ScanTooLarge {
                 table,
                 observed_bytes,
@@ -201,6 +238,7 @@ impl std::error::Error for StorageError {
             | StorageError::TableMissing(_)
             | StorageError::Execution(_)
             | StorageError::Codec(_)
+            | StorageError::CannotChange(_)
             | StorageError::ScanTooLarge { .. }
             | StorageError::HashCollision { .. } => None,
         }
@@ -383,6 +421,7 @@ impl HeedDB {
     ) -> Result<(), StorageError> {
         Self::guard_name(name)?;
         let mut wtxn = self.env.write_txn()?;
+        self.refuse_newer_schema(&wtxn)?;
         let all_tables = self
             .tables_ro(&wtxn)?
             .ok_or_else(|| StorageError::TableMissing(TABLES_DB.to_string()))?;
@@ -405,10 +444,7 @@ impl HeedDB {
                 )?;
             all_tables.put(&mut wtxn, PROPERTY_GRAPHS_DB, system_row)?;
             self.default_db.put(&mut wtxn, PROPERTY_GRAPHS_KEY, &[1])?;
-            let version = self.schema_version_in(&wtxn)?;
-            let version = version.max(PROPERTY_GRAPH_SCHEMA_VERSION).to_le_bytes();
-            self.default_db
-                .put(&mut wtxn, SCHEMA_VERSION_KEY, &version)?;
+            self.stamp(&mut wtxn, PROPERTY_GRAPH_SCHEMA_VERSION)?;
         }
         let graphs = self
             .property_graphs_ro(&wtxn)?
@@ -424,6 +460,7 @@ impl HeedDB {
     pub fn drop_property_graph(&self, name: &str) -> Result<(), StorageError> {
         Self::guard_name(name)?;
         let mut wtxn = self.env.write_txn()?;
+        self.refuse_newer_schema(&wtxn)?;
         let deleted = match self.property_graphs_ro(&wtxn)? {
             Some(graphs) => graphs.delete(&mut wtxn, name)?,
             None => false,
@@ -494,6 +531,112 @@ impl HeedDB {
         })
     }
 
+    /// Changes the rows of the table `name` at `positions`, which are in order and count from 0 for the
+    /// first row, all in one transaction that also stamps `schema`. Returns false, with nothing
+    /// changed, if the table no longer has `version`, since the positions are then of other rows.
+    ///
+    /// `change` gets the number of the row in `positions`, its bytes, and an empty buffer for the new
+    /// ones. A changed row keeps its key, so the rows keep their order.
+    pub fn change_rows(
+        &self,
+        name: &str,
+        version: &TableVersion,
+        mut positions: Vec<u64>,
+        schema: u32,
+        mut change: impl FnMut(usize, &[u8], &mut Vec<u8>) -> Result<RowChange, StorageError>,
+    ) -> Result<bool, StorageError> {
+        Self::guard_name(name)?;
+        if is_system_table(name) {
+            return Err(StorageError::SystemTableReadOnly(name.to_string()));
+        }
+        let mut wtxn = self.env.write_txn()?;
+        let table = self.open_table(&wtxn, name)?;
+        if self.table_version(&wtxn, name)? != *version {
+            return Ok(false);
+        }
+        // The keys take the place of the positions, so this holds 8 bytes per changed row
+        let mut keys = table.iter(&wtxn)?;
+        let mut next = 0;
+        for position in &mut positions {
+            let skipped = position
+                .checked_sub(next)
+                .and_then(|skipped| usize::try_from(skipped).ok())
+                .ok_or_else(|| {
+                    StorageError::Codec(format!(
+                        "table {name}: position {position} is not in order"
+                    ))
+                })?;
+            let row = keys.nth(skipped).transpose()?;
+            let key = row.and_then(|(key, _)| <[u8; 8]>::try_from(key).ok());
+            let key = key.ok_or_else(|| {
+                StorageError::Codec(format!("table {name}: no row with a u64 key at {position}"))
+            })?;
+            next = *position + 1;
+            *position = u64::from_be_bytes(key);
+        }
+        drop(keys);
+
+        let mut changed = Vec::new();
+        for (i, key) in positions.iter().map(|id| id.to_be_bytes()).enumerate() {
+            changed.clear();
+            let row = table.get(&wtxn, &key)?.ok_or_else(|| {
+                StorageError::Codec(format!("table {name}: the row at a key just read is gone"))
+            })?;
+            match change(i, row, &mut changed)? {
+                RowChange::Delete => {
+                    table.delete(&mut wtxn, &key)?;
+                }
+                RowChange::Replace => table.put(&mut wtxn, &key, &changed)?,
+            }
+        }
+        self.count_write(&mut wtxn, name)?;
+        self.stamp(&mut wtxn, schema.max(ROW_CHANGES_SCHEMA_VERSION))?;
+        wtxn.commit()?;
+        Ok(true)
+    }
+
+    /// Drops the table `name` and its rows, unless `reads` is true for a property graph, by its name
+    /// and its definition's row. The write count goes up and stays.
+    pub fn drop_table(
+        &self,
+        name: &str,
+        reads: impl Fn(&str, &[u8]) -> Result<bool, StorageError>,
+    ) -> Result<(), StorageError> {
+        Self::guard_name(name)?;
+        if is_system_table(name) {
+            return Err(StorageError::SystemTableReadOnly(name.to_string()));
+        }
+        let mut wtxn = self.env.write_txn()?;
+        self.refuse_newer_schema(&wtxn)?;
+        if let Some(graphs) = self.property_graphs_ro(&wtxn)? {
+            if graphs.get(&wtxn, name)?.is_some() {
+                return Err(StorageError::CannotChange(format!(
+                    "{} is a property graph, not a table",
+                    quoted_name(name)
+                )));
+            }
+            for graph in graphs.iter(&wtxn)? {
+                let (graph, row) = graph?;
+                if reads(graph, row)? {
+                    return Err(StorageError::CannotChange(format!(
+                        "property graph {} reads table {}: drop the property graph first",
+                        quoted_name(graph),
+                        quoted_name(name)
+                    )));
+                }
+            }
+        }
+        let table = self.open_table(&wtxn, name)?;
+        // The empty LMDB database stays in the file, and a table of the same name uses it again
+        table.clear(&mut wtxn)?;
+        if let Some(tables) = self.tables_ro(&wtxn)? {
+            tables.delete(&mut wtxn, name)?;
+        }
+        self.count_write(&mut wtxn, name)?;
+        self.stamp(&mut wtxn, ROW_CHANGES_SCHEMA_VERSION)?;
+        Ok(wtxn.commit()?)
+    }
+
     /// Drop the returned txn to release the read snapshot.
     pub fn read_txn(&self) -> Result<heed::RoTxn<'_>, StorageError> {
         Ok(self.env.read_txn()?)
@@ -537,13 +680,25 @@ impl HeedDB {
     /// Counts a write to the table `name`, which `wtxn` makes. Everything that adds, changes or
     /// removes rows, or drops the table, must call this.
     fn count_write(&self, wtxn: &mut heed::RwTxn<'_>, name: &str) -> Result<(), StorageError> {
+        self.refuse_newer_schema(wtxn)?;
         let count = self.table_writes(wtxn, name)? + 1;
         let counts = self.default_db.remap_key_type::<heed::types::Bytes>();
         Ok(counts.put(wtxn, &writes_key(name), &count.to_le_bytes())?)
     }
 
-    /// The version of the table `name` in the snapshot of `txn`, which must be a read transaction:
-    /// a write transaction also sees its own rows, and those can still roll back.
+    /// An error if a newer pqlite stamped the file. It can do so while this one has the file open, so
+    /// a write checks this in its own transaction.
+    fn refuse_newer_schema(&self, txn: &heed::RoTxn<'_>) -> Result<(), StorageError> {
+        match self.schema_version_in(txn)? {
+            v if v > CURRENT_SCHEMA_VERSION => {
+                Err(StorageError::CannotChange(newer_schema_error(v)))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The version of the table `name` in the snapshot of `txn`. In a write transaction that has
+    /// changed the table, this is no version of it, since the changes can still roll back.
     pub fn table_version(
         &self,
         txn: &heed::RoTxn<'_>,
@@ -595,13 +750,19 @@ impl HeedDB {
     /// newer stamp and reject the DB.
     pub fn set_schema_version(&self, version: u32) -> Result<u32, StorageError> {
         let mut wtxn = self.env.write_txn()?;
-        let current = self.schema_version_in(&wtxn)?;
+        let version = self.stamp(&mut wtxn, version)?;
+        wtxn.commit()?;
+        Ok(version)
+    }
+
+    /// [`HeedDB::set_schema_version`], as part of `wtxn`.
+    fn stamp(&self, wtxn: &mut heed::RwTxn<'_>, version: u32) -> Result<u32, StorageError> {
+        let current = self.schema_version_in(wtxn)?;
         if current >= version {
             return Ok(current);
         }
         self.default_db
-            .put(&mut wtxn, SCHEMA_VERSION_KEY, &version.to_le_bytes())?;
-        wtxn.commit()?;
+            .put(wtxn, SCHEMA_VERSION_KEY, &version.to_le_bytes())?;
         Ok(version)
     }
 
@@ -1238,7 +1399,15 @@ mod tests {
             }
         }
         writes.dedup();
-        assert_eq!(counted, ["create_table", "open_table_for_append"]);
+        assert_eq!(
+            counted,
+            [
+                "create_table",
+                "open_table_for_append",
+                "change_rows",
+                "drop_table"
+            ]
+        );
         assert_eq!(
             writes,
             [
@@ -1248,8 +1417,11 @@ mod tests {
                 "create_property_graph",
                 "drop_property_graph",
                 "open_table_for_append",
+                "change_rows",
+                "drop_table",
                 "count_write",
                 "set_schema_version",
+                "stamp",
             ]
         );
     }
@@ -1349,6 +1521,161 @@ mod tests {
         assert_eq!(db.table_writes(&rtxn, &name).unwrap(), 2);
         drop(rtxn);
         let longer = format!("{name}x");
-        assert!(db.create_table(&longer, &tables_value(&longer)).is_err());
+        // The two names share a count, so LMDB's own refusal of the longer one matters
+        assert_eq!(writes_key(&longer), writes_key(&name));
+        let error = db
+            .create_table(&longer, &tables_value(&longer))
+            .unwrap_err();
+        assert!(error.to_string().contains("MDB_BAD_VALSIZE"), "{error}");
+    }
+
+    fn table_of(db: &HeedDB, rows: &[u8]) {
+        let mut writer = db.create_table("t", &tables_value("t")).unwrap();
+        for row in rows {
+            writer.push_row(&[*row]).unwrap();
+        }
+        writer.commit().unwrap();
+    }
+
+    /// The table's row ids, each with its row's byte.
+    fn rows_of(db: &HeedDB) -> Vec<(u64, u8)> {
+        let rtxn = db.read_txn().unwrap();
+        let table = db.open_table(&rtxn, "t").unwrap();
+        let rows = table.iter(&rtxn).unwrap().map(|row| {
+            let (key, row) = row.unwrap();
+            (u64::from_be_bytes(key.try_into().unwrap()), row[0])
+        });
+        rows.collect()
+    }
+
+    fn version_of(db: &HeedDB) -> TableVersion {
+        db.table_version(&db.read_txn().unwrap(), "t").unwrap()
+    }
+
+    #[test]
+    fn changed_rows_keep_their_ids_and_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_bootstrapped(&dir.path().join("t.pqlite"));
+        table_of(&db, &[10, 11, 12, 13, 14]);
+        let change = |at: &[u64], change: fn(u8) -> Option<u8>| {
+            db.change_rows("t", &version_of(&db), at.to_vec(), 0, |i, row, out| {
+                assert!(i < at.len());
+                Ok(match change(row[0]) {
+                    Some(new) => {
+                        out.push(new);
+                        RowChange::Replace
+                    }
+                    None => RowChange::Delete,
+                })
+            })
+        };
+        assert!(change(&[1, 3], |_| None).unwrap());
+        assert_eq!(rows_of(&db), [(0, 10), (2, 12), (4, 14)]);
+        assert_eq!(
+            db.read_schema_version().unwrap(),
+            ROW_CHANGES_SCHEMA_VERSION
+        );
+        // Positions count the rows, not the ids
+        assert!(change(&[1, 2], |row| Some(row + 100)).unwrap());
+        assert_eq!(rows_of(&db), [(0, 10), (2, 112), (4, 114)]);
+        // The highest id is used again, at another version of the table
+        let before = version_of(&db);
+        assert!(change(&[2], |_| None).unwrap());
+        table_append(&db, 114);
+        assert_eq!(rows_of(&db), [(0, 10), (2, 112), (3, 114)]);
+        assert_ne!(version_of(&db), before);
+    }
+
+    #[test]
+    fn a_change_that_fails_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_bootstrapped(&dir.path().join("t.pqlite"));
+        table_of(&db, &[10, 11]);
+        let version = version_of(&db);
+        let delete = |_: usize, _: &[u8], _: &mut Vec<u8>| Ok(RowChange::Delete);
+        // The second row fails after the first is deleted
+        let second_fails = |i: usize, _: &[u8], _: &mut Vec<u8>| match i {
+            0 => Ok(RowChange::Delete),
+            _ => Err(StorageError::CannotChange("no".to_string())),
+        };
+        db.change_rows("t", &version, vec![0, 1], 0, second_fails)
+            .unwrap_err();
+        // A position past the last row, and positions out of order or twice
+        for positions in [vec![0, 2], vec![1, 0], vec![0, 0]] {
+            db.change_rows("t", &version, positions, 0, delete)
+                .unwrap_err();
+        }
+        // A system table, and none
+        for name in [TABLES_DB, "none"] {
+            db.change_rows(name, &version, vec![0], 0, delete)
+                .unwrap_err();
+        }
+        assert_eq!(rows_of(&db), [(0, 10), (1, 11)]);
+        assert_eq!(version_of(&db), version);
+        assert_eq!(db.read_schema_version().unwrap(), 0);
+        // The positions are of another version
+        table_append(&db, 12);
+        assert!(!db.change_rows("t", &version, vec![0], 0, delete).unwrap());
+        assert_eq!(rows_of(&db), [(0, 10), (1, 11), (2, 12)]);
+        assert_eq!(db.read_schema_version().unwrap(), 0);
+    }
+
+    fn table_append(db: &HeedDB, row: u8) {
+        let mut writer = db.open_table_for_append("t").unwrap();
+        writer.push_row(&[row]).unwrap();
+        writer.commit().unwrap();
+    }
+
+    /// A table made again under a dropped one's name has a version that none of the first one's had.
+    #[test]
+    fn a_dropped_table_keeps_its_write_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_bootstrapped(&dir.path().join("t.pqlite"));
+        table_of(&db, &[10, 11]);
+        let first = version_of(&db);
+        db.drop_table("t", |_, _| Ok(false)).unwrap();
+        assert_eq!(
+            db.read_schema_version().unwrap(),
+            ROW_CHANGES_SCHEMA_VERSION
+        );
+        let rtxn = db.read_txn().unwrap();
+        assert!(matches!(
+            db.open_table(&rtxn, "t"),
+            Err(StorageError::TableMissing(_))
+        ));
+        assert_eq!(db.table_writes(&rtxn, "t").unwrap(), first.writes + 1);
+        drop(rtxn);
+        for name in ["t", TABLES_DB] {
+            db.drop_table(name, |_, _| Ok(false)).unwrap_err();
+        }
+        table_of(&db, &[12, 13]);
+        assert_eq!(rows_of(&db), [(0, 12), (1, 13)]);
+        let again = version_of(&db);
+        assert_eq!((again.rows, &again.last_key), (first.rows, &first.last_key));
+        assert_eq!(again.writes, first.writes + 2);
+    }
+
+    /// A newer pqlite can stamp the file after a statement checked its version.
+    #[test]
+    fn no_write_changes_the_file_of_a_newer_pqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_bootstrapped(&dir.path().join("t.pqlite"));
+        table_of(&db, &[10]);
+        let version = version_of(&db);
+        db.set_schema_version(CURRENT_SCHEMA_VERSION + 1).unwrap();
+        let delete = |_: usize, _: &[u8], _: &mut Vec<u8>| Ok(RowChange::Delete);
+        let errors = [
+            db.change_rows("t", &version, vec![0], 0, delete).err(),
+            db.drop_table("t", |_, _| Ok(false)).err(),
+            db.create_property_graph("g", &[], &[], &[]).err(),
+            db.drop_property_graph("g").err(),
+            db.open_table_for_append("t").err(),
+        ];
+        for error in errors {
+            let error = error.expect("a refused write").to_string();
+            assert!(error.contains("upgrade pqlite"), "{error}");
+        }
+        assert_eq!(rows_of(&db), [(0, 10)]);
+        assert_eq!(version_of(&db), version);
     }
 }
