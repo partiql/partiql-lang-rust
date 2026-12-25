@@ -20,8 +20,9 @@ const MAX_ERRORS: usize = 10;
 /// What ends a line, as in the parser's lexer.
 const LINE_BREAKS: [char; 4] = ['\n', '\u{85}', '\u{2028}', '\u{2029}'];
 
-/// The clauses that may follow a missing item, as in `SELECT a, FROM t`. Quotes do not help there.
-const CLAUSES: [&str; 8] = [
+/// The words that may follow a missing item, as in `SELECT a, FROM t` and `FROM t, JOIN u ON b`.
+/// Quotes do not help there.
+const CLAUSES: [&str; 15] = [
     "FROM",
     "WHERE",
     "HAVING",
@@ -30,6 +31,13 @@ const CLAUSES: [&str; 8] = [
     "UNION",
     "INTERSECT",
     "EXCEPT",
+    "JOIN",
+    "INNER",
+    "LEFT",
+    "RIGHT",
+    "FULL",
+    "OUTER",
+    "CROSS",
 ];
 
 /// The text of the first [`MAX_ERRORS`] errors in `error`, each starting with `Parse error:`.
@@ -90,7 +98,8 @@ fn describe(text: &str, error: &ParseError<'_>) -> String {
     let shown: String = rest.by_ref().take(SHOWN).collect();
     let before = if skipped > 0 { CUT } else { "" };
     let after = if rest.next().is_some() { CUT } else { "" };
-    // Tabs stay tabs, so that the underline starts below its token
+    // Tabs stay tabs, so that the underline starts below its token. A character that takes two
+    // columns still moves it to the left: that needs a table of widths
     let indent: String = before
         .chars()
         .chain(shown.chars())
@@ -117,13 +126,16 @@ fn quote_hint(text: &str, error: &ParseError<'_>) -> Option<String> {
     if !word.starts_with(|c: char| c.is_ascii_alphabetic()) || !word.chars().all(is_word) {
         return None;
     }
-    if CLAUSES.iter().any(|c| word.eq_ignore_ascii_case(c)) {
+    let rest = &text[span.end..];
+    // `ORDER BY` and `GROUP BY` are clauses, but `order` and `group` alone are common names
+    let next_word = rest.split_whitespace().next().unwrap_or_default();
+    if CLAUSES.iter().any(|c| word.eq_ignore_ascii_case(c)) || next_word.eq_ignore_ascii_case("BY")
+    {
         return None;
     }
     // The quoted name must fit, and so must what comes right after it: in `SELECT 1 SELECT 2` a
     // `;` is missing, not quotes. A single statement is parsed by the same grammar rule as each
     // statement of a script.
-    let rest = &text[span.end..];
     let quoted = format!("{}\"{word}\"{rest}", &text[..span.start]);
     let next = quoted.len() - rest.trim_start().len();
     let fits = match parse_statements(&quoted) {
@@ -143,11 +155,14 @@ fn quote_hint(text: &str, error: &ParseError<'_>) -> Option<String> {
 
 /// Whether the parser failed at or before `at`.
 fn starts_by(error: &ParseError<'_>, at: usize) -> bool {
-    match error {
-        ParseError::UnexpectedToken(token) => bytes(&token.location).start <= at,
-        ParseError::UnexpectedEndOfInput(end) => end.0.to_usize() <= at,
-        _ => false,
-    }
+    let start = match error {
+        ParseError::UnexpectedToken(token) => bytes(&token.location).start,
+        ParseError::UnexpectedEndOfInput(end) => end.0.to_usize(),
+        ParseError::SyntaxError(e) => bytes(&e.location).start,
+        ParseError::LexicalError(e) => bytes(&e.location).start,
+        _ => return false,
+    };
+    start <= at
 }
 
 fn bytes(location: &Location<BytePosition>) -> Range<usize> {
@@ -211,6 +226,9 @@ mod tests {
             ("SELECT FROM", "FROM"),
             ("SELECT a, from t", "from"),
             ("SELECT a, ORDER BY a", "ORDER"),
+            ("SELECT * FROM t, LEFT JOIN u ON TRUE", "LEFT"),
+            ("SELECT * FROM t, join u ON TRUE", "join"),
+            ("SELECT * FROM t, GROUP BY a", "GROUP"),
             ("SELECT 1 SELECT 2", "SELECT"),
             ("SELECT * FROM t CREATE TABLE u", "CREATE"),
         ] {
