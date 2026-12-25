@@ -75,9 +75,10 @@ database. It isn't published to crates.io, so this builds the latest `main`, in 
 
 The command goes to `~/.cargo/bin`, which needs to be on your `PATH`; cargo warns if it is not. To
 update, run the same line with `--force`. To remove it, run `cargo uninstall partiql-tools`. When you
-report a bug, include the output of `pqlite --version`, which has the commit.
+report a bug, include the output of `pqlite --version`, which has the commit. If it says `unknown`, as in a
+build without git, `cargo install --list` has it.
 
-Query a CSV or JSON file:
+Query a CSV or JSON file. The [pqlite user guide](partiql-tools/PQLITE.md#two-minute-start) makes `people.csv`:
 
 ```bash
 pqlite exec "SELECT p.name FROM read('people.csv') AS p WHERE p.city = 'London'"
@@ -90,8 +91,7 @@ pqlite exec --db friends.pqlite "CREATE TABLE person AS (SELECT * FROM read('peo
 pqlite open friends.pqlite   # interactive shell
 ```
 
-The [pqlite user guide](partiql-tools/PQLITE.md) starts with a two-minute tour that loads files and asks
-a graph question.
+The guide starts with a two-minute tour that loads files and asks a graph question.
 
 ### Rust libraries
 

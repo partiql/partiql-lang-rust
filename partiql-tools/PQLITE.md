@@ -91,6 +91,7 @@ From a shell script, run statements with `exec`:
 
 ```
 pqlite exec --db friends.pqlite --format csv "SELECT p.id, p.name FROM person AS p"
+echo 'SELECT COUNT(*) AS people FROM person;' > report.sql
 pqlite exec --db friends.pqlite --file report.sql
 ```
 

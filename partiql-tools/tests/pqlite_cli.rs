@@ -2337,6 +2337,44 @@ fn run_in(dir: &std::path::Path, args: &[&str], stdin: &str) -> (Option<i32>, St
     )
 }
 
+/// The commands of the guide's two-minute start, as they are in the guide.
+#[cfg(unix)]
+#[test]
+fn the_two_minute_start_runs() {
+    let guide = include_str!("../PQLITE.md");
+    let (_, start) = guide.split_once("## Two-minute start\n").unwrap();
+    let (start, _) = start.split_once("\n## ").unwrap();
+    let blocks: Vec<&str> = start.split("```\n").skip(1).step_by(2).collect();
+    let [files, open, entries @ .., scripts] = blocks.as_slice() else {
+        panic!("{blocks:?}");
+    };
+    let script = format!(
+        "{files}{} <<'END'\n{}END\n{scripts}",
+        open.trim(),
+        entries.concat()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let bin = std::path::Path::new(PQLITE).parent().unwrap().display();
+    let out = Command::new("sh")
+        .args(["-ec", &script])
+        .env("PATH", format!("{bin}:{path}"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let (out, err) = [out.stdout, out.stderr]
+        .map(|t| String::from_utf8(t).unwrap())
+        .into();
+    for rows in [
+        "  { 'name': 'Ada' },\n  { 'name': 'Cy' }\n",
+        "  { 'reached': 'Bob' },\n  { 'reached': 'Cy' }\n",
+        "id,name\n1,Ada\n2,Bob\n3,Cy\n4,Di\n",
+        "  { 'people': 4 }\n",
+    ] {
+        assert!(out.contains(rows), "{rows}\n{out}\n{err}");
+    }
+}
+
 /// An error says what is wrong in words, and names what a misspelled word may mean.
 #[test]
 fn errors_say_what_to_change() {
