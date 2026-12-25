@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-value, partiql-vm (EXPERIMENTAL): loading a graph with `GraphBuilder` takes less time and memory. So does reading a stored graph in pqlite ([#1032](https://github.com/partiql/partiql-lang-rust/pull/1032)).
 - partiql-vm (EXPERIMENTAL): `ORDER BY` with a `LIMIT` drops rows that cannot be in the result as it reads them, when it can, so it keeps fewer rows. Results are unchanged ([#1028](https://github.com/partiql/partiql-lang-rust/pull/1028)).
 - partiql-vm (EXPERIMENTAL): `LEFT`, `INNER` and `RIGHT JOIN` with an equality in the `ON`, and `IN` over a subquery, use a hash join, so one side is read a few times, not once per row ([#1024](https://github.com/partiql/partiql-lang-rust/pull/1024)).
 - partiql-vm (EXPERIMENTAL): `GROUP BY` over many rows aggregates them as it reads them when enough keys repeat, so it no longer keeps every row. Results and their order are unchanged ([#1012](https://github.com/partiql/partiql-lang-rust/pull/1012)).
