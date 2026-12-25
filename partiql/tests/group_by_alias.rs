@@ -18,9 +18,10 @@ const N: &str = "<< {'a': 1, 'c': 1}, {'a': 1, 'c': 1}, {'a': 2, 'c': 2} >> AS t
 
 /// The rows of `query` on partiql-eval and on partiql-vm; `None` for an error.
 fn run(query: &str, strict: bool) -> [Option<Value>; 2] {
-    let mode = match strict {
-        true => EvaluationMode::Strict,
-        false => EvaluationMode::Permissive,
+    let mode = if strict {
+        EvaluationMode::Strict
+    } else {
+        EvaluationMode::Permissive
     };
     let eval = eval_query(query, mode).ok().map(|e| e.result);
     let vm = run_vm(&Value::Missing, strict, usize::MAX, query);
@@ -186,6 +187,7 @@ fn column_of_the_same_name() {
         "SELECT t FROM << {'v': 5} >> AS u GROUP BY u.v AS t",
         "SELECT t FROM << {'t': 5} >> AS u GROUP BY u.t",
         "SELECT u.v AS t FROM << {'v': 5} >> AS u ORDER BY t",
+        "SELECT u.v AS t FROM << {'v': 5} >> AS u GROUP BY t",
         "SELECT COLL_COUNT(t) + 4 FROM << {'v': 5} >> AS u GROUP BY u.v GROUP AS t",
     ] {
         check(
@@ -224,6 +226,11 @@ fn variable_of_an_enclosing_query() {
     check(
         &format!("SELECT VALUE (SELECT o.x AS b, COUNT(*) AS n FROM {R} GROUP BY b) FROM << {{'x': 7}} >> AS o"),
         "<< << {'b': 7, 'n': 2}, {'b': 7, 'n': 1} >> >>",
+    );
+    // It is not a key either, although it has the name of one.
+    check(
+        &format!("SELECT VALUE (SELECT t.a AS o, COUNT(*) AS n FROM {R} GROUP BY o) FROM << {{'x': 7}} >> AS o"),
+        "<< << {'o': 1, 'n': 2}, {'o': 2, 'n': 1} >> >>",
     );
 }
 

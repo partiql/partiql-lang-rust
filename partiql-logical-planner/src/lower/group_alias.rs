@@ -41,8 +41,8 @@ pub(super) struct NamedItem<'q> {
 }
 
 /// For each GROUP BY key of `select`, the SELECT item it names. `scope` has the names from before
-/// GROUP BY. A key names no item when it is not only a name, when it has an `AS`, when a variable
-/// has its name, or when the item has an aggregate.
+/// GROUP BY. A key names no item when it is not only a name, when it has an `AS`, when a FROM
+/// variable has its name, or when the item has an aggregate.
 pub(super) fn named_items<'q>(
     select: &'q Select,
     keys: &[&'q GroupKey],
@@ -70,7 +70,7 @@ pub(super) fn named_items<'q>(
         let ProjectionKind::ProjectList(items) = &select.project.node.kind else {
             return None;
         };
-        if *qualifier != ScopeQualifier::Unqualified || scope.binds(name) {
+        if *qualifier != ScopeQualifier::Unqualified || binds(scope, name) {
             return None;
         }
         let (index, expr) = items.iter().enumerate().find_map(|(i, item)| {
@@ -144,9 +144,10 @@ fn column(expr: &Expr, scope: &Scope<'_>) -> Option<Column> {
 }
 
 fn bare_column(name: &SymbolPrimitive, scope: &Scope<'_>) -> Column {
-    let variable = match binds(scope, name) {
-        true => None,
-        false => single_from(scope),
+    let variable = if binds(scope, name) {
+        None
+    } else {
+        single_from(scope)
     };
     Column::new(variable, name)
 }
@@ -229,7 +230,8 @@ struct Nested {
     before_clause: usize,
     /// The reads of the closed clauses that `names` did not have.
     outer: Vec<Column>,
-    /// The names of the SELECT items. Only a sort key reads them.
+    /// The names of the SELECT items that are not that variable themselves. Only a sort key and a
+    /// GROUP BY key read them.
     items: Vec<SymbolPrimitive>,
 }
 
@@ -300,6 +302,20 @@ impl<'q, 'a> Reads<'q, 'a> {
             Some(query) => query.reads.push(variable),
             None => self.other_columns = true,
         }
+    }
+
+    /// A sort key or a GROUP BY key that is only the name of a SELECT item is that item, not a
+    /// variable of an enclosing query.
+    fn skip_item(&mut self, key: &'q Expr) -> Traverse {
+        if let (Expr::VarRef(key), Some(query)) = (key, self.nested.last()) {
+            let mut items = query.items.iter();
+            if key.node.qualifier == ScopeQualifier::Unqualified
+                && items.any(|item| names_match(&key.node.name, &item.value))
+            {
+                self.skip = Some(&key.node);
+            }
+        }
+        Traverse::Continue
     }
 
     fn is_table(&self, name: &SymbolPrimitive) -> bool {
@@ -376,23 +392,22 @@ impl<'q> Visitor<'q> for Reads<'q, '_> {
 
     fn enter_project_expr(&mut self, item: &'q ProjectExpr) -> Traverse {
         let name = item.as_alias.clone().or_else(|| infer_alias(&item.expr));
+        let name = name.filter(|name| match &*item.expr {
+            Expr::VarRef(var) => !names_match(&var.node.name, &name.value),
+            _ => true,
+        });
         if let Some(query) = self.nested.last_mut() {
             query.items.extend(name);
         }
         Traverse::Continue
     }
 
-    /// A sort key that is only the name of a SELECT item is that item, as in `lower_sort_key`.
+    fn enter_group_key(&mut self, key: &'q GroupKey) -> Traverse {
+        self.skip_item(&key.expr)
+    }
+
     fn enter_sort_spec(&mut self, spec: &'q SortSpec) -> Traverse {
-        if let (Expr::VarRef(key), Some(query)) = (&*spec.expr, self.nested.last()) {
-            let mut items = query.items.iter();
-            if key.node.qualifier == ScopeQualifier::Unqualified
-                && items.any(|item| names_match(&key.node.name, &item.value))
-            {
-                self.skip = Some(&key.node);
-            }
-        }
-        Traverse::Continue
+        self.skip_item(&spec.expr)
     }
 
     fn enter_graph_match_node(&mut self, node: &'q GraphMatchNode) -> Traverse {
