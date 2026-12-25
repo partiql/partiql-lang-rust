@@ -10,9 +10,10 @@ FROM GRAPH_TABLE (g MATCH (a:Person) -[:Knows]-> (b:Person)
                   COLUMNS (a.name AS who, b.name AS knows)) AS r
 ```
 
-Graph queries run on `partiql-eval`. `pqlite` does not run them. This page describes the
-`main` branch: `GRAPH_TABLE` evaluation and the APIs shown here are listed under Unreleased in
-the [CHANGELOG](../CHANGELOG.md), and the 0.15 crates do not have them.
+To try them at a prompt, use [`pqlite`](../partiql-tools/PQLITE.md#two-minute-start), which makes a
+graph from tables. From Rust, they run on `partiql-eval` and on `partiql-vm` (EXPERIMENTAL). This page
+describes the `main` branch: `GRAPH_TABLE` evaluation and the APIs shown here are listed under
+Unreleased in the [CHANGELOG](../CHANGELOG.md), and the 0.15 crates do not have them.
 
 - [Graph values](#graph-values)
 - [Build a graph](#build-a-graph)
@@ -346,7 +347,7 @@ fn run(query: &str, graph: Value) -> Value {
 have. They say so, and give their rows in `Permissive` mode only.
 
 The bytecode engine, `partiql-vm`, runs the same queries with the same matcher, so it gives
-the same rows and spends the same graph work, except in an `EXISTS` or `NOT EXISTS` that it runs
+the same rows and spends the same graph work, except in an `EXISTS`, `IN` or join that it runs
 as a hash join (see [the budget](#the-work-budget)). Register the graph as a catalog object that is
 a single value, and set the budget with `ExecutionContext::with_max_graph_bindings`. pqlite
 runs graph queries this way. Three gaps of the VM that are not about graphs remain:
@@ -1241,8 +1242,9 @@ SELECT COUNT(*) AS n FROM << 1, 2, 3 >> AS t, GRAPH_TABLE (g MATCH (a:Person), (
 the query's graph matching passed its limit of 40 units of work (max_graph_bindings) at path pattern 2 of 2
 ```
 
-`partiql-vm` spends less for an `EXISTS` or `NOT EXISTS` whose `WHERE` has an equality with the
-outer row: it runs the subquery a few times and keeps the keys. Such a query can finish on the VM
+`partiql-vm` spends less for an `EXISTS` or `IN` whose subquery's `WHERE` has an equality with the
+outer row, and for a `LEFT`, `INNER` or `RIGHT JOIN` with an equality in its `ON`: it reads the inner
+side a few times and keeps its keys or rows. Such a query can finish on the VM
 where it reaches the limit on `partiql-eval`.
 
 A query whose only aggregates are `COUNT(*)` or `COUNT` of a literal that is not `NULL` or
