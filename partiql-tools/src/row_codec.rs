@@ -166,6 +166,17 @@ pub struct GraphRead {
     // The catalog that hands this to every scan is `Sync`
     state: std::sync::Mutex<ReadState>,
     cache: Option<std::sync::Arc<crate::graph_cache::GraphCache>>,
+    /// [`GraphCache::now`](crate::graph_cache::GraphCache::now) before the statement used it.
+    start: u64,
+}
+
+/// The statement has ended, so the indexes that its queries added to the kept graphs count now.
+impl Drop for GraphRead {
+    fn drop(&mut self) {
+        if let Some(cache) = &self.cache {
+            cache.count_indexes(self.start);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -197,11 +208,13 @@ impl GraphRead {
             budget,
             state: std::sync::Mutex::default(),
             cache: None,
+            start: 0,
         }
     }
 
     /// The same, finding and keeping decoded graphs in `cache`.
     pub fn with_cache(mut self, cache: std::sync::Arc<crate::graph_cache::GraphCache>) -> Self {
+        self.start = cache.now();
         self.cache = Some(cache);
         self
     }

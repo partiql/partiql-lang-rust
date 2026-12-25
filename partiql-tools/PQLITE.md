@@ -338,23 +338,30 @@ element table can also be a query, `(SELECT ...) AS v KEY (id)`. A definition re
 It cannot call `read()`, `exec()`, `curl()`, `stdin()` or `mem()`, match a graph or name a system
 table. A table and a property graph cannot share a name.
 
-pqlite stores the definition, not the graph. A statement that names the graph matches the graph
-that its tables' rows make at that time, and has it before the statement runs. The property graphs
-of one statement all see one snapshot of the tables. A table that the statement also reads directly
+pqlite stores the definition, not the graph. A statement that names the graph uses the graph that
+its tables' rows make in the statement's snapshot, and has it before it runs. The property graphs of
+one statement all see one snapshot of the tables. A table that the statement also reads directly
 is read later, so it can have rows that another process added in between.
 
 A session keeps the graphs it builds, so in the REPL the second query of a graph costs only its
 match. Each statement checks a kept graph in its own snapshot. It builds the graph again if the
 definition is another one, or if a table that the definition reads, in a subquery too, has another
-number of rows or another last row id. Rows are only ever appended, so nothing else can change them.
-A write to any other table keeps the graph, and it does not matter which process wrote. These graphs
-are built for every statement:
+number of rows or another last row id. pqlite only ever appends rows, so this finds every change
+that pqlite makes, in this process or another one. If something else replaces a table with one that
+has as many rows and the same last row id, the kept graph is out of date and pqlite does not notice.
+A write to any other table keeps the graph. These graphs are built for every statement:
 
-- One that is larger than `--graph-cache-bytes`. A kept property graph counts as 192 bytes per unit
-  its build charged and 64 per label of each vertex and edge. That is at or above what each measured
-  shape takes, and about twice what one with a few numbers per row takes.
-- One whose definition has the word `TIMESTAMP` anywhere, since `JSON_VALUE(... RETURNING TIMESTAMP)`
-  gives a TIME today's date.
+- One that is larger than `--graph-cache-bytes`. A kept property graph counts about the memory it
+  takes, and so do the indexes that later queries add to a kept graph of either kind. This is an
+  estimate that was measured on macOS, so leave some room elsewhere. The indexes count when each
+  statement ends, so a statement can go past the limit while it runs. Then a graph that does not fit
+  with its own indexes goes, and the least recently used graphs go until the others fit. If a graph
+  fits only without its indexes, the queries that add them build it again and again. Raise
+  `--graph-cache-bytes` to avoid that.
+- One whose definition has the word `TIMESTAMP` anywhere: as a type, in `CAST(... AS TIMESTAMP)`,
+  in a literal such as `TIMESTAMP '2024-01-31 10:00:00'`, or in a name or a string. Only
+  `JSON_VALUE(... RETURNING TIMESTAMP)` reads the clock, for the date it gives a TIME, but pqlite
+  looks for the word alone.
 - One whose tables have graph values in the rows it reads.
 
 The rows must make a graph, and an error names the graph, the table and the row, not its data:
