@@ -792,8 +792,9 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Lower `op`, whose input is lowered. `read_above` is what the operators above an
-    /// `ORDER BY` read, and `weight` how many rows each row of a `GROUP BY` stands for. This is apart from [`Self::lower_op`], which recurses once per operator,
-    /// so that what one operator needs is on the stack once.
+    /// `ORDER BY` read, and `weight` how many rows each row that a `GROUP BY` reads stands for.
+    /// This is apart from [`Self::lower_op`], which recurses once per operator, so that what one
+    /// operator needs is on the stack once.
     fn lower_op_over(
         &mut self,
         op: &BindingsOp,

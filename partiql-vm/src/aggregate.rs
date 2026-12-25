@@ -365,6 +365,50 @@ mod tests {
     }
 
     #[test]
+    fn an_input_taken_many_times_gives_what_it_gives_one_at_a_time() {
+        let (i, d) = (ValueRef::I64, |s: &str| {
+            ValueRef::Decimal(s.parse().unwrap())
+        });
+        let rows = [
+            vec![(i(3), 2), (i(-7), 5), (i(0), 1)],
+            vec![(i(i64::MAX), 3), (i(i64::MIN), 7), (i(1), 4)],
+            vec![(i(i64::MIN), 5), (i(i64::MAX), 5)],
+            vec![(d("0.00"), 2), (i(5), 3), (d("1.25"), 2)],
+            vec![(ValueRef::F64(0.1), 7), (i(i64::MAX), 2)],
+            vec![(ValueRef::Str("a"), 2), (i(1), 2)],
+            vec![
+                (ValueRef::Null, 3),
+                (ValueRef::Missing, 2),
+                (ValueRef::Str("b"), 2),
+            ],
+        ];
+        let funcs = [AggFunc::Sum, AggFunc::Avg, AggFunc::Min, AggFunc::Max];
+        for (func, rows) in funcs.iter().flat_map(|f| rows.iter().map(move |r| (*f, r))) {
+            let (mut once, mut many) = ([EMPTY; SUM_REGS + 1], [EMPTY; SUM_REGS + 1]);
+            for &(input, times) in rows {
+                for _ in 0..times {
+                    step(func, &mut once, input, false).unwrap();
+                    step(AggFunc::Count, &mut once[SUM_REGS..], input, false).unwrap();
+                }
+                step_repeated(func, &mut many, input, times, false).unwrap();
+                let count = &mut many[SUM_REGS..];
+                step_repeated(AggFunc::Count, count, input, times, false).unwrap();
+            }
+            let result = |accum| format!("{:?}", finish(func, accum));
+            assert_eq!(result(&many), result(&once), "{func:?} of {rows:?}");
+        }
+    }
+
+    #[test]
+    fn a_count_out_of_range_is_an_error() {
+        let mut accum = [EMPTY];
+        let mut count =
+            |times| step_repeated(AggFunc::Count, &mut accum, ValueRef::I64(1), times, false);
+        count(i64::MAX).unwrap();
+        assert!(count(1).is_err());
+    }
+
+    #[test]
     fn min_and_max_order_across_types() {
         let s = ValueRef::Str;
         assert_eq!(coll(AggFunc::Min, &[s("b"), s("a"), s("c")]), "Str(\"a\")");

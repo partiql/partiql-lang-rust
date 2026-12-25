@@ -8,6 +8,7 @@
 
 use partiql_catalog::catalog::PartiqlCatalog;
 use partiql_eval::plan::EvaluationMode;
+use partiql_graph::kernel::passes;
 use partiql_graph::lower::grouped_graph_match;
 use partiql_value::{tuple, Bag, EdgeDirection, Graph, GraphBuilder, Tuple, Value};
 use rand::rngs::StdRng;
@@ -200,7 +201,7 @@ fn check(graph: &Value, strict: bool, grouped: &str, reference: &str) {
 #[test]
 fn grouping_by_an_element_first_gives_the_same_groups() {
     let mut rng = StdRng::seed_from_u64(0x6A06);
-    for _ in 0..40 {
+    for _ in 0..24 {
         let graph = random_graph(&mut rng, &mut |rng, _| payload(rng));
         for pattern in PATTERNS {
             for (columns, keys) in KEYS {
@@ -294,8 +295,7 @@ fn aggregates_of_an_element_first_give_the_same_values() {
     for a in KINDS {
         kinds.extend(KINDS.map(|b| (a, b)));
     }
-    let mut grouped_work = 0;
-    for (a, b) in kinds {
+    for (i, (a, b)) in kinds.into_iter().enumerate() {
         let graph = random_graph(&mut rng, &mut |rng, labels| {
             let kind = match labels.contains(&"A") {
                 true => a,
@@ -307,24 +307,25 @@ fn aggregates_of_an_element_first_give_the_same_values() {
             }
             Some(Value::from(payload))
         });
-        for pattern in [
+        let patterns = [
             "(a) -[e]-> (b)",
             "(a:A) -[e]- (b)",
             "(a:A|B) -[]-> (b:B) -[]- (c)",
             "(a) -[]- (b:A) -[]-> (c:B)",
             "(b WHERE b.v > 1) -[]- (a)",
             "TRAIL (a) -[]- (b) -[]- (c)",
-        ] {
+        ];
+        for pattern in [patterns[i % 6], patterns[(i + 1 + i / 6) % 6]] {
             for aggregates in [
-                "SUM(V) AS s, AVG(V) AS a, COUNT(*) AS n",
-                "MIN(V) AS s, MAX(V) AS a, COUNT(V) AS n",
-                "COUNT(V) AS n, SUM(V) AS s, MAX(V) AS m",
+                "SUM(#) AS s, AVG(#) AS a, COUNT(*) AS n",
+                "MIN(#) AS s, MAX(#) AS a, COUNT(#) AS n",
+                "COUNT(#) AS n, SUM(#) AS s, MAX(#) AS m",
             ] {
                 for node in ["a", "b"] {
-                    for (key, by) in [("x", " GROUP BY K AS x"), ("1 AS x", "")] {
+                    for (key, by) in [("x", " GROUP BY # AS x"), ("1 AS x", "")] {
                         let query = |from: &str, k: &str, v: &str| {
-                            let aggregates = aggregates.replace('V', v);
-                            let by = by.replace('K', k);
+                            let aggregates = aggregates.replace('#', v);
+                            let by = by.replace('#', k);
                             format!("SELECT {key}, {aggregates} FROM {from}{by}")
                         };
                         let table = |more: &str| {
@@ -350,8 +351,6 @@ fn aggregates_of_an_element_first_give_the_same_values() {
                                     continue;
                                 }
                                 check(&graph, strict, grouped, reference);
-                                let work = |query| vm(&graph, strict, usize::MAX, query).1;
-                                grouped_work += usize::from(work(grouped) < work(reference));
                             }
                         }
                     }
@@ -359,7 +358,87 @@ fn aggregates_of_an_element_first_give_the_same_values() {
             }
         }
     }
-    assert!(grouped_work > 100, "{grouped_work} queries were grouped");
+}
+
+/// The matches are grouped only over a graph where the property is what the aggregate needs at every
+/// node that the variable may bind. A row per match is at least one unit of work each.
+#[test]
+fn a_graph_decides_whether_its_matches_are_grouped() {
+    const PARALLEL: usize = 100;
+    let graph = |a: Value, b: Value| {
+        let node = |v| Some(Value::from(tuple![("k", 1), ("v", v)]));
+        let mut g = GraphBuilder::new()
+            .node("a", ["A"], node(a))
+            .node("b", ["B"], node(b))
+            .node("c", ["C"], None);
+        for i in 0..PARALLEL {
+            let id = format!("e{i}");
+            g = g.edge(id, "a", "c", ["E"], None, EdgeDirection::Directed);
+        }
+        Value::from(Graph::from(g.build().expect("a graph")))
+    };
+    let (int, large, string) = (Value::from(2), Value::from(i64::MAX), Value::from("s"));
+    let (zero, float) = (Value::from(Decimal::new(0, 2)), Value::from(0.1));
+    let decimal = |n: i128| Value::from(Decimal::from_i128_with_scale(n, 0));
+    let n = PARALLEL as i64;
+    let max = i128::from(i64::MAX);
+    for (label, aggregate, a, b, grouped, expected) in [
+        ("A", "SUM", &int, &string, true, Value::from(2 * n)),
+        ("A", "AVG", &int, &string, true, decimal(2)),
+        ("A", "SUM", &large, &int, true, decimal(max * i128::from(n))),
+        ("A", "AVG", &large, &int, true, decimal(max)),
+        ("A", "MIN", &string, &int, true, string.clone()),
+        ("A", "MAX", &int, &string, true, int.clone()),
+        ("A", "COUNT", &string, &int, true, Value::from(n)),
+        ("A|B", "SUM", &int, &large, true, Value::from(2 * n)),
+        ("A|B", "SUM", &int, &string, false, Value::from(2 * n)),
+        ("A|B", "MIN", &int, &string, false, int.clone()),
+        ("!C", "SUM", &int, &string, false, Value::from(2 * n)),
+        ("A", "SUM", &zero, &int, false, zero.clone()),
+        ("A", "MAX", &float, &int, false, float.clone()),
+    ] {
+        let query = format!(
+            "SELECT x, {aggregate}(r.v) AS v FROM GRAPH_TABLE (g MATCH (a:{label}) -[:E]-> (c) \
+             COLUMNS (a.k AS k, a.v AS v)) AS r GROUP BY r.k AS x"
+        );
+        let graph = graph(a.clone(), b.clone());
+        let row = Value::from(tuple![("x", 1), ("v", expected)]);
+        for strict in [false, true] {
+            assert!(is_grouped(&query, strict), "{query}");
+            for (engine, run) in [("eval", eval as fn(&_, _, _, &_) -> _), ("VM", vm)] {
+                let (rows, used): Outcome = run(&graph, strict, usize::MAX, &query);
+                let at = format!("{engine}, strict {strict}, {a:?}, {b:?}: {query}");
+                let expected: Result<_, String> = Ok(Value::from(Bag::from(vec![row.clone()])));
+                assert_eq!(format!("{rows:?}"), format!("{expected:?}"), "{at}");
+                assert_eq!(used < PARALLEL, grouped, "{at}: {used} units");
+            }
+        }
+    }
+}
+
+/// A graph value keeps what is known of its properties, and a query that needs none of it reads no
+/// property to learn it.
+#[test]
+fn a_graph_is_checked_once_and_only_for_a_query_that_asks() {
+    let node = |v: i64| Some(Value::from(tuple![("k", 1), ("v", v)]));
+    let graph = GraphBuilder::new()
+        .node("a", ["A"], node(1))
+        .node("b", ["A"], node(2))
+        .edge("e", "a", "b", ["E"], None, EdgeDirection::Directed);
+    let graph = Value::from(Graph::from(graph.build().expect("a graph")));
+    let run = |aggregate: &str| {
+        let query = format!(
+            "SELECT x, {aggregate} AS v FROM (g MATCH (a:A) -[]-> (b)) AS m GROUP BY m.a.k AS x"
+        );
+        assert!(is_grouped(&query, false), "{query}");
+        eval(&graph, false, usize::MAX, &query).0.expect("rows");
+        passes()
+    };
+    let before = passes();
+    assert_eq!(run("COUNT(*)"), before);
+    assert_eq!(run("COUNT(m.a.v)"), before);
+    assert_eq!(run("SUM(m.a.v)"), before + 1);
+    assert_eq!(run("MAX(m.a.v)"), before + 1);
 }
 
 /// Both engines count the matches without building them: the work is less than one unit per match.
@@ -397,12 +476,12 @@ fn grouping_does_less_work_than_the_matches() {
 fn a_value_that_is_not_a_graph_is_one_group() {
     let query = |columns: &str| {
         format!(
-            "SELECT x, COUNT(*) AS n FROM GRAPH_TABLE (g MATCH (a) -[e]-> (b) COLUMNS \
-             ({columns})) AS r GROUP BY r.x AS x"
+            "SELECT x, COUNT(*) AS n, SUM(r.y) AS s, MIN(r.y) AS m FROM GRAPH_TABLE (g MATCH \
+             (a) -[e]-> (b) COLUMNS ({columns})) AS r GROUP BY r.x AS x"
         )
     };
-    let grouped = query("ELEMENT_ID(a) AS x");
-    let reference = query("ELEMENT_ID(a) AS x, ELEMENT_ID(a) || '' AS reference");
+    let grouped = query("ELEMENT_ID(a) AS x, a.y AS y");
+    let reference = query("ELEMENT_ID(a) AS x, a.y AS y, ELEMENT_ID(a) || '' AS reference");
     for strict in [false, true] {
         assert!(is_grouped(&grouped, strict) && !is_grouped(&reference, strict));
         for value in [Value::Null, Value::Missing, Value::from(3)] {

@@ -745,7 +745,7 @@ impl AggregateFunction for Avg {
             None => *state = Some(Value::from(list![Value::from(1), input_value.clone()])),
             Some(Value::List(list)) => {
                 if let Some(count) = list.get_mut(0) {
-                    *count += &Value::from(1);
+                    add_count(count, 1);
                 }
                 if let Some(total) = list.get_mut(1) {
                     add_to_total(total, input_value);
@@ -1942,4 +1942,54 @@ impl Evaluable for EvalOuterExcept {
 pub(crate) enum SetQuantifier {
     All,
     Distinct,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_input_taken_many_times_gives_what_it_gives_one_at_a_time() {
+        let decimal = |n, scale| Value::from(Decimal::new(n, scale));
+        let funcs: [&dyn AggregateFunction; 5] = [&Sum {}, &Avg {}, &Min {}, &Max {}, &Count {}];
+        for rows in [
+            vec![
+                (Value::from(3), 2),
+                (Value::from(-7), 5),
+                (Value::from(0), 1),
+            ],
+            vec![(Value::from(i64::MAX), 3), (Value::from(i64::MIN), 7)],
+            vec![(Value::from(i64::MIN), 5), (Value::from(i64::MAX), 5)],
+            vec![
+                (decimal(0, 2), 2),
+                (Value::from(5), 3),
+                (decimal(125, 2), 2),
+            ],
+            vec![(Value::from(0.1), 7), (Value::from(i64::MAX), 2)],
+        ] {
+            for func in funcs {
+                let (mut once, mut many) = (None, None);
+                for (input, times) in &rows {
+                    for _ in 0..*times {
+                        func.next_value(input, &mut once);
+                    }
+                    func.next_repeated(input, *times, &mut many);
+                }
+                let result = |state| format!("{:?}", func.finalize(state));
+                assert_eq!(result(many), result(once), "{func:?} of {rows:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_count_out_of_range_is_an_error() {
+        let one = Value::from(1);
+        for func in [&Count {} as &dyn AggregateFunction, &Avg {}] {
+            let mut state = None;
+            func.next_repeated(&one, i64::MAX, &mut state);
+            func.next_repeated(&one, 2, &mut state);
+            let error = func.finalize(state).expect_err("an error");
+            assert!(matches!(error, EvaluationError::TotalOutOfRange));
+        }
+    }
 }
