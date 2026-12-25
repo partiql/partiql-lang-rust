@@ -756,9 +756,14 @@ fn test_update_has_a_limit_of_assignments() {
 
 #[test]
 fn test_drop_table_is_restrict() {
-    for sql in ["DROP TABLE t", "DROP TABLE t RESTRICT"] {
+    for (sql, if_exists) in [
+        ("DROP TABLE t", false),
+        ("DROP TABLE t RESTRICT", false),
+        ("DROP TABLE IF EXISTS t", true),
+    ] {
         let expected = logical::LogicalStatement::DropTable {
             table_name: BindingsName::CaseInsensitive("t".into()),
+            if_exists,
         };
         assert_eq!(lower_dml(sql), Ok(expected), "{sql}");
     }
@@ -782,11 +787,11 @@ fn test_dml_forms_that_are_refused() {
         ),
         (
             "DELETE FROM t WHERE COUNT(*) > 1",
-            "cannot have an aggregate function",
+            "the aggregate \"COUNT\" is not allowed in WHERE",
         ),
         (
             "UPDATE t SET a = MAX(b)",
-            "cannot have an aggregate function",
+            "the aggregate \"MAX\" is not allowed in the SET of an UPDATE",
         ),
     ] {
         let message = lower_dml(sql).expect_err(sql);
@@ -1271,13 +1276,13 @@ fn test_dynamic_from_looks_for_a_table_first_only_for_an_enclosing_name() {
 }
 
 #[test]
-fn test_unnamed_select_items_are_named_by_position() {
+fn test_unnamed_select_items_are_named_in_order() {
     let plan = lower_static("SELECT e.a, e.b + 1, 2 FROM example AS e").expect("lower");
     let names: Vec<&str> = project_exprs(&plan)
         .iter()
         .map(|(n, _)| n.as_str())
         .collect();
-    assert_eq!(names, ["a", "_2", "_3"]);
+    assert_eq!(names, ["a", "_1", "_2"]);
 }
 
 #[test]
@@ -1340,10 +1345,7 @@ fn test_static_set_op_order_by_reads_the_set_result() {
 #[test]
 fn test_aggregate_arguments_resolve_before_group_by() {
     // `c` is also the GROUP BY key, but each aggregate reads the input row's `e.c`, whether
-    // it is in SELECT, HAVING or ORDER BY. This also exercises the `debug_assert!` in
-    // `lower_call_agg`: lowering an aggregate in any of these three clauses without a
-    // pre-GROUP-BY scope would panic here in debug builds rather than silently rebinding
-    // the argument to the group key.
+    // it is in SELECT, HAVING or ORDER BY.
     let plan = lower_static(
         "SELECT c, SUM(c) AS s FROM t AS e GROUP BY c HAVING MAX(c) > 1 ORDER BY MIN(c)",
     )
@@ -1359,6 +1361,67 @@ fn test_aggregate_arguments_resolve_before_group_by() {
     assert_eq!(group_by.aggregate_exprs.len(), 3);
     for agg in &group_by.aggregate_exprs {
         assert_eq!(agg.expr, attr("e", "c"), "{agg:?}");
+    }
+}
+
+#[test]
+fn test_an_aggregate_outside_select_having_and_order_by_is_an_error() {
+    for (query, aggregate, place) in [
+        ("SELECT t.a FROM t WHERE sum(t.b) = 1", "sum", "WHERE"),
+        ("SELECT t.a FROM t JOIN u ON SUM(t.b) = u.b", "SUM", "ON"),
+        ("SELECT 1 AS x FROM t GROUP BY SUM(t.b)", "SUM", "GROUP BY"),
+        (
+            "SELECT SUM(MAX(t.b)) FROM t",
+            "MAX",
+            "the argument of another aggregate",
+        ),
+        ("SELECT t.a FROM t LIMIT SUM(1)", "SUM", "LIMIT or OFFSET"),
+        ("SELECT x FROM SUM(1) AS x", "SUM", "FROM"),
+        ("SUM(1)", "SUM", "an expression outside a SELECT query"),
+        (
+            "SELECT t.a FROM t UNION SELECT u.a FROM u ORDER BY SUM(a)",
+            "SUM",
+            "the ORDER BY of a query that is not a SELECT",
+        ),
+        (
+            "SELECT t.a FROM t UNION SELECT u.a FROM u LIMIT SUM(1)",
+            "SUM",
+            "LIMIT or OFFSET",
+        ),
+        (
+            "SELECT t.a FROM t WHERE t.b IN (SELECT u.b FROM u WHERE SUM(u.b) = 1)",
+            "SUM",
+            "WHERE",
+        ),
+        (
+            "SELECT t.a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = SUM(t.b))",
+            "SUM",
+            "WHERE",
+        ),
+        (
+            "SELECT t.a FROM t GROUP BY t.a HAVING MAX((SELECT u.b FROM u WHERE SUM(u.b) = 1)) = 1",
+            "SUM",
+            "WHERE",
+        ),
+        // SQL allows this one
+        (
+            "SELECT t.a FROM t GROUP BY t.a HAVING EXISTS (SELECT u.b FROM u WHERE u.b = SUM(t.b))",
+            "SUM",
+            "the WHERE of a subquery, and one over the outer query is not supported there",
+        ),
+    ] {
+        let errors = lower_static(query).expect_err(query).errors;
+        let texts: Vec<_> = errors.iter().map(ToString::to_string).collect();
+        let expected = format!("the aggregate \"{aggregate}\" is not allowed in {place}");
+        assert_eq!(texts, [expected], "{query}");
+    }
+    for query in [
+        "SELECT t.a FROM t WHERE t.b = (SELECT MAX(u.b) FROM u WHERE u.a = t.a)",
+        "SELECT t.a FROM t JOIN u ON t.b = (SELECT MAX(v.b) FROM v)",
+        "SELECT t.a, SUM(t.b) FROM t GROUP BY t.a HAVING MAX(t.b) > 2 ORDER BY MIN(t.b)",
+        "SELECT t.a FROM t WHERE COLL_SUM(<<1, 2>>) = 3",
+    ] {
+        lower_static(query).expect(query);
     }
 }
 
