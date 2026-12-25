@@ -16,6 +16,7 @@ pub mod interrupt;
 #[allow(dead_code, clippy::useless_conversion)]
 mod lexer;
 pub mod row_codec;
+mod row_edit;
 pub mod session;
 pub mod storage;
 

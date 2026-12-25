@@ -33,6 +33,8 @@ fn ctrl_c_undoes_the_running_write_and_keeps_the_session() {
     for endless in [
         "INSERT INTO t SELECT m.a FROM mem(1000000000000, 1) AS m WHERE m.a < 5",
         "CREATE TABLE u AS (SELECT m.a FROM mem(1000000000000, 1) AS m WHERE m.a < 5)",
+        "UPDATE t SET a = 9 WHERE (SELECT VALUE COUNT(*) FROM mem(1000000000000, 1)) = 0",
+        "DELETE FROM t WHERE (SELECT VALUE COUNT(*) FROM mem(1000000000000, 1)) > 0",
         "SELECT COUNT(*) FROM mem(1000000000000, 1)",
         "SELECT COUNT(*) FROM t AS a, t AS b, mem(1000000, 1) AS c, t AS d, mem(1000000, 1) AS e",
     ] {
