@@ -998,12 +998,16 @@ fn note_large_graphs(session: &PqliteSession, stderr: &mut dyn Write) {
     for (name, size) in cache.take_too_large() {
         // Room for the indexes that later queries add, and for new rows
         let enough = size.saturating_add(size / 4).div_ceil(STEP);
+        let memory = match size / 1_000_000 {
+            0 => "less than 1 MB".to_string(),
+            mb => format!("about {mb} MB"),
+        };
         let _ = writeln!(
             stderr,
-            "Note: property graph {} takes about {} MB, more than the graph cache keeps, so each \
+            "Note: property graph {} takes {}, more than the graph cache keeps, so each \
              query builds it again. To keep it, start pqlite with --graph-cache-bytes {}",
             quoted_name(&name),
-            size.div_ceil(1_000_000),
+            memory,
             enough.saturating_mul(STEP)
         );
     }
@@ -1142,7 +1146,7 @@ mod tests {
         let query = "SELECT * FROM (g MATCH (a)) AS m;";
         let twice = entry_in(&mut small, &format!("{query} {query}")).1;
         let note =
-            "Note: property graph \"g\" takes about 1 MB, more than the graph cache keeps, so \
+            "Note: property graph \"g\" takes less than 1 MB, more than the graph cache keeps, so \
                     each query builds it again. To keep it, start pqlite with --graph-cache-bytes \
                     100000000\n";
         assert!(twice.ends_with(note), "{twice}");

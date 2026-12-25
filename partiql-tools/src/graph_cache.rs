@@ -157,6 +157,17 @@ pub struct BuiltGraph {
     pub(crate) parts: Option<Parts>,
 }
 
+impl BuiltGraph {
+    /// Forgets the ids that the next extension would use, which can be made again from the graph.
+    pub(crate) fn forget_ids(&mut self) {
+        if let Some(parts) = &mut self.parts {
+            self.bytes -= parts.heap_bytes();
+            parts.elements.iter_mut().for_each(Elements::forget_ids);
+            self.bytes += parts.heap_bytes();
+        }
+    }
+}
+
 /// Where an entry is found.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {

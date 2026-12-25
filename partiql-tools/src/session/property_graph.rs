@@ -511,6 +511,14 @@ enum State {
     },
 }
 
+/// Whether [`build`] may read all rows of the tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AllRows {
+    Read,
+    /// It gives no graph if one of them needs that.
+    Refuse,
+}
+
 /// The property graphs among `entries`, the catalog objects a statement reads: each one from the
 /// session's cache, or built from its tables. Every other entry is a table, and is left to the
 /// statement's own scans.
@@ -526,6 +534,7 @@ pub(super) fn build(
     snapshot: &Snapshot,
     entries: &HashSet<EntryId>,
     graphs: &Arc<GraphRead>,
+    all_rows: AllRows,
 ) -> Result<PropertyGraphs> {
     if entries.is_empty() {
         return Ok(PropertyGraphs::new());
@@ -577,7 +586,10 @@ pub(super) fn build(
         let kept = match (cache, kept) {
             (Some(cache), Err(Some(older))) => {
                 let extended = extend(db, &rtxn, *older, (&name, &def, &text), &source, graphs)?;
-                extended.map(|built| {
+                extended.map(|mut built| {
+                    if built.bytes > cache.cap() {
+                        built.forget_ids();
+                    }
                     let built = Arc::new(built);
                     cache.insert_built(db.id(), &name, Arc::clone(&built));
                     built
@@ -594,6 +606,7 @@ pub(super) fn build(
                 }
                 State::Kept(kept)
             }
+            None if all_rows == AllRows::Refuse => return Ok(PropertyGraphs::new()),
             None => {
                 let mut sizes = Vec::with_capacity(tables.len());
                 for table in tables {
@@ -785,9 +798,9 @@ pub enum GraphNow {
     Gone,
 }
 
-/// The property graph `name`: `held` or the kept one if it is still right, or else built here if
-/// its tables have at most `max_rows` rows together. The graph is built as a statement
-/// builds it, and the cache keeps it if it can. The cache never keeps one that reads the clock, but
+/// The property graph `name`: `held` or the kept one if it is still right or can be extended, or
+/// else built here if its tables have at most `max_rows` rows together. The graph is built as a
+/// statement builds it, and the cache keeps it if it can. The cache never keeps one that reads the clock, but
 /// `held` stays right until the date changes, since the date is all that a definition reads.
 pub(super) fn now(
     db: &Arc<HeedDB>,
@@ -798,7 +811,7 @@ pub(super) fn now(
 ) -> Result<GraphNow> {
     let cache = graphs.graph_cache();
     let snapshot = Snapshot::new(db)?;
-    let (source, today) = {
+    let (source, today, all_rows) = {
         let rtxn = snapshot.txn();
         let Some(row) = db.property_graph_row(&rtxn, name)? else {
             return Ok(GraphNow::Gone);
@@ -823,15 +836,18 @@ pub(super) fn now(
             return Ok(GraphNow::Ready(held.clone()));
         }
         let at_hand = |built: &BuiltGraph| built.source == source || can_extend(db, built, &source);
-        if rows > max_rows && !cache.has_built(db.id(), name, at_hand) {
-            return Ok(GraphNow::Changed);
-        }
-        (source, today)
+        let all_rows = match rows > max_rows {
+            true if !cache.has_built(db.id(), name, at_hand) => return Ok(GraphNow::Changed),
+            true => AllRows::Refuse,
+            false => AllRows::Read,
+        };
+        (source, today, all_rows)
     };
     let id = hash_to_entry_id(name);
     let read = GraphRead::new(graphs.max_graph_bindings()).with_cache(Arc::clone(cache));
-    let mut built = build(&snapshot, &HashSet::from([id]), &Arc::new(read))?;
-    Ok(built.remove(&id).map_or(GraphNow::Gone, |graph| {
+    let mut built = build(&snapshot, &HashSet::from([id]), &Arc::new(read), all_rows)?;
+    // The snapshot has the graph, so it is only missing if it needs all rows
+    Ok(built.remove(&id).map_or(GraphNow::Changed, |graph| {
         GraphNow::Ready(HeldGraph {
             graph,
             name: name.to_string(),
@@ -1790,11 +1806,13 @@ mod tests {
                     &Snapshot::new(db(&session)).unwrap(),
                     &HashSet::from([hash_to_entry_id(name)]),
                     &Arc::new(read),
+                    AllRows::Read,
                 )
                 .unwrap();
             }
             let read = Arc::new(GraphRead::new(budget).with_cache(Arc::clone(cache)));
-            let built = build(&Snapshot::new(db(&session)).unwrap(), &entries, &read);
+            let snapshot = Snapshot::new(db(&session)).unwrap();
+            let built = build(&snapshot, &entries, &read, AllRows::Read);
             if built.is_ok() {
                 assert_eq!(cache.hits_and_misses().0, names.len() as u64);
             }
@@ -2912,8 +2930,49 @@ mod tests {
         assert_eq!(new.topology().node_count(), old.topology().node_count() + 2);
         assert!(!agrees_with_a_rebuild(&session, "the page extended it"));
         run(&session, "DELETE FROM v WHERE id = 50").unwrap();
-        let now = session.property_graph("g", 0, None).unwrap();
-        assert!(matches!(now, GraphNow::Changed));
+        let changed = || {
+            let now = session.property_graph("g", 0, None).unwrap();
+            assert!(matches!(now, GraphNow::Changed));
+        };
+        changed();
+        // Only a build from all rows has the error for a row that does not fit
+        let kept = run(&session, MATCH_G);
+        run(&session, "INSERT INTO v << {'id': 1.5} >>").unwrap();
+        changed();
+        run(&session, "DELETE FROM v WHERE id = 1.5").unwrap();
+        assert_eq!(run(&session, MATCH_G), kept);
+    }
+
+    /// A graph that fits the cache only without the ids for the next extension is kept without them.
+    #[test]
+    fn an_extended_graph_is_kept_without_its_ids_if_they_do_not_fit() {
+        let (_dir, session) = open_mixed();
+        let bytes_of = |session: &PqliteSession| {
+            let mut bytes = None;
+            let cache = session.graphs.graph_cache();
+            cache.has_built(db(session).id(), "g", |built| {
+                bytes = Some(built.bytes);
+                true
+            });
+            bytes
+        };
+        let kept_in = |cap| {
+            let small = another(&session, 1)
+                .with_graph_settings(GraphSettings::default().with_graph_cache_bytes(cap));
+            run(&small, MATCH_G).unwrap();
+            run(&small, "INSERT INTO v << {'id': 70} >>").unwrap();
+            let before = EXTENDED.get();
+            run(&small, MATCH_G).unwrap();
+            assert_eq!(EXTENDED.get(), before + 1);
+            let bytes = bytes_of(&small);
+            run(&small, "DELETE FROM v WHERE id = 70").unwrap();
+            bytes
+        };
+        let with_ids = kept_in(1 << 30).unwrap();
+        let without = kept_in(with_ids - 1).unwrap();
+        assert!(without < with_ids);
+        assert_eq!(kept_in(without), Some(without));
+        assert_eq!(kept_in(without - 1), None);
     }
 
     /// A budget that a rebuild fails at fails an extended graph too, with the same error.

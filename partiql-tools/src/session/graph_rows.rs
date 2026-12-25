@@ -76,6 +76,10 @@ impl Elements {
         self.units += part.units;
     }
 
+    pub(crate) fn forget_ids(&mut self) {
+        self.ids = None;
+    }
+
     /// The memory that its ids take.
     pub(crate) fn heap_bytes(&self) -> usize {
         self.ids.as_ref().map_or(0, IdSet::heap_bytes)
