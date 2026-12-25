@@ -600,9 +600,10 @@ With `IF EXISTS`, a table that does not exist is not an error, and the file does
 output is then `{dropped_table: null}`. A system table or the name of a property graph is still an
 error. `IF EXISTS` is an extension: SQL:2023 does not have it.
 
-The first DROP TABLE that removes a table, or UPDATE or DELETE that changes a row, stamps the file with schema version 6,
-so an older pqlite refuses to open it. An older pqlite that already has the file open does not count
-the writes, so it can keep using a graph from before the change. Close it first.
+The first DROP TABLE that removes a table, or UPDATE or DELETE that changes a row, stamps the file
+with schema version 6, so an older pqlite refuses to open it. An older pqlite that already has the
+file open does not count the writes, so it can keep using a graph from before the change. Close it
+first.
 
 **Files**
 
