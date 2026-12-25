@@ -37,8 +37,8 @@
 //!
 //! # Datetimes
 //!
-//! - A string never casts to DATE, TIME or TIMESTAMP. It is [`CastError::Undefined`], 2203G, because PartiQL's
-//!   `CAST` has no such cast.
+//! - A string never casts to DATE, TIME or TIMESTAMP, as in PLK. It is [`CastError::Undefined`], 2203G. PartiQL's
+//!   `CAST` does cast such text, and `RETURNING` does not yet.
 //! - A datetime casts to STRING, but not to CHAR(n) or VARCHAR(n), which is [`CastError::Undefined`].
 //! - `TIME(p)` and `TIMESTAMP(p)` carry no precision here. PLK records the precision but keeps every digit
 //!   (`Datum.java:853-892`), so the value is the same.

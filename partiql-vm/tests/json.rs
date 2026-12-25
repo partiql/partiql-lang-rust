@@ -891,7 +891,7 @@ mod parity {
         }
     }
 
-    /// `RETURNING` casts a scalar as each engine's own `CAST` casts the literal the scalar is typed as, but for two
+    /// `RETURNING` casts a scalar as each engine's own `CAST` casts the literal the scalar is typed as, but for three
     /// differences. `CAST` to a DECIMAL with a precision is not implemented, so it is not here.
     #[test]
     fn returning_casts_as_cast_does() {
@@ -967,7 +967,7 @@ mod parity {
             }
         }
         // PartiQL Kotlin 1.9.0's cast drops the fraction of a double, and writes a double as Java does. `CAST` rounds, and
-        // writes a double as Rust does.
+        // writes a double as Rust does. `RETURNING` does not cast text to a datetime yet, and `CAST` does.
         let mut expected = vec![];
         for (literal, ty, returning, cast) in [
             ("1.5e0", "SMALLINT", "INTEGER:1", "INTEGER:2"),
@@ -976,6 +976,15 @@ mod parity {
             ("1e10", "STRING", "STRING:1.0E10", "STRING:10000000000.0"),
             ("1e10", "VARCHAR(3)", "STRING:1.0", "STRING:100"),
             ("1e10", "CHAR(3)", "STRING:1.0", "STRING:100"),
+            ("'2024-01-31'", "DATE", "NULL", "DATE '2024-01-31'"),
+            ("'10:20:30'", "TIME", "NULL", "TIME '10:20:30.0'"),
+            ("'10:20:30.25'", "TIME", "NULL", "TIME '10:20:30.25'"),
+            (
+                "'2024-01-31 10:20:30'",
+                "TIMESTAMP",
+                "NULL",
+                "TIMESTAMP '2024-01-31 10:20:30.0'",
+            ),
         ] {
             for engine in ["partiql-eval", "partiql-vm"] {
                 expected.push(format!(
