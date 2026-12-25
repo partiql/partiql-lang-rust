@@ -76,7 +76,7 @@ impl DataSourceMetadata for HeedTableMetadata {
 }
 
 /// A property graph is one graph value, not a collection of rows.
-struct PropertyGraphMetadata;
+pub(crate) struct PropertyGraphMetadata;
 
 impl DataSourceMetadata for PropertyGraphMetadata {
     fn buffer_stability(&self) -> BufferStability {
@@ -96,12 +96,22 @@ impl DataSourceMetadata for PropertyGraphMetadata {
 pub(crate) type PropertyGraphs = HashMap<EntryId, Arc<VmGraph>>;
 
 /// Reads one property graph: a single row that is the graph.
-struct PropertyGraphSource {
+pub(crate) struct PropertyGraphSource {
     graph: Arc<VmGraph>,
     /// Keeps the statement's [`GraphRead`] until the query ends, since that is when the indexes
     /// the query added to the graph are counted.
     _graphs: Arc<GraphRead>,
     done: bool,
+}
+
+impl PropertyGraphSource {
+    pub(crate) fn new(graph: Arc<VmGraph>, graphs: Arc<GraphRead>) -> Self {
+        PropertyGraphSource {
+            graph,
+            _graphs: graphs,
+            done: false,
+        }
+    }
 }
 
 impl DataSource for PropertyGraphSource {
@@ -200,11 +210,10 @@ impl ExecutionCatalog for HeedExecutionCatalog {
             ))
         })?;
         if let Some(graph) = self.property_graphs.get(&entry_id) {
-            return Ok(Box::new(PropertyGraphSource {
-                graph: Arc::clone(graph),
-                _graphs: Arc::clone(&self.graphs),
-                done: false,
-            }));
+            return Ok(Box::new(PropertyGraphSource::new(
+                Arc::clone(graph),
+                Arc::clone(&self.graphs),
+            )));
         }
         let name = self.entry_to_name.get(&entry_id).ok_or_else(|| {
             EngineError::IllegalState(format!(
@@ -373,6 +382,17 @@ impl RowBlock {
         self.bytes.len()
     }
 
+    /// The number of its rows.
+    pub(crate) fn len(&self) -> usize {
+        self.offsets.len()
+    }
+
+    /// The encoded rows at the positions `rows`.
+    pub(crate) fn rows(&self, rows: std::ops::Range<usize>) -> impl Iterator<Item = &[u8]> {
+        let offsets = self.offsets.get(rows).unwrap_or_default();
+        (offsets.iter()).map(|row| &self.bytes[row.start as usize..row.end as usize])
+    }
+
     /// The bytes of its largest row.
     pub(crate) fn largest_row(&self) -> Option<usize> {
         self.offsets.iter().map(ExactSizeIterator::len).max()
@@ -404,6 +424,11 @@ impl RowBlock {
 /// The bytes of a table snapshot's row that cost one more unit of graph work each time an element
 /// table's query reads it.
 const READ_BYTES_PER_UNIT: usize = 4096;
+
+/// The units of graph work that each read of the snapshot row `row` costs.
+pub(crate) fn read_units(row: &[u8]) -> usize {
+    1 + row.len() / READ_BYTES_PER_UNIT
+}
 
 /// The text of the error for a snapshot row past the statement's graph work budget.
 pub(crate) const OVER_BUDGET: &str = "the graph work limit was reached";
@@ -474,9 +499,7 @@ impl DataSource for HeedTableSource {
         let row = &block.bytes[r.start as usize..r.end as usize];
         // Each read of a snapshot's row charges the statement, a join's repeated reads included,
         // so a stored definition's queries cannot run for long on a small budget
-        if matches!(self.rows, Rows::Snapshot(_))
-            && !self.graphs.charge_hit(1 + row.len() / READ_BYTES_PER_UNIT)
-        {
+        if matches!(self.rows, Rows::Snapshot(_)) && !self.graphs.charge_hit(read_units(row)) {
             return Err(EngineError::ReaderError(OVER_BUDGET.to_string()));
         }
         // Safety: `row`'s string/bytes leaves are laundered into the arena, so
@@ -611,6 +634,12 @@ impl SnapshotCatalog {
             tables: Arc::new(tables),
             scans: HashMap::new(),
         })
+    }
+
+    /// The rows of the table with the canonical name `table`.
+    pub(crate) fn rows(&self, table: &str) -> Option<&RowBlock> {
+        let (name, rows) = self.tables.get(&hash_to_entry_id(table))?;
+        (name == table).then_some(&**rows)
     }
 }
 

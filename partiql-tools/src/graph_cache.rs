@@ -196,18 +196,18 @@ impl Inner {
     /// were. Returns whether `key`'s graph may be kept: not if it is older than they are.
     fn at_writes(&mut self, key: &GraphKey) -> bool {
         let GraphPlace { db, table, .. } = &key.place;
-        let seen = self.writes.insert((*db, Arc::clone(table)), key.writes);
-        match seen {
-            Some(seen) if seen > key.writes => {
-                self.writes.insert((*db, Arc::clone(table)), seen);
-                return false;
-            }
-            Some(seen) if seen < key.writes => self.drop_where(
+        let seen = self
+            .writes
+            .entry((*db, Arc::clone(table)))
+            .or_insert(key.writes);
+        if *seen < key.writes {
+            *seen = key.writes;
+            self.drop_where(
                 |k| matches!(k, Key::Stored(k) if k.place.db == *db && k.place.table == *table),
-            ),
-            _ => {}
+            );
+            return true;
         }
-        true
+        *seen == key.writes
     }
 
     fn drop_where(&mut self, gone: impl Fn(&Key) -> bool) {
@@ -388,6 +388,14 @@ impl GraphCache {
             }
         }
         found
+    }
+
+    /// Whether [`GraphCache::get_built`] would find the graph. It changes and counts nothing.
+    pub fn has_built(&self, db: u64, name: &str, source: &GraphSource) -> bool {
+        let name = Arc::from(name);
+        let inner = self.lock();
+        let entry = inner.entries.get(&Key::Built { db, name });
+        entry.is_some_and(|e| matches!(&e.kept, Kept::Built(b) if b.source == *source))
     }
 
     /// Keeps `built` as the property graph `name` of database `db`, dropping the least recently

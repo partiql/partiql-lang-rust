@@ -529,6 +529,21 @@ mod tests {
     }
 
     #[test]
+    fn in_rows_of_no_collection_is_null() {
+        let one = || ValueExpr::Lit(Box::new(1.into()));
+        let mut plan = LogicalPlan::new();
+        let query = plan.add_operator(BindingsOp::ExprQuery(logical::ExprQuery {
+            expr: ValueExpr::Call(logical::CallExpr {
+                name: logical::CallName::InRows,
+                arguments: vec![one(), one()],
+            }),
+        }));
+        let sink = plan.add_operator(BindingsOp::Sink);
+        plan.add_flow(query, sink);
+        assert_eq!(evaluate(plan, MapBindings::default()), Value::Null);
+    }
+
+    #[test]
     fn in_expr() {
         eval_bin_op(
             BinaryOp::In,

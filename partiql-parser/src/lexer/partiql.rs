@@ -605,6 +605,12 @@ pub enum Token<'input> {
     Cascade,
     Default,
     Are,
+    // The words of `DELETE FROM` and `UPDATE ... SET` (SQL:2023 §14.9, §14.14). They lex as
+    // identifiers too, and [`crate::lexer::KeywordJoinLexer`] turns them into tokens only in those
+    // statements.
+    Delete,
+    Update,
+    Set,
     // The words of `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` (SQL:2023 §6.40).
     // `json`, `format`, `unique` and `keys` lex as identifiers, so they still name variables,
     // tables and aliases; [`crate::lexer::KeywordJoinLexer`] joins them into these tokens only

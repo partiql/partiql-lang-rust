@@ -8,8 +8,10 @@ mod bootstrap;
 mod debug;
 mod engine_error;
 mod exec;
+mod graph_rows;
 mod ion_output;
 mod json_text;
+mod matches;
 mod naming;
 mod outcome;
 mod planner;
@@ -21,13 +23,17 @@ pub(crate) mod value;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::thread;
 
+use partiql_ast::ast::{AstNode, Statement};
 use partiql_graph::DEFAULT_MAX_GRAPH_BINDINGS;
 
 pub use crate::session::debug::DebugFlags;
 pub use crate::session::exec::{QueryFooter, QueryHandle, RunOutcome};
+pub use crate::session::matches::{Matches, NoMatches, QueryAgain};
 pub use crate::session::naming::normalize_query;
 pub use crate::session::outcome::{DebugCapture, OutputFormat, StatementOutcome, StatementTiming};
+pub use crate::session::property_graph::{GraphNow, HeldGraph};
 pub use crate::session::render::{
     flush_debug, render_outcome_ion, render_outcome_text, render_query_ion, render_query_text,
     render_statement_timing, render_total_timing,
@@ -47,6 +53,7 @@ pub enum Commands {
 
 use crate::graph_cache::{GraphCache, DEFAULT_GRAPH_CACHE_BYTES};
 use crate::row_codec::{GraphLimits, DEFAULT_MAX_QUERY_BUDGET, DEFAULT_STORED_GRAPH_BINDINGS};
+use crate::session::property_graph::Names;
 use crate::storage::HeedDB;
 
 /// The default of `--max-match-work`: the engine's own.
@@ -71,6 +78,21 @@ pub struct GraphSettings {
     /// Decoded stored graphs and built property graphs, kept between statements
     /// (`--graph-cache-bytes`).
     cache: Arc<GraphCache>,
+    /// The most threads that build one property graph (`--graph-build-threads`). It is 1 unless
+    /// the caller asks for more, so a library starts no threads that its user did not ask for.
+    build_threads: usize,
+}
+
+/// The most threads that may build one property graph.
+pub const MAX_GRAPH_BUILD_THREADS: usize = 64;
+
+/// The most threads that [`default_build_threads`] gives.
+const MOST_DEFAULT_BUILD_THREADS: usize = 8;
+
+/// The default of `--graph-build-threads` in the pqlite command: one thread for each core, and at
+/// most 8.
+pub fn default_build_threads() -> usize {
+    thread::available_parallelism().map_or(1, |cores| cores.get().min(MOST_DEFAULT_BUILD_THREADS))
 }
 
 impl GraphSettings {
@@ -87,6 +109,7 @@ impl GraphSettings {
             max_query_budget,
             max_match_work: DEFAULT_MAX_MATCH_WORK,
             cache: Arc::new(GraphCache::new(DEFAULT_GRAPH_CACHE_BYTES)),
+            build_threads: 1,
         };
         settings.set_max_graph_bindings(max_graph_bindings)?;
         Ok(settings)
@@ -111,6 +134,18 @@ impl GraphSettings {
     pub fn with_graph_cache_bytes(mut self, bytes: usize) -> Self {
         self.cache = Arc::new(GraphCache::new(bytes));
         self
+    }
+
+    /// The settings with at most `threads` threads for the build of one property graph, up to
+    /// [`MAX_GRAPH_BUILD_THREADS`]. 1 builds on the caller's thread, and starts no other.
+    pub fn with_build_threads(mut self, threads: usize) -> Self {
+        self.build_threads = threads.clamp(1, MAX_GRAPH_BUILD_THREADS);
+        self
+    }
+
+    /// The most threads that build one property graph.
+    pub fn build_threads(&self) -> usize {
+        self.build_threads
     }
 
     /// The cache of decoded stored graphs and built property graphs.
@@ -161,6 +196,7 @@ impl Default for GraphSettings {
             max_query_budget: DEFAULT_MAX_QUERY_BUDGET,
             max_match_work: DEFAULT_MAX_MATCH_WORK,
             cache: Arc::new(GraphCache::new(DEFAULT_GRAPH_CACHE_BYTES)),
+            build_threads: 1,
         }
     }
 }
@@ -231,9 +267,46 @@ impl PqliteSession {
     /// (the script's `parse_time` covers it).
     pub fn run_statement(
         &self,
-        stmt: &partiql_ast::ast::AstNode<partiql_ast::ast::Statement>,
+        stmt: &AstNode<Statement>,
     ) -> (Result<RunOutcome, Box<dyn std::error::Error>>, DebugCapture) {
         exec::run_parsed(self.db.as_ref(), &self.debug, &self.graphs, stmt)
+    }
+
+    /// The names of the database's property graphs, in order. Empty for a session with none.
+    pub fn property_graph_names(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let Some(db) = &self.db else {
+            return Ok(Vec::new());
+        };
+        let rtxn = db.read_txn()?;
+        Ok(db.list_property_graph_names(&rtxn)?)
+    }
+
+    /// The property graph `name`, built here only if its tables have at most `max_rows` rows
+    /// together and neither the session nor the caller, as `held`, has it.
+    pub fn property_graph(
+        &self,
+        name: &str,
+        max_rows: u64,
+        held: Option<&HeldGraph>,
+    ) -> Result<GraphNow, Box<dyn std::error::Error>> {
+        match &self.db {
+            Some(db) => property_graph::now(db, name, &self.graphs, max_rows, held),
+            None => Ok(GraphNow::Gone),
+        }
+    }
+
+    /// A second run of `stmt`, for the elements of the property graph `graph` that it matched.
+    pub fn query_again(
+        &self,
+        stmt: &AstNode<Statement>,
+        graph: &str,
+    ) -> Result<QueryAgain, NoMatches> {
+        let names = self.db.as_ref().and_then(|db| {
+            let rtxn = db.read_txn().ok()?;
+            Names::read(db, &rtxn).ok()
+        });
+        let names = names.ok_or(NoMatches::Failed)?;
+        QueryAgain::new(stmt, graph, names, self.graphs.max_match_work())
     }
 
     pub fn debug_flags(&self) -> &DebugFlags {
