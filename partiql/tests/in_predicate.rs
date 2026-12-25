@@ -374,6 +374,24 @@ fn rows_compare_by_position() {
     );
 }
 
+/// JSON does not compare, so a row that holds it is an error, unless the value beside it is unknown.
+#[test]
+fn a_row_with_json_is_refused() {
+    let ab = "(SELECT t.a, t.b FROM <<{'a': 1, 'b': JSON('2')}>> AS t)";
+    check(
+        &[("(1, NULL)", ab, None), ("(3, 2)", ab, Some(false))],
+        of_row,
+    );
+    let q = format!("(1, 2) IN {ab}");
+    for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
+        assert!(eval_query(&q, mode).is_err(), "{q}");
+    }
+    for strict in [false, true] {
+        let vm = vm_runner::run_vm(&Value::Null, strict, DEFAULT_MAX_GRAPH_BINDINGS, &q);
+        assert!(vm.result.is_err(), "partiql-vm, strict {strict}: {q}");
+    }
+}
+
 /// `OUTER UNION` and the like combine whole rows, so their rows stay structs, as in PartiQL Kotlin.
 #[test]
 fn an_outer_set_operation_gives_whole_rows() {

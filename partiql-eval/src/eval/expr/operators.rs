@@ -636,6 +636,7 @@ impl BindEvalExpr for EvalFnInRows {
                 let Some(rows) = rows.sequence_iter() else {
                     return Null;
                 };
+                // The operands are decoded already, but not the values in them
                 let one = [Cow::Borrowed(lhs)];
                 let elements: Vec<_> = match lhs {
                     Value::List(elements) => elements.iter().map(lowered).collect(),
@@ -671,13 +672,7 @@ impl BindEvalExpr for EvalFnInRows {
 
 /// `value`, with a variant decoded as the value it holds.
 fn lowered(value: &Value) -> Cow<'_, Value> {
-    match value {
-        Value::Variant(_) => value
-            .clone()
-            .into_lower()
-            .map_or(Cow::Borrowed(value), Cow::Owned),
-        _ => Cow::Borrowed(value),
-    }
+    value.lower().unwrap_or(Cow::Borrowed(value))
 }
 
 /// Whether the values of a row equal `expected` one by one: true, false, or NULL if that is
