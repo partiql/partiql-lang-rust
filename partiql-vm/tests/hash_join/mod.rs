@@ -533,6 +533,38 @@ fn a_graph_match_inside_runs_a_few_times() {
     // One per batch. A run that does not fit is not charged
     let runs = (work(&join, 300_000) - outer) / inner;
     assert!((2..=6).contains(&runs), "{runs} runs");
+    // An IN with an equality does the same
+    let query = joined(
+        "SELECT VALUE a.k FROM GRAPH_TABLE (g MATCH (x:N) COLUMNS (x.k AS k)) AS a WHERE a.k NOT IN \
+         <in>(SELECT VALUE b.k FROM GRAPH_TABLE (g MATCH (x)-[e:E]->(y) COLUMNS (y.k AS k)) AS b \
+         WHERE b.k = a.k)<ni>",
+    );
+    let settings = Settings {
+        graph_work: usize::MAX,
+        ..Settings::new(EvaluationMode::Permissive, DEFAULT_MAX_JOIN_MEMORY)
+    };
+    let (outcome, work, is_join) = run(&query, &tables, &settings);
+    assert_eq!(
+        (outcome.rows.len(), outcome.error, is_join),
+        (1, None, true)
+    );
+    assert_eq!(work, outer + inner);
+}
+
+/// The match gives a row per element, as the plan shows, unless the subquery also reads the other node.
+#[test]
+fn an_exists_plans_a_row_per_element() {
+    for (select, per_element) in [("b.k", true), ("b.j", false)] {
+        let query = format!(
+            "SELECT VALUE t.k FROM t WHERE EXISTS (SELECT {select} FROM GRAPH_TABLE \
+             (g MATCH (x)-[e:E]->(y) COLUMNS (y.k AS k, x.k AS j)) AS b WHERE b.k = t.k)"
+        );
+        let g = chain(3);
+        let tables = [("g", &*g), ("t", "[{k: 1}]")];
+        let context = ExecutionContext::new();
+        let (_, plan) = start_vm(&query, &tables, EvaluationMode::Permissive, context);
+        assert_eq!(plan.contains("a row per element"), per_element, "{plan}");
+    }
 }
 
 #[test]
@@ -601,11 +633,13 @@ fn a_row_per_element_gives_the_same() {
                     let tables = [("g", &**g), ("t", *t)];
                     if rest.contains("t.k") {
                         // It reads the outer row twice, so it is no join
-                        let settings = Settings::new(EvaluationMode::Permissive, 1);
-                        let [with, without] = [joined(&query), unjoined(&query)]
-                            .map(|query| run(&query, &tables, &settings));
-                        assert_eq!(with.0, without.0, "{query}");
-                        assert!(with.1 <= without.1, "{query}");
+                        for mode in MODES {
+                            let settings = Settings::new(mode, 1);
+                            let [with, without] = [joined(&query), unjoined(&query)]
+                                .map(|query| run(&query, &tables, &settings));
+                            assert_eq!(with.0, without.0, "{query} {mode:?}");
+                            assert!(with.1 <= without.1, "{query} {mode:?}");
+                        }
                         continue;
                     }
                     assert_same(&query, &tables);

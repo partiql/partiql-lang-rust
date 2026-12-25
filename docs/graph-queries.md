@@ -1244,8 +1244,8 @@ the query's graph matching passed its limit of 40 units of work (max_graph_bindi
 
 `partiql-vm` spends less for an `EXISTS` or `IN` whose subquery's `WHERE` has an equality with the
 outer row, and for a `LEFT`, `INNER` or `RIGHT JOIN` with an equality in its `ON`: it reads the inner
-side a few times and keeps its keys or rows. A graph match in an `EXISTS` is matched once if its keys
-fit in memory. Such a query can finish on the VM where it reaches the limit on `partiql-eval`.
+side a few times and keeps its keys or rows. A graph match in an `EXISTS` or `IN` is matched
+once if its keys fit in memory. Such a query can finish on the VM where it reaches the limit on `partiql-eval`.
 
 A query whose only aggregates are `COUNT(*)` or `COUNT` of a literal that is not `NULL` or
 `MISSING`, over a single `GRAPH_TABLE` `FROM` item with no `AT`, no outer `WHERE`, no `GROUP BY`
@@ -1331,8 +1331,8 @@ When the next node of a step is already bound, as the last `a` in `(a) -[:E]-> (
 the step may read the edges at either node. It reads those of the bound node, for one unit and one
 for each edge, only when that is less than reading the others. With several edges between the two
 nodes, it may then read those of the other node too, for their order, at the cost of reading only
-those. So such a query never needs a larger budget than matching whole paths first. The results, their order and the errors are the same,
-unless the budget runs out.
+those. So such a query never needs a larger budget than matching whole paths first. The results,
+their order and the errors are the same, unless the budget runs out.
 
 A counted `COUNT(*)` over a path pattern with one quantified edge, such as
 `TRAIL (a WHERE a.id = 3) -[:E]->{1,3} (b)`, counts its paths level by level instead of

@@ -1901,7 +1901,8 @@ impl<'a> Lowerer<'a> {
         Ok(self.lower_grouped_next(grouped).map(Box::new))
     }
 
-    /// Lower the graph match of `grouped` next, in place of the one it was rewritten from. Its weight.
+    /// Lower the graph match of `grouped` next, in place of the one it was rewritten from.
+    /// Returns the weight of its rows, or `None` if nothing was rewritten.
     fn lower_grouped_next(&mut self, grouped: Option<GroupedScan>) -> Option<ValueExpr> {
         let grouped = grouped?;
         let BindingsOp::Scan(partiql_logical::Scan {
@@ -1932,6 +1933,7 @@ impl<'a> Lowerer<'a> {
         let scan = graph.operator(graph.single_input(filter)?)?;
         let strict = self.mode == EvaluationMode::Strict;
         let grouped = graph_lower::distinct_graph_match(scan, exprs, strict);
+        // An EXISTS does not count rows, so it needs no weight. `lower_op` checks that a scan took it.
         self.lower_grouped_next(grouped);
         Ok(())
     }
