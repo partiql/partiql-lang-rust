@@ -368,6 +368,8 @@ impl EvalExpr for EvalDynamicLookup {
 pub(crate) enum EvalVarRef {
     Local(BindingsName<'static>),
     Global(BindingsName<'static>),
+    /// A binding of the session, which no variable of an enclosing query hides.
+    Session(BindingsName<'static>),
 }
 
 impl BindEvalExpr for EvalVarRef {
@@ -378,6 +380,7 @@ impl BindEvalExpr for EvalVarRef {
         Ok(match self {
             EvalVarRef::Global(name) => Box::new(EvalGlobalVarRef { name: name.clone() }),
             EvalVarRef::Local(name) => Box::new(EvalLocalVarRef { name: name.clone() }),
+            EvalVarRef::Session(name) => Box::new(EvalSessionVarRef { name }),
         })
     }
 }
@@ -445,6 +448,38 @@ impl EvalExpr for EvalGlobalVarRef {
             None => Cow::Owned(Value::Missing),
             Some(v) => v,
         }
+    }
+}
+
+/// A binding of the session, which no enclosing query's variable hides. It is the first candidate
+/// of a `FROM t` when an enclosing query also binds `t`.
+#[derive(Clone)]
+pub(crate) struct EvalSessionVarRef {
+    name: BindingsName<'static>,
+}
+
+impl Debug for EvalSessionVarRef {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match &self.name {
+            BindingsName::CaseSensitive(s) => write!(f, "^^\"{s}\""),
+            BindingsName::CaseInsensitive(s) => write!(f, "^^{s}"),
+            name => write!(f, "^^{name:?}"),
+        }
+    }
+}
+
+impl EvalExpr for EvalSessionVarRef {
+    fn evaluate<'a, 'c, 'o>(
+        &'a self,
+        _bindings: &'a dyn RefTupleView<'a, Value>,
+        ctx: &'c dyn EvalContext,
+    ) -> Cow<'o, Value>
+    where
+        'c: 'a,
+        'a: 'o,
+    {
+        ctx.session_binding(&self.name)
+            .unwrap_or(Cow::Owned(Value::Missing))
     }
 }
 

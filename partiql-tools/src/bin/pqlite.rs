@@ -376,7 +376,9 @@ fn print_help() {
     println!("  .budget       Show the graph work budget per statement; `.budget N` sets it,");
     println!("                up to the cap (--max-query-budget)");
     println!("  .match-work   Show the graph match limit per statement; `.match-work N` sets it,");
-    println!("                up to its cap (--max-query-budget, but at least 1000000)");
+    println!(
+        "                up to its cap (--max-query-budget, but at least {DEFAULT_MAX_MATCH_WORK})"
+    );
     println!("  .quit         Exit the REPL (alias: .exit)");
     println!("  .exit         Exit the REPL (alias: .quit)");
     println!();

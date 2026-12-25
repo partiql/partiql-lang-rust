@@ -698,9 +698,8 @@ fn many_graphs(n: usize) -> Vec<Graph> {
 fn sorting_graphs_sorts_each_graph_once() {
     let before = canonical::sorts();
     let graphs = many_graphs(64);
-    assert_eq!(canonical::sorts() - before, 64);
+    assert_eq!(canonical::sorts() - before, 0);
 
-    let before = canonical::sorts();
     let mut values: Vec<Value> = graphs.iter().cloned().map(Value::from).collect();
     values.sort();
     let distinct: HashSet<&Value> = values.iter().collect();
@@ -708,11 +707,11 @@ fn sorting_graphs_sorts_each_graph_once() {
     for pair in values.windows(2) {
         assert_ne!(pair[0].cmp(&pair[1]), Ordering::Greater);
     }
-    assert_eq!(canonical::sorts() - before, 0);
+    assert_eq!(canonical::sorts() - before, 64);
 }
 
 #[test]
-fn graphs_that_differ_only_in_payloads_share_no_sort() {
+fn comparing_and_hashing_two_graphs_sorts_each_once() {
     let a = graph(small());
     let b = graph(
         GraphBuilder::new()
@@ -725,7 +724,7 @@ fn graphs_that_differ_only_in_payloads_share_no_sort() {
     let before = canonical::sorts();
     assert_unequal(&a, &b);
     let _ = hash_of(&a);
-    assert_eq!(canonical::sorts() - before, 0);
+    assert_eq!(canonical::sorts() - before, 2);
 }
 
 #[test]

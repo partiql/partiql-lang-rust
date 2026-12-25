@@ -56,9 +56,10 @@ pub(super) fn entries(ends: &EdgeEnds) -> u64 {
 /// The adjacency index of a [`GraphTopology`]: for each node, its edges by direction and by
 /// edge label. Expanding a node through it reads only that node's edges.
 ///
-/// The topology builds it once, in O(V + E × labels per edge), and keeps it; read it with
-/// [`GraphTopology::index`]. Offsets and ids are `u32`, which the builder checks every count
-/// against.
+/// The topology builds it once and keeps it; read it with [`GraphTopology::index`]. The build
+/// takes O(V + E × labels per edge) time, plus a sort by label of each node's steps in one
+/// direction when they have more than one label. Offsets and ids are `u32`, which the builder
+/// checks every count against.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct GraphIndex {
@@ -73,8 +74,9 @@ pub struct GraphIndex {
     /// The steps with one label of a node and direction: the label, and where they start in
     /// `labeled`. They end where the next run starts. Sorted by node, direction and label.
     runs: Box<[(GLabelId, u32)]>,
-    /// Steps sorted by node, direction, label and edge; an edge appears once per label.
-    labeled: Box<[Step]>,
+    /// Steps sorted by node, direction, label and edge; an edge appears once per label. `None`
+    /// when that is `steps`.
+    labeled: Option<Box<[Step]>>,
 }
 
 /// A `u32` offset into an array whose length the builder checked against `u32::MAX`.
@@ -92,17 +94,50 @@ fn range(offsets: &[u32], node: GNodeId, dir: Adjacent) -> Option<Range<usize>> 
     Some(start as usize..end as usize)
 }
 
-/// The `offsets` of [`range`] for an array sorted by node and direction, whose entries are of
-/// these nodes and directions.
-fn offsets_of(nodes: usize, entries: impl Iterator<Item = (GNodeId, Adjacent)>) -> Box<[u32]> {
-    let mut offsets = vec![0u32; 3 * nodes + 1];
-    for (node, dir) in entries {
-        offsets[3 * node.index() + slot(dir) + 1] += 1;
+/// Calls `f` with each adjacency entry of `topology` and the position of its range in
+/// [`GraphIndex`], in the order of the edges.
+fn for_each_entry(topology: &GraphTopology, mut f: impl FnMut(usize, Step)) {
+    let at = |node: GNodeId, dir| 3 * node.index() + slot(dir);
+    for (edge, ends) in topology.edges().zip(topology.all_ends()) {
+        let (from, to) = (ends.from, ends.to);
+        match ends.direction {
+            EdgeDirection::Directed => {
+                f(at(from, Adjacent::Out), Step { edge, other: to });
+                f(at(to, Adjacent::In), Step { edge, other: from });
+            }
+            EdgeDirection::Undirected => {
+                f(at(from, Adjacent::Undirected), Step { edge, other: to });
+                if from != to {
+                    f(at(to, Adjacent::Undirected), Step { edge, other: from });
+                }
+            }
+        }
     }
-    for i in 1..offsets.len() {
-        offsets[i] += offsets[i - 1];
+}
+
+/// The steps of `topology` sorted by node, direction and edge, by a counting sort, and the
+/// `offsets` of [`range`] for them.
+fn sorted_steps(topology: &GraphTopology) -> (Box<[u32]>, Box<[Step]>) {
+    let ranges = 3 * topology.node_count();
+    // One entry more than the offsets. After the counts are added up, `next[at + 1]` is where
+    // range `at` starts, and once its steps are placed, where it ends, which is its offset.
+    let mut next = vec![0u32; ranges + 2];
+    for_each_entry(topology, |at, _| next[at + 2] += 1);
+    for i in 1..next.len() {
+        next[i] += next[i - 1];
     }
-    offsets.into_boxed_slice()
+    let nowhere = Step {
+        edge: GEdgeId(0),
+        other: GNodeId(0),
+    };
+    let mut steps = vec![nowhere; next.last().map_or(0, |end| *end as usize)];
+    for_each_entry(topology, |at, step| {
+        let next = &mut next[at + 1];
+        steps[*next as usize] = step;
+        *next += 1;
+    });
+    next.pop();
+    (next.into_boxed_slice(), steps.into_boxed_slice())
 }
 
 impl GraphIndex {
@@ -111,7 +146,7 @@ impl GraphIndex {
             + size_of_val(&*self.steps)
             + size_of_val(&*self.run_offsets)
             + size_of_val(&*self.runs)
-            + size_of_val(&*self.labeled)
+            + self.labeled.as_deref().map_or(0, size_of_val)
     }
 
     /// An index of no nodes, a placeholder until [`Self::build`] replaces it.
@@ -121,7 +156,7 @@ impl GraphIndex {
             steps: Box::new([]),
             run_offsets: Box::new([0]),
             runs: Box::new([]),
-            labeled: Box::new([]),
+            labeled: None,
         }
     }
 
@@ -129,61 +164,53 @@ impl GraphIndex {
     /// only the builder makes one, after it checked the counts.
     pub(crate) fn build(topology: &GraphTopology) -> Self {
         count_build();
-        let nodes = topology.node_count();
+        let (offsets, steps) = sorted_steps(topology);
 
-        // (node, direction, step) entries.
-        let mut entries: Vec<(GNodeId, Adjacent, Step)> = vec![];
-        for edge in topology.edges() {
-            let Some(EdgeEnds {
-                from,
-                to,
-                direction,
-            }) = topology.ends(edge)
-            else {
-                continue;
-            };
-            match direction {
-                EdgeDirection::Directed => {
-                    entries.push((from, Adjacent::Out, Step { edge, other: to }));
-                    entries.push((to, Adjacent::In, Step { edge, other: from }));
-                }
-                EdgeDirection::Undirected => {
-                    entries.push((from, Adjacent::Undirected, Step { edge, other: to }));
-                    if from != to {
-                        entries.push((to, Adjacent::Undirected, Step { edge, other: from }));
-                    }
-                }
+        let mut run_offsets = Vec::with_capacity(offsets.len());
+        run_offsets.push(0);
+        let mut runs: Vec<(GLabelId, u32)> = vec![];
+        // The labeled steps so far, `None` while they are the first `placed` of `steps`
+        let mut labeled: Option<Vec<Step>> = None;
+        let mut placed = 0;
+        let mut of_range: Vec<(GLabelId, Step)> = vec![];
+        for (start, end) in offsets.iter().zip(&offsets[1..]) {
+            of_range.clear();
+            for step in &steps[*start as usize..*end as usize] {
+                let labels = topology.labels(GElemRef::Edge(step.edge)).iter();
+                of_range.extend(labels.map(|label| (*label, *step)));
             }
+            if !of_range.is_sorted_by_key(|(label, _)| *label) {
+                // Stable, so the steps with one label stay sorted by edge
+                of_range.sort_by_key(|(label, _)| *label);
+            }
+            let first_run = runs.len();
+            for (label, step) in &of_range {
+                if runs[first_run..].last().map(|(last, _)| last) != Some(label) {
+                    runs.push((*label, offset(placed)));
+                }
+                if labeled.is_none() && steps.get(placed) != Some(step) {
+                    let mut same = Vec::with_capacity(steps.len());
+                    same.extend_from_slice(&steps[..placed]);
+                    labeled = Some(same);
+                }
+                if let Some(labeled) = &mut labeled {
+                    labeled.push(*step);
+                }
+                placed += 1;
+            }
+            run_offsets.push(offset(runs.len()));
         }
-
-        entries.sort_by_key(|(node, dir, step)| (node.0, slot(*dir), step.edge.0, step.other.0));
-        let offsets = offsets_of(nodes, entries.iter().map(|(node, dir, _)| (*node, *dir)));
-
-        let mut labeled: Vec<(GNodeId, Adjacent, GLabelId, Step)> = entries
-            .iter()
-            .flat_map(|(node, dir, step)| {
-                topology
-                    .labels(GElemRef::Edge(step.edge))
-                    .iter()
-                    .map(move |label| (*node, *dir, *label, *step))
-            })
-            .collect();
-        labeled.sort_by_key(|(node, dir, label, step)| {
-            (node.0, slot(*dir), label.0, step.edge.0, step.other.0)
-        });
-        let starts = |i: &usize| {
-            let key = |j: usize| (labeled[j].0, labeled[j].1, labeled[j].2);
-            *i == 0 || key(*i) != key(*i - 1)
-        };
-        let runs: Vec<usize> = (0..labeled.len()).filter(starts).collect();
-        let run_offsets = offsets_of(nodes, runs.iter().map(|i| (labeled[*i].0, labeled[*i].1)));
+        if labeled.is_none() && placed < steps.len() {
+            // The edges of the last steps have no label
+            labeled = Some(steps[..placed].to_vec());
+        }
 
         GraphIndex {
             offsets,
-            steps: entries.into_iter().map(|(_, _, step)| step).collect(),
-            run_offsets,
-            runs: runs.iter().map(|i| (labeled[*i].2, offset(*i))).collect(),
-            labeled: labeled.into_iter().map(|(_, _, _, step)| step).collect(),
+            steps,
+            run_offsets: run_offsets.into_boxed_slice(),
+            runs: runs.into_boxed_slice(),
+            labeled: labeled.map(Vec::into_boxed_slice),
         }
     }
 
@@ -203,9 +230,10 @@ impl GraphIndex {
             let at = self.runs.get(of_node)?;
             let run = first + at.binary_search_by_key(&label, |(label, _)| *label).ok()?;
             let start = self.runs[run].1 as usize;
+            let labeled = self.labeled.as_ref().unwrap_or(&self.steps);
             match self.runs.get(run + 1) {
-                Some((_, end)) => self.labeled.get(start..*end as usize),
-                None => self.labeled.get(start..),
+                Some((_, end)) => labeled.get(start..*end as usize),
+                None => labeled.get(start..),
             }
         };
         labeled().unwrap_or_default()
@@ -370,6 +398,45 @@ mod tests {
         for node in [4, 99, u32::MAX] {
             for dir in ADJACENT {
                 assert_eq!(t.index().labeled_steps(GNodeId(node), dir, label), []);
+            }
+        }
+    }
+
+    /// The labeled steps are not kept twice when they are the steps, and only then.
+    #[test]
+    fn labeled_steps_are_shared_when_they_are_the_steps() {
+        let build = |edges: &[(&str, &[&str])]| {
+            let mut g = GraphBuilder::new()
+                .node("a", ["N"], None)
+                .node("b", ["N"], None);
+            for (i, (to, labels)) in edges.iter().enumerate() {
+                let direction = EdgeDirection::Directed;
+                g = g.edge(format!("e{i}"), "a", *to, labels.to_vec(), None, direction);
+            }
+            g.build().expect("a graph")
+        };
+        let cases: [(&[(&str, &[&str])], bool); 6] = [
+            (&[("b", &["X"]), ("b", &["X"])], true),
+            (&[("b", &["X"]), ("b", &["Y"])], true),
+            (&[("b", &["Y"]), ("b", &["X"])], false),
+            (&[("b", &["X", "Y"])], false),
+            // The last steps have no label
+            (&[("b", &["X"]), ("b", &[])], false),
+            (&[("b", &[])], false),
+        ];
+        for (edges, shared) in cases {
+            let g = build(edges);
+            let t = g.topology();
+            assert_eq!(t.index().labeled.is_none(), shared, "{edges:?}");
+            for node in t.nodes() {
+                for dir in ADJACENT {
+                    for label in (0..t.label_count()).map(|l| GLabelId(offset(l))) {
+                        let has = |s: &&Step| t.has_label(GElemRef::Edge(s.edge), label);
+                        let steps = t.index().steps(node, dir).iter().filter(has).copied();
+                        let steps: Vec<_> = steps.collect();
+                        assert_eq!(t.index().labeled_steps(node, dir, label), steps);
+                    }
+                }
             }
         }
     }
