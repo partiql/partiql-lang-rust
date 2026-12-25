@@ -335,8 +335,8 @@ pub(crate) struct RowBlock {
     offsets: Vec<std::ops::Range<u32>>,
     /// Per-row ids, for user tables; empty for system tables.
     row_ids: Vec<u64>,
-    /// The commit whose snapshot the rows were read from, if known.
-    txn: Option<u64>,
+    /// The table's write count in the snapshot the rows were read from.
+    writes: u64,
 }
 
 impl RowBlock {
@@ -389,18 +389,17 @@ impl RowBlock {
         self.offsets.iter().map(ExactSizeIterator::len).max()
     }
 
-    /// Every row of the user table `table`, as `rtxn`, whose snapshot commit `txn` made, sees it.
+    /// Every row of the user table `table`, as `rtxn` sees it.
     /// `admit` gets the bytes of each row before it is copied, and stops the copy with an error.
     /// The whole table stays in memory as long as the block does.
     pub(crate) fn copy_table<E: From<StorageError>>(
         db: &HeedDB,
         rtxn: &heed::RoTxn<'_>,
-        txn: Option<u64>,
         table: &str,
         mut admit: impl FnMut(usize) -> Result<(), E>,
     ) -> Result<RowBlock, E> {
         let mut block = RowBlock {
-            txn,
+            writes: db.table_writes(rtxn, table)?,
             ..RowBlock::default()
         };
         let rows = db.open_table(rtxn, table)?;
@@ -503,7 +502,7 @@ impl DataSource for HeedTableSource {
             db: self.db.id(),
             table: &self.table_key,
             row,
-            txn: block.txn,
+            writes: block.writes,
         });
         unsafe { deserialize_row_into(row, writer, 0, &self.graphs, origin) }.map_err(
             |e: DeserializeError| {
@@ -544,13 +543,13 @@ impl HeedTableSource {
             self.exhausted = true;
             return Ok(());
         };
-        let (rtxn, txn) = self.db.read_txn_at()?;
+        let rtxn = self.db.read_txn()?;
         // Per-chunk _tables membership re-open is interim cost; a cached catalog
         // handle is deferred to the streaming/handle work.
         let tbl = self.db.open_table(&rtxn, &self.table)?;
 
         block.clear();
-        block.txn = txn;
+        block.writes = self.db.table_writes(&rtxn, &self.table)?;
         self.pos = 0;
 
         // Range lower bound: strictly after the last key of the previous chunk,

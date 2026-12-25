@@ -515,7 +515,7 @@ pub(super) fn build(
     if entries.is_empty() {
         return Ok(PropertyGraphs::new());
     }
-    let (rtxn, txn) = db.read_txn_at()?;
+    let rtxn = db.read_txn()?;
     let mut stored: Vec<(EntryId, String)> = db
         .list_property_graph_names(&rtxn)?
         .into_iter()
@@ -574,7 +574,7 @@ pub(super) fn build(
                         Some(block) => Arc::clone(block),
                         None => {
                             let pays = paid.insert(table.clone());
-                            let block = copy_table(db, &rtxn, txn, &table, |units| {
+                            let block = copy_table(db, &rtxn, &table, |units| {
                                 match !pays || graphs.charge_hit(units) {
                                     true => Ok(()),
                                     false => Err(over_budget(&name, graphs)),
@@ -632,12 +632,11 @@ pub(super) fn build(
 fn copy_table(
     db: &HeedDB,
     rtxn: &heed::RoTxn<'_>,
-    txn: Option<u64>,
     table: &str,
     charge: impl Fn(usize) -> Result<()>,
 ) -> Result<RowBlock> {
     let mut bytes = 0;
-    RowBlock::copy_table(db, rtxn, txn, table, |row| {
+    RowBlock::copy_table(db, rtxn, table, |row| {
         let before = usize::div_ceil(bytes, ROW_BYTES_PER_UNIT);
         bytes += row;
         charge(usize::div_ceil(bytes, ROW_BYTES_PER_UNIT) - before)
@@ -1687,13 +1686,16 @@ mod tests {
         }
     }
 
-    /// pqlite cannot drop a table. If a file has a table that was dropped and made again, a graph
-    /// over it is built again, as long as the number of rows or the last row id is another.
+    /// A graph over a table whose rows changed is built again, also when the table has as many rows
+    /// and the same last row id as before.
     #[test]
     fn a_table_with_other_rows_builds_the_graph_again() {
         let (_dir, session) = open_people();
         assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
-        let row = id_row(&session, 7);
+        let (row, other) = (id_row(&session, 7), id_row(&session, 8));
+        db(&session).inject_row_for_tests("person", 1, &id_row(&session, 2));
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        assert_eq!(lookups(&session), (0, 2), "a write, though of the same row");
         run_each(
             &session,
             &["DROP PROPERTY GRAPH g RESTRICT", CREATE_PEOPLE_ONLY],
@@ -1701,12 +1703,13 @@ mod tests {
         assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
         db(&session).replace_table_for_tests("person", &[&row]);
         assert_eq!(rows(&session, IDS), "[ 7 ]");
+        db(&session).inject_row_for_tests("person", 0, &other);
+        assert_eq!(rows(&session, IDS), "[ 8 ]");
         assert_eq!(lookups(&session).0, 0);
     }
 
-    /// A kept graph's key says which rows its tables have only because no statement changes or
-    /// removes a row. None of these parse. If one does now, even if it is then refused,
-    /// [`TableVersion`](crate::storage::TableVersion) may have to change with it.
+    /// None of these parse. One that does must count its write
+    /// ([`HeedDB::table_writes`]) before it runs, or a kept graph stays after its rows change.
     #[test]
     fn no_statement_changes_or_removes_rows() {
         let (_dir, session) = open_people();
