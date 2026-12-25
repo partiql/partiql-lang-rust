@@ -9,6 +9,7 @@ use partiql_vm::EngineError;
 use crate::common::TABLE_FUNCTIONS;
 use crate::highlight::{classify, Category, Classified};
 use crate::session::engine_error::engine_error;
+use crate::snapshot::Snapshot;
 use crate::storage::HeedDB;
 
 /// The scalar and aggregate functions a user is likely to misspell, among those of the parser and the
@@ -50,14 +51,14 @@ pub(super) fn function(name: &str) -> String {
     }
 }
 
-/// The same for a table or property graph of `db`. A database that cannot be read gives nothing.
-pub(super) fn table_or_graph(db: Option<&HeedDB>, name: &str) -> String {
+/// The same for a table or property graph of `snapshot`. A database that cannot be read gives nothing.
+pub(super) fn table_or_graph(snapshot: Option<&Snapshot>, name: &str) -> String {
     let command = name.to_lowercase();
     if ["exit", "help", "quit"].contains(&command.as_str()) {
         return format!(". The command is .{command}");
     }
-    let names = db.and_then(|db| {
-        let txn = db.read_txn().ok()?;
+    let names = snapshot.and_then(|snapshot| {
+        let (db, txn) = (snapshot.db(), snapshot.txn());
         let mut names = db.list_table_names(&txn).ok()?;
         names.extend(db.list_property_graph_names(&txn).ok()?);
         Some(names)
@@ -73,22 +74,26 @@ pub(super) fn table(db: &HeedDB, name: &str) -> String {
 
 fn did_you_mean(name: &str, names: Option<Vec<String>>) -> String {
     match closest(name, names.iter().flatten().map(String::as_str)) {
-        Some(found) if is_bare(found) => format!(". Did you mean {found}?"),
-        Some(found) => format!(". Did you mean {}?", quoted_name(found)),
+        Some(found) => format!(". Did you mean {}?", as_written(found)),
         None => String::new(),
     }
 }
 
-/// Whether `name` names itself without quotes: it is no keyword, and a bare name reads as lowercase.
-fn is_bare(name: &str) -> bool {
+/// `name` as a query has to write it: in double quotes if it is a keyword, or if a bare name would
+/// not read as it.
+pub(super) fn as_written(name: &str) -> String {
     let words = classify(name);
     let is_word = |w: &Classified| w.category == Category::Identifier && w.span.len() == name.len();
-    words.len() == 1 && words.iter().all(is_word) && name.to_lowercase() == name
+    let bare = words.len() == 1 && words.iter().all(is_word) && name.to_lowercase() == name;
+    match bare {
+        true => name.to_string(),
+        false => quoted_name(name),
+    }
 }
 
 /// The name in `names` with the fewest typing mistakes from `name`, ignoring case: at most one for
 /// every three characters.
-fn closest<'n>(name: &str, names: impl IntoIterator<Item = &'n str>) -> Option<&'n str> {
+pub fn closest<'n>(name: &str, names: impl IntoIterator<Item = &'n str>) -> Option<&'n str> {
     let name = name.to_lowercase();
     let length = name.chars().count();
     let most = (length / 3).max(1);
@@ -133,12 +138,6 @@ pub(super) fn compile_error(error: &EngineError, statement: &ast::Statement) -> 
         EngineError::InvalidPlan(e) if e.starts_with("no inputs") && has.select_without_from => {
             "Error: SELECT needs a FROM clause. To compute a value, write the expression alone, as \
              in 1 + 1"
-                .to_string()
-        }
-        // The name the planner gives to the value of an aggregate
-        EngineError::UnsupportedExpr(e) if e.contains("$__agg_") => {
-            "Error: an aggregate can be in SELECT, HAVING and ORDER BY only. To filter by one, use \
-             GROUP BY with HAVING"
                 .to_string()
         }
         EngineError::UnsupportedExpr(e)
@@ -234,11 +233,6 @@ mod tests {
                 "SELECT t.b FROM t GROUP BY t.a",
                 &unresolved("t"),
                 "must be in GROUP BY",
-            ),
-            (
-                "SELECT * FROM t WHERE SUM(t.a) = 1",
-                &unresolved("\"$__agg_1\""),
-                "GROUP BY with HAVING",
             ),
             ("SELECT * FROM t", &no_input, ""),
             (

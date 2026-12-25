@@ -46,10 +46,14 @@ clap = { version = "4.6.1", features = ["derive"] }
 clap_complete = "4.6"
 # default-features disabled drops the serde / serde-json / serde-bincode codecs
 # we don't use; the LMDB backend and the Str/Bytes codecs are unaffected.
-heed = { version = "0.20", default-features = false }
+# `read-txn-no-tls` ties a read transaction to no thread, so a statement can own one and several
+# can be open at once.
+heed = { version = "0.20", default-features = false, features = ["read-txn-no-tls"] }
 # `highlight` compiles partiql-parser's lexer sources; keep these in step with it.
 logos = "0.15"
 thiserror = "1.0"
+# `read()` of a CSV file, and `--format csv`
+csv = "1.4"
 # Ctrl-C in the REPL. Matches crossterm's own dependency, below reedline.
 signal-hook = { version = "0.3", default-features = false }
 # The closest name to a misspelled one. clap uses it too.

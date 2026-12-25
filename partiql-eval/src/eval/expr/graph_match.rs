@@ -345,7 +345,7 @@ impl<const STRICT: bool> BoundGraphMatch<STRICT> {
                 HostGraph::Store(_) => Rc::default(),
             },
         };
-        let evaluator = GraphEvaluator::new(StoreEngine::new(store, &host));
+        let evaluator = GraphEvaluator::new(StoreEngine::new(store, &host)).with_ends_only();
         let result = run.run(graph.bindings(), &evaluator);
         match evaluator.engine().stop_error() {
             Some(error) => Err(error),
@@ -423,13 +423,7 @@ impl<const STRICT: bool> MatchRun for Rows<'_, '_, STRICT> {
                     match_bindings.bind_path(*variable, *edges);
                 }
             }
-            let mut row = column_row(columns, &match_bindings, self.ctx);
-            // A row with no number of matches counts as one too, but reading the number is an error
-            // in strict mode.
-            if let (Some(group), true) = (&of.group, STRICT) {
-                row.insert(&group.matches, Value::from(1));
-            }
-            Value::from(row)
+            Value::from(column_row(columns, &match_bindings, self.ctx))
         })
     }
 }

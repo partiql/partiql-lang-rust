@@ -140,7 +140,7 @@ enum Frame<'a> {
 }
 
 /// The JSON text of an item that holds no datetime, as PLK's CLI writes it (`appendJsonText`).
-fn json_text(item: JsonView<'_>) -> Result<String, RowConvertError> {
+pub(super) fn json_text(item: JsonView<'_>) -> Result<String, RowConvertError> {
     let mut out = String::new();
     let mut stack: Vec<Frame<'_>> = Vec::new();
     let mut next = Some(item);
@@ -216,7 +216,7 @@ fn write_scalar(out: &mut String, s: JsonScalar<'_>) -> Result<(), RowConvertErr
 /// A string as JSON text, as PLK's CLI escapes it (`appendJsonString`): `"`, `\`, and `\n`,
 /// `\r` and `\t` by name, any other character below U+0020 as `\u00xx` in lowercase hex, and every
 /// other character as it is.
-fn write_string(out: &mut String, v: &str) {
+pub(super) fn write_string(out: &mut String, v: &str) {
     out.push('"');
     for c in v.chars() {
         match c {

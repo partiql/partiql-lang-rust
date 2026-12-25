@@ -12,14 +12,17 @@ mod error;
 mod expr;
 mod field_resolver;
 mod graph_match;
+mod groups;
 mod hash_join;
 mod hash_table;
 mod json;
 mod lower_ir;
 mod overlaps;
 mod plan;
+mod row_join;
 #[allow(dead_code)]
 mod sorter;
+mod top_n;
 
 // Reader Contract (for custom data sources)
 pub mod source;

@@ -113,6 +113,9 @@ fn ignores_duplicates(aggregate: &logical::AggregateExpression) -> bool {
 /// endpoint variable bound once. The columns read only the endpoint variables, through no
 /// path function, group or subquery. A `(g MATCH ...)` row holds every named variable, so
 /// there every named variable is an endpoint.
+///
+/// A search may then give a path of one edge for any longer one, so nothing that reads the path,
+/// such as `PATH_LENGTH`, may pass here.
 pub fn endpoints_only(graph_match: &GraphMatchExpr) -> bool {
     let PathPatternMatch::Group(root) = &graph_match.pattern else {
         return false;

@@ -6,7 +6,7 @@ use crate::graph_match::{GraphCallCode, GraphCode, GraphFunc};
 use crate::hash_join::JoinCode;
 use crate::json;
 use crate::overlaps;
-use crate::source::api::matches_any_case;
+use crate::source::api::{matches_any_case, owned_name};
 use crate::value::{variant, ValueOwned, ValueRef};
 use partiql_common::quote::quoted_name;
 use partiql_json::{feature, JsonError};
@@ -113,6 +113,12 @@ pub enum Expr {
     InRows(Box<Expr>, Box<Expr>),
     /// A graph function or predicate of the current graph match.
     GraphCall(Box<GraphCallCode>),
+    /// A property of an element variable of the graph match at `depth`.
+    GraphProperty {
+        depth: u16,
+        var: GraphElementVar,
+        name: BindingsName<'static>,
+    },
     /// Field `key`, as the query writes it, of a scan's row, which the scan loaded into `slot` by name. In
     /// strict mode it is an error when the row has no such field: `slot` is MISSING while `row_present` is true.
     RowField {
@@ -649,21 +655,30 @@ pub enum Inst {
     /// register before reading it again.
     SorterReset {
         sorter_id: u16,
+        /// ORDER BY with a LIMIT: how many rows are read out of the sorter at the most.
+        top: Option<TopRows>,
     },
 
     /// Copy registers `src_reg..src_reg+reg_count` from the row bank into the
-    /// sorter's persistent bank, appending a new record.
+    /// sorter's persistent bank, appending a new record. It stands for as many rows as register `weight`
+    /// holds, or for one when that is no integer. With `group`, a
+    /// row may be aggregated into the record of its group instead (see `Groups`), with its `eqg`
+    /// keys in registers from `key_reg`.
     SorterInsert {
         sorter_id: u16,
         src_reg: u16,
         reg_count: u16,
+        key_reg: u16,
+        weight: Option<u16>,
+        group: Option<Box<GroupSteps>>,
     },
 
-    /// The record that `SorterInsert` adds next stands for as many rows as register `src` holds, or
-    /// for one when that is no integer.
-    SorterSetWeight {
+    /// GROUP BY: if the current record's group was aggregated as its rows were read, read its
+    /// accumulators into registers from `accums` and jump to `target`, or raise its error.
+    SorterGroupAccums {
         sorter_id: u16,
-        src: u16,
+        accums: u16,
+        target: u32,
     },
 
     /// Write how many rows the current record stands for into `dst`.
@@ -821,8 +836,8 @@ pub enum Inst {
     },
     /// End a routine that another instruction runs in a nested run of the dispatch loop.
     GraphYield,
-    /// Answer the `EXISTS` of hash join `join`: its subquery's register gets an empty bag or a bag
-    /// of one row. Where the join can't answer, call the subquery, as [`Inst::Gosub`] does.
+    /// Answer the `EXISTS` or `IN` of hash join `join`: its subquery's register gets a bag that gives the
+    /// same answer as the subquery's rows. Where the join can't answer, call the subquery, as [`Inst::Gosub`] does.
     JoinProbe {
         join: u16,
     },
@@ -839,12 +854,31 @@ pub enum Inst {
         first: bool,
         target: u32,
     },
-    /// Give the inner key in `reg` to the table of `join`, then jump. If the subquery runs to give
-    /// its rows, do nothing.
+    /// Give the inner row to the table of `join`, then jump. If the subquery runs to give its rows, do
+    /// nothing.
     JoinRow {
         join: u16,
-        reg: SlotId,
         target: u32,
+    },
+    /// Find the candidates for the kept side's row in the FROM clause's join `join`. If they are not known, jump
+    /// to the nested loop.
+    RowJoinStart {
+        join: u16,
+        target: u32,
+    },
+    /// Put the next candidate in its registers, or jump after the last.
+    RowJoinNext {
+        join: u16,
+        target: u32,
+    },
+    /// Jump if the loop over the other side of `join` runs to keep its rows, not to join them.
+    RowJoinPass {
+        join: u16,
+        target: u32,
+    },
+    /// Keep the other side's row for `join`.
+    RowJoinKeep {
+        join: u16,
     },
     /// Start `batch` again, and the joins that read its rows.
     BatchReset {
@@ -855,8 +889,14 @@ pub enum Inst {
         batch: u16,
         target: u32,
     },
-    /// The end of a batch's input.
-    BatchEnd,
+    /// A row of the input of `batch`.
+    BatchYield {
+        batch: u16,
+    },
+    /// The end of the input of `batch`.
+    BatchEnd {
+        batch: u16,
+    },
     /// A JSON operator call: site `site` of `Program::json_sites` on the input in `input` and the `n` `PASSING`
     /// arguments in the registers from `passing` on, into `dst`. Handled in the VM loop, which holds each site's
     /// buffers.
@@ -983,6 +1023,28 @@ pub enum Coercion {
     /// An operand of OUTER UNION, INTERSECT or EXCEPT (RFC-0007): NULL and MISSING are no
     /// rows, and any other value that is no collection is its one row.
     SetOp,
+}
+
+/// How many rows LIMIT and OFFSET take, once the counter of LIMIT was decremented for the first one.
+///
+/// The sorter then keeps at most 16 times as many rows, or 8,192 (see `TopN`), but every row in two cases: a sort key
+/// holds a value of type JSON, or the keys before the last seldom repeat, as in `ORDER BY id, name`. It has to
+/// remember those of each row that it drops, so that a comparison with a value of type JSON is refused as in a sort
+/// of every row. It drops none when fewer than 16 of a sample of about 256 rows repeat them, which is at about 2,000
+/// values equally frequent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TopRows {
+    pub counter_reg: u16,
+    pub skip_reg: Option<u16>,
+}
+
+/// How `SorterInsert` aggregates a row into its group.
+#[derive(Debug, Clone)]
+pub struct GroupSteps {
+    /// How many accumulators a group has.
+    pub width: u16,
+    /// Each step's function, its first accumulator and its input, counted from the row's first aggregate input.
+    pub steps: Vec<(AggFunc, u16, u16)>,
 }
 
 /// Aggregate function type used by AggStep and AggFinal instructions.
@@ -1440,7 +1502,7 @@ impl Program {
     }
 
     /// Run a scalar instruction whose operands are decoded.
-    fn eval_decoded<'a>(
+    pub(crate) fn eval_decoded<'a>(
         &self,
         inst: &Inst,
         arena: &'a Arena,
@@ -2218,7 +2280,7 @@ impl Program {
             | Inst::AssertCollection { .. }
             | Inst::SorterReset { .. }
             | Inst::SorterInsert { .. }
-            | Inst::SorterSetWeight { .. }
+            | Inst::SorterGroupAccums { .. }
             | Inst::SorterWeight { .. }
             | Inst::SorterSort { .. }
             | Inst::SorterData { .. }
@@ -2250,9 +2312,14 @@ impl Program {
             | Inst::JumpIfJoining { .. }
             | Inst::JoinKey { .. }
             | Inst::JoinRow { .. }
+            | Inst::RowJoinStart { .. }
+            | Inst::RowJoinNext { .. }
+            | Inst::RowJoinPass { .. }
+            | Inst::RowJoinKeep { .. }
             | Inst::BatchReset { .. }
             | Inst::BatchNext { .. }
-            | Inst::BatchEnd => {
+            | Inst::BatchYield { .. }
+            | Inst::BatchEnd { .. } => {
                 return Err(EngineError::IllegalState(
                     "an instruction of the interpreter loop reached eval_inst".to_string(),
                 ));
@@ -2289,6 +2356,21 @@ pub trait SlotResolver {
     fn is_graph_var(&self, _name: &BindingsName<'_>) -> bool {
         false
     }
+    /// The variable `name` of the graph match whose expression is lowered, for a read of one of its
+    /// properties. `None` for a name of anything else, or of a match further out.
+    fn graph_element(&self, _name: &BindingsName<'_>) -> Option<GraphElementVar> {
+        None
+    }
+}
+
+/// A variable of a graph match, whose properties are read.
+#[derive(Clone, Debug)]
+pub struct GraphElementVar {
+    pub(crate) name: String,
+    /// Its position among the declared variables.
+    pub(crate) index: usize,
+    /// The register for its payload.
+    pub(crate) reg: SlotId,
 }
 
 /// A `Gosub` to a subquery, whose operands only the emitter knows.
@@ -2576,6 +2658,9 @@ impl ExprCompiler<'_> {
             Expr::Between(value, lo, hi) => self.compile_between(value, lo, hi),
             Expr::Json(call) => self.compile_json(call),
             Expr::GraphCall(code) => self.compile_graph_call(code),
+            Expr::GraphProperty { depth, var, name } => {
+                self.compile_graph_property(*depth, var, name)
+            }
         }
     }
 
@@ -2852,13 +2937,19 @@ impl ExprCompiler<'_> {
     }
 
     fn compile_key_step(&mut self, base: u16, name: &BindingsName<'_>) -> Result<u16> {
+        let step = self.key_step(name)?;
+        self.emit(|dst| step(dst, base))
+    }
+
+    /// The instruction of the path step `.name`, from its register and its base's.
+    fn key_step(&mut self, name: &BindingsName<'_>) -> Result<impl Fn(u16, u16) -> Inst> {
         let (key, exact) = match name {
             BindingsName::CaseSensitive(s) => (s.to_string(), true),
             other => (bindings_name_to_string(other), false),
         };
         let key_idx = self.builder.intern_key(key)?;
         let strict = self.builder.strict;
-        self.emit(|dst| Inst::PropertyStep {
+        Ok(move |dst, base| Inst::PropertyStep {
             dst,
             base,
             key_idx,
@@ -2982,6 +3073,26 @@ impl ExprCompiler<'_> {
         self.emit(|dst| Inst::GraphCall { call, dst })
     }
 
+    fn compile_graph_property(
+        &mut self,
+        depth: u16,
+        var: &GraphElementVar,
+        name: &BindingsName<'static>,
+    ) -> Result<u16> {
+        let step = self.key_step(name)?(0, 0);
+        let call = count_u16(self.builder.graph.calls.len(), "graph functions")?;
+        self.builder.graph.calls.push(GraphCallCode {
+            depth,
+            func: GraphFunc::Property {
+                name: name.clone(),
+                reg: var.reg,
+                step,
+            },
+            args: vec![(var.name.clone(), var.index)],
+        });
+        self.emit(|dst| Inst::GraphCall { call, dst })
+    }
+
     /// A JSON operator call. Its `PASSING` arguments are copied into contiguous registers.
     fn compile_json(&mut self, call: &crate::json::JsonCall) -> Result<u16> {
         let input = self.compile_expr(&call.input)?;
@@ -3089,6 +3200,19 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
     pub(crate) fn with_graph(mut self, graph: Option<GraphCallScope>) -> Self {
         self.graph = graph;
         self
+    }
+
+    /// `base.name` as a [`Expr::GraphProperty`], if `base` is a variable of the graph match whose
+    /// expression this is.
+    fn graph_property(&self, base: &ValueExpr, name: &BindingsName<'_>) -> Option<Expr> {
+        let ValueExpr::VarRef(var, VarRefType::GraphElement | VarRefType::Local) = base else {
+            return None;
+        };
+        Some(Expr::GraphProperty {
+            depth: self.graph?.depth,
+            var: self.resolver.graph_element(var)?,
+            name: owned_name(name),
+        })
     }
 
     /// Whether `expr` reads a graph element variable.
@@ -3232,10 +3356,6 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
             ValueExpr::VarRef(name, scope) => self.lower_var(expr, name, scope),
             ValueExpr::DBRef(db_ref) => self.lower_db_ref(db_ref),
             ValueExpr::DynamicLookup(lookups) => self.lower_lookup(lookups),
-            ValueExpr::Path(base, components) if self.is_graph_element(base) => {
-                // No scan loads a property of a graph element into a register
-                self.path_tail(self.lower_expr(base)?, components)
-            }
             ValueExpr::Path(base, components) => self.lower_path(base, components),
             ValueExpr::BinaryExpr(..) => self.lower_binary(expr),
             ValueExpr::UnExpr(op, operand) => self.lower_unary(op, operand),
@@ -3377,6 +3497,16 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
     }
 
     fn lower_path(&self, base: &ValueExpr, components: &[PathComponent]) -> Result<Expr> {
+        if let [PathComponent::Key(name), rest @ ..] = components {
+            if let Some(property) = self.graph_property(base, name) {
+                return self.path_tail(property, rest);
+            }
+        }
+        if self.is_graph_element(base) {
+            // No scan loads a property of a graph element into a register
+            return self.path_tail(self.lower_expr(base)?, components);
+        }
+
         // `alias.field` the scan of `alias` projected into its own slot
         if let (ValueExpr::VarRef(alias, _), Some(PathComponent::Key(field))) =
             (base, components.first())

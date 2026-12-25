@@ -12,6 +12,7 @@
 //! No extra dev-dependencies: just `std::process::Command` and `tempfile`
 //! (already a dev-dependency).
 
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
 use partiql_tools::session::{render_query_text, Commands, DebugFlags, PqliteSession, RunOutcome};
@@ -880,6 +881,9 @@ fn ctas_rejects_oversize_tuple_rolls_back_wtxn() {
         catalog.get(&rtxn, "t").expect("catalog get").is_none(),
         "row-0 rejection must leave catalog clean even if env file persists"
     );
+    drop(rtxn);
+    // Else macOS keeps its semaphores
+    env.prepare_for_closing();
 }
 
 #[test]
@@ -2135,7 +2139,7 @@ fn multi_statement_exec_shares_one_db() {
     assert!(ok, "stderr: {stderr}");
     assert_eq!(stdout, "<<\n  { 'id': 1 }\n>>\n");
     assert!(
-        stderr.contains("Created table t") && stderr.contains("Inserted 1 rows into t"),
+        stderr.contains("Created table t") && stderr.contains("Inserted 1 row into t"),
         "stderr: {stderr}"
     );
 }
@@ -2205,7 +2209,7 @@ fn timing_is_one_line_per_statement_plus_total() {
             .unwrap_or_else(|| panic!("missing {prefix:?} line; stderr: {stderr}"))
     };
     // Statement lines omit parse (the script is parsed once, up front).
-    let s1 = find("Statement 1: (1 rows in ", "ms, lower: ");
+    let s1 = find("Statement 1: (1 row in ", "ms, lower: ");
     let s2 = find("Statement 2: (2 rows in ", "ms, lower: ");
     let total = find("Total Timing: (3 rows in ", "ms, parse: ");
     assert!(s1 < s2 && s2 < total, "lines out of order: {stderr}");
@@ -2223,7 +2227,7 @@ fn single_statement_prints_only_total_timing() {
     let (ok, _, stderr) = run_exec("SELECT VALUE 1 FROM << 1 >>", None);
     assert!(ok, "stderr: {stderr}");
     assert!(
-        stderr.starts_with("Total Timing: (1 rows in ") && stderr.contains("ms, parse: "),
+        stderr.starts_with("Total Timing: (1 row in ") && stderr.contains("ms, parse: "),
         "stderr: {stderr}"
     );
     assert_eq!(stderr.lines().count(), 1, "stderr: {stderr}");
@@ -2248,7 +2252,7 @@ fn format_none_prints_nothing_to_stdout_but_keeps_timing() {
         "stderr: {stderr}"
     );
     assert!(
-        stderr.contains("Statement 2: (1 rows in "),
+        stderr.contains("Statement 2: (1 row in "),
         "stderr: {stderr}"
     );
     assert!(
@@ -2318,7 +2322,6 @@ fn ion_multi_statement_emits_one_envelope_per_statement() {
 
 /// Runs `pqlite` with `args` in `dir`, with `stdin` piped to it.
 fn run_in(dir: &std::path::Path, args: &[&str], stdin: &str) -> (Option<i32>, String, String) {
-    use std::io::Write;
     let mut child = Command::new(PQLITE)
         .args(args)
         .current_dir(dir)
@@ -2335,6 +2338,46 @@ fn run_in(dir: &std::path::Path, args: &[&str], stdin: &str) -> (Option<i32>, St
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+/// The commands of the guide's two-minute start, as they are in the guide.
+#[cfg(unix)]
+#[test]
+fn the_two_minute_start_runs() {
+    let guide = include_str!("../PQLITE.md");
+    let (_, start) = guide.split_once("## Two-minute start\n").unwrap();
+    let (start, _) = start.split_once("\n## ").unwrap();
+    let blocks: Vec<&str> = start.split("```\n").skip(1).step_by(2).collect();
+    let [files, open, entries @ .., scripts] = blocks.as_slice() else {
+        panic!("{blocks:?}");
+    };
+    let script = format!(
+        "{files}{} <<'END'\n{}END\n{scripts}",
+        open.trim(),
+        entries.concat()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let bin = std::path::Path::new(PQLITE).parent().unwrap().display();
+    let out = Command::new("sh")
+        .args(["-ec", &script])
+        .env("PATH", format!("{bin}:{path}"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let ok = out.status.success();
+    let (out, err) = [out.stdout, out.stderr]
+        .map(|t| String::from_utf8(t).unwrap())
+        .into();
+    assert!(ok, "{out}\n{err}");
+    for rows in [
+        "  { 'name': 'Ada' },\n  { 'name': 'Cy' }\n",
+        "  { 'reached': 'Bob' },\n  { 'reached': 'Cy' }\n]",
+        "id,name\n1,Ada\n2,Bob\n3,Cy\n4,Di\n",
+        "  { 'people': 4 }\n",
+    ] {
+        assert!(out.contains(rows), "{rows}\n{out}\n{err}");
+    }
 }
 
 /// An error says what is wrong in words, and names what a misspelled word may mean.
@@ -2469,7 +2512,9 @@ fn a_full_database_says_so_and_keeps_its_rows() {
     let (code, _, err) = small("INSERT INTO t SELECT * FROM mem(100000, 2)");
     assert_eq!(code, Some(1));
     assert!(
-        err.contains("the database is full") && err.contains("--max-db-size 200G"),
+        err.contains("the database is full")
+            && err.contains("--max-db-size 200G")
+            && err.contains("still open"),
         "{err}"
     );
     let (_, out, _) = small("SELECT VALUE COUNT(*) FROM t");
@@ -2480,6 +2525,41 @@ fn a_full_database_says_so_and_keeps_its_rows() {
     assert_eq!(code, Some(0), "{err}");
     let (_, out, _) = small("SELECT VALUE COUNT(*) FROM t");
     assert_eq!(out, "<<\n  101000\n>>\n");
+}
+
+/// Fails if pqlite did not close `t.pqlite` in `dir` when it exited. macOS then keeps a set of
+/// semaphores for the file until a restart, and it has a limit for them.
+#[cfg(target_os = "macos")]
+fn assert_no_semaphores(dir: &std::path::Path, what: &str) {
+    use std::os::unix::fs::MetadataExt;
+    // The key LMDB takes: ftok() of the lock file with 'M'
+    let lock = std::fs::metadata(dir.join("t.pqlite-lock")).unwrap();
+    let key = (u64::from(b'M') << 24) | ((lock.dev() & 0xff) << 16) | (lock.ino() & 0xffff);
+    let sets = Command::new("ipcs").arg("-s").output().unwrap();
+    let sets = String::from_utf8_lossy(&sets.stdout).into_owned();
+    assert!(sets.contains("KEY"), "{sets}");
+    assert!(!sets.contains(&format!("0x{key:08x}")), "{what}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_exit_leaves_no_semaphores() {
+    let make = "CREATE TABLE t; INSERT INTO t << {'id': 1} >>; \
+                CREATE PROPERTY GRAPH g VERTEX TABLES (t KEY (id)); \
+                SELECT * FROM GRAPH_TABLE (g MATCH (a) COLUMNS (a.id AS id)) AS r;";
+    let fail = format!("{make} SELECT * FROM ghost;");
+    let exec = ["exec", "--db", "t.pqlite"];
+    for (args, stdin, status) in [
+        ([&exec[..], &[make]].concat(), "", 0),
+        ([&exec[..], &[&fail]].concat(), "", 1),
+        (vec!["open", "t.pqlite"], make, 0),
+        (vec!["open", "t.pqlite"], &fail, 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (code, _, err) = run_in(dir.path(), &args, stdin);
+        assert_eq!(code, Some(status), "{err}");
+        assert_no_semaphores(dir.path(), &format!("{args:?} {stdin}"));
+    }
 }
 
 /// Statements come from a file, or from stdin, where a line can also be a meta-command.
@@ -2516,6 +2596,13 @@ fn scripts_run_from_a_file_and_from_stdin() {
     let (code, _, err) = run_in(dir.path(), &open, "\n.budget\n\nSELECT 1 FROM;\n");
     assert_eq!(code, Some(1));
     assert!(err.starts_with("Parse error: line 4, column 14"), "{err}");
+    // The lines before an entry cost it nothing, so many short lines run fast
+    let script = ".budget 5\n".repeat(200_000) + "SELECT 1 FROM;";
+    let (_, _, err) = run_in(dir.path(), &open, &script);
+    assert!(
+        err.starts_with("Parse error: line 200001, column 14"),
+        "{err}"
+    );
     // A setting that does not take effect stops the script too, before a query runs without it
     for bad in [
         ".budget abc",
@@ -2529,6 +2616,163 @@ fn scripts_run_from_a_file_and_from_stdin() {
     let (code, _, err) = run_in(dir.path(), &["exec", "--file", "none.sql"], "");
     assert_eq!(code, Some(1));
     assert!(err.starts_with("Error: could not read none.sql: "), "{err}");
+}
+
+/// Rows as JSON Lines, which `read()` reads back, and as CSV.
+#[test]
+fn rows_print_as_json_and_csv() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |format: &str, sql: &str| {
+        let (code, out, err) = run_in(dir.path(), &["exec", "--format", format, sql], "");
+        (code.unwrap(), out, err)
+    };
+    let sql = "SELECT x.s, x.n, x.l, x.d, x.r FROM \
+               << {'s': '=a \"b\",c', 'n': NULL, 'l': [1.50, {'q': << true >>}], 'r': 1e300}, \
+                  {'s': '', 'd': TIMESTAMP WITH TIME ZONE '2024-01-02 03:04:05.50-01:30'} >> AS x";
+    let json = "{\"s\":\"=a \\\"b\\\",c\",\"n\":null,\"l\":[1.50,{\"q\":[true]}],\"r\":1e300}\n\
+                {\"s\":\"\",\"d\":\"2024-01-02T03:04:05.5-01:30\"}\n";
+    assert_eq!(run("json", sql), (0, json.to_string(), String::new()));
+    let csv = "s,n,l,d,r\n\"=a \"\"b\"\",c\",,\"[1.50,{\"\"q\"\":[true]}]\",,1e300\n\
+               ,,,2024-01-02T03:04:05.5-01:30,\n";
+    assert_eq!(run("csv", sql), (0, csv.to_string(), String::new()));
+
+    // Without a SELECT list, the first row has the columns
+    let (code, out, err) = run(
+        "csv",
+        "SELECT * FROM << {'a': 1, 'b': 2}, {'b': 3}, {'c': 4} >>",
+    );
+    assert_eq!((code, out.as_str()), (1, "a,b\n1,2\n,3\n"));
+    assert!(err.contains("row 3 has a column 'c'"), "{err}");
+    let two = "SELECT x.a, y.a FROM << {'a': 1} >> x, << {'a': 2} >> y";
+    assert_eq!(run("csv", two).1, "a,a\n1,2\n");
+    assert_eq!(run("csv", "SELECT x.a FROM << >> x").1, "a\n");
+    assert_eq!(
+        run("csv", "SELECT VALUE x FROM << 1, 'b' >> x").1,
+        "_1\n1\nb\n"
+    );
+    assert_eq!(
+        run("json", "SELECT VALUE x FROM << 1, 'b' >> x").1,
+        "1\n\"b\"\n"
+    );
+    for format in ["json", "csv"] {
+        let (code, _, err) = run(format, "`{{aGVsbG8=}}`");
+        assert_eq!(code, 1);
+        assert!(err.contains("--format ion"), "{err}");
+        let (code, _, err) = run(format, "1e308 * 1e10");
+        assert_eq!(code, 1);
+        assert_eq!(
+            err,
+            "Execution error: JSON and CSV cannot hold the number inf\n"
+        );
+    }
+
+    // The JSON reads back as the rows it was
+    std::fs::write(dir.path().join("x.jsonl"), json).unwrap();
+    assert_eq!(run("json", "SELECT * FROM read('x.jsonl')").1, json);
+}
+
+/// `pqlite ... | head` ends without an error, and closes its database.
+#[test]
+#[cfg(unix)]
+fn a_closed_pipe_is_no_error() {
+    let query = "SELECT * FROM mem(1000000, 2)";
+    // Commands of the shell that write more than a pipe holds
+    let tables = ".tables\n".repeat(5000);
+    let help = ".help\n".repeat(200);
+    let exec = |format| vec!["exec", "--db", "t.pqlite", "--format", format, query];
+    for (args, stdin) in [
+        (exec("text"), ""),
+        (exec("ion"), ""),
+        (exec("json"), ""),
+        (exec("csv"), ""),
+        (vec!["exec", query], ""),
+        (vec!["open", "t.pqlite"], query),
+        (vec!["open", "t.pqlite"], &tables),
+        (vec!["open", "t.pqlite"], &help),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new(PQLITE)
+            .args(&args)
+            .current_dir(dir.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(stdin.as_bytes()).unwrap();
+        drop(pipe);
+        let mut stdout = child.stdout.take().unwrap();
+        stdout.read_exact(&mut [0; 9]).unwrap();
+        drop(stdout);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            (out.status.code(), out.stderr.as_slice()),
+            (Some(141), &b""[..]),
+            "{args:?}"
+        );
+        #[cfg(target_os = "macos")]
+        if args.contains(&"t.pqlite") {
+            assert_no_semaphores(dir.path(), &format!("{args:?}"));
+        }
+    }
+}
+
+/// `.tables`, `.schema` and `.graphs` show what is in the database.
+#[test]
+fn meta_commands_describe_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |script: &str| run_in(dir.path(), &["open", "t.pqlite"], script);
+    assert!(run(".tables").1.starts_with("No tables."));
+    assert!(run(".graphs").1.starts_with("No property graphs."));
+    let (code, _, err) = run("CREATE TABLE person AS (SELECT * FROM \
+           << {'id': 1, 'name': 'Ada'}, {'id': 2.5, 'name': NULL, 'order': [1]} >>);\
+         CREATE TABLE \"Knows\" AS (SELECT * FROM << {'a': 1, 'b': 1} >>);\
+         CREATE TABLE n; INSERT INTO n << 5 >>;\
+         CREATE PROPERTY GRAPH g VERTEX TABLES (person KEY (id) LABEL Person) \
+           EDGE TABLES (\"Knows\" AS k KEY (a, b) SOURCE KEY (a) REFERENCES person (id) \
+             DESTINATION KEY (b) REFERENCES person (id) LABEL Knows);");
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        run(".tables").1,
+        "\"Knows\"  1 row\nn        1 row\nperson   2 rows\n"
+    );
+    let person = "person (2 rows)\n  id       INTEGER or DECIMAL\n  name     STRING or NULL\n  \
+                  \"order\"  LIST or MISSING\n";
+    assert_eq!(run(".schema Person").1, person);
+    // Any name works, not only one that a message shows whole
+    for name in ["n".repeat(201), "a\tb".to_string(), "a\"\"b".to_string()] {
+        let (code, out, err) = run(&format!(
+            "CREATE TABLE \"{name}\" AS (SELECT * FROM << {{'x': 1, 'x': 'a'}}, {{'y': 1}} >>);\n\
+             .schema \"{name}\"\nDROP TABLE \"{name}\";"
+        ));
+        assert_eq!(code, Some(0), "{err}");
+        let columns = " (2 rows)\n  x  INTEGER or STRING or MISSING\n  y  INTEGER or MISSING\n";
+        assert!(out.ends_with(columns), "{out}");
+    }
+    let all = run(".schema").1;
+    assert!(
+        all.starts_with("\"Knows\" (1 row)\n  a  INTEGER\n  b  INTEGER\nn (1 row)\n")
+            && all.ends_with(person),
+        "{all}"
+    );
+    // The definition makes the graph again
+    let definition = run(".graphs").1;
+    let again = format!("DROP PROPERTY GRAPH g RESTRICT;\n{definition}.graphs");
+    assert_eq!(run(&again).1, definition);
+
+    for (bad, error) in [
+        (".table", "Did you mean .tables?"),
+        (
+            ".schema persn",
+            "there is no table persn. Did you mean person?",
+        ),
+        (".schema \"PERSON\"", "there is no table \"PERSON\""),
+    ] {
+        let (code, out, err) = run(&format!("{bad}\n.tables"));
+        assert_eq!((code, out.as_str()), (Some(1), ""), "{bad}");
+        assert!(err.contains(error), "{bad}: {err}");
+    }
 }
 
 /// The text output of the query `sql` in an open session, on one line.

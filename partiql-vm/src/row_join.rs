@@ -1,0 +1,360 @@
+//! Hash joins of a FROM clause: what a LEFT, RIGHT or INNER JOIN with an equality in its ON keeps, so that
+//! it reads one side a few times rather than once per row of the other. `plan::row_join_run` runs them.
+//!
+//! The *kept* side gives the outer loop, and the *other* side is read for each of its rows. A join first
+//! keeps the other side's rows by their keys. Once they pass its share of the memory limit, a
+//! [`RowBatch`](crate::hash_join::RowBatch) keeps rows of the kept side instead, and one run of the other
+//! side finds the matches of all of them.
+//!
+//! A *candidate* is a row of the other side for which the join evaluates the whole ON. The keys only leave
+//! out rows for which the ON is not true and raises no error, so the rows, their order and the errors are
+//! those of a nested loop. An equality with a NULL does not end an `AND`, so if the ON has a condition after
+//! it, a row with a NULL key is a candidate for every row.
+
+use crate::arena::{Arena, ArenaMark, SlotId};
+use crate::compare;
+use crate::error::Result;
+use crate::graph_match::Routine;
+use crate::hash_join::{equals_nothing, is_absent, KeyTable, Question, Rows, State, Use};
+use crate::value::ValueRef;
+
+/// What a link costs: a vector allocates ahead.
+const LINK_COST: usize = 2 * size_of::<Link>();
+
+/// How many rows, and how many links, a join numbers with a `u32`. A run stops there as if they had no room. It is
+/// small in the unit tests, so that they get there.
+const MOST_NUMBERS: usize = if cfg!(test) { 100 } else { u32::MAX as usize };
+
+/// The number of the next row or link, after `count` of them. The caller stops at [`MOST_NUMBERS`].
+fn next_number(count: usize) -> u32 {
+    debug_assert!(count < MOST_NUMBERS, "no numbers left");
+    count as u32
+}
+
+/// One join of a FROM clause.
+#[derive(Debug, Clone)]
+pub(crate) struct RowJoinSite {
+    /// The loop over the other side, with a `RowJoinKeep` for each row.
+    pub(crate) entry: u32,
+    /// Evaluates the key of the kept side's row, and the conditions before the equality that read only it.
+    pub(crate) key: Routine,
+    /// The register of the other side's key.
+    pub(crate) other_key: SlotId,
+    /// The registers of a row of the other side.
+    pub(crate) regs: Vec<SlotId>,
+    /// The batch that gives the kept side's rows.
+    pub(crate) batch: u16,
+    /// The ON has conditions after the equality, which a NULL key does not skip.
+    pub(crate) nulls_go_on: bool,
+}
+
+/// What the kept side's row looks for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Wanted<K> {
+    /// The rows with this key.
+    Key(K),
+    /// Every row: its key is NULL or MISSING.
+    Every,
+}
+
+/// The candidates left for a row of the kept side.
+#[derive(Debug, Clone, Copy, Default)]
+struct Candidates {
+    /// The next in a list.
+    link: Option<u32>,
+    /// The next of the rows with a NULL key, as a position in `nulls`, or if `every` of all rows.
+    next: usize,
+    every: bool,
+    /// Where the scratch bank was before the ON was evaluated.
+    scratch: ArenaMark,
+}
+
+/// One join's state.
+#[derive(Debug, Default)]
+pub(crate) struct RowJoin {
+    pub(crate) state: State,
+    pub(crate) running: Use,
+    /// What a run keeps had no room.
+    pub(crate) full: bool,
+    keys: KeyTable,
+    /// Rows of the other side.
+    rows: Rows,
+    /// By the position of a key: the rows of the other side that have it, or while the state is
+    /// [`State::Batch`] those of the batch.
+    by_key: Lists,
+    /// The rows that are candidates for every row of the side whose rows are not in `by_key`.
+    nulls: Vec<u32>,
+    /// In [`State::Batch`], the candidates of each row of the batch, from row `first` on.
+    matches: Lists,
+    asked: Vec<Question<Wanted<u32>>>,
+    pub(crate) first: usize,
+    /// How many rows of the batch a run may look for, once the candidates of more did not fit.
+    pub(crate) most: Option<usize>,
+    left: Candidates,
+}
+
+impl RowJoin {
+    /// The kept side starts again.
+    pub(crate) fn restart(&mut self) {
+        self.forget_rows();
+        self.state = State::First;
+        self.most = None;
+    }
+
+    /// Forget all rows and keys.
+    pub(crate) fn forget_rows(&mut self) {
+        self.keys.clear();
+        self.rows.clear();
+        self.by_key.clear();
+        self.nulls.clear();
+        self.matches.clear();
+        self.asked.clear();
+        self.first = 0;
+    }
+
+    fn used(&self) -> usize {
+        let links = self.by_key.links.len() + self.matches.links.len() + self.nulls.len();
+        self.keys
+            .used()
+            .saturating_add(self.rows.used())
+            .saturating_add(links.saturating_mul(LINK_COST))
+    }
+
+    /// Keep the row of the other side in `regs`, unless it is no candidate.
+    pub(crate) fn keep_other(
+        &mut self,
+        site: &RowJoinSite,
+        regs: &[ValueRef<'static>],
+        room: usize,
+        scratch: &Arena,
+    ) -> Result<()> {
+        let key = compare::eqg_key(regs[site.other_key as usize], scratch)?;
+        let is_null = is_absent(&key);
+        if equals_nothing(&key) && !site.nulls_go_on {
+            return Ok(());
+        }
+        if self.rows.len() >= MOST_NUMBERS {
+            self.full = true;
+            return Ok(());
+        }
+        let row = next_number(self.rows.len());
+        match self.running {
+            Use::Rows => return Ok(()),
+            Use::Build => {
+                if is_null {
+                    self.nulls.push(row);
+                } else {
+                    let Some(at) = self.keys.insert(key, room, scratch)? else {
+                        self.full = true;
+                        return Ok(());
+                    };
+                    self.by_key.add(at as usize, row);
+                }
+            }
+            Use::Mark => {
+                let before = self.matches.links.len();
+                // One row can match every row of the batch, so each link needs the check
+                let mut add = |at: usize| {
+                    let has_number = self.matches.links.len() < MOST_NUMBERS;
+                    if has_number {
+                        self.matches.add(at, row);
+                    }
+                    has_number
+                };
+                let mut all = true;
+                if is_null {
+                    let wants = |asked: &Question<_>| matches!(asked, Question::Keys(_));
+                    let mut asked = self.asked.iter().enumerate();
+                    all = asked.all(|(at, asked)| !wants(asked) || add(at));
+                } else {
+                    if let Some(at) = self.keys.find(key, scratch)? {
+                        let mut next = self.by_key.first(at as usize);
+                        while let (true, Some(link)) = (all, next) {
+                            let Link { item, after } = self.by_key.links[link as usize];
+                            all = add(item as usize);
+                            next = after;
+                        }
+                    }
+                    all = all && self.nulls.iter().all(|&at| add(at as usize));
+                }
+                if !all {
+                    self.full = true;
+                    return Ok(());
+                }
+                if self.matches.links.len() == before {
+                    return Ok(());
+                }
+            }
+        }
+        self.full = !self.rows.push(regs, &site.regs, room) || self.used() > room;
+        Ok(())
+    }
+
+    /// Have the next run look for what row `first + asked.len()` of the batch wants. Whether it fits.
+    pub(crate) fn ask(
+        &mut self,
+        question: Question<Wanted<ValueRef<'_>>>,
+        room: usize,
+        scratch: &Arena,
+    ) -> bool {
+        let count = self.asked.len();
+        if count >= MOST_NUMBERS || (count > 0 && self.used() > room) {
+            return false;
+        }
+        let row = next_number(count);
+        self.asked.push(match question {
+            Question::Keys(Wanted::Key(key)) => match self.keys.insert(key, usize::MAX, scratch) {
+                Ok(Some(at)) => {
+                    self.by_key.add(at as usize, row);
+                    Question::Keys(Wanted::Key(at))
+                }
+                _ => Question::Unknown,
+            },
+            Question::Keys(Wanted::Every) => {
+                self.nulls.push(row);
+                Question::Keys(Wanted::Every)
+            }
+            Question::Never => Question::Never,
+            Question::Unknown => Question::Unknown,
+        });
+        true
+    }
+
+    /// How many rows of the batch the last run looked for.
+    pub(crate) fn asked(&self) -> usize {
+        self.asked.len()
+    }
+
+    /// The next rows of the batch run the nested loop, or are asked for again.
+    pub(crate) fn give_up_first(&mut self) {
+        let first = self.first;
+        self.forget_rows();
+        self.first = first;
+        self.asked.push(Question::Unknown);
+    }
+
+    /// Start giving the candidates of row `row` of the batch: whether they were found, or `None` if the row
+    /// was not asked for.
+    pub(crate) fn start_batched(&mut self, row: usize, scratch: ArenaMark) -> Option<bool> {
+        let at = row.checked_sub(self.first)?;
+        let link = match self.asked.get(at)? {
+            Question::Unknown => return Some(false),
+            Question::Never => None,
+            Question::Keys(_) => self.matches.first(at),
+        };
+        self.left = Candidates {
+            link,
+            // `nulls` are rows of the batch here, and `matches` has their candidates
+            next: self.nulls.len(),
+            every: false,
+            scratch,
+        };
+        Some(true)
+    }
+
+    /// Start giving the candidates for a row that wants `question`: whether they are known.
+    pub(crate) fn start(
+        &mut self,
+        question: Question<Wanted<ValueRef<'_>>>,
+        mark: ArenaMark,
+        scratch: &Arena,
+    ) -> bool {
+        self.left = match question {
+            Question::Keys(Wanted::Key(key)) => match self.keys.find(key, scratch) {
+                Ok(at) => Candidates {
+                    link: at.and_then(|at| self.by_key.first(at as usize)),
+                    ..Candidates::default()
+                },
+                Err(_) => return false,
+            },
+            Question::Keys(Wanted::Every) => Candidates {
+                every: true,
+                ..Candidates::default()
+            },
+            Question::Never => Candidates {
+                next: self.nulls.len(),
+                ..Candidates::default()
+            },
+            Question::Unknown => return false,
+        };
+        self.left.scratch = mark;
+        true
+    }
+
+    /// Put the next candidate in `regs`, if there is one. They come in the order of the other side.
+    pub(crate) fn next(
+        &mut self,
+        site: &RowJoinSite,
+        regs: &mut [ValueRef<'static>],
+    ) -> Option<ArenaMark> {
+        let left = &self.left;
+        let row = if left.every {
+            (left.next < self.rows.len()).then_some(left.next)
+        } else {
+            let linked = left.link.map(|link| self.by_key_or_matches(link));
+            let null = self.nulls.get(left.next).copied();
+            match (linked, null) {
+                (Some(link), null) if null.is_none_or(|null| link.item < null) => {
+                    self.left.link = link.after;
+                    self.rows.load(link.item as usize, regs, &site.regs);
+                    return Some(self.left.scratch);
+                }
+                (_, null) => null.map(|row| row as usize),
+            }
+        }?;
+        self.left.next += 1;
+        self.rows.load(row, regs, &site.regs);
+        Some(self.left.scratch)
+    }
+
+    fn by_key_or_matches(&self, link: u32) -> Link {
+        match self.state {
+            State::Batch => self.matches.links[link as usize],
+            _ => self.by_key.links[link as usize],
+        }
+    }
+}
+
+/// Lists of row numbers, each in the order its rows were added.
+#[derive(Debug, Default)]
+struct Lists {
+    /// The first and last link of each list.
+    ends: Vec<Option<(u32, u32)>>,
+    links: Vec<Link>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Link {
+    item: u32,
+    after: Option<u32>,
+}
+
+impl Lists {
+    fn clear(&mut self) {
+        self.ends.clear();
+        self.links.clear();
+    }
+
+    fn first(&self, list: usize) -> Option<u32> {
+        self.ends
+            .get(list)
+            .copied()
+            .flatten()
+            .map(|(first, _)| first)
+    }
+
+    fn add(&mut self, list: usize, item: u32) {
+        let at = next_number(self.links.len());
+        self.links.push(Link { item, after: None });
+        if self.ends.len() <= list {
+            self.ends.resize(list + 1, None);
+        }
+        self.ends[list] = Some(match self.ends[list] {
+            Some((first, last)) => {
+                self.links[last as usize].after = Some(at);
+                (first, at)
+            }
+            None => (at, at),
+        });
+    }
+}

@@ -111,18 +111,16 @@ impl VmGraph {
 
     fn try_convert<V>(
         topology: Arc<GraphTopology>,
-        payloads: impl Iterator<Item = Option<V>>,
+        payloads: impl ExactSizeIterator<Item = Option<V>>,
         convert: impl Fn(V) -> std::result::Result<ValueOwned, String>,
     ) -> Result<Arc<VmGraph>> {
-        let payloads = payloads
-            .enumerate()
-            .map(|(i, payload)| match payload {
-                None => Ok(None),
-                Some(v) => convert(v)
-                    .map(Some)
-                    .map_err(|why| payload_error(&topology, i, why)),
-            })
-            .collect::<Result<Box<[_]>>>()?;
+        // A `collect` of results does not know the length, so it takes up to twice the room
+        let mut converted = Vec::with_capacity(payloads.len());
+        for (i, payload) in payloads.enumerate() {
+            let payload = payload.map(&convert).transpose();
+            converted.push(payload.map_err(|why| payload_error(&topology, i, why))?);
+        }
+        let payloads = converted.into_boxed_slice();
         Ok(Arc::new(VmGraph {
             topology,
             payloads,
@@ -229,7 +227,7 @@ fn payload_error(topology: &GraphTopology, i: usize, why: String) -> EngineError
 }
 
 /// A payload's field as a path step on the payload finds it.
-pub(crate) enum NodeField<'a> {
+pub(crate) enum ElemField<'a> {
     /// The element has no payload: the step reads MISSING.
     NoPayload,
     /// The payload is NULL.
@@ -242,18 +240,18 @@ pub(crate) enum NodeField<'a> {
 }
 
 impl VmGraph {
-    /// Field `key` of `node`'s payload, matched as `PropertyStep` matches it: a case-sensitive
+    /// Field `key` of `elem`'s payload, matched as `PropertyStep` matches it: a case-sensitive
     /// name exactly, any other by Unicode case folding, the first field that matches.
-    pub(crate) fn node_field(&self, node: GNodeId, key: &BindingsName<'_>) -> NodeField<'_> {
-        let fields = match self.payload(GElemRef::Node(node)) {
-            None => return NodeField::NoPayload,
-            Some(ValueOwned::Null) => return NodeField::Null,
+    pub(crate) fn field(&self, elem: GElemRef, key: &BindingsName<'_>) -> ElemField<'_> {
+        let fields = match self.payload(elem) {
+            None => return ElemField::NoPayload,
+            Some(ValueOwned::Null) => return ElemField::Null,
             Some(ValueOwned::Tuple(t)) => &t.fields,
-            Some(_) => return NodeField::NotStruct,
+            Some(_) => return ElemField::NotStruct,
         };
         field_position(fields, key)
             .and_then(|at| fields.get(at))
-            .map_or(NodeField::Absent, |f| NodeField::Value(&f.value))
+            .map_or(ElemField::Absent, |f| ElemField::Value(&f.value))
     }
 
     /// The fields of `node`'s payload, when it is a struct.
@@ -265,7 +263,7 @@ impl VmGraph {
     }
 }
 
-/// The position of the first field that `key` matches, as [`VmGraph::node_field`] says.
+/// The position of the first field that `key` matches, as [`VmGraph::field`] says.
 fn field_position(fields: &[TupleFieldOwned], key: &BindingsName<'_>) -> Option<usize> {
     match key {
         BindingsName::CaseSensitive(n) => fields.iter().position(|f| *f.name == **n),
@@ -825,6 +823,17 @@ mod tests {
             .node("a", ["A"], payload)
             .build()
             .expect("a valid graph")
+    }
+
+    #[test]
+    fn payloads_are_one_per_element() {
+        let topology = || Arc::clone(one_node(None).topology());
+        let made = VmGraph::try_from_payloads(topology(), vec![Some(PayloadValue::NULL)]);
+        assert_eq!(made.expect("a graph").payloads.len(), 1);
+        for wrong in [vec![], vec![None, None]] {
+            let err = VmGraph::try_from_payloads(topology(), wrong).unwrap_err();
+            assert!(matches!(err, EngineError::IllegalState(_)), "{err}");
+        }
     }
 
     fn hash_of<T: Hash>(t: &T) -> u64 {

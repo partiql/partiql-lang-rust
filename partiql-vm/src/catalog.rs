@@ -425,6 +425,8 @@ impl ExecutionContext {
     /// The same context, with `bytes` as the most memory that the hash joins of one query may use to keep rows and
     /// keys (EXPERIMENTAL). A query past it still gives the same result, but reads the inner side of a join once per
     /// batch of outer rows. It reads a batch, of 1,024 rows at first and then more, before it returns any of its rows.
+    /// If the matches of a batch don't fit, a join of a FROM clause takes half as many rows, down to one, whose matches
+    /// it then does not keep. Under any limit, such a join reads up to 4 rows of its outer side ahead.
     /// The limit is split evenly between the tables and batches of the query's joins. It counts an estimate of what
     /// each row and key takes, not what the allocator holds. The default is [`DEFAULT_MAX_JOIN_MEMORY`].
     pub fn with_max_join_memory(mut self, bytes: usize) -> Self {
@@ -444,8 +446,9 @@ impl ExecutionContext {
     /// then an edge and a node for each step, with the ones that no variable names. A node is its
     /// number among the graph's nodes, and an edge its number among the edges.
     ///
-    /// It is for a tool that shows what a query matched. The matches and the work they charge
-    /// stay the same, but each row takes more memory. A match that only counts has no paths: a row
+    /// It is for a tool that shows what a query matched. The matches stay the same, but each row
+    /// takes more memory, and a query that reads only the two ends of its paths charges the work
+    /// of building them. So it can pass its budget here when it does not without this. A match that only counts has no paths: a row
     /// that stands for all the matches of one group has an empty list.
     #[must_use]
     pub fn with_match_elements(mut self) -> Self {

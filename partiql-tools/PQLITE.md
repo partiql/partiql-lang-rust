@@ -1,105 +1,131 @@
-# pqlite Project Handoff
+# pqlite user guide
 
-Interactive PartiQL embedded database and REPL.
+pqlite is a small local database that speaks PartiQL. It keeps tables in one file, reads CSV, JSON and
+Ion, and answers graph queries over your tables. It is EXPERIMENTAL: its commands and its file format
+may change between builds.
 
-Project Repo: [https://github.com/partiql/partiql-lang-rust](https://github.com/partiql/partiql-lang-rust)
+- [Install](#install)
+- [Two-minute start](#two-minute-start)
+- [Good to know](#good-to-know)
+- [Commands](#commands)
+- [Shell completions](#shell-completions)
+- [For developers](#for-developers)
 
-Maintainers: hashPirate, johnedquinn
-
-## Background
-
-partiql-lang-rust currently uses a tree-walker structure, and is transitioning to a fast bytecode VM on the `dev` branch. This experimental VM gives us the correct shape to stream rows out of a real storage backend.
-
-### Conformance status on the VM
-
-pqlite does not sit on the conformance-test call graph. Any regression is due to ongoing experimental VM changes on `dev` branch. 
-
-## Installation
-
-### Install via Homebrew
-
-Not available yet.
-
-<!-- TODO: when the Homebrew formula is added, generate shell completions at install time by
-adding this to the formula's `install` block (runs `pqlite completions bash|zsh|fish` and
-installs the results into Homebrew's completion directories):
-
-    generate_completions_from_executable(bin/"pqlite", "completions")
--->
-
-### Install from source
-
-Straight from GitHub (builds the latest `main`):
+## Install
 
 ```
-cargo install --git https://github.com/partiql/partiql-lang-rust partiql-tools --bin pqlite
+cargo install --git https://github.com/partiql/partiql-lang-rust.git partiql-tools --bin pqlite
 ```
 
-Or from a checkout of this repository:
+This builds the latest `main`, in a few minutes. It needs [Rust](https://rustup.rs/) 1.88.0 or newer and
+a C compiler. The command goes to `~/.cargo/bin`. If cargo warns that this directory is not on your
+`PATH`, add it, for example with `export PATH="$HOME/.cargo/bin:$PATH"` in `~/.zshrc` or `~/.bashrc`.
+
+To update, run the same line with `--force`. To remove pqlite, run `cargo uninstall partiql-tools`. Your
+database files stay.
+
+From a checkout of this repository, use `cargo install --path partiql-tools --bin pqlite`.
+
+## Two-minute start
+
+Make two small CSV files, of people and of who knows whom:
 
 ```
-cargo install --path partiql-tools --bin pqlite
+cat > people.csv <<'END'
+id,name,city
+1,Ada,London
+2,Bob,Paris
+3,Cy,London
+END
+
+cat > knows.csv <<'END'
+id,src,dst
+1,1,2
+2,2,3
+END
 ```
 
-This puts `pqlite` in `~/.cargo/bin` (make sure it's on your `PATH`). Re-run it to pick up
-local changes.
-
-**Shell completions**
-
-`pqlite completions <bash|zsh|fish|powershell|elvish>` prints a
-[`clap_complete`](https://crates.io/crates/clap_complete) completion script to stdout.
-Completions cover subcommands, flags, `--format`/`--debug` values, shell names, and file
-paths for `open <db>` and `exec --db`. Add the line for your shell to its startup file:
+Open a database. pqlite makes the file if it is new:
 
 ```
-# bash (~/.bashrc)
-source <(pqlite completions bash)
-
-# zsh (~/.zshrc, after `compinit`)
-source <(pqlite completions zsh)
-
-# fish (~/.config/fish/config.fish)
-pqlite completions fish | source
-
-# PowerShell ($PROFILE)
-pqlite completions powershell | Out-String | Invoke-Expression
-
-# elvish (~/.config/elvish/rc.elv)
-eval (pqlite completions elvish | slurp)
+pqlite open friends.pqlite
 ```
 
-The script is regenerated every time a shell starts, so it always matches the installed
-`pqlite`: after `cargo install` picks up new flags, open a new shell. Completions apply to
-the `pqlite` command, not to `cargo run --bin pqlite --`.
-
-To install a file once instead, write it to the shell's completion directory, e.g.
-`pqlite completions fish > ~/.config/fish/completions/pqlite.fish` or
-`pqlite completions zsh > ~/.zfunc/_pqlite` (with `~/.zfunc` on `$fpath`), and regenerate it
-after upgrading pqlite.
-
-## Usage
-
-**Build**
+Load the files, look at the tables, and ask a question. A statement ends with `;`:
 
 ```
-cargo build --release --bin pqlite
+CREATE TABLE person AS (SELECT * FROM read('people.csv'));
+CREATE TABLE knows AS (SELECT * FROM read('knows.csv'));
+
+.schema
+
+SELECT p.name FROM person AS p WHERE p.city = 'London' ORDER BY p.name;
 ```
 
-**Usage**
+Call the tables a graph, and follow its edges:
+
+```
+CREATE PROPERTY GRAPH friends
+  VERTEX TABLES (person KEY (id) LABEL Person)
+  EDGE TABLES (knows KEY (id)
+    SOURCE KEY (src) REFERENCES person (id)
+    DESTINATION KEY (dst) REFERENCES person (id)
+    LABEL Knows);
+
+SELECT r.reached FROM GRAPH_TABLE (friends
+  MATCH (a:Person WHERE a.name = 'Ada')-[:Knows]->{1,3}(b:Person)
+  COLUMNS (b.name AS reached)) AS r ORDER BY r.reached;
+```
+
+To see the graph in the browser, with what each query matched lit up, enter `.graph`. See
+[Graph page](#graph-page).
+
+Add a row, then leave. The next `pqlite open friends.pqlite` has all of it:
+
+```
+INSERT INTO person << {'id': 4, 'name': 'Di', 'city': 'Rome'} >>;
+.quit
+```
+
+From a shell script, run statements with `exec`:
+
+```
+pqlite exec --db friends.pqlite --format csv "SELECT p.id, p.name FROM person AS p ORDER BY p.id"
+echo 'SELECT COUNT(*) AS people FROM person;' > report.sql
+pqlite exec --db friends.pqlite --file report.sql
+```
+
+[Graph queries](../docs/graph-queries.md) explains what a `MATCH` can say.
+
+## Good to know
+
+- A string is in single quotes: `WHERE p.name = 'Ada'`. Double quotes make a name, so
+  `p.name = "Ada"` looks for a column called `Ada`.
+- A table has no fixed columns, so a misspelled column is not an error. It is MISSING, and a WHERE on it
+  keeps no row. `.schema` shows the names.
+- A label that no table has is not an error either, and matches nothing. Labels are case-sensitive:
+  `:person` does not match `LABEL Person`. `.graphs` shows them.
+- `CREATE TABLE` takes a query in parentheses, or nothing: `CREATE TABLE t;`. It has no column list.
+- `INSERT INTO t` takes a query or a bag of rows, `<< {...}, {...} >>`, not `VALUES`.
+- An API often wraps its rows, as in `{"total": 2, "items": [...]}`. That is one row. Unwrap it in the
+  FROM: `SELECT i.title FROM curl('https://...') AS r, r.items AS i`.
+- `1 + 1;` alone is a query. A `SELECT` needs a FROM.
+
+## Commands
 
 ```
 pqlite open [--no-color] <db>                 # REPL against <db>
 pqlite open <db> < script.sql                 # run a script of statements and REPL commands
-pqlite graph [--no-open] <db> [<name>]        # REPL, with a property graph in the browser
-pqlite exec [--db <path>] [--format text|ion|none] "<stmt>[; <stmt>...]"
+pqlite graph [--no-open] [--no-color] <db> [<name>]  # REPL, with a property graph in the browser
+pqlite exec [--db <path>] [--format text|ion|json|csv|none] "<stmt>[; <stmt>...]"
 pqlite exec [--db <path>] --file script.sql   # run the statements in a file, no REPL commands
 pqlite --max-db-size 200G open <db>           # let the file grow past 64 GiB
 pqlite --version
 pqlite --debug ast,plan,program ...           # or --debug all (alias '*')
-pqlite completions <shell>                    # print a shell completion script (see Installation)
+pqlite completions <shell>                    # print a shell completion script (see Shell completions)
 ```
 
-**Multiple statements**
+### Multiple statements
 
 `exec` and the REPL both accept several `;`-separated statements in one input
 (`"CREATE TABLE t; INSERT INTO t SELECT * FROM << {'a': 1} >>; SELECT * FROM t"`).
@@ -126,14 +152,36 @@ In the REPL an entry runs once it ends with `;`, so a script can span several li
   failure. A REPL command such as `.match-work 5000000` goes on a line of its own, after a `;`.
   `.graph` works only in the REPL. `Statement N` counts from the last REPL command.
 
-**Output formats** (`exec --format`)
+### Output formats (`exec --format`)
 
 ```
 text   (default) rows on stdout; per-statement summary and timing on stderr
 ion    one Ion envelope per statement on stdout; stderr silent on success
+json   one JSON text per row and line (JSON Lines); stderr silent on success
+csv    a header, then one line per row; stderr silent on success. Each query of several writes
+       its own header, so run one query per file
 none   runs every statement to completion (all rows drained) but writes nothing
        to stdout; timing and --debug output still go to stderr. For benchmarking.
 ```
+
+JSON and CSV have fewer types than PartiQL:
+
+- A decimal is a JSON number with all its digits, a bag is an array, and a datetime is a string in
+  ISO 8601 form. JSON leaves out a MISSING column. Binary data and graphs need `--format ion`.
+- `read()` reads the output back if each row is a tuple, but not each type: a DOUBLE such as `1.5` comes
+  back as a DECIMAL, and a datetime as a STRING.
+- In CSV, NULL, MISSING and an empty string are all an empty field, which `read()` reads as NULL. A
+  tuple or a list is JSON text. Quotes follow RFC 4180, and lines end in `\n`. A text that starts with `=`, `+`, `-` or `@` is
+  written as it is, and a spreadsheet may run it as a formula.
+- The CSV header has the columns of the SELECT list. With `SELECT *` or `SELECT VALUE`, it has those of
+  the first row, and a later row with another column is an error. Then name the columns.
+
+```
+pqlite exec --db shop.pqlite --format csv "SELECT o.id, o.total FROM orders AS o" > orders.csv
+```
+
+On a terminal, a control character in a name, a value or an error is shown as `�`, except a line break
+and a tab. So is a mark that changes the direction of text. A file or a pipe gets it as it is.
 
 In `text` and `none` mode, timing is printed to stderr, one line per statement. The
 input is parsed once up front, so parse time appears only on the total line. Rows are
@@ -147,10 +195,13 @@ Total Timing: (5 rows in 0.9ms, parse: 0.1ms, lower: 0.4ms, compile: 0.2ms, exec
 
 A single statement prints only the `Total Timing:` line.
 
-**REPL meta commands**
+### REPL meta commands
 
 ```
 .help
+.tables           list the tables, each with its number of rows
+.schema [table]   show the columns and their types, of one table or of every table
+.graphs           show the definition of every property graph
 .budget [N]       show the graph work budget per statement, or set it up to --max-query-budget
 .match-work [N]   show the graph match limit per statement, or set it up to its cap
 .graph [NAME]     show a property graph in the browser (--no-open: only print the address)
@@ -158,57 +209,32 @@ A single statement prints only the `Total Timing:` line.
 .quit             (alias .exit)
 ```
 
+A table declares no columns, so `.schema` finds them in a sample, its first 1,000 rows, and says so for a
+larger table:
+
+```
+person (3 rows)
+  id    INTEGER
+  name  STRING or NULL
+  city  STRING or MISSING
+```
+
+A script stops at a REPL command that fails, or that pqlite does not know.
+
 `help`, `exit` and `quit` on a line of their own work without the dot too. With a `;`, as in `help;`,
 the word is a query that reads the table of that name. Ctrl-C stops the statement that runs. What it
 wrote is undone, and the session goes on. It takes effect at the next row the statement reads, so a
 statement that works on one row for long goes on until a second Ctrl-C, which ends pqlite. LMDB
 undoes an unfinished write then too.
 
-**Graph page**
-
-`pqlite graph my.pqlite`, or `.graph` in the REPL, opens a page in the browser that shows a
-property graph. Put it beside the terminal. After each entry the page shows the last statement, its
-rows, its timing and what it matched:
-
-```
-pqlite graph lineage.pqlite
-pqlite> SELECT r.name FROM GRAPH_TABLE (lineage
-     ->   MATCH ANY (a WHERE a.name = 'raw_orders') -[]->+ (b)
-     ->   COLUMNS (b.name AS name)) AS r;
-```
-
-- Name the graph when the database has several. A name in lowercase needs no quotes. If there is no
-  property graph yet, the page waits for the first `CREATE PROPERTY GRAPH`. A graph named `off` is
-  written `"off"`.
-- If the browser finds no file, open the printed address by hand. On Linux, a browser from snap or
-  flatpak may not read the file in `/tmp` that leads it to the page.
-- The page lights up every node and edge on the paths that the query matched, one step at a time.
-  pqlite runs the query a second time in the background to find them, so they are exact: a match that
-  the outer `WHERE` or `LIMIT` drops stays dark. With `GROUP BY`, an aggregate or `DISTINCT`, every
-  match before grouping, `HAVING` and `LIMIT` lights up, and the page says so.
-- The page says why when it lights nothing. A query must have at least one graph pattern on that
-  graph in its main `FROM`, and read nothing else. One that took over 5 seconds is not run again, and
-  the second run stops after 5 seconds.
-- A picture has at most 200 nodes and 400 edges, and says how many the graph has. It starts from the
-  nodes that the last query matched, or from a sample. Click a node to see its properties and add up
-  to 100 of its neighbors, until the page has 400 nodes.
-- After a write the page draws the graph again if its tables have at most 20,000 rows. Otherwise
-  `.graph` does, and so does the next query on the graph if its graph is kept.
-- The terminal never waits for the page. The page keeps the graph in memory until it shows another.
-
-The page only reads, and it is only for this computer. pqlite listens on 127.0.0.1, on a port that
-the system picks, and only while the REPL runs. `exec` never does. The address has a random token,
-new for each run, so other users of the computer cannot read the page without it. Don't share the
-address. The page is one file inside pqlite and loads nothing from the network.
-
-**REPL syntax highlighting**
+### REPL syntax highlighting
 
 The REPL colors keywords, literals, Ion literals, comments, and function calls as you
 type, using the parser's own lexer. An unclosed string or comment stays colored to the
 end of the entry. It's off when stdout isn't a terminal, `NO_COLOR` is set, `TERM=dumb`,
 or with `pqlite open --no-color <db>`.
 
-**Table names and variables**
+### Table names and variables
 
 A name resolves as [PartiQL's scoping rules](https://partiql.org/concepts/scopes) have it:
 
@@ -232,22 +258,71 @@ A name resolves as [PartiQL's scoping rules](https://partiql.org/concepts/scopes
 - A bare name is the table of its name in lowercase (`T` is `t`); a quoted one, of its name
   as written (`"T"`).
 
-**Table functions**
+### Table functions
 
 ```
 mem(rows, cols)      generated integer data (cols named 'a', 'b'; use cols<=2)
-read(path)           JSON or Ion from a file
+read(path[, options])  JSON, Ion, CSV or TSV from a file
 stdin()              JSON or Ion from stdin
 exec(command)        sh -c <command>, read stdout
 curl(url)            HTTP GET, read body
 ```
 
-`read()`, `stdin()`, `exec()` and `curl()` read JSON or Ion: a stream of objects (as in JSON
-Lines) or a top-level array of them, each object a row. A null holds no row; any other value
+`read()` reads a file whose name ends in `.csv` or `.tsv` as CSV (see below), and any other as JSON or
+Ion. `stdin()`, `exec()` and `curl()` read JSON or Ion. Their input is a
+stream of objects (as in JSON Lines) or a top-level array of them, each object a row. A null holds no row; any other value
 where a row should be is an error. Values nest at most 128 levels deep.
 
 An unquoted name reads a field of any case, so `t.id` reads `Id` or `ID`. A quoted name,
 `t."id"`, reads only `id`. A field that comes twice in a row reads as its first value.
+
+### CSV files
+
+```
+pqlite exec --db shop.pqlite "CREATE TABLE orders AS (SELECT * FROM read('orders.csv'))"
+```
+
+The first row of a CSV file has the names of the columns. Spaces around a name are dropped, and a
+column without one is `_1`, `_2` and so on, by its position. Quotes follow RFC 4180, so a value in
+double quotes may hold the delimiter, a line break, or a double quote written twice. This holds for TSV
+too. Two columns can have the same name: `t.a` reads the first, and `SELECT *` has both. A row can have at
+most 65,536 columns and 64 MiB.
+
+CSV has no types, so each column gets one from all of its values:
+
+| The values | The type |
+|---|---|
+| each is an integer of 64 bits | INTEGER |
+| each is an integer or a decimal | DECIMAL |
+| each is `true` or `false`, in any case | BOOLEAN |
+| anything else | STRING, each value with its spaces |
+
+A number only counts if pqlite prints it back the same. A column with `02139`, `+15551234` or `1e5` is
+STRING, so no zero or sign is lost. Values of one column never get different types. A date is a
+STRING, and dates such as `2024-01-31` sort and compare in date order as strings.
+`CAST` of a string to DATE gives MISSING for now.
+
+An empty field is NULL, quoted or not, because a CSV file cannot say which of the two it means. Write
+`COALESCE(t.note, '')` where you need the empty string.
+
+`read(path, options)` takes a struct of options:
+
+| Option | Values |
+|---|---|
+| `type` | `'csv'`, `'tsv'`, `'json'` or `'ion'`, whatever the name of the file |
+| `delimiter` | one ASCII character, as `';'` |
+| `header` | `false` if the first row has values. The columns are then `_1`, `_2` and so on |
+| `conversion` | `'none'` reads every value as a STRING; `'auto'` is the default |
+
+```
+SELECT * FROM read('export.txt', {'type': 'csv', 'delimiter': ';', 'conversion': 'none'})
+```
+
+`read()` goes over a CSV file twice, first for the types, and keeps one row in memory at a time. So it
+needs a file, not a pipe. The file must be UTF-8. A row with too few or too many values is an error
+that names the line, and so is a quote that is not closed.
+
+### Graphs and JSON values in a file
 
 A struct annotated `$graph` in a field is a graph value, in the shape of the Ion `$graph::`
 literal (see `docs/graph-queries.md`). Its payloads are always PartiQL-encoded Ion, so
@@ -314,9 +389,9 @@ Reading a stored graph charges one unit of graph work per node, edge and payload
 decodes, nested values and graphs included, before it reads each one. A statement's reads must
 fit the budget together, and a statement charges each stored graph, by its table, row and place
 in the row, once: a join that reads a table again for each outer row charges each of its graphs
-once, not once per outer row, even if another process commits in between. Past the budget, the
-query fails with `the statement's stored-graph reads passed the limit of N units of graph work
-(--max-graph-bindings)`, at the same point every time.
+once, not once per outer row. Past the budget, the query fails with `the statement's stored-graph
+reads passed the limit of N units of graph work (--max-graph-bindings)`, at the same point every
+time.
 
 Writing counts the same units, and refuses a graph that needs more than the budget on its own:
 raise `--max-graph-bindings` together with `--max-graph-bytes`. So a graph stored with some
@@ -367,7 +442,85 @@ the same with or without it.
 prints a graph in its debug form, as `Simple(SimpleGraph { ... })`, so use `--format ion` to
 read one.
 
-**Property graphs over tables.** `CREATE PROPERTY GRAPH` (SQL/PGQ §11.19) names a graph whose
+### Changing data
+
+#### INSERT
+
+`INSERT INTO t <source>` stores the rows of a SELECT. If the source is a bag, it stores one row
+per element:
+
+| Source | Rows added |
+|---|---|
+| `SELECT ...` | one per result row |
+| `<< {'a': 1}, {'a': 2} >>`, with or without parentheses | 2 |
+| `<< >>` | 0 |
+| `u`, the name of a table | one per row of `u`. `INSERT INTO t t` doubles `t` |
+| `[ {'a': 1}, {'a': 2} ]`, an array | 1, the array |
+| `{'a': 1}` or `5`, a tuple or a scalar | 1 |
+
+A source that is a bag is in memory as a whole. For a large table `u`,
+`INSERT INTO t SELECT VALUE x FROM u AS x` stores the same rows with less than half the memory of
+`INSERT INTO t u`. Parentheses around a source change nothing.
+
+#### CREATE TABLE
+
+`CREATE TABLE t AS (<< ... >>)` stores the bag as one row. To store its elements, write
+`CREATE TABLE t AS (SELECT VALUE x FROM << ... >> AS x)`.
+
+#### UPDATE and DELETE
+
+`DELETE FROM t [AS a] [WHERE condition]` removes rows, and
+`UPDATE t [AS a] SET path = expression [, ...] [WHERE condition]` changes them:
+
+```
+pqlite exec --db repos.pqlite "UPDATE issues SET state = 'closed', meta.by = 'me' WHERE number = 7"
+pqlite exec --db repos.pqlite "DELETE FROM issues WHERE state = 'closed'"
+```
+
+- They change the rows for which the condition is true. Without WHERE they change every row. A
+  condition that is FALSE, NULL or MISSING leaves its row alone. The count they print includes a row
+  that UPDATE sets to the values it had.
+- Every expression reads the rows from before the statement, so `SET a = b, b = a` swaps two
+  attributes, and a subquery on the same table sees no change. A statement that fails changes
+  nothing.
+- A path starts with an attribute of the row, not with the table or its alias, and goes on with
+  names, `['Name']` and list indexes, as in `SET a.b[0]."C" = 1`. An attribute that the row does not
+  have is added at its end, and so is an element at the index one past the end of a list. A step into
+  anything that is not a tuple or a list is an error, also when it is NULL or absent.
+- `SET a = MISSING` removes the attribute `a`. An expression whose value is MISSING does too, such as
+  `b + 1` when `b` is a string or the row has no `b`.
+- An unquoted name matches any case. If a row has several attributes that match, `SET a = 1` changes
+  the first, and `SET a = MISSING` removes them all.
+- Two paths of one UPDATE may not overlap, as in `SET a = 1, a.b = 2`. One UPDATE sets at most 1023.
+- Rows keep their order. The system tables can't be changed.
+- `RETURNING`, `SET (a, b) = ...`, `DEFAULT` and a qualified table name are not supported.
+
+The statement keeps its changes in memory until it has read the whole table: about 16 bytes per
+deleted row, and about 32 bytes plus the new values per updated row. If another connection writes to
+the table meanwhile, the statement runs again. After 3 runs it fails. A write to another table that
+a subquery reads does not make it run again. A file does not get smaller when rows are deleted, and
+grows while many rows change. Later writes use the free space, but the first write after the delete
+cannot yet.
+
+#### DROP TABLE
+
+`DROP TABLE [IF EXISTS] t [RESTRICT]` removes a table and its rows. `DROP TABLE t` means the same as
+with RESTRICT: a table that a property graph reads stays, and the error names the graph. Drop the
+graph first. `CASCADE` is not supported. The name is free for a new table. The file does not get
+smaller, as after a DELETE.
+
+With `IF EXISTS`, a table that does not exist is not an error, and the file does not change. The Ion
+output is then `{dropped_table: null}`. A system table or the name of a property graph is still an
+error. `IF EXISTS` is an extension: SQL:2023 does not have it.
+
+The first DROP TABLE that removes a table, or UPDATE or DELETE that changes a row, stamps the file
+with schema version 6, so an older pqlite refuses to open it. An older pqlite that already has the
+file open does not count the writes, so it can keep using a graph from before the change. Close it
+first.
+
+### Property graphs over tables
+
+`CREATE PROPERTY GRAPH` (SQL/PGQ §11.19) names a graph whose
 vertices and edges are the rows of tables:
 
 ```
@@ -394,8 +547,7 @@ table. A table and a property graph cannot share a name.
 
 pqlite stores the definition, not the graph. A statement that names the graph uses the graph that
 its tables' rows make in the statement's snapshot, and has it before it runs. The property graphs of
-one statement all see one snapshot of the tables. A table that the statement also reads directly
-is read later, so it can have rows that another process added in between.
+one statement, and the tables that it also reads directly, all come from that one snapshot.
 
 A session keeps the graphs it builds, so in the REPL the second query of a graph costs only its
 match. Each statement checks a kept graph in its own snapshot. It builds the graph again if the
@@ -481,6 +633,58 @@ stamps the file with schema version 5, so an older pqlite refuses to open it, an
 permanent. A file that already has a table named `_property_graphs` cannot have property graphs,
 and that table can be read but not inserted into. Copy it to another name in a new database.
 
+#### Graph page
+
+`pqlite graph my.pqlite`, or `.graph` in the REPL, opens a page in the browser that shows a
+property graph. Put it beside the terminal. After each entry the page shows the last statement, its
+rows, its timing and what it matched:
+
+```
+pqlite graph lineage.pqlite
+pqlite> SELECT r.name FROM GRAPH_TABLE (lineage
+     ->   MATCH ANY (a WHERE a.name = 'raw_orders') -[]->+ (b)
+     ->   COLUMNS (b.name AS name)) AS r;
+```
+
+- Name the graph when the database has several. A name in lowercase needs no quotes. If there is no
+  property graph yet, the page waits for the first `CREATE PROPERTY GRAPH`. A graph named `off` is
+  written `"off"`.
+- If the browser finds no file, open the printed address by hand. On Linux, a browser from snap or
+  flatpak may not read the file in `/tmp` that leads it to the page.
+- The page lights up every node and edge on the paths that the query matched, one step at a time.
+  pqlite runs the query a second time in the background to find them, so they are exact: a match that
+  the outer `WHERE` or `LIMIT` drops stays dark. So does one in a subquery in `FROM` that the outer
+  query drops.
+- With `GROUP BY`, an aggregate or `DISTINCT`, every match before grouping, `HAVING` and `LIMIT`
+  lights up, and the page says so. The same goes for:
+  - the arms of a set operation, other than `OUTER UNION ALL` with no `LIMIT` and a pattern in each arm,
+  - `ORDER BY r LIMIT 1`, where `r` is a whole match, or a whole row of a subquery in `FROM`, and not
+    one of its columns,
+  - a subquery that is the first item in `FROM`, and groups, has no list in its `SELECT`, or is used as
+    a whole.
+- The page says why when it lights nothing, or not all. A query must have at least one graph pattern
+  on that graph in its `FROM` or in a subquery there, and read nothing else. Patterns in a subquery in
+  `WHERE` or `SELECT` do not light up. A query that took over 5 seconds is not run again, and the
+  second run stops after 5 seconds.
+- A query lights nothing when it uses a whole match in `FROM`, `LET` or `WHERE`, as in `WHERE r = s`,
+  when a subquery returns, groups or sorts by one, or when it uses a match outside a `FROM`. The
+  columns of the query itself may show one, as in `SELECT r`. A subquery that is the first item in
+  `FROM` may group by one or return it as `SELECT VALUE r`, if no other pattern is beside it.
+- A picture has at most 200 nodes and 400 edges, and says how many the graph has. When nodes are
+  close together only some show their names. Hover over a node or zoom in to see the others. The
+  picture starts from the nodes that the last query matched, or from a sample. Click a node to see
+  its properties and add up to 100 of its neighbors, until the page has 400 nodes.
+- After a write the page draws the graph again if its tables have at most 250,000 rows. Otherwise
+  `.graph` does, and so does the next query on the graph if its graph is kept.
+- The terminal never waits for the page. The page keeps the graph in memory until it shows another.
+
+The page only reads, and it is only for this computer. pqlite listens on 127.0.0.1, on a port that
+the system picks, and only while the REPL runs. `exec` never does. The address has a random token,
+new for each run, so other users of the computer cannot read the page without it. Don't share the
+address. The page is one file inside pqlite and loads nothing from the network.
+
+### Values of type JSON
+
 A value annotated `$json`, in a field or a list, is a value of type JSON (EXPERIMENTAL), in the
 shape of PartiQL-encoded Ion: a struct is an object, with its members in order and repeated
 keys kept, a list is an array, `null` is SQL/JSON null, and `$date::`, `$time::` and
@@ -510,6 +714,8 @@ items up to their own caps (255 levels and 256 MiB), so a later pqlite can raise
 writing, and this version still reads its files. The first value of type JSON written stamps
 the file with schema version 4. A pqlite from before values of type JSON refuses to open it.
 
+### stdin, exec and curl
+
 `stdin()` reads piped input only (`cat rows.json | pqlite exec "SELECT * FROM stdin()"`); it
 is an error when stdin is a terminal, as in the REPL.
 
@@ -521,17 +727,26 @@ picks others. If none are found (a container without a CA bundle), HTTPS fails w
 certificates found in the OS's store`: install one (`ca-certificates`) or set
 `SSL_CERT_FILE`. They are loaded once per process.
 
-A join reads its inner side once per outer row. `stdin()`, `exec()` and `curl()` read their
-source only once, and replay its bytes for a later read: `exec()` and `curl()` within the
-statement, `stdin()` for the whole process. They keep up to 64 MiB for this; past that, or
-if the first read stopped early (`LIMIT`), a second read is an error. Load such a source
-into a table first to read it more than once (`CREATE TABLE t AS SELECT * FROM stdin()`).
+A `LEFT`, `INNER` or `RIGHT JOIN` whose `ON` has an equality between its two sides is a hash
+join, and reads each side a few times. The right side must not refer to the left one, and a
+condition before the equality must not read both sides or have a subquery. Every other join is
+a nested loop, which reads its inner side once per outer row and can take very long on large
+tables. That includes `FULL JOIN` and a join written as `FROM t, s WHERE t.a = s.a`, so write
+that one as `FROM t JOIN s ON t.a = s.a`.
 
-**Queries run commands.** `exec()` runs any shell command and `curl()` fetches any URL, as
+`stdin()`, `exec()` and `curl()` read their source only once, and replay its bytes for a later
+read: `exec()` and `curl()` within the statement, `stdin()` for the whole process. They keep up
+to 64 MiB for this; past that, or if the first read stopped early (`LIMIT`), a second read is
+an error. Load such a source into a table first to read it more than once (`CREATE TABLE t AS
+(SELECT * FROM stdin())`).
+
+### Queries run commands
+
+`exec()` runs any shell command and `curl()` fetches any URL, as
 the user running pqlite, from the text of a query alone. Treat a query you did not write,
 such as one that a script or an agent builds, as you would a shell script.
 
-**Examples**
+### Examples
 
 ```
 pqlite exec "SELECT * FROM mem(5, 2)"
@@ -552,76 +767,10 @@ pqlite exec --db repos.pqlite "INSERT INTO issues SELECT * FROM read('more.json'
 
 pqlite exec --db repos.pqlite "SELECT * FROM _tables"
 
-pqlite open repos.pqlite -> opens the REPL for commands like CREATE TABLE/INSERT directly 
+pqlite open repos.pqlite
 ```
 
-`INSERT INTO t <source>` stores the rows of a SELECT. If the source is a bag, it stores one row
-per element:
-
-| Source | Rows added |
-|---|---|
-| `SELECT ...` | one per result row |
-| `<< {'a': 1}, {'a': 2} >>`, with or without parentheses | 2 |
-| `<< >>` | 0 |
-| `u`, the name of a table | one per row of `u`. `INSERT INTO t t` doubles `t` |
-| `[ {'a': 1}, {'a': 2} ]`, an array | 1, the array |
-| `{'a': 1}` or `5`, a tuple or a scalar | 1 |
-
-A source that is a bag is in memory as a whole. For a large table `u`,
-`INSERT INTO t SELECT VALUE x FROM u AS x` stores the same rows with less than half the memory of
-`INSERT INTO t u`. Parentheses around a source change nothing.
-
-`CREATE TABLE t AS (<< ... >>)` stores the bag as one row. To store its elements, write
-`CREATE TABLE t AS (SELECT VALUE x FROM << ... >> AS x)`.
-
-`DELETE FROM t [AS a] [WHERE condition]` removes rows, and
-`UPDATE t [AS a] SET path = expression [, ...] [WHERE condition]` changes them:
-
-```
-pqlite exec --db repos.pqlite "UPDATE issues SET state = 'closed', meta.by = 'me' WHERE number = 7"
-pqlite exec --db repos.pqlite "DELETE FROM issues WHERE state = 'closed'"
-```
-
-- They change the rows for which the condition is true. Without WHERE they change every row. A
-  condition that is FALSE, NULL or MISSING leaves its row alone. The count they print includes a row
-  that UPDATE sets to the values it had.
-- Every expression reads the rows from before the statement, so `SET a = b, b = a` swaps two
-  attributes, and a subquery on the same table sees no change. A statement that fails changes
-  nothing.
-- A path starts with an attribute of the row, not with the table or its alias, and goes on with
-  names, `['Name']` and list indexes, as in `SET a.b[0]."C" = 1`. An attribute that the row does not
-  have is added at its end, and so is an element at the index one past the end of a list. A step into
-  anything that is not a tuple or a list is an error, also when it is NULL or absent.
-- `SET a = MISSING` removes the attribute `a`. An expression whose value is MISSING does too, such as
-  `b + 1` when `b` is a string or the row has no `b`.
-- An unquoted name matches any case. If a row has several attributes that match, `SET a = 1` changes
-  the first, and `SET a = MISSING` removes them all.
-- Two paths of one UPDATE may not overlap, as in `SET a = 1, a.b = 2`. One UPDATE sets at most 1023.
-- Rows keep their order. The system tables can't be changed.
-- `RETURNING`, `SET (a, b) = ...`, `DEFAULT` and a qualified table name are not supported.
-
-The statement keeps its changes in memory until it has read the whole table: about 16 bytes per
-deleted row, and about 32 bytes plus the new values per updated row. If another connection writes to
-the table meanwhile, the statement runs again. After 3 runs it fails. A write to another table that
-a subquery reads does not make it run again. A file does not get smaller when rows are deleted, and
-grows while many rows change. Later writes use the free space, but the first write after the delete
-cannot yet.
-
-`DROP TABLE [IF EXISTS] t [RESTRICT]` removes a table and its rows. `DROP TABLE t` means the same as
-with RESTRICT: a table that a property graph reads stays, and the error names the graph. Drop the
-graph first. `CASCADE` is not supported. The name is free for a new table. The file does not get
-smaller, as after a DELETE.
-
-With `IF EXISTS`, a table that does not exist is not an error, and the file does not change. The Ion
-output is then `{dropped_table: null}`. A system table or the name of a property graph is still an
-error. `IF EXISTS` is an extension: SQL:2023 does not have it.
-
-The first DROP TABLE that removes a table, or UPDATE or DELETE that changes a row, stamps the file
-with schema version 6, so an older pqlite refuses to open it. An older pqlite that already has the
-file open does not count the writes, so it can keep using a graph from before the change. Close it
-first.
-
-**Size of a database**
+### Size of a database
 
 A database file grows as it is used, up to `--max-db-size`: 1 GiB by default, and 64 GiB on 64-bit
 Unix, such as macOS and Linux. On 64-bit Unix, pqlite reserves this much address space, not disk
@@ -632,7 +781,15 @@ not stored in the file, so give the option each time, as in
 A session can use at most 512 tables, the system tables and the tables it dropped
 included. The file can hold more: open it again to use others.
 
-**Files**
+### Snapshots
+
+Each statement reads one snapshot of the file: all its tables, however often it scans them, are as
+they were when it started. A write by another process during the statement does not change its rows
+and does not wait for it. While a statement is open, the file cannot reuse the space that writes
+free, so a query that runs long, or waits in the pager, can make the file grow. Quit the pager to
+close it. A file can have at most 126 statements open at once, in all processes together.
+
+### Files
 
 ```
 <name>.pqlite         LMDB env
@@ -640,7 +797,42 @@ included. The file can hold more: open it again to use others.
 ~/.pqlite_history     REPL history
 ```
 
-## File Structure
+## Shell completions
+
+`pqlite completions <bash|zsh|fish|powershell|elvish>` prints a
+[`clap_complete`](https://crates.io/crates/clap_complete) completion script to stdout.
+Completions cover subcommands, flags, `--format`/`--debug` values, shell names, and file
+paths for `open <db>` and `exec --db`. Add the line for your shell to its startup file:
+
+```
+# bash (~/.bashrc)
+source <(pqlite completions bash)
+
+# zsh (~/.zshrc, after `compinit`)
+source <(pqlite completions zsh)
+
+# fish (~/.config/fish/config.fish)
+pqlite completions fish | source
+
+# PowerShell ($PROFILE)
+pqlite completions powershell | Out-String | Invoke-Expression
+
+# elvish (~/.config/elvish/rc.elv)
+eval (pqlite completions elvish | slurp)
+```
+
+The script is regenerated every time a shell starts, so it always matches the installed
+`pqlite`: after `cargo install` picks up new flags, open a new shell. Completions apply to
+the `pqlite` command, not to `cargo run --bin pqlite --`.
+
+To install a file once instead, write it to the shell's completion directory, e.g.
+`pqlite completions fish > ~/.config/fish/completions/pqlite.fish` or
+`pqlite completions zsh > ~/.zfunc/_pqlite` (with `~/.zfunc` on `$fpath`), and regenerate it
+after upgrading pqlite.
+
+## For developers
+
+### File structure
 
 ```
 partiql-tools/
@@ -656,6 +848,9 @@ partiql-tools/
 │   │   ├── planner.rs          # compilation catalog, drain_source_rows
 │   │   ├── property_graph.rs   # CREATE PROPERTY GRAPH storage, and building graphs from tables
 │   │   ├── render.rs           # text / ion output formatting (both query rows and outcomes)
+│   │   ├── export.rs           # query rows as JSON Lines and CSV
+│   │   ├── describe.rs         # .tables, .schema and .graphs
+│   │   ├── suggest.rs          # hints in errors: the closest name, the form of a statement
 │   │   ├── matches.rs          # runs a query again for the nodes and edges it matched
 │   │   ├── outcome.rs          # StatementOutcome, StatementTiming, DebugCapture
 │   │   ├── ion_output.rs       # Ion envelope for non-query outcomes + shared escape helper
@@ -675,9 +870,12 @@ partiql-tools/
 │   ├── storage.rs              # HeedDB: LMDB env, tables, writers
 │   ├── catalog.rs              # HeedTableSource (chunked reader), metadata
 │   ├── row_codec.rs            # tagged binary row format
+│   ├── snapshot.rs             # one read snapshot of the file for each statement
 │   ├── row_edit.rs             # changes one value of an encoded row, for UPDATE
 │   ├── common.rs               # parse/lower helpers; mem, table-function stubs
 │   ├── ingest.rs               # read, stdin, exec, curl: JSON/Ion decoder and byte sources
+│   ├── ingest/csv.rs           # read() of CSV and TSV
+│   ├── interrupt.rs            # Ctrl-C stops the statement
 │   └── lib.rs
 └── tests/
     ├── pqlite_cli.rs           # CLI integration tests via subprocess
@@ -697,41 +895,25 @@ partiql-vm/src/                # bytecode VM
 ```
 
 
-## What was built
-
-Full stack from REPL down to disk:
-
-• Frontend: Interactive terminal REPL with pqlite open / pqlite exec subcommands, file-backed history, multiline statements terminated by ;, and five streaming table functions (mem, read, stdin, exec, curl) that pull rows from files, subprocesses, and live HTTP endpoints.
-
-• Compiler: Extended the LALRPOP grammar to parse `CREATE TABLE`, `CREATE TABLE AS (query)`, `INSERT INTO … SELECT`, `UPDATE`, `DELETE` and `DROP TABLE`, added multi-statement parsing to run the bootstrap DDL script, and threaded each statement through the AST → logical-planner pipeline as a new LogicalStatement variant.
-
-• Execution: Wired the read-only bytecode VM into pqlite's write path via a session-owned dispatcher that drains query rows into the writer.
-
-• Engine: LMDB-backed read/write pipelines. Created a bounded 64-row streaming reader that uses a keyset resume cursor across the read path.
-
-• Storage: Custom zero-allocation self-describing tagged binary row codec covering the full PartiQL value space.
-
-• Testing: Designed an E2E test harness for devs building the new VM. Primary regression suite for new VM, and storage engine changes.
-
-## Overview
+### Overview
 
 Currently supports INSERT INTO with a SELECT or a single value (a bag is one row per element), CREATE TABLE AS with a SELECT or a single value (stored as one row), UPDATE, DELETE and DROP TABLE
 
 The CLI orchestrates writes from the Session. `exec.rs::dispatch_write` reads a `LogicalStatement`, and routes CTAS/INSERT/UPDATE/DELETE/CREATE TABLE/DROP TABLE statements to their handler functions. After that, each handler will drain rows through the engine and open an LMDB write and commit.
 
-LMDB (Lightning Memory-Mapped Database) was used for storage via the heed crate. It was chosen because of its ability to have multiple concurrent readers at the same time. It gives us atomic writes, and a single file memory-mapped database. A bonus is its quick compile time (relative to RocksDB).
+LMDB (Lightning Memory-Mapped Database) was used for storage via the heed crate. It was chosen because of its ability to have multiple concurrent readers at the same time. It gives us atomic writes, and a single file memory-mapped database.
 
 `row_codec.rs` contains on-disk format. It is a self-describing tagged binary with 8 scalar tags (0x00 to 0x07) and 3 container tags (0x08 to 0x0A). `tag>=TAG_TUPLE` is used to distinguish container rows from scalar rows, so do not add scalar tags at 0x08 or above.
 
 pqlite starts with a `CREATE TABLE _tables` bootstrap command in v1.pql. This is the system catalog containing names of all tables on disk.
 
-## How is code organized?
+### How the code is organized
 
 - The row codec functions are meant for serialization/deserialization of row bytes only
 - Storage methods like `HeedDB::create_table` are LMDB primitives. They accept byte slices. \_tables registration happens here because it is an operation done by LMDB but the decision to register a table happens in the session.
 - Session functions are for orchestrating. They own the engine, write transaction lifetime and ingestion functions. Anything that the user faces (parsing, planning, errors, output rendering) is within session.
 
-## Instructions for Local Development
+### Local development
 
 Prerequisites:
 
@@ -758,7 +940,7 @@ Running a single test:
     cargo test -p partiql-tools --test pqlite_e2e   # file-driven e2e harness
 ```
 
-## How to write new tests
+### Writing tests
 Every test is a  `.test.ion`  file in  `partiql-tools/tests/pqlite/cases`  and can be represented as shown below:
 
 ```
@@ -789,13 +971,15 @@ Every test is a  `.test.ion`  file in  `partiql-tools/tests/pqlite/cases`  a
 ```
 A bare string step is a setup script. In a struct step, `expect: $bag::[...]` is shorthand for `expect: { rows: $bag::[...] }`; the struct form of `expect:` holds either `error: "<substring>"` or one of the success keys `rows` / `affected_rows` / `created_table` / `dropped_table` / `created_property_graph` / `dropped_property_graph`. A step can be prefixed with the `skip::` annotation to load but not execute it.
 
-## Common Issues
+### Common issues
 
 - `the database is full: it reached the size limit that --max-db-size sets`: see "Size of a database" above.
- - `Table alias fails: SELECT t.x FROM foo t returns MISSING` - Known bug in stored-table aliasing ([#657](https://github.com/partiql/partiql-lang-rust/issues/657))
-- Wrapped-array API response returns one row because currently curl() unwraps a top-level JSON array but not a wrapper struct. `SELECT * FROM curl('.../search/issues')` returns one row containing `{total_count, items: [...]}`. Workaround: remove wrapper with jq till fixed.
+- `No space left on device` on macOS, with space on the disk: the system has no semaphores left. Each
+  database uses two while it is open. An older pqlite never gave them back. A kill, Ctrl-C in
+  `pqlite exec` or a script, and a second Ctrl-C at the prompt still leave those of a new file behind.
+  A restart frees them.
 
-## Next Steps
+### Next steps
 
 - Application-owned transactions - The write path currently buffers all source rows in RAM before opening the LMDB write transaction. Problem is `Box<dyn DataSource>` requires `'static` but `heed::RoTxn<'env>` borrows, so a live read txn can't be held inside a trait. Fix is a LazyHeedSource that owns its own RoTxn for reads, and the pqlite session owns a separate RwTxn so CTAS and row writes commit atomically as one write txn.
 - Storage trait - HeedDB is concrete so a Storage trait that would abstract Env / RwTxn / RoTxn / Database / Cursor, would allow for other non-LMDB backends. Deferred until a second backend is needed.

@@ -24,15 +24,18 @@
 use crate::arena::SlotId;
 use crate::catalog::CompilationContext;
 use crate::error::{count_u16, EngineError, Result};
-use crate::expr::{AggFunc, Expr, Inst, Program, ProgramBuilder, SubqueryCall};
-use crate::graph_match::{GraphSiteCode, GroupSiteCode, Routine, SiteOutput};
-use crate::hash_join::{BatchSite, JoinSite};
+use crate::expr::{
+    AggFunc, Expr, GroupSteps, Inst, Program, ProgramBuilder, SubqueryCall, TopRows,
+};
+use crate::graph_match::{GraphSiteCode, GroupSiteCode, Routine, SiteOutput, VarReg};
+use crate::hash_join::{BatchSite, JoinSite, Sides};
 use crate::lower_ir::{
     self, Aggregate, Batch, Collect, Cond, Distinct, Filter, GraphSite, GroupAgg, GroupSite, Join,
-    JoinKey, JoinType, Limit, Op, Open, Output, Project, Query, Root, ScanLoop, SetOp, SetOpKind,
-    Sort, Subquery, SubqueryBody,
+    JoinKey, JoinSide, JoinType, Limit, Op, Open, Output, Project, Query, Root, RowJoinPlan,
+    ScanLoop, SetOp, SetOpKind, Sort, Subquery, SubqueryBody, SubqueryJoin,
 };
 use crate::plan::{CompiledPlan, EvaluationMode};
+use crate::row_join::RowJoinSite;
 use crate::value::ValueOwned;
 use partiql_logical::{BindingsOp, LogicalPlan};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -237,7 +240,11 @@ impl Asm {
                 | Inst::JoinKey { target: t, .. }
                 | Inst::JoinRow { target: t, .. }
                 | Inst::BatchNext { target: t, .. }
-                | Inst::SorterNext { target: t, .. } => *t = addr,
+                | Inst::RowJoinStart { target: t, .. }
+                | Inst::RowJoinPass { target: t, .. }
+                | Inst::RowJoinNext { target: t, .. }
+                | Inst::SorterNext { target: t, .. }
+                | Inst::SorterGroupAccums { target: t, .. } => *t = addr,
                 other => unreachable!("not a jump: {other:?}"),
             }
         }
@@ -254,9 +261,15 @@ impl Asm {
             entry(&mut group.routine);
         }
         for join in &mut self.b.joins.joins {
-            entry(&mut join.key);
+            for sides in join.key.iter_mut().chain(&mut join.member) {
+                entry(&mut sides.outer);
+            }
             join.entry = exported[join.entry as usize];
             join.stop = exported[join.stop as usize];
+        }
+        for join in &mut self.b.joins.row_joins {
+            entry(&mut join.key);
+            join.entry = exported[join.entry as usize];
         }
         for batch in &mut self.b.joins.batches {
             batch.entry = exported[batch.entry as usize];
@@ -311,6 +324,7 @@ struct Emitter<'q> {
     emitted_from: usize,
     /// The hash joins and batches emitted so far, by their ids.
     joins: Vec<Option<JoinSite>>,
+    row_joins: Vec<Option<RowJoinSite>>,
     batches: Vec<Option<BatchSite>>,
 }
 
@@ -332,6 +346,7 @@ impl<'q> Emitter<'q> {
             subqueries: vec![None; query.subqueries.len()],
             emitted_from: query.subqueries.len(),
             joins: vec![None; query.joins],
+            row_joins: vec![None; query.row_joins],
             batches: vec![None; query.batches],
         }
     }
@@ -365,8 +380,10 @@ impl<'q> Emitter<'q> {
         let not_emitted =
             || EngineError::IllegalState("a hash join that was not emitted".to_string());
         let joins = self.joins.into_iter().collect::<Option<_>>();
+        let row_joins = self.row_joins.into_iter().collect::<Option<_>>();
         let batches = self.batches.into_iter().collect::<Option<_>>();
         self.asm.b.joins.joins = joins.ok_or_else(not_emitted)?;
+        self.asm.b.joins.row_joins = row_joins.ok_or_else(not_emitted)?;
         self.asm.b.joins.batches = batches.ok_or_else(not_emitted)?;
         Ok(self.asm.finish())
     }
@@ -380,7 +397,7 @@ impl<'q> Emitter<'q> {
             Op::Filter(filter) => self.emit_filter(filter, row),
             Op::Project(project) => self.emit_project(project, row),
             Op::Aggregate(aggregate) => self.emit_aggregate(aggregate, row),
-            Op::Sort(sort) => self.emit_sort(sort, row),
+            Op::Sort(sort) => self.emit_sort(sort, None, row),
             Op::Limit(limit) => self.emit_limit(limit, row),
             Op::Distinct(distinct) => self.emit_distinct(distinct, row),
             Op::SetOperator(set_op) => self.emit_set_op(set_op, row),
@@ -397,22 +414,23 @@ impl<'q> Emitter<'q> {
     ///         Jump head
     ///   done:
     ///
-    ///  INPUT: for each input row: GraphYield
+    ///  INPUT: for each input row: BatchYield
     ///         BatchEnd
     /// ```
     fn emit_batch(&mut self, batch: &'q Batch, row: Row<'_, 'q>) -> Result<()> {
         let input = self.asm.label();
         let caller = self.asm.begin_routine(input);
         self.emit_op(&batch.input, &mut |e| {
-            e.asm.push(Inst::GraphYield);
+            e.asm.push(Inst::BatchYield { batch: batch.id });
             Ok(())
         })?;
-        self.asm.push(Inst::BatchEnd);
+        self.asm.push(Inst::BatchEnd { batch: batch.id });
         self.asm.resume(caller);
         self.batches[batch.id as usize] = Some(BatchSite {
             entry: self.asm.export(input)?,
             regs: batch.regs.clone(),
             joins: batch.joins.clone(),
+            row_join: batch.row_join,
         });
 
         let (head, done) = (self.asm.label(), self.asm.label());
@@ -656,7 +674,7 @@ impl<'q> Emitter<'q> {
             });
             self.asm.push_to(decr.clone(), done);
         }
-        self.emit_op(&limit.input, &mut |e| {
+        let row: Row<'_, 'q> = &mut |e| {
             let next = e.asm.label();
             if limit.offset.is_some() {
                 e.asm.push_to(
@@ -673,7 +691,17 @@ impl<'q> Emitter<'q> {
             }
             e.asm.bind(next);
             Ok(())
-        })?;
+        };
+        match &limit.input {
+            Op::Sort(sort) if limit.limit.is_some() => {
+                let top = TopRows {
+                    counter_reg: limit.counter,
+                    skip_reg: limit.offset.is_some().then_some(limit.skip),
+                };
+                self.emit_sort(sort, Some(top), row)?;
+            }
+            input => self.emit_op(input, row)?,
+        }
         self.asm.bind(done);
         for cursor_id in cursors(&limit.input) {
             self.asm.push(Inst::CloseCursor { cursor_id });
@@ -684,9 +712,8 @@ impl<'q> Emitter<'q> {
     // Each side of a join is reopened for every row of the side it is nested in, so a
     // lateral right side (`FROM t, t.arr x`) sees the current left row.
     //
-    // TODO: a side that does not read the other side is recomputed on every pass. Memoize
-    // it instead: build it once per entry into the join, e.g. into a B-tree keyed on the ON
-    // equality (a `CreateBTree` / probe instruction pair), then replay or probe it. That
+    // TODO: in a FULL JOIN or a join without an equality, a side that does not read the other
+    // side is recomputed on every pass. Keep its rows instead, as `emit_candidates` does. That
     // also keeps nondeterministic or remote sources (`curl()`, `exec()`, plugins) from being re-read.
     fn emit_join(&mut self, join: &'q Join, row: Row<'_, 'q>) -> Result<()> {
         match join.kind {
@@ -703,6 +730,15 @@ impl<'q> Emitter<'q> {
     ///         if ON: <row>
     /// ```
     fn emit_inner_join(&mut self, join: &'q Join, row: Row<'_, 'q>) -> Result<()> {
+        if join.hash.is_some() {
+            let sub = self.emit_subroutine(join.ret, row)?;
+            return self.emit_op(&join.left, &mut |e| {
+                e.emit_candidates(join, &join.right, &mut |e| {
+                    e.asm.gosub(join.ret, sub);
+                    Ok(())
+                })
+            });
+        }
         self.emit_op(&join.left, &mut |e| {
             e.emit_op(&join.right, &mut |e| e.emit_if(join.on.as_ref(), row))
         })
@@ -787,12 +823,10 @@ impl<'q> Emitter<'q> {
     ) -> Result<()> {
         self.emit_op(kept, &mut |e| {
             e.asm.load_const(join.matched, ValueOwned::Bool(false))?;
-            e.emit_op(other, &mut |e| {
-                e.emit_if(join.on.as_ref(), &mut |e| {
-                    e.asm.load_const(join.matched, ValueOwned::Bool(true))?;
-                    e.asm.gosub(join.ret, sub);
-                    Ok(())
-                })
+            e.emit_candidates(join, other, &mut |e| {
+                e.asm.load_const(join.matched, ValueOwned::Bool(true))?;
+                e.asm.gosub(join.ret, sub);
+                Ok(())
             })?;
             let (pad, skip) = (e.asm.label(), e.asm.label());
             e.asm.jump_if_not_true(join.matched, pad);
@@ -803,6 +837,110 @@ impl<'q> Emitter<'q> {
             e.asm.bind(skip);
             Ok(())
         })
+    }
+
+    /// `row` for each row of `other` that the ON of `join` matches with the current row of the side it keeps:
+    /// ```text
+    ///         [RowJoinStart→nested
+    ///   head:  RowJoinNext→done
+    ///          if ON: <row>
+    ///          Jump head]
+    /// nested: for o in OTHER:
+    ///             if ON: <row>
+    ///   done:
+    ///
+    ///   PASS: [for o in OTHER: <key>; RowJoinKeep
+    ///          GraphYield]
+    /// ```
+    /// If `other` has a hash join too, the two loops over it are one, or code would double with each level of
+    /// nesting:
+    /// ```text
+    ///   PASS:
+    /// nested: for o in OTHER:
+    ///             RowJoinPass→keep
+    ///             if ON: <row>
+    ///   next:
+    ///         RowJoinPass→end; Jump done
+    ///    end: GraphYield
+    ///
+    ///   keep: <key>; RowJoinKeep; Jump next
+    /// ```
+    fn emit_candidates(&mut self, join: &'q Join, other: &'q Op, row: Row<'_, 'q>) -> Result<()> {
+        let on = join.on.as_ref();
+        let Some(plan) = &join.hash else {
+            return self.emit_op(other, &mut |e| e.emit_if(on, row));
+        };
+        let (join, target) = (plan.id, 0);
+        let (head, nested, done) = (self.asm.label(), self.asm.label(), self.asm.label());
+        self.asm
+            .push_to(Inst::RowJoinStart { join, target }, nested);
+        self.asm.bind(head);
+        self.asm.push_to(Inst::RowJoinNext { join, target }, done);
+        self.emit_if(on, row)?;
+        self.asm.jump(head);
+
+        self.asm.bind(nested);
+        let pass = self.asm.label();
+        if has_hash_join(other) {
+            self.asm.bind(pass);
+            self.emit_op(other, &mut |e| {
+                let (keep, next) = (e.asm.label(), e.asm.label());
+                e.asm.push_to(Inst::RowJoinPass { join, target }, keep);
+                e.emit_if(on, row)?;
+                e.asm.bind(next);
+                let caller = e.asm.begin_routine(keep);
+                e.emit_keep(plan)?;
+                e.asm.jump(next);
+                e.asm.resume(caller);
+                Ok(())
+            })?;
+            let end = self.asm.label();
+            self.asm.push_to(Inst::RowJoinPass { join, target }, end);
+            self.asm.jump(done);
+            self.asm.bind(end);
+            self.asm.push(Inst::GraphYield);
+        } else {
+            self.emit_op(other, &mut |e| e.emit_if(on, row))?;
+            let caller = self.asm.begin_routine(pass);
+            self.emit_op(other, &mut |e| e.emit_keep(plan))?;
+            self.asm.push(Inst::GraphYield);
+            self.asm.resume(caller);
+        }
+        self.asm.bind(done);
+        self.emit_row_join_site(plan, pass)
+    }
+
+    /// Keep the current row of the other side of `plan`.
+    fn emit_keep(&mut self, plan: &'q RowJoinPlan) -> Result<()> {
+        self.emit_join_side(&plan.other)?;
+        self.asm.push(Inst::RowJoinKeep { join: plan.id });
+        Ok(())
+    }
+
+    /// The site of a hash join of a FROM clause, whose pass over the other side starts at `pass`. A FULL JOIN
+    /// around it emits it twice, for the same state. The last one counts, which is right for both: they are the
+    /// same code, and one ends before the other starts.
+    fn emit_row_join_site(&mut self, plan: &'q RowJoinPlan, pass: Label) -> Result<()> {
+        let key = Routine {
+            entry: self.emit_graph_routine(&mut |e| e.emit_join_side(&plan.kept))?,
+            result: plan.kept.reg,
+        };
+        self.row_joins[plan.id as usize] = Some(RowJoinSite {
+            entry: self.asm.export(pass)?,
+            key,
+            other_key: plan.other.reg,
+            regs: plan.other_regs.clone(),
+            batch: plan.batch,
+            nulls_go_on: plan.nulls_go_on,
+        });
+        Ok(())
+    }
+
+    fn emit_join_side(&mut self, side: &'q JoinSide) -> Result<()> {
+        for check in &side.checks {
+            self.emit_expr(check, side.reg)?;
+        }
+        self.emit_expr(&side.key, side.reg)
     }
 
     /// `row`, unless `cond` is given and fails.
@@ -852,6 +990,7 @@ impl<'q> Emitter<'q> {
                     self.asm.load_const(dst, ValueOwned::Null)?;
                 }
             }
+            Op::Batch(batch) => self.emit_null(&batch.input)?,
             Op::Join(join) => {
                 self.emit_null(&join.left)?;
                 self.emit_null(&join.right)?;
@@ -862,8 +1001,7 @@ impl<'q> Emitter<'q> {
             | Op::Sort(_)
             | Op::Limit(_)
             | Op::Distinct(_)
-            | Op::SetOperator(_)
-            | Op::Batch(_) => {
+            | Op::SetOperator(_) => {
                 return Err(EngineError::InvalidPlan(
                     "an outer join side that is not a FROM source".to_string(),
                 ))
@@ -912,16 +1050,17 @@ impl<'q> Emitter<'q> {
         Ok(())
     }
 
-    /// A sort-based GROUP BY. It reads all of its input into the sorter, then reads the
-    /// records back sorted, calling `row` (as subroutine OUTPUT) once per group:
+    /// GROUP BY. It reads all of its input into the sorter, then reads the records back
+    /// sorted, calling `row` (as subroutine OUTPUT) once per group:
     /// ```text
     ///         SorterReset; has_data = false; reset the accumulators
     ///         for each input row: evaluate its record (MISSING keys as NULL); SorterInsert
     ///         SorterSort, empty→done
     ///   read: SorterData
-    ///         if SorterNewGroup: Gosub OUTPUT; AggReset; copy the keys
+    ///         if SorterNewGroup: Gosub OUTPUT; AggReset; copy the keys;
+    ///             SorterGroupAccums, the group's rows were aggregated as they were read→next
     ///         AggStep each aggregate (a DISTINCT one if HashInsert finds its input new)
-    ///         has_data = true
+    ///   next: has_data = true
     ///         SorterNext → read
     ///   last: Gosub OUTPUT             // the last group
     ///   done:
@@ -929,6 +1068,9 @@ impl<'q> Emitter<'q> {
     /// Without keys the input is one group even when empty (`SELECT COUNT(*) FROM <<>>` is
     /// one row), so an empty sorter jumps to `last` rather than `done`. A group's keys are
     /// those of its first record (`1` and `1.0` are one group).
+    ///
+    /// Unless the query needs every row of a group (`group_steps`), SorterInsert may step a group's
+    /// accumulators with a row in place of making it a record.
     ///
     /// When the aggregates need no record after its row (`needs_no_records`), the sorter keeps none:
     /// ```text
@@ -949,7 +1091,10 @@ impl<'q> Emitter<'q> {
                 table: distinct.table,
             });
         }
-        self.asm.push(Inst::SorterReset { sorter_id });
+        self.asm.push(Inst::SorterReset {
+            sorter_id,
+            top: None,
+        });
         if needs_no_records(agg) {
             for inst in reset_accums {
                 self.asm.push(inst);
@@ -975,6 +1120,7 @@ impl<'q> Emitter<'q> {
         for inst in &reset_accums {
             self.asm.push(inst.clone());
         }
+        let group = group_steps(agg).map(Box::new);
         self.emit_op(&agg.input, &mut |e| {
             for (dst, expr) in (agg.insert..).zip(&agg.record_exprs) {
                 e.emit_expr(expr, dst)?;
@@ -982,17 +1128,16 @@ impl<'q> Emitter<'q> {
                     e.asm.push(Inst::MissingToNull { dst, src: dst });
                 }
             }
-            if let Some((src, expr)) = &agg.weight {
-                e.emit_expr(expr, *src)?;
-                e.asm.push(Inst::SorterSetWeight {
-                    sorter_id,
-                    src: *src,
-                });
+            if let Some((dst, expr)) = &agg.weight {
+                e.emit_expr(expr, *dst)?;
             }
             e.asm.push(Inst::SorterInsert {
                 sorter_id,
                 src_reg: agg.insert,
                 reg_count: agg.record_exprs.len() as u16,
+                key_reg: agg.eqg_keys,
+                weight,
+                group: group.clone(),
             });
             Ok(())
         })?;
@@ -1012,9 +1157,6 @@ impl<'q> Emitter<'q> {
             sorter_id,
             dst_reg: agg.record,
         });
-        if let Some(dst) = weight {
-            self.asm.push(Inst::SorterWeight { sorter_id, dst });
-        }
         if agg.key_count > 0 {
             self.asm.push(Inst::SorterNewGroup {
                 sorter_id,
@@ -1032,9 +1174,25 @@ impl<'q> Emitter<'q> {
                 });
             }
         }
+        let aggregated = self.asm.label();
+        if group.is_some() {
+            self.asm.push_to(
+                Inst::SorterGroupAccums {
+                    sorter_id,
+                    accums: agg.accums.start,
+                    target: 0,
+                },
+                aggregated,
+            );
+        }
         self.asm.bind(accumulate);
+        if let Some(dst) = weight {
+            self.asm.push(Inst::SorterWeight { sorter_id, dst });
+        }
         for group_agg in &agg.aggs {
             let skip = self.asm.label();
+            // A DISTINCT aggregate takes a value once, however many rows have it
+            let weight = weight.filter(|_| group_agg.distinct.is_none());
             if let Some(distinct) = &group_agg.distinct {
                 self.asm.push(Inst::HashInsert {
                     table: distinct.table,
@@ -1046,6 +1204,7 @@ impl<'q> Emitter<'q> {
             self.emit_agg_steps(group_agg, weight, None);
             self.asm.bind(skip);
         }
+        self.asm.bind(aggregated);
         self.asm.load_const(agg.has_data, ValueOwned::Bool(true))?;
         self.asm.push_to(
             Inst::SorterNext {
@@ -1073,7 +1232,7 @@ impl<'q> Emitter<'q> {
     }
 
     /// ORDER BY. It reads all of its input into the sorter, then replays the records
-    /// sorted:
+    /// sorted. With `top`, the sorter keeps only about as many records as that:
     /// ```text
     ///         SorterReset
     ///         for each input row: evaluate the keys; copy the payload; SorterInsert
@@ -1084,11 +1243,11 @@ impl<'q> Emitter<'q> {
     ///         SorterNext → read
     ///   done:
     /// ```
-    fn emit_sort(&mut self, sort: &'q Sort, row: Row<'_, 'q>) -> Result<()> {
+    fn emit_sort(&mut self, sort: &'q Sort, top: Option<TopRows>, row: Row<'_, 'q>) -> Result<()> {
         let sorter_id = sort.sorter;
         let key_count = sort.keys.len() as u16;
         let payload = || (key_count..).zip(&sort.payload);
-        self.asm.push(Inst::SorterReset { sorter_id });
+        self.asm.push(Inst::SorterReset { sorter_id, top });
         self.emit_op(&sort.input, &mut |e| {
             for (dst, key) in (sort.insert..).zip(&sort.keys) {
                 e.emit_expr(key, dst)?;
@@ -1103,6 +1262,9 @@ impl<'q> Emitter<'q> {
                 sorter_id,
                 src_reg: sort.insert,
                 reg_count: key_count + sort.payload.len() as u16,
+                key_reg: 0,
+                weight: None,
+                group: None,
             });
             Ok(())
         })?;
@@ -1192,8 +1354,8 @@ impl<'q> Emitter<'q> {
         };
         sub.free_reg = sub.free_reg.max(call.free_reg);
         self.subqueries[id] = Some(sub);
-        if let Some(join) = subquery.join {
-            self.asm.b.insts[call.at] = Inst::JoinProbe { join };
+        if let Some(join) = &subquery.join {
+            self.asm.b.insts[call.at] = Inst::JoinProbe { join: join.id };
             return Ok(());
         }
         self.asm.b.insts[call.at] = Inst::Gosub {
@@ -1237,7 +1399,7 @@ impl<'q> Emitter<'q> {
         self.asm.push(Inst::ScratchEnter);
         match &subquery.body {
             SubqueryBody::Rows(collect) => {
-                self.emit_collect(collect, subquery.dst, subquery.join)?
+                self.emit_collect(collect, subquery.dst, subquery.join.as_ref())?
             }
             SubqueryBody::Graph(site) => self.emit_graph_site(site, subquery.dst)?,
             SubqueryBody::Group(group) => self.emit_graph_group(group, subquery.dst)?,
@@ -1248,7 +1410,10 @@ impl<'q> Emitter<'q> {
             } => {
                 // The row is copied into the sorter, which holds it for the rest of the run
                 let (close, empty) = (self.asm.label(), self.asm.label());
-                self.asm.push(Inst::SorterReset { sorter_id });
+                self.asm.push(Inst::SorterReset {
+                    sorter_id,
+                    top: None,
+                });
                 self.asm.push(Inst::OpenCursor { cursor_id: cursor });
                 self.asm.push_to(
                     Inst::NextRow {
@@ -1261,6 +1426,9 @@ impl<'q> Emitter<'q> {
                     sorter_id,
                     src_reg: row,
                     reg_count: 1,
+                    key_reg: 0,
+                    weight: None,
+                    group: None,
                 });
                 self.asm.bind(close);
                 self.asm.push(Inst::CloseCursor { cursor_id: cursor });
@@ -1287,34 +1455,55 @@ impl<'q> Emitter<'q> {
             ret_reg: subquery.ret,
         });
         self.asm.resume(caller);
-        match subquery.join {
+        match &subquery.join {
             Some(join) => self.emit_join_site(subquery, join, entry),
             None => Ok(()),
         }
     }
 
-    /// The other code of hash join `join`, whose inner side is `subquery`: the routine of the outer row's key, and
-    /// where the subquery returns to when the join runs it.
-    fn emit_join_site(&mut self, subquery: &'q Subquery, join: u16, entry: Label) -> Result<()> {
-        let SubqueryBody::Rows(Collect { input, .. }) = &subquery.body else {
+    /// The other code of hash join `join`, whose inner side is `subquery`: the routines of the outer
+    /// row's key and of the left side of its `IN`, and where the subquery returns to when the join runs it.
+    fn emit_join_site(
+        &mut self,
+        subquery: &'q Subquery,
+        join: &'q SubqueryJoin,
+        entry: Label,
+    ) -> Result<()> {
+        let SubqueryBody::Rows(Collect { input, row, .. }) = &subquery.body else {
             return Err(not_a_join());
         };
-        let (_, _, key) = join_parts(input)?;
-        let batch = self.query_batch(join)?;
-        let routine = Routine {
-            entry: self.emit_graph_routine(&mut |e| e.emit_expr(&key.outer, key.outer_reg))?,
-            result: key.outer_reg,
+        let key = match join.keyed {
+            true => {
+                let key = input.join_key().ok_or_else(not_a_join)?;
+                Some(self.emit_join_sides(&key.outer, key.outer_reg, key.inner_reg)?)
+            }
+            false => None,
         };
-        self.joins[join as usize] = Some(JoinSite {
+        let member = match (&join.member, &row[..]) {
+            (Some((value, reg)), &[inner]) => Some(self.emit_join_sides(value, *reg, inner)?),
+            (None, _) => None,
+            _ => return Err(not_a_join()),
+        };
+        self.joins[join.id as usize] = Some(JoinSite {
             entry: self.asm.export(entry)?,
             ret: subquery.ret,
             dst: subquery.dst,
+            once: subquery.once,
             stop: self.emit_graph_routine(&mut |_| Ok(()))?,
-            key: routine,
-            batch,
+            key,
+            member,
+            batch: self.query_batch(join.id)?,
             lasting: subquery.lasting,
         });
         Ok(())
+    }
+
+    /// A value of the outer row, `expr` evaluated into `reg`, and the register of the inner row's value
+    /// that it is compared with.
+    fn emit_join_sides(&mut self, expr: &'q Expr, reg: SlotId, inner: SlotId) -> Result<Sides> {
+        let entry = self.emit_graph_routine(&mut |e| e.emit_expr(expr, reg))?;
+        let outer = Routine { entry, result: reg };
+        Ok(Sides { outer, inner })
     }
 
     /// The batch that gives the outer rows of `join`, which was emitted before it.
@@ -1342,13 +1531,34 @@ impl<'q> Emitter<'q> {
     ///             if the rest of WHERE: goto pass
     ///             goto next
     ///       pass: evaluate the outputs
-    ///             JoinRow key→next
+    ///             JoinRow→next
     ///             <row>
     ///       next:
     /// ```
-    /// The key comes first, so that its error is not lost on a row that the rest does not pass.
-    fn emit_join_rows(&mut self, input: &'q Op, join: u16, row: Row<'_, 'q>) -> Result<()> {
+    /// The key comes first, so that its error is not lost on a row that the rest does not pass. A join
+    /// without a key takes each row of its input.
+    fn emit_join_rows(
+        &mut self,
+        input: &'q Op,
+        join: &'q SubqueryJoin,
+        row: Row<'_, 'q>,
+    ) -> Result<()> {
+        let mut give = |e: &mut Self| {
+            let next = e.asm.label();
+            let to_table = Inst::JoinRow {
+                join: join.id,
+                target: 0,
+            };
+            e.asm.push_to(to_table, next);
+            row(e)?;
+            e.asm.bind(next);
+            Ok(())
+        };
+        if !join.keyed {
+            return self.emit_op(input, &mut give);
+        }
         let (project, filter, key) = join_parts(input)?;
+        let join = join.id;
         self.emit_op(&filter.input, &mut |e| {
             let (keys, pass, next) = (e.asm.label(), e.asm.label(), e.asm.label());
             let mut to_pass = |e: &mut Self| {
@@ -1373,13 +1583,7 @@ impl<'q> Emitter<'q> {
             for output in &project.outputs {
                 e.emit_output(output)?;
             }
-            let give = Inst::JoinRow {
-                join,
-                reg: key.inner_reg,
-                target: 0,
-            };
-            e.asm.push_to(give, next);
-            row(e)?;
+            give(e)?;
             e.asm.bind(next);
             Ok(())
         })
@@ -1443,7 +1647,7 @@ impl<'q> Emitter<'q> {
             .var_regs
             .iter()
             .zip(site.read.iter())
-            .map(|(&reg, read)| read.get().then_some(reg))
+            .map(|(&reg, read)| VarReg::new(reg, read.get()))
             .collect();
         let index = count_u16(self.asm.b.graph.sites.len(), "graph matches")?;
         self.asm.b.graph.sites.push(GraphSiteCode {
@@ -1481,7 +1685,7 @@ impl<'q> Emitter<'q> {
             depth: group.depth,
             var: group.var,
             name: group.name.clone(),
-            var_reg: group.read[group.var].get().then_some(group.var_reg),
+            var_reg: VarReg::new(group.var_reg, group.read[group.var].get()),
             routine: Routine {
                 entry,
                 result: group.value,
@@ -1492,7 +1696,12 @@ impl<'q> Emitter<'q> {
     }
 
     /// The collection of `collect`'s rows, into `dst`.
-    fn emit_collect(&mut self, collect: &'q Collect, dst: SlotId, join: Option<u16>) -> Result<()> {
+    fn emit_collect(
+        &mut self,
+        collect: &'q Collect,
+        dst: SlotId,
+        join: Option<&'q SubqueryJoin>,
+    ) -> Result<()> {
         let Collect {
             ref input,
             sorter: sorter_id,
@@ -1501,7 +1710,10 @@ impl<'q> Emitter<'q> {
             ref fields,
             ordered,
         } = *collect;
-        self.asm.push(Inst::SorterReset { sorter_id });
+        self.asm.push(Inst::SorterReset {
+            sorter_id,
+            top: None,
+        });
         let mut insert = |e: &mut Self| {
             for (dst, &src) in (record..).zip(row) {
                 if dst != src {
@@ -1512,6 +1724,9 @@ impl<'q> Emitter<'q> {
                 sorter_id,
                 src_reg: record,
                 reg_count: row.len() as u16,
+                key_reg: 0,
+                weight: None,
+                group: None,
             });
             Ok(())
         };
@@ -1579,6 +1794,22 @@ fn needs_no_records(agg: &Aggregate) -> bool {
             .all(|a| a.distinct.is_none() && !matches!(a.finalize, AggFunc::Min | AggFunc::Max))
 }
 
+/// How to aggregate a row as it is read, when its group needs no more than the accumulators: GROUP AS needs every row,
+/// and a DISTINCT aggregate the values it has taken.
+fn group_steps(agg: &Aggregate) -> Option<GroupSteps> {
+    if agg.group_as.is_some() || agg.aggs.iter().any(|a| a.distinct.is_some()) {
+        return None;
+    }
+    let steps = agg.aggs.iter().zip(0..).flat_map(|(a, input)| {
+        let steps = a.steps.iter();
+        steps.map(move |&(func, accum)| (func, accum - agg.accums.start, input))
+    });
+    Some(GroupSteps {
+        width: agg.accums.len() as u16,
+        steps: steps.collect(),
+    })
+}
+
 /// The operators of a hash join's inner side, and its key.
 fn join_parts(input: &Op) -> Result<(&Project, &Filter, &JoinKey)> {
     if let Op::Project(project) = input {
@@ -1612,6 +1843,16 @@ fn cursors(op: &Op) -> Vec<u16> {
         Op::Distinct(distinct) => cursors(&distinct.input),
         Op::SetOperator(set_op) => set_op.inputs.iter().flat_map(cursors).collect(),
         Op::Batch(batch) => cursors(&batch.input),
+    }
+}
+
+/// Whether a join in `op`, a part of a FROM clause, is a hash join.
+fn has_hash_join(op: &Op) -> bool {
+    match op {
+        Op::Join(join) => {
+            join.hash.is_some() || has_hash_join(&join.left) || has_hash_join(&join.right)
+        }
+        _ => false,
     }
 }
 
@@ -1656,6 +1897,7 @@ mod tests {
             subqueries: vec![subquery(None), subquery(Some(0))],
             hash_tables: 0,
             joins: 0,
+            row_joins: 0,
             batches: 0,
         };
         let mut emitter = Emitter::new(&query, EvaluationMode::Permissive);

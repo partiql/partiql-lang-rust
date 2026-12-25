@@ -1,3 +1,4 @@
+use crate::kernel::Comparison;
 use crate::string_graph::StringGraphTypes;
 use crate::types::GraphTypes;
 use partiql_graph_store::ElemKind;
@@ -87,6 +88,22 @@ pub enum ValueFilter {
     Always,
     /// True when every expression is true, tested in order.
     Filter(Box<[FilterId]>),
+    /// The WHERE of a series of steps whose one expression only compares properties: the
+    /// expression, and the comparisons it is the `AND` of. An evaluator may answer it from them
+    /// ([`GraphHost::property`](crate::GraphHost::property)), without the engine that compiled
+    /// it. It stands only as the filter of a [`PathPatternMatch::Concat`].
+    Compare(FilterId, Box<[Comparison]>),
+}
+
+impl ValueFilter {
+    /// The expressions that must be true, in order.
+    pub fn exprs(&self) -> &[FilterId] {
+        match self {
+            ValueFilter::Always => &[],
+            ValueFilter::Filter(exprs) => exprs,
+            ValueFilter::Compare(expr, _) => std::slice::from_ref(expr),
+        }
+    }
 }
 
 /// A plan specification for node label & value filtering.
@@ -168,7 +185,9 @@ pub enum PathPatternMatch<GT: GraphTypes> {
     /// query that removes duplicate rows anyway. The evaluator may keep one path per
     /// pair of endpoints, found by a reachability search, where that search gives the same
     /// pairs as matching every path. Elsewhere it matches every path, as for
-    /// [`Self::Group`]. The planner proves that nothing reads the rest of the match.
+    /// [`Self::Group`]. The planner proves that nothing reads the rest of the match, not even the
+    /// length of the path: an evaluator that builds only the ends gives a path of one edge for
+    /// any longer one.
     Reach(PathGroup<GT>),
 }
 
