@@ -712,7 +712,7 @@ impl<'q> Emitter<'q> {
     // Each side of a join is reopened for every row of the side it is nested in, so a
     // lateral right side (`FROM t, t.arr x`) sees the current left row.
     //
-    // TODO: in a FULL JOIN or a join without an equality, a side that does not read the other
+    // TODO: in a join without an equality, a side that does not read the other
     // side is recomputed on every pass. Keep its rows instead, as `emit_candidates` does. That
     // also keeps nondeterministic or remote sources (`curl()`, `exec()`, plugins) from being re-read.
     fn emit_join(&mut self, join: &'q Join, row: Row<'_, 'q>) -> Result<()> {
@@ -733,7 +733,7 @@ impl<'q> Emitter<'q> {
         if join.hash.is_some() {
             let sub = self.emit_subroutine(join.ret, row)?;
             return self.emit_op(&join.left, &mut |e| {
-                e.emit_candidates(join, &join.right, &mut |e| {
+                e.emit_candidates(join, join.hash.as_ref(), &join.right, &mut |e| {
                     e.asm.gosub(join.ret, sub);
                     Ok(())
                 })
@@ -783,16 +783,15 @@ impl<'q> Emitter<'q> {
     /// ```
     fn emit_full_join(&mut self, join: &'q Join, row: Row<'_, 'q>) -> Result<()> {
         let sub = self.emit_subroutine(join.ret, row)?;
-        self.emit_preserving(join, &join.left, &join.right, sub)?;
+        self.emit_preserving(join, &join.left, without_batch(&join.right), sub)?;
         self.emit_op(&join.right, &mut |e| {
             let (found, next) = (e.asm.label(), e.asm.label());
-            e.emit_op(&join.left, &mut |e| {
-                e.emit_if(join.on.as_ref(), &mut |e| {
-                    e.asm.jump(found);
-                    Ok(())
-                })
+            let left = without_batch(&join.left);
+            e.emit_candidates(join, join.back.as_ref(), left, &mut |e| {
+                e.asm.jump(found);
+                Ok(())
             })?;
-            e.emit_null(&join.left)?;
+            e.emit_null(left)?;
             e.asm.gosub(join.ret, sub);
             e.asm.jump(next);
             // Stopping at a match leaves the left side's cursors open
@@ -823,7 +822,7 @@ impl<'q> Emitter<'q> {
     ) -> Result<()> {
         self.emit_op(kept, &mut |e| {
             e.asm.load_const(join.matched, ValueOwned::Bool(false))?;
-            e.emit_candidates(join, other, &mut |e| {
+            e.emit_candidates(join, join.hash.as_ref(), other, &mut |e| {
                 e.asm.load_const(join.matched, ValueOwned::Bool(true))?;
                 e.asm.gosub(join.ret, sub);
                 Ok(())
@@ -865,9 +864,15 @@ impl<'q> Emitter<'q> {
     ///
     ///   keep: <key>; RowJoinKeep; Jump next
     /// ```
-    fn emit_candidates(&mut self, join: &'q Join, other: &'q Op, row: Row<'_, 'q>) -> Result<()> {
+    fn emit_candidates(
+        &mut self,
+        join: &'q Join,
+        plan: Option<&'q RowJoinPlan>,
+        other: &'q Op,
+        row: Row<'_, 'q>,
+    ) -> Result<()> {
         let on = join.on.as_ref();
-        let Some(plan) = &join.hash else {
+        let Some(plan) = plan else {
             return self.emit_op(other, &mut |e| e.emit_if(on, row));
         };
         let (join, target) = (plan.id, 0);
@@ -1844,6 +1849,14 @@ fn cursors(op: &Op) -> Vec<u16> {
         Op::Distinct(distinct) => cursors(&distinct.input),
         Op::SetOperator(set_op) => set_op.inputs.iter().flat_map(cursors).collect(),
         Op::Batch(batch) => cursors(&batch.input),
+    }
+}
+
+/// A side of a FULL JOIN, without the batch that keeps its rows.
+fn without_batch(side: &Op) -> &Op {
+    match side {
+        Op::Batch(batch) => &batch.input,
+        side => side,
     }
 }
 

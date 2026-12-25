@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-vm (EXPERIMENTAL): `FULL JOIN` with an equality in the `ON` uses a hash join, as the other joins do ([#YYYY](https://github.com/partiql/partiql-lang-rust/pull/YYYY)).
 - partiql-vm (EXPERIMENTAL): `FROM t, s WHERE t.a = s.a` uses a hash join, as `JOIN ... ON` does ([#XXXX](https://github.com/partiql/partiql-lang-rust/pull/XXXX)).
 - *BREAKING* partiql-vm (EXPERIMENTAL): a NULL and a MISSING inside a list, bag or struct are one value: `[NULL] = [MISSING]` is true, and `DISTINCT` over `[NULL]` and `[MISSING]` gives one row ([#1031](https://github.com/partiql/partiql-lang-rust/pull/1031)).
 - partiql-vm (EXPERIMENTAL): `ORDER BY` with a `LIMIT` drops rows that cannot be in the result as it reads them, when it can, so it keeps fewer rows. Results are unchanged ([#1028](https://github.com/partiql/partiql-lang-rust/pull/1028)).

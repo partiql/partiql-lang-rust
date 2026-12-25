@@ -1243,9 +1243,9 @@ the query's graph matching passed its limit of 40 units of work (max_graph_bindi
 ```
 
 `partiql-vm` spends less for an `EXISTS` or `IN` whose subquery's `WHERE` has an equality with the
-outer row, and for a `LEFT`, `INNER` or `RIGHT JOIN` whose `ON` is an equality of its two sides, or an
-`AND` with one. `FROM a, b WHERE a.x = b.y` counts too. It reads the inner side a few times and keeps
-its keys or rows. Such a query can finish on the VM where it reaches the limit on `partiql-eval`.
+outer row, and for a join whose `ON` is an equality of its two sides, or an `AND` with one. `FROM a, b
+WHERE a.x = b.y` counts too. It reads the inner side a few times and keeps its keys or rows. Such a
+query can finish on the VM where it reaches the limit on `partiql-eval`.
 
 A query whose only aggregates are `COUNT(*)` or `COUNT` of a literal that is not `NULL` or
 `MISSING`, over a single `GRAPH_TABLE` `FROM` item with no `AT`, no outer `WHERE`, no `GROUP BY`

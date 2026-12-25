@@ -254,6 +254,12 @@ const FROM_QUERIES: &[&str] = &[
     "SELECT VALUE [t.id, r.id] FROM t INNER JOIN r ON <on>r.k = t.k<no>",
     "SELECT * FROM t LEFT JOIN r ON <on>t.k = r.k<no>",
     "SELECT VALUE [t, r] FROM t LEFT JOIN r ON <on>t.v = r.v<no>",
+    "SELECT VALUE [t.id, r.id] FROM t FULL JOIN r ON <on>t.k = r.k<no>",
+    "SELECT * FROM t FULL JOIN r ON <on>r.v = t.v<no>",
+    "SELECT VALUE [t.id, r.id] FROM t FULL JOIN r ON <on>r.v > 1 AND t.id > 2 AND t.k = r.k AND r.id > t.v<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t FULL JOIN r ON <on>t.k = r.k<no> FULL JOIN s ON <on>s.v = r.v<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t LEFT JOIN (r FULL JOIN s ON <on>r.v = s.v<no>) ON <on>t.k = r.k<no>",
+    "SELECT VALUE [t.id, r.id] FROM t FULL JOIN r ON <on>t.k = r.k AND 1 / (r.id - t.id) < 9<no>",
     // Other conditions, before and after the key
     "SELECT VALUE [t.id, r.id] FROM t LEFT JOIN r ON <on>t.k = r.k AND r.id > t.v<no>",
     "SELECT VALUE [t.id, r.id] FROM t JOIN r ON <on>t.k = r.k AND r.id > t.v AND t.id < 9<no>",
@@ -266,7 +272,7 @@ const FROM_QUERIES: &[&str] = &[
     "SELECT VALUE [t.id, r.id, s.id] FROM t LEFT JOIN r ON <on>t.k = r.k<no> JOIN s ON <on>s.v = t.v<no> LIMIT 40",
     "SELECT VALUE [t.id, r.id, s.id] FROM t LEFT JOIN (r JOIN s ON <on>r.v = s.v<no>) ON <on>t.k = r.k<no>",
     "SELECT VALUE [t.id, r.id, s.id] FROM t RIGHT JOIN r ON <on>t.k = r.k<no> RIGHT JOIN s ON <on>s.v = r.v AND s.id > t.v<no>",
-    "SELECT VALUE [t.id, r.id, s.id] FROM (t LEFT JOIN r ON <on>t.k = r.k<no>) FULL JOIN s ON s.v = r.v",
+    "SELECT VALUE [t.id, r.id, s.id] FROM (t LEFT JOIN r ON <on>t.k = r.k<no>) FULL JOIN s ON <on>s.v = r.v<no>",
     "SELECT VALUE [t.id, r.id, a.k] FROM t LEFT JOIN r ON <on>t.k = r.k<no>, r.arr AS a",
     "SELECT VALUE [t.id, a.k, i, r.id] FROM t, t.arr AS a AT i LEFT JOIN r ON <on>r.k = a.k<no>",
     "SELECT VALUE [t.id, x.v, x.n] FROM t LEFT JOIN (SELECT r.v AS v, COUNT(*) AS n FROM r GROUP BY r.v) AS x \
@@ -477,7 +483,7 @@ fn the_plan_has_a_join_only_where_it_can_be_one() {
         "SELECT 1 FROM t WHERE t.k IN (SELECT VALUE r.k FROM r WHERE r.k < t.k)",
         "SELECT 1 FROM t WHERE t.k IN (SELECT VALUE r.k + t.v FROM r WHERE r.k = t.k)",
         "SELECT 1 FROM t WHERE COLL_COUNT(SELECT VALUE 1 FROM r) IN (SELECT VALUE r.k FROM r)",
-        // In a FROM clause: no equality of the two sides, one side that reads the other, and FULL JOIN
+        // In a FROM clause: no equality of the two sides, and one side that reads the other
         "SELECT 1 FROM t LEFT JOIN r ON r.k < t.k",
         "SELECT 1 FROM t LEFT JOIN r ON r.k = 1",
         "SELECT 1 FROM t LEFT JOIN r ON r.k + t.k = t.v AND r.k = t.k",
@@ -485,7 +491,6 @@ fn the_plan_has_a_join_only_where_it_can_be_one() {
         "SELECT 1 FROM t LEFT JOIN r ON r.k = t.k OR r.k = 2",
         "SELECT 1 FROM t AS o LEFT JOIN (SELECT r.k AS k FROM r WHERE r.v = o.v) AS x ON x.k = o.k",
         "SELECT 1 FROM t AS o INNER JOIN o.arr AS x ON x.k = o.k",
-        "SELECT 1 FROM t FULL JOIN r ON r.k = t.k",
         // In a WHERE: the row of a later source is read first, or not at all if no pair is left
         "SELECT 1 FROM t, r WHERE r.k < t.k",
         "SELECT 1 FROM t, r WHERE r.k = 1 AND t.k = 1",

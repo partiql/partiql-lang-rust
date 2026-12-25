@@ -1,5 +1,5 @@
-//! Hash joins of a FROM clause: what a LEFT, RIGHT or INNER JOIN with an equality in its ON keeps, so that
-//! it reads one side a few times rather than once per row of the other. `plan::row_join_run` runs them.
+//! Hash joins of a FROM clause: what a join with an equality in its ON keeps, so that it reads one
+//! side a few times rather than once per row of the other. `plan::row_join_run` runs them.
 //!
 //! The *kept* side gives the outer loop, and the *other* side is read for each of its rows. A join first
 //! keeps the other side's rows by their keys. Once they pass its share of the memory limit, a
@@ -13,6 +13,9 @@
 //!
 //! For `FROM t, s WHERE t.a = s.a`, the WHERE takes the place of the ON. If there are more sources, the joins
 //! before the last look for an equality in it too, and the last one evaluates it.
+//!
+//! A FULL JOIN is two of these: a LEFT JOIN, then a pass that keeps the right side and drops the rows that
+//! have a match.
 
 use crate::arena::{Arena, ArenaMark, SlotId};
 use crate::compare;

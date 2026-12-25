@@ -310,7 +310,10 @@ pub(crate) enum Open {
 /// A nested-loop join of `left` and `right` on `on` (none for CROSS JOIN).
 pub(crate) struct Join {
     pub(crate) kind: JoinType,
+    /// Runs the join as a hash join. A side it keeps is a [`Batch`].
     pub(crate) hash: Option<RowJoinPlan>,
+    /// A FULL JOIN with `hash` runs as a LEFT JOIN by `hash`, then looks each right row up by this.
+    pub(crate) back: Option<RowJoinPlan>,
     pub(crate) left: Op,
     pub(crate) right: Op,
     pub(crate) on: Option<Cond>,
@@ -1568,26 +1571,37 @@ impl<'a> Lowerer<'a> {
             .transpose()?;
         let hash = match (join.on, filter) {
             _ if is_lateral => None,
-            (Some(on), _) => self.row_join(join, on, &resolver, &[])?,
+            (Some(on), _) => self.row_join(join, join.kind, on, &resolver, &[])?,
             (None, Some(filter)) => {
                 let own = [join.left.registers(), join.right.registers()].concat();
                 let regs = filter.regs.iter().copied();
                 let later: Vec<_> = regs.filter(|reg| !own.contains(reg)).collect();
-                self.row_join(join, filter.condition, filter.names, &later)?
+                self.row_join(join, join.kind, filter.condition, filter.names, &later)?
             }
             (None, None) => None,
         };
-        let (left_op, right_op) = match &hash {
-            None => (left_op, right_op),
-            Some(plan) if join.kind == JoinType::Right => {
-                let kept = plan.kept_side(right_op, join.right.registers());
-                (left_op, kept)
+        let back = match (join.kind, join.on, &hash) {
+            (JoinType::Full, Some(on), Some(_)) => {
+                self.row_join(join, JoinType::Right, on, &resolver, &[])?
             }
-            Some(plan) => (plan.kept_side(left_op, join.left.registers()), right_op),
+            _ => None,
+        };
+        let (keeps_left, keeps_right) = match join.kind {
+            JoinType::Right => (None, hash.as_ref()),
+            _ => (hash.as_ref(), back.as_ref()),
+        };
+        let left_op = match keeps_left {
+            Some(plan) => plan.kept_side(left_op, join.left.registers()),
+            None => left_op,
+        };
+        let right_op = match keeps_right {
+            Some(plan) => plan.kept_side(right_op, join.right.registers()),
+            None => right_op,
         };
         Ok(Op::Join(Box::new(Join {
             kind: join.kind,
             hash,
+            back,
             left: left_op,
             right: right_op,
             on,
@@ -1604,21 +1618,21 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// How the join of `join`, whose ON is `on`, runs as a hash join, if it can: `on` is an equality between
-    /// its two sides or an `AND` with one. Each condition before the equality reads one side at most, and
+    /// How the join of `join` runs as a hash join, if it can, as a join of `kind` whose ON is `on`: an equality
+    /// between its two sides or an `AND` with one. Each condition before the equality reads one side at most, and
     /// none reads the registers `later`, which have no row yet. For a join without an ON, `on` is the WHERE.
     fn row_join(
         &mut self,
         join: &JoinLayout<'_>,
+        kind: JoinType,
         on: &ValueExpr,
         names: &ResolverKind,
         later: &[SlotId],
     ) -> Result<Option<RowJoinPlan>> {
         let (left, right) = (join.left.registers(), join.right.registers());
-        let (kept, other) = match join.kind {
-            JoinType::Inner | JoinType::Left => (left, right),
+        let (kept, other) = match kind {
             JoinType::Right => (right, left),
-            JoinType::Full => return Ok(None),
+            JoinType::Inner | JoinType::Left | JoinType::Full => (left, right),
         };
         let mut conditions = vec![];
         let mut rest = on;
