@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - partiql-vm (EXPERIMENTAL): `FULL JOIN` with an equality in the `ON` uses a hash join, as the other joins do ([#YYYY](https://github.com/partiql/partiql-lang-rust/pull/YYYY)).
 - partiql-vm (EXPERIMENTAL): `FROM t, s WHERE t.a = s.a` uses a hash join, as `JOIN ... ON` does ([#XXXX](https://github.com/partiql/partiql-lang-rust/pull/XXXX)).
-- *BREAKING* partiql-vm (EXPERIMENTAL): a NULL and a MISSING inside a list, bag or struct are one value: `[NULL] = [MISSING]` is true, and `DISTINCT` over `[NULL]` and `[MISSING]` gives one row ([#1031](https://github.com/partiql/partiql-lang-rust/pull/1031)).
+- *BREAKING* partiql-vm (EXPERIMENTAL): a NULL and a MISSING are one value for `DISTINCT`, `GROUP BY` and set operations, and inside a list or bag for `=`, `<=` and the like: `[NULL] = [MISSING]` is true ([#1031](https://github.com/partiql/partiql-lang-rust/pull/1031)).
+- partiql-value, partiql-vm (EXPERIMENTAL): loading a graph with `GraphBuilder` takes less time and memory. So does reading a stored graph in pqlite ([#1032](https://github.com/partiql/partiql-lang-rust/pull/1032)).
 - partiql-vm (EXPERIMENTAL): `ORDER BY` with a `LIMIT` drops rows that cannot be in the result as it reads them, when it can, so it keeps fewer rows. Results are unchanged ([#1028](https://github.com/partiql/partiql-lang-rust/pull/1028)).
 - partiql-vm (EXPERIMENTAL): `LEFT`, `INNER` and `RIGHT JOIN` with an equality in the `ON`, and `IN` over a subquery, use a hash join, so one side is read a few times, not once per row ([#1024](https://github.com/partiql/partiql-lang-rust/pull/1024)).
 - partiql-vm (EXPERIMENTAL): `GROUP BY` over many rows aggregates them as it reads them when enough keys repeat, so it no longer keeps every row. Results and their order are unchanged ([#1012](https://github.com/partiql/partiql-lang-rust/pull/1012)).
@@ -328,6 +329,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
+- pqlite (EXPERIMENTAL): a statement reads all its tables, and the graphs built from them, in one snapshot. A write by another process in between could change its result ([#1033](https://github.com/partiql/partiql-lang-rust/pull/1033)).
 - pqlite (EXPERIMENTAL): a database closes with its last session. On macOS each new file left two of the system's semaphores behind until a restart ([#1027](https://github.com/partiql/partiql-lang-rust/pull/1027)).
 - pqlite (EXPERIMENTAL): the graph page names lit nodes that have others close by, and messages say `1 row`, not `1 rows` ([#1026](https://github.com/partiql/partiql-lang-rust/pull/1026)).
 - *BREAKING* partiql-eval: `IN` compares as `=` does, so `1.0 IN (1)` is true. `=` and `<>` treat NaN as partiql-vm does: equal to nothing at the top level, and to NaN inside a collection ([#1021](https://github.com/partiql/partiql-lang-rust/pull/1021)).

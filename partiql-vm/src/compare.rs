@@ -437,7 +437,9 @@ pub(crate) fn number_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Option<Option<Or
 /// them as equivalent (`distinguishNullMissing` is false): they are one value for `=` between
 /// collections, `IN`, GROUP BY, DISTINCT and the set operations. GROUP BY, DISTINCT and UNION keep
 /// the first of them, and INTERSECT the right side's. An attribute that is MISSING is absent, so
-/// `{'a': NULL}` does not equal `{}`.
+/// `{'a': NULL}` does not equal `{}`. The conformance test
+/// `equalListDifferentTypesWithNullMissingEquivalenceTrue` expects this of `=`, with a TODO that
+/// finds no support for it in the specification.
 ///
 /// Two others differ. partiql-eval's `=` agrees, but its GROUP BY, DISTINCT and set operations keep
 /// `[NULL]` and `[MISSING]` apart (`partiql_value`'s `canonical`). PartiQL Kotlin turns a MISSING
@@ -1309,7 +1311,7 @@ mod tests {
     }
 
     #[test]
-    fn eqg_tells_values_apart_as_the_spec_does() {
+    fn eqg_tells_values_apart() {
         let arena = Arena::default();
         let same = |a: ValueRef<'_>, b: ValueRef<'_>| assert!(eqg(&a, &b), "{a:?} eqg {b:?}");
         let apart = |a: ValueRef<'_>, b: ValueRef<'_>| assert!(!eqg(&a, &b), "{a:?} vs {b:?}");

@@ -304,7 +304,8 @@ fn main() {
             clap_complete::generate(shell, &mut command, bin_name, &mut std::io::stdout());
         }
     }
-    // The REPL ends without an error, also then
+    // The REPL can stop on a closed pipe without failing. Each arm has dropped its session by now, so
+    // the database is closed
     if nothing_reads() {
         std::process::exit(SIGPIPE_STATUS);
     }
@@ -623,45 +624,43 @@ fn home_dir() -> Option<std::path::PathBuf> {
     std::env::home_dir()
 }
 
-fn print_help() {
-    println!("PartiQL REPL: available commands");
-    println!("  .help         Show this help message");
-    println!("  .tables       List the tables");
-    println!("  .schema       Show the columns of every table; `.schema t` shows those of t");
-    println!("  .graphs       Show the definition of every property graph");
-    println!("  .budget       Show the graph work budget per statement; `.budget N` sets it,");
-    println!("                up to the cap (--max-query-budget)");
-    println!("  .match-work   Show the graph match limit per statement; `.match-work N` sets it,");
-    println!(
-        "                up to its cap (--max-query-budget, but at least {DEFAULT_MAX_MATCH_WORK})"
-    );
-    println!("  .graph        Show a property graph in the browser and light up what each query");
-    println!("                matches; `.graph NAME` picks one, `.graph off` stops the page,");
-    println!(
-        "                and `--no-open` only prints its address. A graph named off is \"off\""
-    );
-    println!("  .quit         Exit the REPL (alias: .exit)");
-    println!("  .exit         Exit the REPL (alias: .quit)");
-    println!("help, exit and quit work without the dot too, on a line of their own.");
-    println!();
-    println!("To run a query, type any PartiQL statement ending in ';' and press Enter.");
-    println!(
-        "Statements that write need a database file: CREATE TABLE t [AS (query)], INSERT INTO t,"
-    );
-    println!("UPDATE t SET a = 1 [WHERE ...], DELETE FROM t [WHERE ...], DROP TABLE t, and CREATE");
-    println!("and DROP PROPERTY GRAPH. UPDATE and DELETE without WHERE change every row.");
-    println!("Several ';'-separated statements in one entry run in order; the first");
-    println!("failing statement stops the rest of that entry. Ctrl-C stops the statement that");
-    println!("runs, and what it wrote is undone.");
-    println!("Available table functions:");
-    println!("  mem(rows, cols)       — sequential integer data");
-    println!("  read(path)            — read JSON, Ion, CSV or TSV from a file");
-    println!("  read(path, options)   — the same, as in read('a.txt', {{'type': 'csv', 'delimiter': ';'}})");
-    println!("  stdin()               — read Ion or JSON from stdin");
-    println!("  exec(command)         — run `sh -c <command>`, read its stdout");
-    println!("  curl(url)             — HTTP GET, read the response body");
-    println!();
-    println!("Example: SELECT t.a, t.b FROM mem(100, 2) t LIMIT 5;");
+fn print_help(stdout: &mut dyn Write) -> std::io::Result<()> {
+    write!(
+        stdout,
+        r#"PartiQL REPL: available commands
+  .help         Show this help message
+  .tables       List the tables
+  .schema       Show the columns of every table; `.schema t` shows those of t
+  .graphs       Show the definition of every property graph
+  .budget       Show the graph work budget per statement; `.budget N` sets it,
+                up to the cap (--max-query-budget)
+  .match-work   Show the graph match limit per statement; `.match-work N` sets it,
+                up to its cap (--max-query-budget, but at least {DEFAULT_MAX_MATCH_WORK})
+  .graph        Show a property graph in the browser and light up what each query
+                matches; `.graph NAME` picks one, `.graph off` stops the page,
+                and `--no-open` only prints its address. A graph named off is "off"
+  .quit         Exit the REPL (alias: .exit)
+  .exit         Exit the REPL (alias: .quit)
+help, exit and quit work without the dot too, on a line of their own.
+
+To run a query, type any PartiQL statement ending in ';' and press Enter.
+Statements that write need a database file: CREATE TABLE t [AS (query)], INSERT INTO t,
+UPDATE t SET a = 1 [WHERE ...], DELETE FROM t [WHERE ...], DROP TABLE t, and CREATE
+and DROP PROPERTY GRAPH. UPDATE and DELETE without WHERE change every row.
+Several ';'-separated statements in one entry run in order; the first
+failing statement stops the rest of that entry. Ctrl-C stops the statement that
+runs, and what it wrote is undone.
+Available table functions:
+  mem(rows, cols)       — sequential integer data
+  read(path)            — read JSON, Ion, CSV or TSV from a file
+  read(path, options)   — the same, as in read('a.txt', {{'type': 'csv', 'delimiter': ';'}})
+  stdin()               — read Ion or JSON from stdin
+  exec(command)         — run `sh -c <command>`, read its stdout
+  curl(url)             — HTTP GET, read the response body
+
+Example: SELECT t.a, t.b FROM mem(100, 2) t LIMIT 5;
+"#
+    )
 }
 
 enum MetaOutcome {
@@ -792,10 +791,7 @@ fn handle_meta_command(
     let bare = words.clone().next().is_none();
     match first {
         ".quit" | ".exit" if bare => MetaOutcome::Quit,
-        ".help" if bare => {
-            print_help();
-            MetaOutcome::Handled
-        }
+        ".help" if bare => report(print_help(stdout).map_err(Into::into), stderr),
         ".graph" => {
             let rest = input.strip_prefix(first).unwrap_or_default();
             graph_command(session, viewer, rest, stdout, stderr)
