@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::aggregate;
@@ -1374,27 +1375,16 @@ impl<'vm> QueryIterator<'vm> {
                         }
                     }
                     if let Some(steps) = steps {
-                        let key = *key_reg as usize..*key_reg as usize + group_keys;
-                        for (reg, key) in (start..).zip(key.clone()) {
-                            regs[key] = match eqg_key(regs[reg], &banks[1]) {
-                                Ok(key) => key,
-                                Err(e) => return Some(Err(e)),
-                            };
-                        }
-                        for reg in &mut regs[start + group_keys..start + count] {
-                            *reg = match variant::lower(*reg, &banks[1]) {
-                                Ok(value) => value,
-                                Err(e) => return Some(Err(e)),
-                            };
-                        }
                         let stepping = Stepping {
                             steps,
                             strict: self.vm.compiled.mode == EvaluationMode::Strict,
                             copy,
                         };
-                        let inputs = &regs[start + group_keys..start + count];
-                        if sorter.aggregate(&regs[key], (inputs, weight), &stepping) {
-                            continue;
+                        let row = start..start + count;
+                        match aggregate_row(sorter, &stepping, weight, regs, row, *key_reg, banks) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(e) => return Some(Err(e)),
                         }
                     }
                     sorter.set_weight(weight);
@@ -1900,6 +1890,32 @@ pub(crate) fn copy_static(value: ValueRef<'_>, bank: &Arena) -> ValueRef<'static
     // Safety: the bank outlives the values its owner keeps, which are dropped when it is
     // reset; the same contract as the sorter's records.
     unsafe { std::mem::transmute::<ValueRef<'_>, ValueRef<'static>>(copied) }
+}
+
+/// GROUP BY: make the `eqg` keys of the row in registers `row` in those from `key_reg`, and aggregate the row into its
+/// group if that has a record. Gives whether it did.
+// Keep this out of line. Inlined, its locals enlarge the frame of the dispatch loop, which slows every query, also one
+// without a GROUP BY.
+#[inline(never)]
+fn aggregate_row<'a, C: Fn(ValueRef<'_>) -> ValueRef<'static>>(
+    sorter: &mut Sorter,
+    stepping: &Stepping<'_, C>,
+    weight: i64,
+    regs: &mut [ValueRef<'a>],
+    row: Range<usize>,
+    key_reg: u16,
+    banks: &'a [Arena],
+) -> Result<bool> {
+    let (keys, scratch) = (sorter.group_key_fields(), &banks[1]);
+    let inputs = row.start + keys..row.end;
+    let key = usize::from(key_reg)..usize::from(key_reg) + keys;
+    for (reg, key) in row.zip(key.clone()) {
+        regs[key] = eqg_key(regs[reg], scratch)?;
+    }
+    for reg in &mut regs[inputs.clone()] {
+        *reg = variant::lower(*reg, scratch)?;
+    }
+    Ok(sorter.aggregate(&regs[key], (&regs[inputs], weight), stepping))
 }
 
 /// Copy a ValueRef's data into the given arena bank, returning a new ValueRef
