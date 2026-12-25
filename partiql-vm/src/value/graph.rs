@@ -141,6 +141,18 @@ impl VmGraph {
         SeedIndexes::heap_bytes(self)
     }
 
+    /// Calls `f` with a view of the payload of `elem`, `None` for an element with none, and gives
+    /// what it returns.
+    pub fn with_payload<T>(
+        &self,
+        elem: GElemRef,
+        f: impl FnOnce(Option<&mut ValueView<'_>>) -> T,
+    ) -> T {
+        let arena = Arena::default();
+        let payload = self.payload(elem).map(|v| ValueRef::from_owned(v, &arena));
+        f(payload.map(ValueView::from_ref).as_mut())
+    }
+
     /// Calls `f` with each element's position (the nodes, then the edges) and a view of its
     /// payload, `None` for an element with none, in order. Stops at the first error.
     pub fn visit_payloads<E>(

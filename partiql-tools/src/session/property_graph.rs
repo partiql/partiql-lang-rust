@@ -44,6 +44,7 @@ use crate::row_codec::{
     MAX_CONTAINER_ELEMENTS, MAX_STRING_LEN, TAG_INTEGER, TAG_LIST, TAG_STRING, TAG_TUPLE,
 };
 use crate::session::value::{row_to_columns, TOO_LARGE};
+use crate::session::GraphSettings;
 use crate::storage::{is_system_table, HeedDB, StorageError, PROPERTY_GRAPHS_DB};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -190,14 +191,17 @@ impl StoredGraph {
 /// The names of a database's tables and property graphs, as one read transaction saw them. A
 /// stored definition is planned against it. It has no functions, so a definition that calls a
 /// table function has no plan.
-#[derive(Debug, Default)]
-struct Names {
+#[derive(Debug, Default, Clone)]
+pub(super) struct Names {
     tables: HashSet<String>,
     graphs: HashSet<String>,
 }
 
 impl Names {
-    fn read(db: &HeedDB, rtxn: &heed::RoTxn<'_>) -> std::result::Result<Names, StorageError> {
+    pub(super) fn read(
+        db: &HeedDB,
+        rtxn: &heed::RoTxn<'_>,
+    ) -> std::result::Result<Names, StorageError> {
         Ok(Names {
             tables: db.list_table_names(rtxn)?.into_iter().collect(),
             graphs: db.list_property_graph_names(rtxn)?.into_iter().collect(),
@@ -626,6 +630,50 @@ pub(super) fn build(
         .collect()
 }
 
+/// A property graph as a page beside the shell can have it.
+pub enum GraphNow {
+    Ready(Arc<VmGraph>),
+    /// The session keeps no graph for what the tables hold now, and they have more rows than the
+    /// caller builds one for.
+    Changed,
+    /// The database has no property graph of that name.
+    Gone,
+}
+
+/// The property graph `name`: the kept one if it is still right, or else built here if its tables
+/// have at most `max_rows` rows together. The graph is built as a statement builds it, and kept.
+pub(super) fn now(
+    db: &Arc<HeedDB>,
+    name: &str,
+    graphs: &GraphSettings,
+    max_rows: u64,
+) -> Result<GraphNow> {
+    let cache = graphs.graph_cache();
+    {
+        let rtxn = db.read_txn()?;
+        let Some(row) = db.property_graph_row(&rtxn, name)? else {
+            return Ok(GraphNow::Gone);
+        };
+        let mut source = GraphSource {
+            definition: row.to_vec(),
+            tables: Vec::new(),
+        };
+        let mut rows = 0u64;
+        for table in StoredGraph::decode(row)?.tables {
+            let version = db.table_version(&rtxn, &table)?;
+            rows = rows.saturating_add(version.rows());
+            source.tables.push((table, version));
+        }
+        if rows > max_rows && !cache.has_built(db.id(), name, &source) {
+            return Ok(GraphNow::Changed);
+        }
+    }
+    let id = hash_to_entry_id(name);
+    let read = GraphRead::new(graphs.max_graph_bindings()).with_cache(Arc::clone(cache));
+    let mut built = build(db, &HashSet::from([id]), &Arc::new(read))?;
+    Ok(built.remove(&id).map_or(GraphNow::Gone, GraphNow::Ready))
+}
+
 /// Every row of `table` as `rtxn` sees it. `charge` gets one unit for each started 64 bytes of the
 /// rows, before they are copied.
 fn copy_table(
@@ -788,9 +836,7 @@ fn build_one(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{
-        render_query_text, Commands, DebugFlags, GraphSettings, PqliteSession, RunOutcome,
-    };
+    use crate::session::{render_query_text, Commands, DebugFlags, PqliteSession, RunOutcome};
     use crate::storage::PROPERTY_GRAPH_SCHEMA_VERSION;
     use partiql_json_item::ClockDate;
     use partiql_parser::Parser;

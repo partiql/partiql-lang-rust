@@ -392,6 +392,14 @@ impl GraphCache {
         found
     }
 
+    /// Whether [`GraphCache::get_built`] would find the graph. It changes and counts nothing.
+    pub fn has_built(&self, db: u64, name: &str, source: &GraphSource) -> bool {
+        let name = Arc::from(name);
+        let inner = self.lock();
+        let entry = inner.entries.get(&Key::Built { db, name });
+        entry.is_some_and(|e| matches!(&e.kept, Kept::Built(b) if b.source == *source))
+    }
+
     /// Keeps `built` as the property graph `name` of database `db`, dropping the least recently
     /// used entries to fit the cap. A graph larger than the cap is not kept.
     pub fn insert_built(&self, db: u64, name: &str, built: BuiltGraph) {

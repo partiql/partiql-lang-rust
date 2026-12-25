@@ -1,0 +1,773 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pqlite</title>
+<link rel="icon" href="data:,">
+<style nonce="{{nonce}}">
+:root {
+  color-scheme: light;
+  --page: #faf9f5; --card: #ffffff; --ink: #1f1e1b; --soft: #66635b; --line: #e4e1d8;
+  --edge: #bdb8ab; --accent: #cf4a17; --accent-soft: #fdf0e9;
+  --serif: ui-serif, "New York", Georgia, "Times New Roman", serif;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: grid; grid-template-rows: auto minmax(0, 1fr) auto;
+  background: var(--page); color: var(--ink); font: 16px/1.45 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+header { padding: 26px 210px 8px 32px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 28px; }
+h1 { font: 500 34px/1.15 var(--serif); letter-spacing: -0.01em; margin: 0; overflow-wrap: anywhere; }
+#counts { margin: 0; color: var(--soft); font-variant-numeric: tabular-nums; }
+#legend { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 20px; width: 100%; }
+#legend li { display: flex; align-items: center; gap: 8px; color: var(--soft); }
+#legend svg { width: 14px; height: 14px; }
+main { position: relative; min-height: 0; }
+#graph { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+#graph.held { cursor: grabbing; }
+
+.edge path { fill: none; stroke: var(--edge); stroke-width: 1.5; }
+.edge .hit { stroke: transparent; stroke-width: 14; cursor: pointer; }
+.edge .glow { stroke: var(--accent); stroke-width: 3; opacity: 0; stroke-dasharray: 1; stroke-dashoffset: 1; pointer-events: none; }
+.edge text { font: 500 13px var(--sans); fill: var(--ink); text-anchor: middle; paint-order: stroke; stroke: var(--page); stroke-width: 5px; stroke-linejoin: round; opacity: 0; pointer-events: none; }
+.edge:hover text, .edge.open text { opacity: 1; }
+.edge:hover .line, .edge.open .line { stroke: var(--ink); }
+.edge .line, .edge text { transition: opacity .25s, stroke .15s; }
+.node { cursor: pointer; outline: none; }
+.node .box, .node text, .node .glyph { transition: opacity .25s, stroke .2s, fill .2s; }
+.node .box { fill: var(--card); stroke: var(--line); stroke-width: 1.25; }
+.node text { font: 500 15px var(--sans); fill: var(--ink); }
+.node.dot text { font-size: 13px; text-anchor: middle; paint-order: stroke; stroke: var(--page); stroke-width: 4px; stroke-linejoin: round; opacity: 0; pointer-events: none; }
+.node.dot .box { fill: transparent; stroke: transparent; }
+.node.dot.lit .box { stroke-width: 2; }
+.edge.lit .glow.thin { stroke-width: 2; }
+.node.dot.named text, .node.dot:hover text, .node.dot:focus-visible text, .node.dot.open text, .near .node.dot text { opacity: 1; }
+.node:hover .box, .node.open .box { stroke: var(--ink); }
+.node:focus-visible .box { stroke: var(--ink); stroke-width: 2.5; }
+.lights .node:not(.lit) .box, .lights .node:not(.lit) .glyph { opacity: .38; }
+.lights .node:not(.lit):not(.dot) text { opacity: .42; }
+.lights .edge:not(.lit) .line { opacity: .4; }
+.node.lit .box { stroke: var(--accent); stroke-width: 2.5; fill: var(--accent-soft); }
+.edge.lit .glow { opacity: 1; stroke-dashoffset: 0; transition-property: stroke-dashoffset, opacity; transition-timing-function: linear; }
+.node.fresh .box { stroke: var(--ink); stroke-width: 2.5; }
+.moving .edge { opacity: 0; }
+.edge { transition: opacity .2s; }
+
+#zoom { position: absolute; right: 32px; top: 26px; display: flex; gap: 6px; }
+button { font: 500 15px var(--sans); color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 7px 13px; cursor: pointer; }
+button:hover { border-color: var(--soft); }
+button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+button:disabled { color: var(--soft); cursor: default; border-color: transparent; background: none; padding-left: 0; }
+#zoom button { width: 36px; height: 36px; padding: 0; }
+#zoom #fit { width: auto; padding: 0 12px; }
+
+#details {
+  position: absolute; right: 24px; top: 8px; bottom: 14px; width: 330px; overflow: auto; height: fit-content; max-height: calc(100% - 22px);
+  background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 20px 22px; box-shadow: 0 8px 30px rgb(31 30 27 / .08);
+}
+#details h2 { font: 500 23px/1.25 var(--serif); margin: 0 36px 2px 0; overflow-wrap: anywhere; outline: none; }
+#details p { margin: 0 0 12px; color: var(--soft); }
+#details dl { margin: 0 0 14px; }
+#details dt { color: var(--soft); font-size: 14px; }
+#details dd { margin: 0 0 9px; overflow-wrap: anywhere; white-space: pre-wrap; max-height: 9em; overflow: auto; }
+#close { position: absolute; right: 14px; top: 14px; border: 0; padding: 4px 9px; font-size: 20px; line-height: 1; background: none; }
+
+footer { margin: 0 24px 22px; padding: 16px 22px 14px; background: var(--card); border: 1px solid var(--line); border-radius: 16px; }
+#query { margin: 0 0 8px; font: 15px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 6em; overflow: auto; }
+#result { margin: 0; font-weight: 550; font-variant-numeric: tabular-nums; }
+#result .mark { color: var(--accent); }
+#times, #note { margin: 2px 0 0; color: var(--soft); font-variant-numeric: tabular-nums; }
+#error { margin: 0; color: #a3231f; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 6em; overflow: auto; font: 14px/1.5 var(--mono); }
+#empty { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; padding: 24px; }
+#empty p { margin: 0 0 8px; font: 500 26px/1.3 var(--serif); }
+#empty code { font: 15px var(--mono); color: var(--soft); }
+#stopped { background: var(--ink); color: #fff; border-radius: 999px; padding: 3px 14px; }
+#said { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+@media (max-width: 860px) {
+  header { padding: 20px 170px 6px 24px; }
+  h1 { font-size: 30px; }
+  footer { margin: 0 16px 16px; padding: 14px 18px 12px; }
+  #zoom { right: 16px; top: 20px; }
+  #details { right: 16px; width: 300px; }
+}
+@media (max-height: 620px) { #query { max-height: 3em; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+@media (forced-colors: active) { .node.lit .box, .edge .glow { stroke: Highlight; } }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="name">pqlite</h1>
+  <p id="counts"></p>
+  <div id="stopped" role="alert" hidden>pqlite has stopped</div>
+  <ul id="legend" aria-label="Labels"></ul>
+  <div id="zoom" role="group" aria-label="Zoom">
+    <button id="in" aria-label="Zoom in">+</button><button id="out" aria-label="Zoom out">&minus;</button><button id="fit">Fit</button>
+  </div>
+</header>
+<main>
+  <svg id="graph" role="group" aria-label="Graph. Arrow keys move between nodes, Enter opens one.">
+    <defs>
+      <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path d="M1 1 9 5 1 9z" fill="#a8a294"/></marker>
+      <marker id="arrow-lit" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto"><path d="M1 1 9 5 1 9z" fill="#cf4a17"/></marker>
+    </defs>
+    <g id="view"><g id="edges"></g><g id="nodes"></g></g>
+  </svg>
+  <div id="empty"><p>Waiting for a property graph</p><code>CREATE PROPERTY GRAPH ...</code></div>
+  <aside id="details" aria-labelledby="title" hidden>
+    <button id="close" aria-label="Close">&times;</button>
+    <h2 id="title" tabindex="-1"></h2>
+    <p id="kind"></p>
+    <dl id="properties"></dl>
+    <button id="more"></button>
+  </aside>
+</main>
+<footer hidden>
+  <pre id="query"></pre>
+  <p id="result"></p>
+  <p id="error" hidden></p>
+  <p id="times"></p>
+  <p id="note"></p>
+</footer>
+<div id="said" role="status"></div>
+<script nonce="{{nonce}}">
+'use strict';
+// Every text from the database goes into the page with textContent or setAttribute.
+const $ = id => document.getElementById(id);
+const SVG = 'http://www.w3.org/2000/svg';
+const COLORS = ['#257de0', '#00a582', '#c98a00', '#d9639a', '#5a8f29', '#6a4ce2'];
+const OTHER = '#8a867b';
+// Each label also has a shape, so that color is not the only sign
+const SHAPES = [
+  'M-6 0a6 6 0 1 0 12 0a6 6 0 1 0-12 0', 'M-5-5h10v10h-10z', 'M0-7 7 0 0 7-7 0z',
+  'M0-6.5 6.5 5h-13z', 'M0 6.5-6.5-5h13z', 'M-6-2h4v-4h4v4h4v4h-4v4h-4v-4h-4z'];
+const LAYERED_MOST = 60;      // nodes drawn in layers
+const PAGE_MOST = 400;        // nodes with the neighbors that clicks added
+const SMALLEST = 0.62;        // layers that would shrink below this are drawn with forces
+const STEP_MS = 230, LIGHT_MS = 1200, MOVE_MS = 450;
+const PILL = 36;
+const still = matchMedia('(prefers-reduced-motion: reduce)');
+const number = n => n.toLocaleString('en-US');
+const count = (n, one) => `${number(n)} ${one}${n === 1 ? '' : 's'}`;
+
+let state = null;             // the last event
+let nodes = new Map();        // by number: {n, id, caption, labels, step, x, y, w, g}
+let edges = new Map();        // by number: {e, from, to, labels, directed, step, g}
+let places = new Map();       // by id: where a node was, for the next picture
+let colors = new Map();
+let open = null, current = null, pills = false;
+let camera = {x: 0, y: 0, s: 1}, fitted = true, frame = 0;
+
+function make(name, attributes, parent) {
+  const e = document.createElementNS(SVG, name);
+  for (const k in attributes) e.setAttribute(k, attributes[k]);
+  if (parent) parent.append(e);
+  return e;
+}
+function add(parent, name, text) {
+  const e = document.createElement(name);
+  if (text !== undefined) e.textContent = text;
+  parent.append(e);
+  return e;
+}
+const pen = document.createElement('canvas').getContext('2d');
+function widthOf(text) {
+  pen.font = `500 15px ${getComputedStyle(document.body).fontFamily}`;
+  return pen.measureText(text).width;
+}
+function short(text, most) {
+  const line = text.replace(/\s+/g, ' ');
+  const chars = [...line];
+  return chars.length > most ? chars.slice(0, most - 1).join('') + '…' : line;
+}
+function look(node) {
+  const label = node.labels.find(l => colors.has(l));
+  const i = label === undefined ? -1 : colors.get(label);
+  return i < 0 ? {fill: OTHER, d: SHAPES[0]} : {fill: COLORS[i], d: SHAPES[i]};
+}
+
+// ---- layers: for a small graph with no cycle ----
+
+function layersOf(list, links) {
+  if (list.length > LAYERED_MOST || links.some(l => !l.directed || l.from === l.to)) return null;
+  const left = new Map(list.map(n => [n.n, 0])), outs = new Map(list.map(n => [n.n, []]));
+  for (const l of links) { left.set(l.to, left.get(l.to) + 1); outs.get(l.from).push(l.to); }
+  const order = list.filter(n => !left.get(n.n)).map(n => n.n), layer = new Map(order.map(n => [n, 0]));
+  for (let i = 0; i < order.length; i++) for (const to of outs.get(order[i])) {
+    layer.set(to, Math.max(layer.get(to) || 0, layer.get(order[i]) + 1));
+    left.set(to, left.get(to) - 1);
+    if (!left.get(to)) order.push(to);
+  }
+  if (order.length < list.length) return null;
+  // Each node moves next to the first node it leads to
+  for (const n of order.reverse()) {
+    const to = outs.get(n);
+    if (to.length) layer.set(n, Math.min(...to.map(t => layer.get(t))) - 1);
+  }
+  return layer;
+}
+
+// Places the layers down the page, or across it. Gives each node's place and each edge's bends.
+function layered(list, links, layer, down) {
+  const alone = new Set(list.map(n => n.n));
+  for (const l of links) { alone.delete(l.from); alone.delete(l.to); }
+  const depth = 1 + Math.max(-1, ...list.filter(n => !alone.has(n.n)).map(n => layer.get(n.n)));
+  const rows = [], at = new Map();
+  const put = (row, item) => { (rows[row] ||= []).push(item); return item; };
+  for (const n of list) {
+    const size = down ? n.w : PILL, was = places.get(n.id);
+    const item = {node: n, size, near: [], over: [], under: [], old: was ? (down ? was.x : was.y) : null};
+    at.set(n.n, item);
+    if (!alone.has(n.n)) put(layer.get(n.n), item);
+  }
+  [...alone].forEach((n, i) => put(depth + Math.floor(i / 5), at.get(n)));
+  const bends = new Map();
+  const join = (a, b) => { a.near.push(b); a.under.push(b); b.near.push(a); b.over.push(a); };
+  for (const l of links) {
+    let last = at.get(l.from);
+    const via = [];
+    for (let r = layer.get(l.from) + 1; r < layer.get(l.to); r++) {
+      const bend = put(r, {size: 10, near: [], over: [], under: [], old: null});
+      join(last, bend); via.push(bend); last = bend;
+    }
+    join(last, at.get(l.to));
+    bends.set(l.e, via);
+  }
+  const gap = down ? 26 : 16;
+  const pack = row => {
+    let x = 0;
+    for (const i of row) { i.x = x + i.size / 2; x += i.size + gap; }
+    for (const i of row) i.x -= (x - gap) / 2;
+  };
+  const wish = i => i.near.length ? i.near.reduce((sum, o) => sum + o.x, 0) / i.near.length : i.x;
+  for (const row of rows) {
+    if (row.some(i => i.old !== null)) row.sort((a, b) => (a.old ?? 0) - (b.old ?? 0));
+    pack(row);
+  }
+  for (let turn = 0; turn < 12; turn++) {
+    for (const row of turn % 2 ? rows.toReversed() : rows) {
+      row.forEach(i => { i.wish = wish(i); });
+      row.sort((a, b) => a.wish - b.wish);
+      pack(row);
+    }
+  }
+  for (let turn = 0; turn < 300; turn++) {
+    for (const row of turn % 2 ? rows.toReversed() : rows) {
+      const right = [], left = [];
+      row.forEach((i, k) => {
+        const least = k ? right[k - 1] + (row[k - 1].size + i.size) / 2 + gap : -Infinity;
+        right[k] = Math.max(wish(i), least);
+      });
+      for (let k = row.length - 1; k >= 0; k--) {
+        const most = k < row.length - 1 ? left[k + 1] - (row[k + 1].size + row[k].size) / 2 - gap : Infinity;
+        left[k] = Math.min(wish(row[k]), most);
+      }
+      row.forEach((i, k) => { i.x = (left[k] + right[k]) / 2; });
+    }
+  }
+  // A chain runs straight where its row has the room
+  for (const [side, back] of [['over', 'under'], ['under', 'over']]) {
+    for (const row of side === 'over' ? rows : rows.toReversed()) row.forEach((i, k) => {
+      const [next, more] = i[side];
+      const x = next && !more && next[back].length === 1 ? next.x : i.x;
+      const free = (o, sign) => !o || (x - o.x) * sign >= (o.size + i.size) / 2 + gap;
+      if (free(row[k - 1], 1) && free(row[k + 1], -1)) i.x = x;
+    });
+  }
+  let y = 0;
+  const wide = row => Math.max(...row.filter(i => i.node).map(i => i.node.w), 0);
+  for (const row of rows) {
+    const size = down ? PILL : wide(row);
+    for (const i of row) i.y = y + size / 2;
+    y += size + (down ? 36 : 54);
+  }
+  const spot = i => down ? {x: i.x, y: i.y} : {x: i.y, y: i.x};
+  return {
+    down,
+    at: new Map([...at].map(([n, i]) => [n, spot(i)])),
+    bends: new Map([...bends].map(([e, via]) => [e, via.map(spot)])),
+  };
+}
+
+// ---- forces: for everything else ----
+
+function forced(list, links) {
+  const known = list.filter(n => places.has(n.id)).length;
+  const pin = known > list.length / 2;
+  const near = new Map(list.map(n => [n.n, []]));
+  for (const l of links) if (l.from !== l.to) { near.get(l.from).push(l.to); near.get(l.to).push(l.from); }
+  const p = new Map(), length = 74;
+  for (const n of list) { const was = places.get(n.id); if (was) p.set(n.n, {x: was.x / unit, y: was.y / unit, pin}); }
+  // The others start beside a neighbor that has a place, on a spiral so that no two start alike
+  let turn = 0;
+  const walk = list.filter(n => p.has(n.n)).map(n => n.n);
+  const start = (n, by) => {
+    const angle = turn++ * 2.39996, r = by ? length : 26 * Math.sqrt(turn);
+    p.set(n, {x: (by ? by.x : 0) + r * Math.cos(angle), y: (by ? by.y : 0) + r * Math.sin(angle)});
+    walk.push(n);
+  };
+  let i = 0;
+  const spread = () => { for (; i < walk.length; i++) for (const o of near.get(walk[i])) if (!p.has(o)) start(o, p.get(walk[i])); };
+  spread();
+  for (const n of list.toSorted((a, b) => near.get(b.n).length - near.get(a.n).length)) if (!p.has(n.n)) { start(n.n, null); spread(); }
+  const all = [...p.values()], pairs = links.filter(l => l.from !== l.to).map(l => [p.get(l.from), p.get(l.to), near.get(l.from).length, near.get(l.to).length]);
+  const wide = $('graph').clientWidth / Math.max(1, $('graph').clientHeight);
+  for (const a of all) a.vx = a.vy = 0;
+  for (let heat = 1; heat > 0.01; heat *= 0.985) {
+    for (let a = 0; a < all.length; a++) for (let b = a + 1; b < all.length; b++) {
+      const dx = all[a].x - all[b].x || 0.1, dy = all[a].y - all[b].y || 0.1, d2 = dx * dx + dy * dy;
+      if (d2 > 250000) continue;
+      const push = heat * 1900 / d2;
+      all[a].vx += dx * push; all[a].vy += dy * push; all[b].vx -= dx * push; all[b].vy -= dy * push;
+    }
+    for (const [a, b, da, db] of pairs) {
+      const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1;
+      const pull = heat * 0.7 * (d - length) / d / Math.min(da, db), side = da / (da + db);
+      a.vx += dx * pull * (1 - side); a.vy += dy * pull * (1 - side); b.vx -= dx * pull * side; b.vy -= dy * pull * side;
+    }
+    for (const a of all) {
+      a.vx -= a.x * heat * 0.035 / Math.max(1, wide); a.vy -= a.y * heat * 0.035 * Math.min(1.6, Math.max(1, wide));
+      const v = Math.hypot(a.vx, a.vy), most = 40;
+      if (v > most) { a.vx *= most / v; a.vy *= most / v; }
+      if (!a.pin) { a.x += a.vx; a.y += a.vy; }
+      a.vx *= 0.6; a.vy *= 0.6;
+    }
+  }
+  // The places fill the page, so that at the first zoom dots and names have their full size
+  const xs = all.map(a => a.x), ys = all.map(a => a.y), r = room();
+  const size = (list, of) => (of - 100) / Math.max(1, Math.max(...list) - Math.min(...list));
+  dot = Math.max(5, Math.min(9, 0.155 * Math.sqrt(r.w * r.h / all.length)));
+  unit = Math.min(1.8, size(xs, r.w), size(ys, r.h));
+  for (const a of all) { a.x *= unit; a.y *= unit; }
+  return {at: p, bends: null};
+}
+
+// ---- drawing ----
+
+function room() {
+  const box = $('graph').getBoundingClientRect();
+  return {w: Math.max(80, box.width - 56), h: Math.max(80, box.height - 48), cx: box.width / 2, cy: box.height / 2 - 4};
+}
+function bounds(list, at) {
+  const b = {x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity};
+  for (const n of list) {
+    const p = at.get(n.n), w = pills ? n.w / 2 : 46, h = pills ? PILL / 2 : 26;
+    b.x0 = Math.min(b.x0, p.x - w); b.x1 = Math.max(b.x1, p.x + w);
+    b.y0 = Math.min(b.y0, p.y - h); b.y1 = Math.max(b.y1, p.y + h);
+  }
+  return b;
+}
+function scaleFor(b) {
+  const r = room();
+  return Math.min(1.35, r.w / (b.x1 - b.x0), r.h / (b.y1 - b.y0));
+}
+
+let shape = null, size = '';
+let dot = 9;                  // the size of a dot: smaller when many share the page
+let unit = 1;                 // the scale of the last forced layout's places
+const sizeNow = () => `${$('graph').clientWidth} ${$('graph').clientHeight}`;
+function arrange() {
+  size = sizeNow();
+  const list = [...nodes.values()], links = [...edges.values()];
+  if (!list.length) { shape = null; return; }
+  const layer = layersOf(list, links);
+  pills = true;
+  shape = null;
+  if (layer) {
+    const both = [true, false].map(down => {
+      const s = layered(list, links, layer, down);
+      return {...s, scale: scaleFor(bounds(list, s.at))};
+    });
+    const best = both[0].scale >= both[1].scale ? both[0] : both[1];
+    if (best.scale >= SMALLEST) { shape = best; unit = 1; }
+  }
+  if (!shape) { pills = false; shape = forced(list, links); }
+  for (const n of list) { const p = shape.at.get(n.n); n.x = p.x; n.y = p.y; }
+}
+
+function edgePath(l, slot, slots) {
+  const a = nodes.get(l.from), b = nodes.get(l.to);
+  if (a === b) return `M${a.x - 5} ${a.y - dot}c-22-34 32-34 10 0`;
+  const off = (slot - (slots - 1) / 2) * 12;
+  if (shape.bends) {
+    const {down} = shape, half = down ? 0 : 1;
+    const points = [
+      down ? {x: a.x + off, y: a.y + PILL / 2} : {x: a.x + a.w / 2, y: a.y + off},
+      ...(shape.bends.get(l.e) || []),
+      down ? {x: b.x + off, y: b.y - PILL / 2 - 3} : {x: b.x - b.w / 2 - 3, y: b.y + off}];
+    let d = `M${points[0].x} ${points[0].y}`;
+    for (let i = 1; i < points.length; i++) {
+      const p = points[i - 1], q = points[i];
+      const mid = half ? (p.x + q.x) / 2 : (p.y + q.y) / 2;
+      d += half ? `C${mid} ${p.y} ${mid} ${q.y} ${q.x} ${q.y}` : `C${p.x} ${mid} ${q.x} ${mid} ${q.x} ${q.y}`;
+    }
+    return d;
+  }
+  const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1, ux = dx / d, uy = dy / d;
+  const side = l.from < l.to ? 1 : -1, bend = slots > 1 ? off * 2 * side : 0;
+  const cx = (a.x + b.x) / 2 - uy * bend, cy = (a.y + b.y) / 2 + ux * bend, trim = dot + 3;
+  return `M${a.x + ux * trim} ${a.y + uy * trim}Q${cx} ${cy} ${b.x - ux * (trim + 1)} ${b.y - uy * (trim + 1)}`;
+}
+
+function drawNode(n) {
+  const g = make('g', {role: 'button', tabindex: '-1', class: pills ? 'node' : 'node dot'}, $('nodes'));
+  n.g = g;
+  const {fill, d} = look(n);
+  if (pills) {
+    make('rect', {class: 'box', x: -n.w / 2, y: -PILL / 2, width: n.w, height: PILL, rx: PILL / 2}, g);
+    make('path', {class: 'glyph', d, fill, transform: `translate(${-n.w / 2 + 19} 0)`}, g);
+    make('text', {x: -n.w / 2 + 33, y: 5.2}, g).textContent = n.shown;
+  } else {
+    make('circle', {class: 'box', r: dot + 3}, g);
+    make('path', {class: 'glyph', d, fill, transform: `scale(${dot / 9})`}, g);
+    make('text', {y: dot + 17}, g).textContent = n.shown;
+  }
+  g.addEventListener('click', () => { focusOn(n); show(n, 'n'); });
+  g.addEventListener('focus', () => { focusOn(n, true); });
+}
+function drawEdge(l) {
+  const g = make('g', {class: 'edge'}, $('edges'));
+  l.g = g;
+  l.line = make('path', {class: 'line'}, g);
+  if (l.directed) l.line.setAttribute('marker-end', 'url(#arrow)');
+  l.glow = make('path', {class: pills ? 'glow' : 'glow thin', pathLength: 1}, g);
+  l.hit = make('path', {class: 'hit'}, g);
+  l.name = make('text', {}, g);
+  l.name.textContent = short(l.labels.join(', '), 28);
+  l.hit.addEventListener('click', () => show(l, 'e'));
+}
+function route() {
+  const slots = new Map();
+  for (const l of edges.values()) {
+    const key = Math.min(l.from, l.to) + ' ' + Math.max(l.from, l.to);
+    slots.set(key, [...(slots.get(key) || []), l]);
+  }
+  for (const group of slots.values()) group.forEach((l, i) => {
+    const d = edgePath(l, i, group.length);
+    for (const path of [l.line, l.glow, l.hit]) path.setAttribute('d', d);
+    const mid = l.line.getPointAtLength(l.line.getTotalLength() / 2);
+    l.name.setAttribute('x', mid.x); l.name.setAttribute('y', mid.y + 4);
+  });
+}
+const move = (n, x, y) => n.g.setAttribute('transform', `translate(${x} ${y})`);
+
+// Dots get their names while there is room, lit ones first
+function nameDots() {
+  if (pills) return;
+  const all = [...nodes.values()], taken = all.map(n => [n.x - dot, n.y - dot, n.x + dot, n.y + dot]);
+  const start = all.find(n => n.step === 0), size = n => (n === start ? 2e6 : n.step === undefined ? 0 : 1e6) + (n.near || 0);
+  for (const n of all.toSorted((a, b) => size(b) - size(a))) {
+    const w = n.w / 2 - 20, box = [n.x - w, n.y + dot + 4, n.x + w, n.y + dot + 20];
+    // The node that a lit path starts at always has its name
+    const free = n === start || !taken.some(t => box[0] < t[2] && t[0] < box[2] && box[1] < t[3] && t[1] < box[3]);
+    n.g.classList.toggle('named', free);
+    if (free) taken.push(box);
+  }
+  start?.g.parentNode.append(start.g);   // on top of the others
+}
+
+// Draws `nodes` and `edges`. Gives how long the nodes take to reach their places.
+function draw() {
+  for (const n of nodes.values()) {
+    n.shown = short(n.caption, 24);
+    n.w = Math.ceil(widthOf(n.shown)) + 50;
+    n.near = 0;
+  }
+  for (const l of edges.values()) { nodes.get(l.from).near++; nodes.get(l.to).near++; }
+  const old = places;
+  arrange();
+  $('nodes').replaceChildren(); $('edges').replaceChildren();
+  for (const l of edges.values()) drawEdge(l);
+  for (const n of nodes.values()) drawNode(n);
+  if (shape) route();
+  nameDots();
+  places = new Map([...nodes.values()].map(n => [n.id, {x: n.x, y: n.y}]));
+  current = nodes.get(current?.n) || nodes.values().next().value || null;
+  current?.g.setAttribute('tabindex', '0');
+  cancelAnimationFrame(frame);
+  $('graph').classList.remove('moving');
+  const moved = [...nodes.values()].some(n => { const p = old.get(n.id); return p && Math.hypot(p.x - n.x, p.y - n.y) > 1; });
+  const from = {...camera};
+  if (fitted) camera = fit();
+  if (!moved || still.matches) {
+    for (const n of nodes.values()) move(n, n.x, n.y);
+    aim(); return 0;
+  }
+  const to = {...camera}, begin = performance.now();
+  $('graph').classList.add('moving');
+  const tick = now => {
+    const t = Math.min(1, Math.max(0, (now - begin) / MOVE_MS)), k = 1 - (1 - t) ** 3;
+    for (const n of nodes.values()) {
+      const p = old.get(n.id) || n;
+      move(n, p.x + (n.x - p.x) * k, p.y + (n.y - p.y) * k);
+    }
+    camera = {x: from.x + (to.x - from.x) * k, y: from.y + (to.y - from.y) * k, s: from.s + (to.s - from.s) * k};
+    aim();
+    if (t < 1) frame = requestAnimationFrame(tick); else $('graph').classList.remove('moving');
+  };
+  frame = requestAnimationFrame(tick);
+  return MOVE_MS;
+}
+
+// ---- the camera ----
+
+function fit() {
+  if (!shape) return {x: 0, y: 0, s: 1};
+  const b = bounds([...nodes.values()], shape.at), r = room(), s = scaleFor(b);
+  return {s, x: r.cx - s * (b.x0 + b.x1) / 2, y: r.cy - s * (b.y0 + b.y1) / 2};
+}
+function aim() {
+  $('view').setAttribute('transform', `translate(${camera.x} ${camera.y}) scale(${camera.s})`);
+  $('graph').classList.toggle('near', camera.s > 1.9);
+}
+function zoom(by, x, y) {
+  const r = room(), s = Math.min(4, Math.max(0.1, camera.s * by));
+  x ??= r.cx; y ??= r.cy;
+  camera = {s, x: x - (x - camera.x) * s / camera.s, y: y - (y - camera.y) * s / camera.s};
+  fitted = false; aim();
+}
+function refit() { fitted = true; camera = fit(); aim(); }
+
+// ---- lighting ----
+
+function light(wait) {
+  const lit = [...nodes.values(), ...edges.values()].filter(x => x.step !== undefined);
+  $('graph').classList.toggle('lights', lit.length > 0);
+  const last = Math.max(0, ...lit.map(x => x.step)), each = Math.min(STEP_MS, LIGHT_MS / Math.max(1, last));
+  for (const x of [...nodes.values(), ...edges.values()]) {
+    x.g.classList.remove('lit');
+    for (const e of x.g.children) { e.style.transitionDelay = ''; e.style.transitionDuration = ''; }
+  }
+  void $('graph').getBoundingClientRect();   // so that a second light starts from nothing
+  for (const x of lit) {
+    if (x.glow) {
+      if (x.directed) x.glow.setAttribute('marker-end', 'url(#arrow-lit)');
+      const start = wait + (x.step - 1) * each;
+      x.glow.style.transitionDuration = `${each}ms, 60ms`;
+      x.glow.style.transitionDelay = `${start}ms, ${start}ms`;
+    } else for (const e of x.g.children) e.style.transitionDelay = `${wait + x.step * each}ms`;
+    x.g.classList.add('lit');
+  }
+  for (const n of nodes.values()) {
+    const what = [n.caption, n.labels.join(', ')].filter(Boolean).join(', ');
+    n.g.setAttribute('aria-label', what + (n.step === undefined ? '' : ', matched'));
+  }
+}
+
+// ---- one node or edge ----
+
+function focusOn(n, has) {
+  current?.g.setAttribute('tabindex', '-1');
+  current = n;
+  n.g.setAttribute('tabindex', '0');
+  if (!has) n.g.focus({preventScroll: true});
+}
+async function show(x, kind, byKey) {
+  close();
+  open = x;
+  x.g.classList.add('open');
+  const version = state.graph.version;
+  let found = null;
+  try {
+    const answer = await fetch(`element?v=${version}&${kind}=${x[kind]}`);
+    if (answer.ok) found = await answer.json();
+  } catch { /* the page says that pqlite has stopped */ }
+  if (open !== x) return;
+  $('title').textContent = kind === 'n' ? x.caption : x.labels.join(', ') || 'Edge';
+  const ends = kind === 'e' ? `${nodes.get(x.from).caption} ${x.directed ? '→' : '–'} ${nodes.get(x.to).caption}` : '';
+  $('kind').textContent = kind === 'e' ? ends : x.labels.join(', ') || 'No label';
+  const list = $('properties');
+  list.replaceChildren();
+  if (!found || found.old) add(list, 'dt', found ? 'The graph has changed. Run .graph to draw it again.' : 'Its properties could not be read.');
+  else {
+    for (const [name, value] of found.properties) { add(list, 'dt', name); add(list, 'dd', value); }
+    if (found.moreProperties) add(list, 'dt', 'It has more properties.');
+    if (!found.properties.length) add(list, 'dt', 'No properties');
+  }
+  neighbors(found);
+  $('details').hidden = false;
+  if (byKey) $('title').focus();
+}
+function neighbors(found) {
+  const button = $('more'), all = found?.nodes || [];
+  const fresh = all.filter(n => !nodes.has(n.n)), rest = fresh.slice(0, Math.max(0, PAGE_MOST - nodes.size));
+  button.hidden = !found?.degree;
+  button.disabled = !rest.length;
+  const some = found?.degree > all.length ? ` of ${count(found.degree, 'edge')}` : '';
+  button.textContent = rest.length ? `Show ${count(rest.length, 'more neighbor')}${some}`
+    : fresh.length ? 'The page is full' : 'All neighbors are shown';
+  button.onclick = () => {
+    for (const n of rest) nodes.set(n.n, n);
+    for (const l of found.edges) if (!edges.has(l.e) && nodes.has(l.from) && nodes.has(l.to)) edges.set(l.e, l);
+    light(draw());
+    open?.g.classList.add('open');
+    counts(); neighbors(found);
+  };
+}
+function close() {
+  open?.g.classList.remove('open');
+  open = null;
+  $('details').hidden = true;
+}
+
+// ---- what pqlite sends ----
+
+function counts() {
+  const g = state.graph, some = nodes.size < g.nodeCount || edges.size < g.edgeCount;
+  $('counts').textContent = some
+    ? `Showing ${number(nodes.size)} of ${count(g.nodeCount, 'node')} and ${number(edges.size)} of ${count(g.edgeCount, 'edge')}`
+    : `${count(g.nodeCount, 'node')}, ${count(g.edgeCount, 'edge')}`;
+}
+function legend(g) {
+  const list = $('legend');
+  list.replaceChildren();
+  colors = new Map();
+  g.labels.forEach(([name, n], i) => {
+    if (i < COLORS.length) colors.set(name, i);
+    const li = add(list, 'li'), icon = make('svg', {viewBox: '-8 -8 16 16', 'aria-hidden': 'true'}, li);
+    make('path', {d: SHAPES[i] || SHAPES[0], fill: COLORS[i] || OTHER}, icon);
+    add(li, 'span', `${short(name, 40)} ${number(n)}`);
+  });
+  if (g.labelCount > g.labels.length) add(list, 'li', `${count(g.labelCount - g.labels.length, 'more label')}`);
+}
+const ms = t => t >= 100 ? number(Math.round(t)) : t >= 10 ? t.toFixed(1) : t.toFixed(2);
+function tell(next, added) {
+  const s = next.statement, m = next.matched;
+  document.querySelector('footer').hidden = !s && !next.note;
+  $('query').hidden = $('result').hidden = $('times').hidden = !s;
+  $('error').hidden = !s?.error;
+  $('note').textContent = [m?.behind ? 'Every match behind the groups is lit.' : '', next.note || ''].filter(Boolean).join(' ');
+  $('note').hidden = !$('note').textContent;
+  if (!s) return;
+  $('query').textContent = s.text;
+  $('error').textContent = s.error || '';
+  const result = $('result');
+  result.replaceChildren();
+  if (s.error) { result.textContent = 'Error'; $('times').hidden = true; }
+  else {
+    const said = [s.rows === undefined ? 'Done' : count(s.rows, 'row'), `${ms(s.ms.total)} ms`];
+    if (added) said.push(added);
+    add(result, 'span', said.join('  ·  '));
+    if (m) {
+      const lit = m.nodes ? `${count(m.nodes, 'node')} and ${count(m.edges, 'edge')} matched` : 'nothing matched';
+      const part = m.nodesDrawn < m.nodes || m.edgesDrawn < m.edges ? `, ${number(m.nodesDrawn)} and ${number(m.edgesDrawn)} drawn` : '';
+      add(result, 'span', '  ·  ');
+      add(result, 'span', lit + part).className = m.nodes ? 'mark' : '';
+    }
+    const t = s.ms, graph = s.built === undefined ? '' : s.built ? '  ·  graph built' : '  ·  graph reused';
+    $('times').textContent = `parse ${ms(t.parse)}  ·  lower ${ms(t.lower)}  ·  compile ${ms(t.compile)}  ·  exec ${ms(t.exec)} ms${graph}`;
+  }
+  $('said').textContent = `${result.textContent}. ${s.error || ''} ${$('note').textContent}`;
+}
+function take(next) {
+  const before = state?.graph, g = next.graph;
+  $('empty').hidden = !!g;
+  $('zoom').hidden = !g;
+  let added = '';
+  if (!g) {
+    close(); nodes = new Map(); edges = new Map(); places = new Map(); shape = null; current = null;
+    $('nodes').replaceChildren(); $('edges').replaceChildren(); $('legend').replaceChildren();
+    $('name').textContent = 'pqlite'; $('counts').textContent = ''; document.title = 'pqlite';
+    state = next; tell(next, ''); return;
+  }
+  const same = before && before.name === g.name;
+  if (!same) { places = new Map(); fitted = true; close(); }
+  $('name').textContent = g.name;
+  document.title = `${g.name} · pqlite`;
+  legend(g);
+  let wait = 0, fresh = [];
+  if (!before || g.picture !== before.picture) {
+    const was = new Set([...nodes.values()].map(n => n.id)), whole = same && nodes.size === before.nodeCount;
+    if (same) {
+      const grown = [g.nodeCount - before.nodeCount, g.edgeCount - before.edgeCount];
+      const parts = [[grown[0], 'node'], [grown[1], 'edge']].filter(([n]) => n > 0).map(([n, one]) => count(n, one));
+      if (parts.length) added = `${parts.join(' and ')} added`;
+    }
+    nodes = new Map(next.nodes.map(n => [n.n, n]));
+    edges = new Map(next.edges.map(l => [l.e, l]));
+    close(); current = null; fitted = true;
+    tell(next, added);   // it changes the room that the graph has
+    wait = draw();
+    if (whole) fresh = [...nodes.values()].filter(n => !was.has(n.id));
+  } else {
+    // The same picture: only what is lit changes, and neighbors that a click added stay
+    const nodeSteps = new Map(next.nodes.map(n => [n.n, n.step])), edgeSteps = new Map(next.edges.map(l => [l.e, l.step]));
+    for (const n of nodes.values()) n.step = nodeSteps.get(n.n);
+    for (const l of edges.values()) l.step = edgeSteps.get(l.e);
+    nameDots();
+    tell(next, '');
+  }
+  state = next;
+  counts();
+  light(wait);
+  for (const n of fresh) n.g.classList.add('fresh');
+}
+
+// ---- events ----
+
+const source = new EventSource('events');
+let lost = 0;
+source.onmessage = event => take(JSON.parse(event.data));
+source.onopen = () => { clearTimeout(lost); lost = 0; $('stopped').hidden = true; };
+source.onerror = () => {
+  $('stopped').hidden = false;
+  // A new run of pqlite has another address, so this page is over
+  lost ||= setTimeout(() => source.close(), 10000);
+};
+
+$('in').onclick = () => zoom(1.3);
+$('out').onclick = () => zoom(1 / 1.3);
+$('fit').onclick = refit;
+$('close').onclick = () => { const n = open; close(); if (n?.n !== undefined) focusOn(n); };
+$('graph').addEventListener('wheel', e => {
+  e.preventDefault();
+  const box = $('graph').getBoundingClientRect();
+  zoom(Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)), e.clientX - box.left, e.clientY - box.top);
+}, {passive: false});
+let held = null;
+$('graph').addEventListener('pointerdown', e => {
+  if (e.target !== $('graph')) return;
+  held = {x: e.clientX - camera.x, y: e.clientY - camera.y};
+  $('graph').setPointerCapture(e.pointerId);
+  $('graph').classList.add('held');
+});
+$('graph').addEventListener('pointermove', e => {
+  if (!held) return;
+  camera.x = e.clientX - held.x; camera.y = e.clientY - held.y; fitted = false; aim();
+});
+for (const end of ['pointerup', 'pointercancel']) $('graph').addEventListener(end, () => { held = null; $('graph').classList.remove('held'); });
+const ARROWS = {ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0]};
+addEventListener('keydown', e => {
+  if (e.key === 'Escape' && open) { $('close').click(); return; }
+  if (!current || document.activeElement !== current.g || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); show(current, 'n', true); }
+  else if (e.key === '+' || e.key === '=') zoom(1.3);
+  else if (e.key === '-') zoom(1 / 1.3);
+  else if (e.key === '0') refit();
+  else if (ARROWS[e.key]) {
+    e.preventDefault();
+    const [ax, ay] = ARROWS[e.key];
+    let best = null, least = Infinity;
+    for (const n of nodes.values()) {
+      const dx = n.x - current.x, dy = n.y - current.y, along = dx * ax + dy * ay;
+      const cost = along + 2.5 * Math.abs(dx * ay + dy * ax);
+      if (n !== current && along > 1 && cost < least) { best = n; least = cost; }
+    }
+    if (best) focusOn(best);
+  }
+});
+let resized = 0;
+new ResizeObserver(() => {
+  clearTimeout(resized);
+  resized = setTimeout(() => { if (nodes.size && fitted && size !== sizeNow()) { light(draw()); open?.g.classList.add('open'); } }, 120);
+}).observe($('graph'));
+</script>
+</body>
+</html>

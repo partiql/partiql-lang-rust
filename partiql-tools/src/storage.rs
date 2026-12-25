@@ -59,6 +59,13 @@ pub struct TableVersion {
     last_key: Option<Vec<u8>>,
 }
 
+impl TableVersion {
+    /// How many rows the table has.
+    pub fn rows(&self) -> u64 {
+        self.rows
+    }
+}
+
 /// Drop without `commit` rolls back. `key_buf` is reused across pushes.
 pub struct TableWriter<'env> {
     wtxn: heed::RwTxn<'env>,
