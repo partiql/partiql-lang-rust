@@ -728,9 +728,10 @@ picks others. If none are found (a container without a CA bundle), HTTPS fails w
 certificates found in the OS's store`: install one (`ca-certificates`) or set
 `SSL_CERT_FILE`. They are loaded once per process.
 
-A `LEFT`, `INNER` or `RIGHT JOIN` whose `ON` has an equality between its two sides is a hash
-join, and reads each side a few times. So is `FROM t, s WHERE t.a = s.a`. With more sources,
-write the equalities in the order of the `FROM`: `FROM t, s, u WHERE t.a = s.a AND s.b = u.b`.
+A `LEFT`, `INNER` or `RIGHT JOIN` whose `ON` is an equality between its two sides, or an `AND`
+with one, is a hash join, and reads each side a few times. So is `FROM t, s WHERE t.a = s.a`.
+With more sources, write the equalities in the order of the `FROM`: `FROM t, s, u WHERE t.a =
+s.a AND s.b = u.b`. An equality counts only if every source after its two sources is a table.
 The right side must not refer to the left one, and a condition before the equality must not
 read both sides or have a subquery. Every other join is a nested loop, which reads its inner
 side once per outer row and can take very long on large tables. That includes `FULL JOIN`.

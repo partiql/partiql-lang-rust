@@ -29,7 +29,8 @@ const LINK_COST: usize = 2 * size_of::<Link>();
 pub(crate) struct RowJoinSite {
     /// The loop over the other side, with a `RowJoinKeep` for each row.
     pub(crate) entry: u32,
-    /// Evaluates the key of the kept side's row, and the conditions before the equality that read only it.
+    /// Evaluates the key of the kept side's row. The conditions before the equality that read only that row run first,
+    /// for their errors alone.
     pub(crate) key: Routine,
     /// The register of the other side's key.
     pub(crate) other_key: SlotId,

@@ -925,6 +925,7 @@ impl<'q> Emitter<'q> {
     }
 
     fn emit_join_side(&mut self, side: &'q JoinSide) -> Result<()> {
+        // The checks run only for their errors, so the key overwrites their values
         for check in &side.checks {
             self.emit_expr(check, side.reg)?;
         }
