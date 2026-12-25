@@ -6,6 +6,7 @@ use std::io::{self, Write};
 
 use ion_rs::element::writer::TextKind;
 use ion_rs::element::{Element, Sequence, Struct};
+use ion_rs::IonType;
 
 use crate::session::outcome::StatementOutcome;
 #[cfg(test)]
@@ -55,9 +56,18 @@ fn outcome_to_element(outcome: &StatementOutcome) -> io::Result<Element> {
         StatementOutcome::DropPropertyGraph { canonical_key, .. } => {
             Ok(name_element("dropped_property_graph", canonical_key))
         }
-        StatementOutcome::DropTable { canonical_key, .. } => {
-            Ok(name_element("dropped_table", canonical_key))
-        }
+        StatementOutcome::DropTable {
+            canonical_key,
+            dropped,
+            ..
+        } => Ok(match dropped {
+            true => name_element("dropped_table", canonical_key),
+            false => Element::from(
+                Struct::builder()
+                    .with_field("dropped_table", IonType::Null)
+                    .build(),
+            ),
+        }),
     }
 }
 
