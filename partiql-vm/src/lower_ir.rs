@@ -1544,7 +1544,8 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Op> {
         let before = left.len();
         let filter = filter.filter(|_| join.kind == JoinType::Inner && join.on.is_none());
-        // Without a pair of the left side's rows, the right side is not read, so it must be one that cannot fail
+        // Without a pair of the left side's rows, the right side is not read. So it must be one whose rows no
+        // expression computes: only an error of the storage itself can then go unseen.
         let left_filter = filter.filter(|_| self.is_table(&join.right));
         let left_op = self.lower_from(&join.left, left, left_filter)?;
         let read_before = self.slots_read.borrow().len();
@@ -1610,7 +1611,7 @@ impl<'a> Lowerer<'a> {
         })))
     }
 
-    /// Whether `layout` is a table of the catalog.
+    /// Whether `layout` is a table of the catalog, or a literal collection.
     fn is_table(&self, layout: &Layout<'_>) -> bool {
         match layout {
             Layout::Scan(scan) => matches!(self.scans[&scan.scan_id], ScanKind::Bound),
@@ -1621,6 +1622,9 @@ impl<'a> Lowerer<'a> {
     /// How the join of `join` runs as a hash join, if it can, as a join of `kind` whose ON is `on`: an equality
     /// between its two sides or an `AND` with one. Each condition before the equality reads one side at most, and
     /// none reads the registers `later`, which have no row yet. For a join without an ON, `on` is the WHERE.
+    ///
+    /// A condition on a later source is not skipped to find an equality behind it: with the pairs left out, an
+    /// error that it raises would be too.
     fn row_join(
         &mut self,
         join: &JoinLayout<'_>,

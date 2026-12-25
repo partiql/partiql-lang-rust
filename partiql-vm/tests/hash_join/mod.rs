@@ -62,8 +62,12 @@ impl Settings {
     }
 }
 
+fn joins(plan: &str) -> usize {
+    plan.matches("JoinProbe").count() + plan.matches("RowJoinStart").count()
+}
+
 fn is_join(plan: &str) -> bool {
-    plan.contains("JoinProbe") || plan.contains("RowJoinStart")
+    joins(plan) > 0
 }
 
 fn outcome(query: &str, vm: &mut PartiQLVM) -> Outcome {
@@ -282,12 +286,14 @@ const FROM_QUERIES: &[&str] = &[
     "SELECT VALUE [t.id, r.id] FROM t LEFT JOIN r ON <on>t.k = r.k<no> ORDER BY t.v, r.v, t.id, r.id",
     "SELECT VALUE [t.id, r.id] FROM t LEFT JOIN r ON <on>t.k = r.k<no> \
      WHERE NOT EXISTS (SELECT 1 FROM s WHERE s.k = r.k<end>)",
-    // The equality is in the WHERE
+    // The equality is in the WHERE (a FROM source `r.arr` reads the table `r`, not the row)
     "SELECT VALUE [t.id, r.id] FROM t, r WHERE <on>t.k = r.k<no>",
     "SELECT * FROM t, r WHERE <on>r.v = t.v AND r.k > 1<no>",
     "SELECT VALUE [t.id, r.id] FROM t CROSS JOIN r WHERE <on>r.v > 1 AND t.id > 2 AND t.k = r.k AND r.id > t.v<no>",
     "SELECT VALUE [t.id, r.id, s.id] FROM t, r, s WHERE <on>t.k = r.k AND r.v = s.v<no>",
     "SELECT VALUE [t.id, r.id, s.id] FROM t, r, s WHERE <on>r.v = s.v AND t.k = r.k<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t, r, s WHERE <on>r.k > 1 AND t.k = r.k AND r.v = s.v<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t, r, s WHERE <on>t.k > 1 AND t.id = r.id AND r.v = s.v<no>",
     "SELECT VALUE [t.id, r.id, s.id] FROM t, r, s WHERE <on>t.k = r.k AND r.v = s.v AND t.id + s.id < 20<no> LIMIT 9",
     "SELECT VALUE [t.id, r.id, a.k] FROM t, r, r.arr AS a WHERE <on>t.k = r.k AND a.k = t.k<no>",
     "SELECT VALUE [o.id, a.k, r.id] FROM t AS o, o.arr AS a, r WHERE <on>r.k = a.k<no>",
@@ -457,7 +463,7 @@ fn the_plan_has_a_join_only_where_it_can_be_one() {
         ("t", "$bag::[{k: 1, v: 1}]"),
         ("r", "$bag::[{k: 1, v: true}]"),
     ];
-    let joins = |query: &str, mode| run(query, &tables, &Settings::new(mode, 1)).2;
+    let has_join = |query: &str, mode| run(query, &tables, &Settings::new(mode, 1)).2;
     for query in [
         // No equality, or none between the two rows
         "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM r)",
@@ -501,21 +507,35 @@ fn the_plan_has_a_join_only_where_it_can_be_one() {
         // An ON has no rows to keep for its subqueries
         "SELECT 1 FROM t LEFT JOIN r ON EXISTS (SELECT 1 FROM r AS x WHERE x.k = t.k)",
     ] {
-        assert!(!joins(query, EvaluationMode::Permissive), "`{query}`");
+        assert!(!has_join(query, EvaluationMode::Permissive), "`{query}`");
     }
-    for query in [
-        "SELECT 1 FROM t, r WHERE r.k = t.k",
-        "SELECT 1 FROM t, r, t AS x WHERE r.k = t.k AND x.k < t.k",
-        "SELECT 1 FROM t, r, <<1 / 0>> AS x WHERE x = t.k",
+    for (query, expected) in [
+        ("SELECT 1 FROM t, r WHERE r.k = t.k", 1),
+        (
+            "SELECT 1 FROM t, r, t AS x WHERE r.k = t.k AND x.k < t.k",
+            1,
+        ),
+        (
+            "SELECT 1 FROM t, r, t AS x WHERE r.k = t.k AND x.k = r.k",
+            2,
+        ),
+        ("SELECT 1 FROM t, r, <<1 / 0>> AS x WHERE x = t.k", 1),
         // The first equality is for the last source, so the first two are a nested loop
-        "SELECT 1 FROM t, r, t AS x WHERE x.k = r.k AND r.k = t.k",
+        (
+            "SELECT 1 FROM t, r, t AS x WHERE x.k = r.k AND r.k = t.k",
+            1,
+        ),
+        // Each pass over a FULL JOIN is one
+        ("SELECT 1 FROM t FULL JOIN r ON r.k = t.k", 2),
     ] {
-        assert!(joins(query, EvaluationMode::Permissive), "`{query}`");
+        let context = ExecutionContext::new();
+        let (_, plan) = start_vm(query, &tables, EvaluationMode::Permissive, context);
+        assert_eq!(joins(&plan), expected, "`{query}`");
     }
     // A condition that may be no boolean is an error in an AND, in strict mode
     let query = "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM r WHERE r.k = t.k AND r.v)";
-    assert!(joins(query, EvaluationMode::Permissive));
-    assert!(!joins(query, EvaluationMode::Strict));
+    assert!(has_join(query, EvaluationMode::Permissive));
+    assert!(!has_join(query, EvaluationMode::Strict));
 }
 
 /// A chain of `n` nodes, each with a number as its key and its name.

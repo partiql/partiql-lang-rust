@@ -31,7 +31,8 @@ const LINK_COST: usize = 2 * size_of::<Link>();
 /// small in the unit tests, so that they get there.
 const MOST_NUMBERS: usize = if cfg!(test) { 100 } else { u32::MAX as usize };
 
-/// The number of the next row or link, after `count` of them. The caller stops at [`MOST_NUMBERS`].
+/// The number of the next row or link, after `count` of them. The caller stops at [`MOST_NUMBERS`]: `keep_other`
+/// and `ask` check their rows, and each link of `matches`. `by_key` has no more links than there are rows.
 fn next_number(count: usize) -> u32 {
     debug_assert!(count < MOST_NUMBERS, "no numbers left");
     count as u32
