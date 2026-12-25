@@ -19,6 +19,7 @@ use crate::common::{
 };
 use crate::json::{self, DatetimeKind};
 use crate::util::decimal_from_ion_text;
+use std::mem::replace;
 use std::num::NonZeroU8;
 use std::rc::Rc;
 use thiserror::Error;
@@ -667,41 +668,46 @@ impl PartiqlEncodedIonValueDecoder {
     where
         R: IonReader<Item = StreamItem, Symbol = Symbol>,
     {
+        fn out_of_range(unit: &str) -> IonDecodeError {
+            IonDecodeError::ConversionError(format!("value for {unit} outside of range"))
+        }
         fn expect_u8<R>(
             reader: &mut R,
             typ: Option<IonType>,
             unit: &'static str,
+            max: u8,
         ) -> Result<u8, IonDecodeError>
         where
             R: IonReader<Item = StreamItem, Symbol = Symbol>,
         {
             match typ {
                 Some(IonType::Int) => match reader.read_int()? {
-                    Int::I64(i) => Ok(i as u8), // TODO check range
-                    Int::BigInt(_) => Err(IonDecodeError::ConversionError(format!(
-                        "value for {unit} outside of range"
-                    ))),
-                },
+                    Int::I64(i) => u8::try_from(i).ok().filter(|i| *i <= max),
+                    Int::BigInt(_) => None,
+                }
+                .ok_or_else(|| out_of_range(unit)),
                 _ => Err(IonDecodeError::ConversionError(format!(
                     "value for {unit} unexpected type"
                 ))),
             }
         }
+        /// A time zone part from `-max` to `max`.
         fn maybe_i8<R>(
             reader: &mut R,
             typ: Option<IonType>,
             unit: &'static str,
+            max: i8,
         ) -> Result<Option<i8>, IonDecodeError>
         where
             R: IonReader<Item = StreamItem, Symbol = Symbol>,
         {
             match typ {
                 Some(IonType::Int) => match reader.read_int()? {
-                    Int::I64(i) => Ok(Some(i as i8)), // TODO check range
-                    Int::BigInt(_) => Err(IonDecodeError::ConversionError(format!(
-                        "value for {unit} outside of range"
-                    ))),
-                },
+                    Int::I64(i) => i8::try_from(i).ok().filter(|i| (-max..=max).contains(i)),
+                    Int::BigInt(_) => None,
+                }
+                .map(Some)
+                .ok_or_else(|| out_of_range(unit)),
                 None => Ok(None),
                 Some(IonType::Null) => Ok(None),
                 _ => Err(IonDecodeError::ConversionError(format!(
@@ -724,9 +730,7 @@ impl PartiqlEncodedIonValueDecoder {
                     Int::I64(i) if (-max..=max).contains(&i) => {
                         Ok((Some((i / 60) as i8), Some((i % 60) as i8)))
                     }
-                    _ => Err(IonDecodeError::ConversionError(
-                        "value for offset outside of range".into(),
-                    )),
+                    _ => Err(out_of_range("offset")),
                 },
                 None => Ok((None, None)),
                 Some(typ) => Err(IonDecodeError::ConversionError(format!(
@@ -764,6 +768,7 @@ impl PartiqlEncodedIonValueDecoder {
         }
 
         let mut time = TimeParts::default();
+        let mut seen = [false; RE_SET_TIME_PARTS.len()];
         let patterns: &RegexSet = &TIME_PARTS_PATTERN_SET;
 
         reader.step_in()?;
@@ -774,22 +779,30 @@ impl PartiqlEncodedIonValueDecoder {
                 StreamItem::Null(_) => (reader.field_name()?, None),
                 StreamItem::Nothing => break,
             };
-            let matches = patterns.matches(key.text_or_error()?);
-            match matches.into_iter().next() {
-                Some(TIME_PARTS_HOUR) => time.hour = Some(expect_u8(reader, typ, "hour")?),
-                Some(TIME_PARTS_MINUTE) => time.minute = Some(expect_u8(reader, typ, "minute")?),
-                Some(TIME_PARTS_SECOND) => time.second = Some(expect_f64(reader, typ, "second")?),
-                Some(TIME_PARTS_TZ_HOUR) => time.tz_hour = maybe_i8(reader, typ, "tz_hour")?,
-                Some(TIME_PARTS_TZ_MINUTE) => time.tz_minute = maybe_i8(reader, typ, "tz_minute")?,
-                Some(TIME_PARTS_OFFSET) => {
-                    (time.tz_hour, time.tz_minute) = maybe_offset(reader, typ)?;
-                }
-                _ => {
-                    return Err(IonDecodeError::ConversionError(
-                        "unexpected field name for time".to_string(),
-                    ))
-                }
+            let Some(part) = patterns.matches(key.text_or_error()?).into_iter().next() else {
+                return Err(IonDecodeError::ConversionError(
+                    "unexpected field name for time".to_string(),
+                ));
+            };
+            if replace(&mut seen[part], true) {
+                return Err(IonDecodeError::ConversionError(
+                    "repeated field name for time".to_string(),
+                ));
             }
+            match part {
+                TIME_PARTS_HOUR => time.hour = Some(expect_u8(reader, typ, "hour", 23)?),
+                TIME_PARTS_MINUTE => time.minute = Some(expect_u8(reader, typ, "minute", 59)?),
+                TIME_PARTS_SECOND => time.second = Some(expect_f64(reader, typ, "second")?),
+                // The hours that a TIME WITH TIME ZONE can hold.
+                TIME_PARTS_TZ_HOUR => time.tz_hour = maybe_i8(reader, typ, "tz_hour", 25)?,
+                TIME_PARTS_TZ_MINUTE => time.tz_minute = maybe_i8(reader, typ, "tz_minute", 59)?,
+                _ => (time.tz_hour, time.tz_minute) = maybe_offset(reader, typ)?,
+            }
+        }
+        if seen[TIME_PARTS_OFFSET] && (seen[TIME_PARTS_TZ_HOUR] || seen[TIME_PARTS_TZ_MINUTE]) {
+            return Err(IonDecodeError::ConversionError(
+                "a time has both `offset` and a time zone part".to_string(),
+            ));
         }
         reader.step_out()?;
 
@@ -802,7 +815,12 @@ impl PartiqlEncodedIonValueDecoder {
         let second = time.second.ok_or_else(|| {
             IonDecodeError::ConversionError("expected `second` key for DateTime".into())
         })?;
-        let seconds = Duration::seconds_f64(second);
+        // Rounding to nanoseconds can give 60, as for 59.9999999999.
+        let seconds = Some(second)
+            .filter(|second| (0. ..60.).contains(second))
+            .map(Duration::seconds_f64)
+            .filter(|seconds| seconds.whole_seconds() < 60)
+            .ok_or_else(|| out_of_range("second"))?;
         let datetime = DateTime::from_hms_nano_tz(
             hour,
             minute,
@@ -1167,6 +1185,9 @@ where
 
     #[inline]
     fn decode_struct(&self, reader: &mut R) -> IonDecodeResult {
+        // `$date` and `$timestamp` follow the rules of `$json`: every field, once, and an `offset`
+        // that is an int or a plain null. `$time` is older than those rules, and also reads what
+        // this crate writes: a float `second`, no `offset`, a typed null, or the time zone parts.
         if has_annotation(reader, TIME_ANNOT) {
             self.decode_time(reader)
         } else if has_annotation(reader, DATE_ANNOT) {

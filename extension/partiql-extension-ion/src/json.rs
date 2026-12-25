@@ -214,7 +214,8 @@ where
     builder.finish().map_err(build_error)
 }
 
-/// Reads a `$date` or `$timestamp` struct outside `$json`, with the same rules as inside it.
+/// Reads a `$date` or `$timestamp` struct outside `$json`, with the same rules as inside it. So the
+/// year is from 1 to 9999, the years of a SQL DATE (SQL:2023 part 2, Table 13).
 pub(crate) fn decode_datetime<R>(reader: &mut R, kind: DatetimeKind) -> IonDecodeResult
 where
     R: IonReader<Item = StreamItem, Symbol = Symbol>,
