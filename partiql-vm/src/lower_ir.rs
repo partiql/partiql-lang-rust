@@ -1558,7 +1558,22 @@ impl<'a> Lowerer<'a> {
             }
             JoinType::Inner | JoinType::Left => self.lower_from(&join.right, left, None)?,
         };
-        let resolver = scope_of(left.clone());
+        self.lower_join_over(join, (left_op, right_op), read_before, left, filter)
+    }
+
+    /// Lower `join`, whose sides are lowered: `sides`. The right one's code starts at `read_before` in
+    /// `slots_read`. This is apart from [`Self::lower_from_join`], which recurses once per source, so that what
+    /// one join needs is on the stack once.
+    #[inline(never)]
+    fn lower_join_over(
+        &mut self,
+        join: &JoinLayout<'_>,
+        (left_op, right_op): (Op, Op),
+        read_before: usize,
+        left: &[PipelineSlotResolver],
+        filter: Option<&FromFilter<'_>>,
+    ) -> Result<Op> {
+        let resolver = scope_of(left.to_vec());
         // The left side's registers were assigned before the right side's
         let left_regs = join.left.registers();
         let is_left = |slot: &SlotId| left_regs.contains(slot);
