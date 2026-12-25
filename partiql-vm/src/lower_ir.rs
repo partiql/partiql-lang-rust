@@ -251,8 +251,8 @@ pub(crate) struct Aggregate {
     /// Set when a record starts a group.
     pub(crate) new_group: SlotId,
     pub(crate) aggs: Vec<GroupAgg>,
-    /// The record register holding how many rows a record stands for, when it is not one.
-    pub(crate) weight: Option<SlotId>,
+    /// How many rows each row of `input` stands for, when it is not one, and the register that holds it.
+    pub(crate) weight: Option<(SlotId, Expr)>,
     /// GROUP AS: the group's input rows, made into a bag for each group.
     pub(crate) group_as: Option<GroupAs>,
     /// Every aggregate's accumulator registers, reset for each group.
@@ -1766,8 +1766,7 @@ impl<'a> Lowerer<'a> {
         let keys: Vec<(&String, &ValueExpr)> = group_by.exprs.iter().collect();
         // Every index into the record fits a register number once the record is allocated
         let group_as_len = usize::from(group_by.group_as_alias.is_some());
-        let weight_field = keys.len() + group_by.aggregate_exprs.len();
-        let record_len = weight_field + usize::from(weight.is_some()) + group_as_len;
+        let record_len = keys.len() + group_by.aggregate_exprs.len() + group_as_len;
         let key_count = count_u16(keys.len(), "GROUP BY keys")?;
 
         let mut record_exprs = Vec::with_capacity(record_len);
@@ -1777,9 +1776,6 @@ impl<'a> Lowerer<'a> {
         for agg in &group_by.aggregate_exprs {
             record_exprs.push(self.lower_expr(&agg.expr, resolver)?);
         }
-        if let Some(weight) = weight {
-            record_exprs.push(self.lower_expr(weight, resolver)?);
-        }
         if group_by.group_as_alias.is_some() {
             record_exprs.push(group_as_row(resolver)?);
         }
@@ -1788,6 +1784,10 @@ impl<'a> Lowerer<'a> {
             keys: SortKeys::Group(key_count as usize),
         });
         let insert = self.alloc(record_len)?.start;
+        let weight = match weight {
+            Some(weight) => Some((self.alloc_reg()?, self.lower_expr(weight, resolver)?)),
+            None => None,
+        };
 
         let record = self.alloc(record_len)?.start;
         let group_keys = self.alloc(keys.len())?.start;
@@ -1871,7 +1871,7 @@ impl<'a> Lowerer<'a> {
             keys: group_keys,
             new_group: self.alloc_reg()?,
             aggs,
-            weight: weight.map(|_| record + weight_field as u16),
+            weight,
             group_as,
             accums,
             has_data: self.alloc_reg()?,

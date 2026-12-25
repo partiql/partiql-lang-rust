@@ -1282,6 +1282,21 @@ impl<'vm> QueryIterator<'vm> {
                     sorter.end_record(count);
                 }
 
+                Inst::SorterSetWeight { sorter_id, src } => {
+                    if let (Some(Some(sorter)), ValueRef::I64(weight)) = (
+                        self.vm.sorters.get_mut(*sorter_id as usize),
+                        regs[*src as usize],
+                    ) {
+                        sorter.set_weight(weight);
+                    }
+                }
+
+                Inst::SorterWeight { sorter_id, dst } => {
+                    let sorter = self.vm.sorters.get(*sorter_id as usize);
+                    let weight = sorter.and_then(Option::as_ref).map_or(1, |s| s.weight());
+                    regs[*dst as usize] = ValueRef::I64(weight);
+                }
+
                 Inst::SorterReset { sorter_id } => {
                     match self.vm.sorters.get_mut(*sorter_id as usize) {
                         Some(Some(s)) => {

@@ -870,6 +870,7 @@ impl<'q> Emitter<'q> {
     /// ```
     fn emit_aggregate(&mut self, agg: &'q Aggregate, row: Row<'_, 'q>) -> Result<()> {
         let sorter_id = agg.sorter;
+        let weight = agg.weight.as_ref().map(|(reg, _)| *reg);
         let mut reset_accums = vec![Inst::AggReset {
             accum_start: agg.accums.start,
             count: agg.accums.len() as u16,
@@ -888,8 +889,11 @@ impl<'q> Emitter<'q> {
                 for (dst, expr) in (agg.record..).zip(&agg.record_exprs) {
                     e.emit_expr(expr, dst)?;
                 }
+                if let Some((dst, expr)) = &agg.weight {
+                    e.emit_expr(expr, *dst)?;
+                }
                 for group_agg in &agg.aggs {
-                    e.emit_agg_steps(group_agg, agg.weight, Some(sorter_id));
+                    e.emit_agg_steps(group_agg, weight, Some(sorter_id));
                 }
                 Ok(())
             })?;
@@ -908,6 +912,13 @@ impl<'q> Emitter<'q> {
                 if dst < agg.insert + agg.key_count {
                     e.asm.push(Inst::MissingToNull { dst, src: dst });
                 }
+            }
+            if let Some((src, expr)) = &agg.weight {
+                e.emit_expr(expr, *src)?;
+                e.asm.push(Inst::SorterSetWeight {
+                    sorter_id,
+                    src: *src,
+                });
             }
             e.asm.push(Inst::SorterInsert {
                 sorter_id,
@@ -932,6 +943,9 @@ impl<'q> Emitter<'q> {
             sorter_id,
             dst_reg: agg.record,
         });
+        if let Some(dst) = weight {
+            self.asm.push(Inst::SorterWeight { sorter_id, dst });
+        }
         if agg.key_count > 0 {
             self.asm.push(Inst::SorterNewGroup {
                 sorter_id,
@@ -960,7 +974,7 @@ impl<'q> Emitter<'q> {
                 });
                 self.asm.jump_if_not_true(distinct.new, skip);
             }
-            self.emit_agg_steps(group_agg, agg.weight, None);
+            self.emit_agg_steps(group_agg, weight, None);
             self.asm.bind(skip);
         }
         self.asm.load_const(agg.has_data, ValueOwned::Bool(true))?;

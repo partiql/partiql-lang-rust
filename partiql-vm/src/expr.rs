@@ -647,6 +647,19 @@ pub enum Inst {
         reg_count: u16,
     },
 
+    /// The record that `SorterInsert` adds next stands for as many rows as register `src` holds, or
+    /// for one when that is no integer.
+    SorterSetWeight {
+        sorter_id: u16,
+        src: u16,
+    },
+
+    /// Write how many rows the current record stands for into `dst`.
+    SorterWeight {
+        sorter_id: u16,
+        dst: u16,
+    },
+
     /// Sort all records in the sorter by their key fields (see `SortKeys`).
     /// If the sorter is empty, jump to `eof_target`.
     SorterSort {
@@ -2147,6 +2160,8 @@ impl Program {
             | Inst::AssertCollection { .. }
             | Inst::SorterReset { .. }
             | Inst::SorterInsert { .. }
+            | Inst::SorterSetWeight { .. }
+            | Inst::SorterWeight { .. }
             | Inst::SorterSort { .. }
             | Inst::SorterData { .. }
             | Inst::SorterNext { .. }
