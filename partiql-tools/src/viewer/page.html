@@ -602,7 +602,7 @@ async function show(x, kind, byKey) {
   $('kind').textContent = kind === 'e' ? ends : x.labels.join(', ') || 'No label';
   const list = $('properties');
   list.replaceChildren();
-  if (!found || found.old) add(list, 'dt', found ? 'The graph has changed. Run .graph to draw it again.' : 'Its properties could not be read.');
+  if (!found || found.old) add(list, 'dt', found ? 'The graph has changed. Enter .graph to draw it again.' : 'Its properties could not be read.');
   else {
     for (const [name, value] of found.properties) { add(list, 'dt', name); add(list, 'dd', value); }
     if (found.moreProperties) add(list, 'dt', 'It has more properties.');

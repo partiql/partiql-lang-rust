@@ -42,10 +42,8 @@ const VIEW_STACK: usize = 8 << 20;
 /// The most of a statement's or an error's text that the page gets, in bytes.
 const MAX_SHOWN_TEXT: usize = 4096;
 
-const READS_MORE: &str = "This query also reads something else, so its matches are not shown.";
 const BEHIND_TABLES: &str = "Enter .graph to draw the graph as its tables are now.";
 const TOO_MUCH: &str = "This query does too much to run again for its matches.";
-const NOT_SHOWN: &str = "The matches could not be shown.";
 
 /// How a statement ended.
 pub struct Ran<'a> {
@@ -192,7 +190,7 @@ impl Viewer {
 
     /// Shows the property graph `name` from now on, or draws the same one again. The graph is
     /// built here if the session does not keep it, however large it is. That holds for the graph
-    /// that the page has too, since one that reads the clock can change without a write.
+    /// that the page has too, so it always draws what the tables hold.
     pub fn switch(&mut self, session: &PqliteSession, name: Option<String>) -> Result<(), String> {
         let name = match name {
             None => self.name.clone(),
@@ -245,12 +243,14 @@ impl Viewer {
                 Err(e) => Seen::Kept(cut(&e.to_string()), None),
             },
         };
+        let is_query = matches!(ran.statement.node, Statement::Query(_));
         let again = match (&ran.result, &self.name, &graph) {
             (Ok((_, timing)), Some(name), Seen::Graph(_)) => {
+                // Before the time, so that a slow query on other data gets the right note
                 match session.query_again(ran.statement, name) {
                     Ok(_) if timing.exec > MAX_AGAIN => Err(Some(TOO_MUCH)),
                     Ok(again) => Ok(again),
-                    Err(why) => Err(no_matches(why, ran.statement)),
+                    Err(why) => Err(is_query.then(|| note_of(why))),
                 }
             }
             _ => Err(None),
@@ -304,14 +304,15 @@ fn pick(session: &PqliteSession, name: Option<String>) -> Result<Option<String>,
     }
 }
 
-/// What the page says when the matches of `statement` are not known.
-fn no_matches(why: NoMatches, statement: &AstNode<Statement>) -> Option<&'static str> {
+/// What the page says when the matches of a query are not known.
+fn note_of(why: NoMatches) -> &'static str {
     match why {
-        NoMatches::ReadsMore => Some(READS_MORE),
-        NoMatches::TooMuch => Some(TOO_MUCH),
-        NoMatches::Failed => Some(NOT_SHOWN),
-        NoMatches::NoGraphPattern => matches!(statement.node, Statement::Query(_))
-            .then_some("No pattern on this graph in the main FROM."),
+        NoMatches::NoGraphPattern => "No pattern on this graph in the main FROM.",
+        NoMatches::ReadsMore => {
+            "This query also reads something else, so its matches are not shown."
+        }
+        NoMatches::TooMuch => TOO_MUCH,
+        NoMatches::Failed => "The matches could not be shown.",
     }
 }
 
@@ -391,12 +392,7 @@ impl Board {
                     Ok(again) => match run_again(&again, &drawn.graph, stale) {
                         Ok(found) => matches = Some(found),
                         Err(why) => {
-                            let why = match why {
-                                NoMatches::ReadsMore => READS_MORE,
-                                NoMatches::TooMuch => TOO_MUCH,
-                                _ => NOT_SHOWN,
-                            };
-                            note.get_or_insert(why.to_string());
+                            note.get_or_insert(note_of(why).to_string());
                         }
                     },
                     Err(why) => {

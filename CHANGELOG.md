@@ -154,7 +154,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - pqlite (EXPERIMENTAL): `pqlite graph DB`, or `.graph` in the REPL, shows a property graph in the browser and lights up the nodes and edges that each query matched. The page is on 127.0.0.1 only and never writes ([#1006](https://github.com/partiql/partiql-lang-rust/pull/1006)).
-- partiql-vm (EXPERIMENTAL): `ExecutionContext::with_match_elements` gives each row of a graph match the elements of its paths ([#1006](https://github.com/partiql/partiql-lang-rust/pull/1006)).
+- partiql-vm (EXPERIMENTAL): `ExecutionContext::with_match_elements` and `MATCH_ELEMENTS` give each row of a graph match the elements of its paths, and `VmGraph::with_payload` reads an element's properties ([#1006](https://github.com/partiql/partiql-lang-rust/pull/1006)).
 - partiql-value, partiql-graph, partiql-vm (EXPERIMENTAL): `GraphTopology::heap_bytes`, `SeedIndexes::heap_bytes`, `VmGraph::heap_bytes` and `VmGraph::index_bytes` give about how much memory a graph and its indexes take, and `seed::allocated_bytes` what one allocation takes ([#997](https://github.com/partiql/partiql-lang-rust/pull/997)).
 - pqlite (EXPERIMENTAL): `--max-match-work N`, and `.match-work N` in the REPL, set how much work the graph matching of a statement may do. The error of a query that reaches the limit says how to raise it ([#995](https://github.com/partiql/partiql-lang-rust/pull/995)).
 - partiql-graph (EXPERIMENTAL): `plan::TripleStepMatch::has_no_where` tells an engine whether expanding a step evaluates no WHERE ([#994](https://github.com/partiql/partiql-lang-rust/pull/994)).

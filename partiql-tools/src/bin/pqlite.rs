@@ -540,7 +540,7 @@ fn graph_command(
     let last = last.filter(|name| name.ends_with(char::is_whitespace));
     let without = first.or(last);
     let name = without.unwrap_or(rest).trim();
-    if name == "off" {
+    if name.eq_ignore_ascii_case("off") {
         let was = match viewer.take() {
             Some(_) => "The graph page is off.",
             None => "The graph page was not on.",
@@ -889,7 +889,7 @@ mod tests {
             let text = [out, err].map(|t| String::from_utf8(t).unwrap());
             (text, viewer.as_ref().map(Viewer::url))
         };
-        assert_eq!(run(".graph off").0[0], "The graph page was not on.\n");
+        assert_eq!(run(".graph OFF").0[0], "The graph page was not on.\n");
         let ([out, err], url) = run(".graph --no-open");
         let url = url.unwrap();
         assert_eq!(

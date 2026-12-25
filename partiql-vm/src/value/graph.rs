@@ -142,7 +142,7 @@ impl VmGraph {
     }
 
     /// Calls `f` with a view of the payload of `elem`, `None` for an element with none, and gives
-    /// what it returns.
+    /// what it returns (EXPERIMENTAL).
     pub fn with_payload<T>(
         &self,
         elem: GElemRef,
