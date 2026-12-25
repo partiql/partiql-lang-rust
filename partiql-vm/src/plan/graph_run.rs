@@ -1282,7 +1282,7 @@ mod tests {
         let on = ExecutionContext::new().with_match_elements();
         assert_eq!(
             run_on(&query, false, on),
-            ["[[0 0 1]]", "[[0 0 1 1 2]]", "[[1 1 2]]"]
+            ["[[0 0 1 1 2]]", "[[0 0 1]]", "[[1 1 2]]"]
         );
         // Without it a row has only its variables, and with it they are the same
         let query = "SELECT r.c FROM GRAPH_TABLE (g MATCH (x) -> (y) \
