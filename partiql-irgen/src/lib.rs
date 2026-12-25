@@ -143,9 +143,11 @@ pub const MAX_PROBLEMS: usize = 10_000;
 /// `false`, a copy of the element's typed query and costs its size again, so elements that
 /// reference the one before twice double in cost. Past it, [`ProblemCode::LimitExceeded`] is
 /// reported once and the rest of the statement is planned as error nodes.
+// `MAX_COPIED_NODES` in partiql-logical-planner is half of this: change both together.
 pub const MAX_PLAN_SIZE: usize = 2_000_000;
 
 /// How many bytes of text make one unit of [`MAX_PLAN_SIZE`].
+// `partiql_logical::size` has the same constant: change both together.
 pub(crate) const TEXT_UNIT_BYTES: usize = 32;
 
 /// Options of the [`Planner`].

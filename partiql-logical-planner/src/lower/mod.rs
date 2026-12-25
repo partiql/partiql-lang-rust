@@ -73,8 +73,8 @@ enum Position {
 
 /// How many expression nodes the ORDER BY keys of one statement may copy from its SELECT lists
 /// ([`Lowerer::copy_select_item`]): each key that names a SELECT alias is a copy of the aliased
-/// expression. The typed planner's `partiql_irgen::MAX_PLAN_SIZE` allows as many copied nodes,
-/// each of which it counts twice.
+/// expression. It is half of `partiql_irgen::MAX_PLAN_SIZE`, which counts each copied node twice:
+/// change both together.
 pub(crate) const MAX_COPIED_NODES: usize = 1_000_000;
 
 /// Lowers one query into a [`LogicalPlan`].
@@ -804,6 +804,7 @@ impl<'a> Lowerer<'a> {
         cx: Cx<'_>,
     ) -> Result<BindingsOp> {
         let mut exprs = Vec::with_capacity(items.len());
+        let mut unnamed = 0;
         for (i, item) in items.iter().enumerate() {
             let ProjectItem::ProjectExpr(item) = &item.node else {
                 return Err(nyi("SELECT <expr>.*"));
@@ -816,7 +817,14 @@ impl<'a> Lowerer<'a> {
                 .as_alias
                 .clone()
                 .or_else(|| infer_alias(&item.expr))
-                .map_or_else(|| format!("_{}", i + 1), |alias| alias.value);
+                .map_or_else(
+                    // Items without a name are `_1`, `_2`, ...: items with a name don't count
+                    || {
+                        unnamed += 1;
+                        format!("_{unnamed}")
+                    },
+                    |alias| alias.value,
+                );
             exprs.push((alias, expr));
         }
         Ok(BindingsOp::Project(logical::Project { exprs }))

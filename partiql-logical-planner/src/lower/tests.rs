@@ -759,9 +759,14 @@ fn test_update_has_a_limit_of_assignments() {
 
 #[test]
 fn test_drop_table_is_restrict() {
-    for sql in ["DROP TABLE t", "DROP TABLE t RESTRICT"] {
+    for (sql, if_exists) in [
+        ("DROP TABLE t", false),
+        ("DROP TABLE t RESTRICT", false),
+        ("DROP TABLE IF EXISTS t", true),
+    ] {
         let expected = logical::LogicalStatement::DropTable {
             table_name: BindingsName::CaseInsensitive("t".into()),
+            if_exists,
         };
         assert_eq!(lower_dml(sql), Ok(expected), "{sql}");
     }
@@ -1274,13 +1279,13 @@ fn test_dynamic_from_looks_for_a_table_first_only_for_an_enclosing_name() {
 }
 
 #[test]
-fn test_unnamed_select_items_are_named_by_position() {
+fn test_unnamed_select_items_are_named_in_order() {
     let plan = lower_static("SELECT e.a, e.b + 1, 2 FROM example AS e").expect("lower");
     let names: Vec<&str> = project_exprs(&plan)
         .iter()
         .map(|(n, _)| n.as_str())
         .collect();
-    assert_eq!(names, ["a", "_2", "_3"]);
+    assert_eq!(names, ["a", "_1", "_2"]);
 }
 
 #[test]

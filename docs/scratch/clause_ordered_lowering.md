@@ -152,7 +152,7 @@ was deleted.
     spec (section 11.2.4, "Aliases from SELECT clause") uses the alias there too. SQL comes first,
     so valid SQL keeps its answer. See `lower/group_alias.rs`.
   - Aggregates in HAVING and ORDER BY reach the GROUP BY.
-  - Unnamed SELECT items are named by position (`_2`).
+  - Unnamed SELECT items are named `_1`, `_2`, ... in order; items with a name do not count.
   - Set-operation subqueries in scalar position lower.
   - Static ORDER BY sees SELECT aliases.
   - `WITH`, `LET` and `SELECT e.*` report NotYetImplemented instead of silently

@@ -115,6 +115,21 @@ fn several_aliases() {
     );
 }
 
+/// Items without a name are `_1`, `_2`, ... An item that a key names has a name, so it does not count.
+#[test]
+fn unnamed_items_beside_an_alias() {
+    check(
+        &format!(
+            "SELECT t.c * 10, t.a + 1 AS x, COUNT(*) FROM {R} GROUP BY t.c * 10, x ORDER BY _1"
+        ),
+        "[ {'_1': 10, 'x': 2, '_2': 2}, {'_1': 20, 'x': 3, '_2': 1} ]",
+    );
+    check(
+        &format!("SELECT COUNT(*), t.a AS x, SUM(t.b), t.c AS y FROM {R} GROUP BY y, x ORDER BY x"),
+        "[ {'_1': 2, 'x': 1, '_2': 30, 'y': 1}, {'_1': 1, 'x': 2, '_2': 10, 'y': 2} ]",
+    );
+}
+
 #[test]
 fn clauses_after_group_by() {
     check(

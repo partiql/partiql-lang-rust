@@ -296,7 +296,10 @@ fn dispatch_write(
         LogicalStatement::CreateTable { table_name } => exec_create_table(table_name, ctx),
         LogicalStatement::CreatePropertyGraph(def) => exec_create_property_graph(&def, ctx),
         LogicalStatement::DropPropertyGraph { name } => exec_drop_property_graph(name, ctx),
-        LogicalStatement::DropTable { table_name } => exec_drop_table(table_name, ctx),
+        LogicalStatement::DropTable {
+            table_name,
+            if_exists,
+        } => exec_drop_table(table_name, if_exists, ctx),
         other => Err(format!("unsupported statement: {other:?}").into()),
     }
 }
@@ -687,6 +690,7 @@ fn exec_drop_property_graph(
 /// under the name is never taken for this one.
 fn exec_drop_table(
     table_name: partiql_value::BindingsName<'static>,
+    if_exists: bool,
     ctx: &mut StatementCtx<'_>,
 ) -> Result<StatementOutcome, Box<dyn std::error::Error>> {
     let key = canonical_table_key(&table_name);
@@ -697,17 +701,22 @@ fn exec_drop_table(
         .db
         .ok_or("Error: The `--db <PATH>` option is required for DROP TABLE.")?;
     let exec_start = Instant::now();
-    db.drop_table(&key, |graph, row| {
-        property_graph::reads_table(graph, row, &key)
-    })
+    let reads = |graph: &str, row: &[u8]| property_graph::reads_table(graph, row, &key);
+    let dropped = match db.drop_table(&key, reads) {
+        Ok(false) if !if_exists => Err(StorageError::TableMissing(key.clone())),
+        dropped => dropped,
+    }
     .map_err(|e| write_error(e, db))?;
-    // As after an INSERT
-    ctx.graphs.graph_cache().clear_stored();
+    if dropped {
+        // As after an INSERT
+        ctx.graphs.graph_cache().clear_stored();
+    }
     let exec_time = exec_start.elapsed();
 
     Ok(StatementOutcome::DropTable {
         table_name,
         canonical_key: key,
+        dropped,
         timing: ctx.timing(Duration::ZERO, exec_time),
         debug: std::mem::take(ctx.capture),
     })
