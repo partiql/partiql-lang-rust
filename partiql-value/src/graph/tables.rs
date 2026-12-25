@@ -2,7 +2,7 @@
 
 use super::index;
 use super::topology::Elements;
-use super::{EdgeDirection, EdgeEnds, GLabelId, GNodeId, GraphBuildError, GraphTopology};
+use super::{EdgeDirection, EdgeEnds, GEdgeId, GLabelId, GNodeId, GraphBuildError, GraphTopology};
 use std::sync::Arc;
 
 /// The elements that follow one call of [`TopologyBuilder::table`].
@@ -12,6 +12,41 @@ struct Table {
     labels: Vec<String>,
     /// The position after its last element, among all elements.
     end: usize,
+}
+
+/// The ids of elements, one after another in one buffer (EXPERIMENTAL). A thread can collect the
+/// ids of a part of a table, for [`TopologyBuilder::nodes`] or [`TopologyBuilder::edges`].
+#[derive(Debug, Default, Clone)]
+pub struct ElementIds {
+    text: String,
+    /// Where each id ends in `text`.
+    ends: Vec<usize>,
+}
+
+impl ElementIds {
+    /// No ids.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds `id`.
+    pub fn push(&mut self, id: &str) {
+        self.text.push_str(id);
+        self.ends.push(self.text.len());
+    }
+
+    /// The number of ids.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
 }
 
 /// Builds a [`GraphTopology`] from tables of elements, the nodes first, where the elements of a
@@ -94,11 +129,19 @@ impl TopologyBuilder {
     #[must_use]
     pub fn node_id(&self, node: GNodeId) -> Option<&str> {
         let at = node.index();
-        if at >= self.node_count() {
-            return None;
-        }
-        let (start, end) = (self.id_offsets[at], self.id_offsets[at + 1]);
-        self.ids.get(start as usize..end as usize)
+        (at < self.node_count()).then(|| self.id_at(at))?
+    }
+
+    /// The id of `edge`, or `None` for an edge that is not added.
+    #[must_use]
+    pub fn edge_id(&self, edge: GEdgeId) -> Option<&str> {
+        self.id_at(self.node_count().saturating_add(edge.index()))
+    }
+
+    /// The id of the element at position `at` among all elements.
+    fn id_at(&self, at: usize) -> Option<&str> {
+        let (start, end) = (self.id_offsets.get(at)?, self.id_offsets.get(at + 1)?);
+        self.ids.get(*start as usize..*end as usize)
     }
 
     fn check(&self, what: &'static str, count: usize) -> Result<u32, GraphBuildError> {
@@ -161,6 +204,74 @@ impl TopologyBuilder {
             direction,
         });
         Ok(())
+    }
+
+    /// Adds the ids of more elements.
+    fn elements(&mut self, ids: &ElementIds) -> Result<(), GraphBuildError> {
+        self.check("elements", self.len().saturating_add(ids.len()))?;
+        let start = self.ids.len();
+        let end = start.saturating_add(ids.text.len());
+        self.check("bytes of element ids", end)?;
+        self.ids.push_str(&ids.text);
+        // Every one is at most `end`, which fits
+        let ends = ids.ends.iter().map(|end| start + end);
+        let ends = ends.map(|end| u32::try_from(end).unwrap_or(u32::MAX));
+        self.id_offsets.extend(ends);
+        if let Some(table) = self.tables.last_mut() {
+            table.end += ids.len();
+        }
+        Ok(())
+    }
+
+    /// Adds a node for each of `ids`, as [`Self::node`] does.
+    ///
+    /// # Errors
+    /// As [`Self::node`].
+    pub fn nodes(&mut self, ids: &ElementIds) -> Result<(), GraphBuildError> {
+        match ids.ends.first() {
+            Some(first) if !self.ends.is_empty() => {
+                Err(GraphBuildError::NodeAfterEdge(ids.text[..*first].into()))
+            }
+            _ => self.elements(ids),
+        }
+    }
+
+    /// Adds an edge for each of `ids`, with the ends at the same position of `ends`, as
+    /// [`Self::edge`] does.
+    ///
+    /// # Errors
+    /// [`GraphBuildError::SpecLengthMismatch`] if `ids` and `ends` have different lengths, and
+    /// the errors of [`Self::edge`].
+    pub fn edges(&mut self, ids: &ElementIds, ends: &[EdgeEnds]) -> Result<(), GraphBuildError> {
+        if ids.len() != ends.len() {
+            return Err(GraphBuildError::SpecLengthMismatch);
+        }
+        let nodes = self.node_count();
+        let unknown = |node: GNodeId| node.index() >= nodes;
+        if let Some(at) = ends.iter().position(|e| unknown(e.from) || unknown(e.to)) {
+            let node = if unknown(ends[at].from) {
+                ends[at].from
+            } else {
+                ends[at].to
+            };
+            let start = if at == 0 { 0 } else { ids.ends[at - 1] };
+            return Err(GraphBuildError::UnknownEndpoint {
+                edge: ids.text[start..ids.ends[at]].into(),
+                node: node.index().to_string(),
+            });
+        }
+        self.elements(ids)?;
+        self.ends.extend_from_slice(ends);
+        Ok(())
+    }
+
+    /// Makes room for this many more nodes and edges, or for as many as a graph can still have.
+    pub fn reserve(&mut self, nodes: usize, edges: usize) {
+        let most = usize::try_from(self.limit).unwrap_or(usize::MAX);
+        let room = most.saturating_sub(self.len());
+        self.id_offsets
+            .reserve_exact(nodes.saturating_add(edges).min(room));
+        self.ends.reserve_exact(edges.min(room));
     }
 
     /// Builds the topology, whose elements are in the order they were added.
@@ -227,7 +338,7 @@ impl TopologyBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::{GEdgeId, GElemRef};
+    use crate::graph::GElemRef;
     use crate::{Graph, GraphBuilder, SimpleGraph};
     use std::rc::Rc;
 
@@ -335,6 +446,68 @@ mod tests {
             assert_eq!(a.labels(elem), b.labels(elem));
         }
         assert_eq!(a.heap_bytes(), b.heap_bytes());
+    }
+
+    /// Adding many elements at once is adding each of them.
+    #[test]
+    fn elements_can_come_in_parts() {
+        let ids = |ids: &[&str]| {
+            let mut all = ElementIds::new();
+            ids.iter().for_each(|id| all.push(id));
+            all
+        };
+        let ends = |from, to| EdgeEnds {
+            from: GNodeId(from),
+            to: GNodeId(to),
+            direction: D,
+        };
+        let mut b = TopologyBuilder::within(19);
+        b.reserve(3, 2);
+        b.table(["N"]);
+        b.nodes(&ids(&["a", ""])).unwrap();
+        b.nodes(&ids(&[])).unwrap();
+        b.nodes(&ids(&["ccc"])).unwrap();
+        assert_eq!(b.node_id(GNodeId(1)), Some(""));
+        assert_eq!(b.node_id(GNodeId(2)), Some("ccc"));
+        b.table(["E"]);
+        let (two, far) = (ids(&["e", "fg"]), [ends(0, 1), ends(1, 3)]);
+        assert_eq!(
+            b.edges(&two, &far[..1]),
+            Err(GraphBuildError::SpecLengthMismatch)
+        );
+        let error = GraphBuildError::UnknownEndpoint {
+            edge: "fg".into(),
+            node: "3".into(),
+        };
+        assert_eq!(b.edges(&two, &far), Err(error));
+        b.edges(&two, &[ends(0, 1), ends(1, 2)]).unwrap();
+        assert_eq!(
+            b.nodes(&ids(&["x"])),
+            Err(GraphBuildError::NodeAfterEdge("x".into()))
+        );
+        b.nodes(&ids(&[])).unwrap();
+        let long = ids(&["0123456789012"]);
+        let too_large = b.edges(&long, &[ends(0, 0)]).map_err(|e| e.to_string());
+        assert!(too_large.unwrap_err().contains("bytes of element ids"));
+
+        let mut one = TopologyBuilder::new();
+        one.table(["N"]);
+        for id in ["a", "", "ccc"] {
+            one.node(id).unwrap();
+        }
+        one.table(["E"]);
+        one.edge("e", GNodeId(0), GNodeId(1), D).unwrap();
+        one.edge("fg", GNodeId(1), GNodeId(2), D).unwrap();
+        let (a, b) = (b.build().unwrap(), one.build().unwrap());
+        assert_eq!(graph(&a), graph(&b));
+        assert_eq!(format!("{:?}", a.index()), format!("{:?}", b.index()));
+    }
+
+    #[test]
+    fn room_is_made_for_no_more_than_a_graph_can_have() {
+        let mut b = TopologyBuilder::within(10);
+        b.reserve(usize::MAX, usize::MAX);
+        assert!(b.id_offsets.capacity() < 100 && b.ends.capacity() < 100);
     }
 
     /// It fails at the same limits, though what it reports first can differ.

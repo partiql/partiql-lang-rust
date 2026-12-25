@@ -4,6 +4,7 @@ use ordered_float::OrderedFloat;
 use partiql_graph::seed::allocated_bytes;
 use rust_decimal::Decimal as RustDecimal;
 use std::fmt;
+use std::sync::Arc;
 
 /// Owned tuple representation for arena-allocated value storage
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -14,7 +15,8 @@ pub(crate) struct TupleOwned {
 /// A single owned field in a tuple - name and value
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct TupleFieldOwned {
-    pub name: String,
+    /// The payloads of a graph's elements can share it.
+    pub name: Arc<str>,
     pub value: ValueOwned,
 }
 
@@ -75,8 +77,12 @@ impl ValueOwned {
             }
             ValueOwned::Tuple(t) => {
                 let own = allocated_bytes(t.fields.capacity() * size_of::<TupleFieldOwned>());
-                let field =
-                    |f: &TupleFieldOwned| allocated_bytes(f.name.capacity()) + f.value.heap_bytes();
+                // Each tuple that shares a name counts its part of it
+                let name = |f: &TupleFieldOwned| {
+                    allocated_bytes(f.name.len() + 2 * size_of::<usize>())
+                        / Arc::strong_count(&f.name).max(1)
+                };
+                let field = |f: &TupleFieldOwned| name(f) + f.value.heap_bytes();
                 own + t.fields.iter().map(field).sum::<usize>()
             }
         }
