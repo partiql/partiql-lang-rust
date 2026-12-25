@@ -161,7 +161,11 @@ impl PrettyDoc for DdlOp {
         match self {
             DdlOp::CreateTable(create_table) => create_table.pretty_doc(arena),
             DdlOp::DropTable(drop) => {
-                pretty_drop("DROP TABLE", &drop.table_name, drop.behavior, arena)
+                let words = match drop.if_exists {
+                    true => "DROP TABLE IF EXISTS",
+                    false => "DROP TABLE",
+                };
+                pretty_drop(words, &drop.table_name, drop.behavior, arena)
             }
             // The remaining DDL operations are not yet produced by the grammar.
             DdlOp::CreateIndex(_) => todo!("DdlOp::CreateIndex"),

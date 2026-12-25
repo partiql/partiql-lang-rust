@@ -756,9 +756,14 @@ fn test_update_has_a_limit_of_assignments() {
 
 #[test]
 fn test_drop_table_is_restrict() {
-    for sql in ["DROP TABLE t", "DROP TABLE t RESTRICT"] {
+    for (sql, if_exists) in [
+        ("DROP TABLE t", false),
+        ("DROP TABLE t RESTRICT", false),
+        ("DROP TABLE IF EXISTS t", true),
+    ] {
         let expected = logical::LogicalStatement::DropTable {
             table_name: BindingsName::CaseInsensitive("t".into()),
+            if_exists,
         };
         assert_eq!(lower_dml(sql), Ok(expected), "{sql}");
     }
