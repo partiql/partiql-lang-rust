@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Changed
 - *BREAKING* partiql-eval, partiql-vm (EXPERIMENTAL): a scalar `SELECT` subquery without rows is NULL, as in SQL, where it was MISSING ([#1019](https://github.com/partiql/partiql-lang-rust/pull/1019)).
+- partiql-vm (EXPERIMENTAL): the compiler's error for a name that nothing binds is `unresolved variable x`, without the scope's debug form ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
+- pqlite (EXPERIMENTAL): a database may grow to 64 GiB on 64-bit Unix, set with `--max-db-size`, and a session can use 512 tables. The limits were 1 GiB and 128 ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
+- pqlite (EXPERIMENTAL): Ctrl-C in the REPL stops the statement that runs, not pqlite, and undoes what it wrote ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
+- pqlite (EXPERIMENTAL): errors print plain text, not a Rust debug form, and suggest the closest table, property graph or function for a misspelled one ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
 - partiql-vm (EXPERIMENTAL): `EXISTS` and `NOT EXISTS` with an equality to the outer row use a hash join, so the subquery runs a few times, not once per row. `PartiQLVM::graph_work_used` drops when it matches a graph ([#1003](https://github.com/partiql/partiql-lang-rust/pull/1003)).
 - pqlite (EXPERIMENTAL): the first query of a property graph is faster when the graph's keys are INTEGER or STRING columns. `--graph-build-threads`, or `GraphSettings::with_build_threads` in a library, sets how many threads build it. Results and `used()` are unchanged ([#1013](https://github.com/partiql/partiql-lang-rust/pull/1013)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): `(g MATCH ...)` finds the start of a path in an index and tests an element's `WHERE` in place, as `GRAPH_TABLE` does. `used()` is unchanged ([#1009](https://github.com/partiql/partiql-lang-rust/pull/1009)).
@@ -30,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-eval, partiql-vm: a `GROUP BY` that counts the matches of a graph pattern by columns of one element counts them per element while it matches, and reads each key once per element. `used()` usually drops ([#983](https://github.com/partiql/partiql-lang-rust/pull/983)).
 - partiql-graph: `ANY`, `ANY SHORTEST` and `ALL SHORTEST` between two fixed nodes over one quantified edge search from both ends when the graph can count a node's edges. Results are unchanged, and `used()` usually drops ([#986](https://github.com/partiql/partiql-lang-rust/pull/986)).
 - partiql-graph-store (EXPERIMENTAL): a store that answers `GraphStore::degree` opts in to that search, which may read edges backward. The budget charges each edge counted, unless `GraphStore::degree_reads_edges` says that the store reads none for it. An engine opts in with the new `GraphExpand::steps_to_read` ([#986](https://github.com/partiql/partiql-lang-rust/pull/986), [#988](https://github.com/partiql/partiql-lang-rust/pull/988)).
+- *BREAKING* partiql-logical-planner: `ORDER BY` keys that repeat large SELECT expressions now fail with a planning error past a size limit ([#999](https://github.com/partiql/partiql-lang-rust/pull/999)).
 - *BREAKING* partiql-parser: a query that nests more than `MAX_NESTING` (200) levels deep, or has a chain past `MAX_CHAIN` (6,144 operators, 1,024 `UNION`s, or 256 joins, `INTERSECT`s or `EXCEPT`s), is a parse error ([#827](https://github.com/partiql/partiql-lang-rust/issues/827)).
 - *BREAKING* partiql-graph (EXPERIMENTAL): `And` and `Or` of `kernel::Kernel` and `kernel::Proven` hold a list of operands, not two ([#972](https://github.com/partiql/partiql-lang-rust/pull/972)).
 - *BREAKING* partiql-ast, partiql-logical: `BinOp` and `ValueExpr` implement `Drop`, so their fields cannot be moved out of them. Match them by reference, or clone the fields ([#972](https://github.com/partiql/partiql-lang-rust/pull/972)).
@@ -162,6 +167,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-eval: an `EvalContext` that wraps another must pass on the new `EvalContext::session_binding` ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
 
 ### Added
+- pqlite (EXPERIMENTAL): `exec --file script.sql` runs the statements in a file, and `pqlite open db < script.sql` runs a script and exits, where it ran nothing. `help`, `exit` and `quit` work without a dot ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
 - partiql-logical: `CallName::InRows` is `IN` over a SQL `SELECT` of several columns or of `*` ([#1011](https://github.com/partiql/partiql-lang-rust/pull/1011)).
 - partiql-tools (EXPERIMENTAL): `GraphSettings::build_threads`, `default_build_threads` and `MAX_GRAPH_BUILD_THREADS`, for the threads that build a property graph ([#1013](https://github.com/partiql/partiql-lang-rust/pull/1013)).
 - partiql-vm, partiql-value (EXPERIMENTAL): `VmGraph::try_from_payloads` takes `PayloadValue`s, and `TopologyBuilder` takes many `ElementIds` at once and has `reserve` and `edge_id` ([#1013](https://github.com/partiql/partiql-lang-rust/pull/1013)).
@@ -309,9 +315,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
+- partiql-logical-planner, pqlite (EXPERIMENTAL): `INSERT INTO t (SELECT a FROM u ORDER BY a)` stores one row per result. The parentheses made it store one array ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
+- pqlite (EXPERIMENTAL): opening a file that is not a database says so, and leaves no lock file next to it ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
+- partiql-vm (EXPERIMENTAL): `ValueView::container_size` takes lists and bags, not only tuples ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
+- *BREAKING* partiql-extension-ion: PartiQL-encoded Ion reads a `$date` or `$timestamp` struct as a DATE or TIMESTAMP, where it was a struct, and a `$time` with an `offset` in minutes, where it was an error ([#1017](https://github.com/partiql/partiql-lang-rust/pull/1017)).
 - partiql-graph (EXPERIMENTAL): `Materializer::finish` refuses a definition with two element tables of one alias, which could give two elements one id ([#1013](https://github.com/partiql/partiql-lang-rust/pull/1013)).
 - *BREAKING* partiql-eval, partiql-vm (EXPERIMENTAL): `ORDER BY x` sorts by the SELECT alias `x`, whatever its expression, even where a FROM variable or GROUP BY key has that name. In partiql-eval, the alias also wins over an attribute `x` inside a larger key, such as `x + 0` ([#999](https://github.com/partiql/partiql-lang-rust/pull/999)).
-- *BREAKING* partiql-logical-planner: `ORDER BY` keys that repeat large SELECT expressions now fail with a planning error past a size limit ([#999](https://github.com/partiql/partiql-lang-rust/pull/999)).
 - pqlite: a write checks in its own transaction that no newer pqlite stamped the file meanwhile. ([#1014](https://github.com/partiql/partiql-lang-rust/pull/1014)).
 - partiql-eval: in the `(g MATCH ...)` form, `a.id` in the `WHERE` of a node or edge `a` with no payload reads the element, as in `GRAPH_TABLE`. It read a global table named `a` if there was one ([#1009](https://github.com/partiql/partiql-lang-rust/pull/1009)).
 - partiql-vm (EXPERIMENTAL), partiql-eval: an alias hides the table's name. In `SELECT (SELECT o.id FROM t AS o WHERE o.id <> t.id) FROM t`, the inner `t` read the wrong row or no row ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).

@@ -4,9 +4,9 @@
 //! query and giving its rows to a [`partiql_graph::materialize::Materializer`], and counts the
 //! same graph work. It takes only the graphs that most definitions and tables are: each element
 //! table is a table by name, each property is one of its columns, and each key is an INTEGER or a
-//! STRING. It returns `None` for any other graph, for one whose data is an error, and for one
-//! past the budget. The caller then builds the graph the other way, which also finds the error
-//! and its text. So this reports no error but a bug, a panic of one of its threads, and what a
+//! STRING. It returns `None` for any other graph, for one whose data is an error, for one past the
+//! budget, and after a Ctrl-C. The caller then builds the graph the other way, which also finds the
+//! error and its text. So this reports no error but a bug, a panic of one of its threads, and what a
 //! statement returns cannot depend on the number of threads.
 //!
 //! The threads read the copies that the statement made of its tables in one read transaction, so
@@ -32,6 +32,7 @@ use partiql_vm::value::{PayloadValue, VmGraph};
 use smallvec::SmallVec;
 
 use crate::catalog::{canonical_name, read_units, RowBlock, SnapshotCatalog};
+use crate::interrupt;
 use crate::row_codec::{
     decode_scalar, take_array, take_byte, take_str, Scalar, MAX_CONTAINER_ELEMENTS,
     MAX_FIELDS_PER_ROW, MAX_NAME_LEN_BYTES, MAX_RECURSION_DEPTH, TAG_BAG, TAG_GRAPH, TAG_LIST,
@@ -372,6 +373,8 @@ pub(super) struct Panicked;
 struct Workers {
     threads: usize,
     panicked: AtomicBool,
+    /// Whether a Ctrl-C stops the build before its next part.
+    stopped: fn() -> bool,
     /// Every part panics.
     #[cfg(test)]
     panics: bool,
@@ -388,6 +391,7 @@ impl Workers {
         Workers {
             threads,
             panicked: AtomicBool::new(false),
+            stopped: interrupt::requested,
             #[cfg(test)]
             panics: PANIC_IN_BUILDS.get(),
         }
@@ -415,6 +419,10 @@ impl Workers {
                 let work = || {
                     #[cfg(test)]
                     assert!(!self.panics, "a panic of a test");
+                    // Left to the engine, which stops with the error at its first row
+                    if (self.stopped)() {
+                        return None;
+                    }
                     work(rows)
                 };
                 match catch_unwind(AssertUnwindSafe(work)) {
@@ -761,6 +769,17 @@ mod tests {
                 assert!(workers.in_parts(9 * PART_ROWS, work).is_none());
                 assert!(workers.panicked.into_inner());
             }
+        }
+    }
+
+    #[test]
+    fn a_ctrl_c_stops_the_work_before_its_next_part() {
+        for threads in [1, 8] {
+            let mut workers = Workers::new(threads);
+            workers.stopped = || true;
+            let work = |_| -> Option<()> { panic!("a part ran") };
+            assert!(workers.in_parts(9 * PART_ROWS, work).is_none());
+            assert!(!workers.panicked.into_inner());
         }
     }
 
