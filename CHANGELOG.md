@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-value (EXPERIMENTAL): building a graph takes less time and memory. Its index is built without a sort of all its edges, and its elements are sorted by id only when it is first compared or hashed ([#1005](https://github.com/partiql/partiql-lang-rust/pull/1005)).
 - partiql-value (EXPERIMENTAL): a graph finds the edges of a node with one label without a hash lookup, and usually keeps less memory. Results and `used()` are unchanged ([#994](https://github.com/partiql/partiql-lang-rust/pull/994)).
 - pqlite (EXPERIMENTAL): a session keeps the property graphs it builds within `--graph-cache-bytes`, which counts the indexes that queries add too, and builds one again only when its tables or its definition change ([#993](https://github.com/partiql/partiql-lang-rust/pull/993), [#997](https://github.com/partiql/partiql-lang-rust/pull/997)).
 - pqlite (EXPERIMENTAL): the file counts the writes to each table, and a kept graph is used only while the counts of its tables stay the same ([#1002](https://github.com/partiql/partiql-lang-rust/pull/1002)).
@@ -147,6 +148,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-parser: `MAP` is now a reserved keyword, so that `MAP<...>` after `IS` or in `CAST(... AS ...)` cannot also read as `map < ...`; `map` must be quoted wherever it names something: a variable (`SELECT "map" FROM t`), a path step (`t."map"`), a function (`"map"(1)`), a table (`FROM "map"`), an alias (`AS "map"`) or the name of a function argument (`f("map": 1)`; a quoted argument name matches case-sensitively). Identifiers that merely start with `map`, such as `map_keys`, are unaffected. A bare `MAP` after `IS` (`x IS MAP`, `NULL IS MAP`, `x IS NOT MAP`) still parses, with the tree it had before (`IS <expr>` with the name `MAP`, as for `x IS INT`); only `MAP<...>` makes an `IsType`.
 - *BREAKING* partiql-logical: `Type::CharacterType` and `Type::CharacterVaryingType` now carry the length, `Option<u32>` (`None` when none is written), so code that matches the unit variants must change; a serialized plan changes shape too. A new `ValueExpr::CastExpr(CastExpr { expr, as_type })` is the plan of a `CAST` (`CastExpr` is `#[non_exhaustive]`, built with `CastExpr::new`) ([#787](https://github.com/partiql/partiql-lang-rust/issues/787)).
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
+- *BREAKING* partiql-eval: in a subquery, `FROM t` reads the table `t` before an enclosing query's variable `t`. To read the variable, write `FROM @t` ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
+- *BREAKING* partiql-eval: an `EvalContext` that wraps another must pass on the new `EvalContext::session_binding` ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
 
 ### Added
 - partiql-value, partiql-graph, partiql-vm (EXPERIMENTAL): `GraphTopology::heap_bytes`, `SeedIndexes::heap_bytes`, `VmGraph::heap_bytes` and `VmGraph::index_bytes` give about how much memory a graph and its indexes take, and `seed::allocated_bytes` what one allocation takes ([#997](https://github.com/partiql/partiql-lang-rust/pull/997)).
@@ -284,6 +287,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - *BREAKING* partiql-eval, partiql-vm (EXPERIMENTAL): `ORDER BY x` sorts by the SELECT alias `x`, whatever its expression, even where a FROM variable or GROUP BY key has that name. In partiql-eval, the alias also wins over an attribute `x` inside a larger key, such as `x + 0` ([#999](https://github.com/partiql/partiql-lang-rust/pull/999)).
 - *BREAKING* partiql-logical-planner: `ORDER BY` keys that repeat large SELECT expressions now fail with a planning error past a size limit ([#999](https://github.com/partiql/partiql-lang-rust/pull/999)).
+- partiql-vm (EXPERIMENTAL), partiql-eval: an alias hides the table's name. In `SELECT (SELECT o.id FROM t AS o WHERE o.id <> t.id) FROM t`, the inner `t` read the wrong row or no row ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
 - pqlite: `INSERT INTO t` stores one row per element when its source is a bag, such as `<< 1, 2 >>` or a table's name. It stored the bag as one row ([#1000](https://github.com/partiql/partiql-lang-rust/pull/1000)).
 - partiql-vm (EXPERIMENTAL): an aggregation without `GROUP BY` whose sorter is not bound is an error, where it skipped the aggregate's error ([#985](https://github.com/partiql/partiql-lang-rust/pull/985)).
 - partiql-eval: SUM, AVG, ANY and EVERY of a value they don't take, such as `SUM(<<'a'>>)`, is MISSING, or an error in strict mode, as in partiql-vm. It could return the value itself ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
