@@ -1425,7 +1425,7 @@ pub enum VarRefType {
     Local,
     /// The variable is an element variable of a graph match: it names a node or an edge of the
     /// current match, and a path from it reads the element's payload. In the `(g MATCH ...)` form
-    /// only the WHERE of a node or edge pattern has them, for the variable the pattern declares.
+    /// only a WHERE has them, for a variable that its pattern declares and that binds one element.
     GraphElement,
 }
 
