@@ -156,8 +156,37 @@ impl QueryIterator<'_> {
 
 #[cfg(test)]
 mod tests {
+    use crate::lower_ir::MOST_WHERE_CONDITIONS;
     use crate::plan::absent_fields::compile;
     use crate::{EvaluationMode, ExecutionContext, ExecutionResult, PartiQLVM};
+
+    /// The joins of a WHERE look at a limited number of conditions in all. Those past it are nested loops, whose
+    /// code does not repeat the conditions.
+    #[test]
+    fn many_sources_and_conditions_share_a_limit() {
+        const SOURCES: usize = 60;
+        const CONDITIONS: usize = 4_000;
+        let sources: String = (0..SOURCES)
+            .map(|i| format!("<<{{'k': {i}}}>> AS s{i}, "))
+            .collect();
+        let equalities: String = (1..SOURCES)
+            .map(|i| format!(" AND s{}.k = s{i}.k", i - 1))
+            .collect();
+        let query = |conditions: usize| {
+            let first = vec!["s0.k < 5"; conditions].join(" AND ");
+            let from = sources.trim_end_matches(", ");
+            format!("SELECT 1 AS x FROM {from} WHERE {first}{equalities}")
+        };
+        let joins = |query: &str| {
+            let (compiled, _) = compile(query, EvaluationMode::Permissive);
+            compiled.program.joins.row_joins.len()
+        };
+        assert_eq!(joins(&query(1)), SOURCES - 1);
+        assert_eq!(
+            joins(&query(CONDITIONS)),
+            MOST_WHERE_CONDITIONS / CONDITIONS
+        );
+    }
 
     /// A join that has no more numbers for its rows reads the other side again, also with no memory limit.
     #[test]

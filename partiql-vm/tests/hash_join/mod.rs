@@ -548,6 +548,10 @@ fn the_plan_has_a_join_only_where_it_can_be_one() {
             "SELECT 1 FROM t, r, t AS x WHERE r.k = t.k AND x.k = r.k",
             2,
         ),
+        (
+            "SELECT 1 FROM t, r, <<1, 2>> AS x WHERE r.k = t.k AND x = r.k",
+            2,
+        ),
         ("SELECT 1 FROM t, r, <<1 / 0>> AS x WHERE x = t.k", 1),
         // The first equality is for the last source, so the first two are a nested loop
         (
@@ -611,12 +615,43 @@ fn a_graph_match_inside_runs_a_few_times() {
     };
     let (outer, inner) = (count("(y:N)"), count("(x)-[e:E]->(y)"));
     let join = joined(NO_EDGE_IN);
-    // The first row's run, and the one that fills the table
-    assert_eq!(work(&join, DEFAULT_MAX_JOIN_MEMORY), outer + 2 * inner);
-    // The first row's run, one for the second row alone, then one per batch. A run that does not fit is not
-    // charged
+    // The run that fills the table for the first row is the only one
+    assert_eq!(work(&join, DEFAULT_MAX_JOIN_MEMORY), outer + inner);
+    // One per batch. A run that does not fit is not charged
     let runs = (work(&join, 300_000) - outer) / inner;
-    assert!((4..=8).contains(&runs), "{runs} runs");
+    assert!((2..=6).contains(&runs), "{runs} runs");
+    // An IN with an equality does the same
+    let query = joined(
+        "SELECT VALUE a.k FROM GRAPH_TABLE (g MATCH (x:N) COLUMNS (x.k AS k)) AS a WHERE a.k NOT IN \
+         <in>(SELECT VALUE b.k FROM GRAPH_TABLE (g MATCH (x)-[e:E]->(y) COLUMNS (y.k AS k)) AS b \
+         WHERE b.k = a.k)<ni>",
+    );
+    let settings = Settings {
+        graph_work: usize::MAX,
+        ..Settings::new(EvaluationMode::Permissive, DEFAULT_MAX_JOIN_MEMORY)
+    };
+    let (outcome, work, is_join) = run(&query, &tables, &settings);
+    assert_eq!(
+        (outcome.rows.len(), outcome.error, is_join),
+        (1, None, true)
+    );
+    assert_eq!(work, outer + inner);
+}
+
+/// The match gives a row per element, as the plan shows, unless the subquery also reads the other node.
+#[test]
+fn an_exists_plans_a_row_per_element() {
+    for (select, per_element) in [("b.k", true), ("b.j", false)] {
+        let query = format!(
+            "SELECT VALUE t.k FROM t WHERE EXISTS (SELECT {select} FROM GRAPH_TABLE \
+             (g MATCH (x)-[e:E]->(y) COLUMNS (y.k AS k, x.k AS j)) AS b WHERE b.k = t.k)"
+        );
+        let g = chain(3);
+        let tables = [("g", &*g), ("t", "[{k: 1}]")];
+        let context = ExecutionContext::new();
+        let (_, plan) = start_vm(&query, &tables, EvaluationMode::Permissive, context);
+        assert_eq!(plan.contains("a row per element"), per_element, "{plan}");
+    }
 }
 
 #[test]
@@ -624,6 +659,81 @@ fn a_graph_match_inside_gives_the_same() {
     let g = chain(30);
     let outcomes = assert_same(NO_EDGE_IN, &[("g", &g)]);
     assert_eq!(outcomes[0].rows.len(), 1);
+}
+
+/// A graph of 9 nodes and 30 edges, some parallel, some from a node to itself and some undirected. Of
+/// its elements one in `odd` has no `k`, one that is NULL, or a string.
+fn random_graph(rng: &mut Rng, odd: usize) -> String {
+    let mut payload = |rng: &mut Rng| match rng.below(odd) {
+        0 => ["", ", payload: {k: null}", ", payload: {k: \"a\"}"][rng.below(3)].to_string(),
+        _ => format!(", payload: {{k: {}, j: {}}}", rng.below(6), rng.below(3)),
+    };
+    let nodes: Vec<String> = (0..9)
+        .map(|i| {
+            let label = ["N", "M"][rng.below(2)];
+            format!("{{id: n{i}, labels: [\"{label}\"]{}}}", payload(rng))
+        })
+        .collect();
+    let edges: Vec<String> = (0..30)
+        .map(|i| {
+            let ends = (rng.below(9), ["->", "--"][rng.below(4) / 3], rng.below(9));
+            let ends = format!("(n{} {} n{})", ends.0, ends.1, ends.2);
+            format!(
+                "{{id: e{i}, labels: [\"E\"], ends: {ends}{}}}",
+                payload(rng)
+            )
+        })
+        .collect();
+    let (nodes, edges) = (nodes.join(", "), edges.join(", "));
+    format!("$graph::{{nodes: [{nodes}], edges: [{edges}]}}")
+}
+
+/// An `EXISTS` over a graph match that reads one element of each match, for which the match gives one
+/// row per element, or more than one.
+#[test]
+fn a_row_per_element_gives_the_same() {
+    let mut rng = Rng(7);
+    let tables =
+        [1, 6, 1000].map(|odd| (random_graph(&mut rng, odd), "[{k: 0}, {k: 1}, {k: 5}, {}]"));
+    for (g, t) in &tables {
+        for (pattern, columns, rest) in [
+            ("(x)-[e:E]->(y)", "y.k AS k", ""),
+            ("(x)-[e:E]->(y)", "y.k AS k, y.j AS j", " AND b.j < 2"),
+            ("(x)-[e:E]->(y)", "y.k AS k, x.j AS j", " AND b.j < 2"),
+            ("(x)-[e:E]->(y)", "y.k AS k, x.j AS j", ""),
+            ("(x)-[e:E]-(y:N)<-[f]-(z)", "y.k AS k", ""),
+            ("(x)-[e:E]-(y:N), (y)-[f]->(z)", "e.k AS k", ""),
+            (
+                "(x:N)-[e]->(y WHERE y.k > 2)",
+                "x.k AS k, ELEMENT_ID(x) AS j",
+                " AND b.j <> 'n1'",
+            ),
+            ("(x)-[e:E]->(y)", "y.k + 1 AS k", ""),
+            ("(x)-[e:E]->(y)", "y.k AS k, y.j AS j", " AND b.j + 1 > t.k"),
+        ] {
+            for exists in ["EXISTS", "NOT EXISTS"] {
+                for select in ["1", "b.k", "VALUE b.k + b.k"] {
+                    let query = format!(
+                        "SELECT VALUE t.k FROM t WHERE {exists} (SELECT {select} FROM GRAPH_TABLE \
+                         (g MATCH {pattern} COLUMNS ({columns})) AS b WHERE b.k = t.k{rest}<end>)"
+                    );
+                    let tables = [("g", &**g), ("t", *t)];
+                    if rest.contains("t.k") {
+                        // It reads the outer row twice, so it is no join
+                        for mode in MODES {
+                            let settings = Settings::new(mode, 1);
+                            let [with, without] = [joined(&query), unjoined(&query)]
+                                .map(|query| run(&query, &tables, &settings));
+                            assert_eq!(with.0, without.0, "{query} {mode:?}");
+                            assert!(with.1 <= without.1, "{query} {mode:?}");
+                        }
+                        continue;
+                    }
+                    assert_same(&query, &tables);
+                }
+            }
+        }
+    }
 }
 
 /// Where the work limit stops a query without a join, a join stops there too or goes further.

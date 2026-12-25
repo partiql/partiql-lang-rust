@@ -193,8 +193,7 @@ impl QueryIterator<'_> {
     ) -> Option<ValueRef<'static>> {
         loop {
             match self.vm.joins[join].state {
-                // Without a key, the subquery reads all its rows for this row too
-                State::First if site.key.is_none() => self.vm.joins[join].state = State::Build,
+                State::First if site.at_once => self.vm.joins[join].state = State::Build,
                 State::First => {
                     self.vm.joins[join].state = State::Build;
                     return None;

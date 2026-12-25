@@ -9,7 +9,8 @@
 use partiql_catalog::catalog::PartiqlCatalog;
 use partiql_eval::plan::EvaluationMode;
 use partiql_graph::kernel::passes;
-use partiql_graph::lower::grouped_graph_match;
+use partiql_graph::lower::{distinct_graph_match, grouped_graph_match};
+use partiql_logical::{BindingsOp, Filter, ValueExpr};
 use partiql_value::{tuple, Bag, EdgeDirection, Graph, GraphBuilder, Tuple, Value};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -54,6 +55,78 @@ fn is_grouped(query: &str, strict: bool) -> bool {
         };
         grouped_graph_match(from, to, strict).is_some()
     })
+}
+
+/// Whether the match in the `EXISTS` of `SELECT 1 FROM t WHERE EXISTS (query)` gives a row per element.
+fn is_distinct(query: &str, strict: bool) -> bool {
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let query = format!("SELECT 1 FROM t WHERE EXISTS ({query})");
+    let plan = lower(&catalog, &parse(&query).expect("parse")).expect("lower");
+    let call = plan.operators().iter().find_map(|op| match op {
+        BindingsOp::Filter(Filter {
+            expr: ValueExpr::Call(call),
+        }) => Some(call),
+        _ => None,
+    });
+    let [ValueExpr::SubQueryExpr(subquery)] = &call.expect("an EXISTS").arguments[..] else {
+        panic!("no subquery in `{query}`");
+    };
+    let (mut scan, mut exprs) = (None, vec![]);
+    for op in subquery.plan.operators() {
+        match op {
+            BindingsOp::Scan(_) => scan = Some(op),
+            BindingsOp::Filter(filter) => exprs.push(&filter.expr),
+            BindingsOp::Project(project) => exprs.extend(project.exprs.iter().map(|(_, e)| e)),
+            _ => {}
+        }
+    }
+    distinct_graph_match(scan.expect("a scan"), exprs, strict).is_some()
+}
+
+/// The match gives a row per element only when the subquery reads nothing else that differs from match
+/// to match, and nothing it leaves out may fail.
+#[test]
+fn an_exists_that_reads_one_element_gets_a_row_per_element() {
+    let query = |select, columns, condition| {
+        format!(
+            "SELECT {select} FROM GRAPH_TABLE (g MATCH (x)-[e]->(y) COLUMNS ({columns})) AS r \
+             WHERE {condition}"
+        )
+    };
+    for (select, columns, condition, permissive, strict) in [
+        ("1", "y.k AS k", "r.k = t.k", true, true),
+        (
+            "r.k",
+            "y.k AS k, y.j AS j",
+            "t.k = r.k AND NOT (r.j < t.j)",
+            true,
+            true,
+        ),
+        // A column that is not read may fail in strict mode
+        ("1", "y.k AS k, x.k AS j", "r.k = t.k", true, false),
+        ("1", "y.k AS k, ELEMENT_ID(x) AS j", "r.k = t.k", true, true),
+        (
+            "1",
+            "y.k AS k, x.k AS j",
+            "r.k = t.k AND r.j = 1",
+            false,
+            false,
+        ),
+        ("r.j", "y.k AS k, x.k AS j", "r.k = t.k", false, false),
+        ("1", "y.k + 1 AS k", "r.k = t.k", false, false),
+        (
+            "1",
+            "y.k AS k",
+            "r.k = t.k AND CHAR_LENGTH(t.s) = 1",
+            false,
+            false,
+        ),
+        ("1", "y.k AS k", "t.k = 1", false, false),
+    ] {
+        let query = query(select, columns, condition);
+        assert_eq!(is_distinct(&query, false), permissive, "{query}");
+        assert_eq!(is_distinct(&query, true), strict, "{query}");
+    }
 }
 
 /// A payload with a property `k` that groups may or may not tell apart, or without it.
