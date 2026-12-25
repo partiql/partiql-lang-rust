@@ -3,6 +3,7 @@ use crate::cast;
 use crate::compare;
 use crate::error::{count_u16, EngineError, Result};
 use crate::graph_match::{GraphCallCode, GraphCode, GraphFunc};
+use crate::hash_join::JoinCode;
 use crate::json;
 use crate::overlaps;
 use crate::source::api::matches_any_case;
@@ -107,6 +108,8 @@ pub enum Expr {
     Between(Box<Expr>, Box<Expr>, Box<Expr>),
     /// `p1 OVERLAPS p2` (see `overlaps`).
     Overlaps(Box<Expr>, Box<Expr>),
+    /// `row IN rows` ([`compare::in_rows`]).
+    InRows(Box<Expr>, Box<Expr>),
     /// A graph function or predicate of the current graph match.
     GraphCall(Box<GraphCallCode>),
     /// Field `key`, as the query writes it, of a scan's row, which the scan loaded into `slot` by name. In
@@ -384,6 +387,12 @@ pub enum Inst {
         src: u16,
         on: bool,
         skip: u32,
+    },
+    /// `row IN rows` ([`compare::in_rows`]).
+    InRows {
+        dst: u16,
+        row: u16,
+        rows: u16,
     },
     /// COLL_TO_SCALAR (spec 9.1): a collection of one tuple with one attribute becomes that
     /// attribute's value; anything else becomes MISSING.
@@ -808,8 +817,44 @@ pub enum Inst {
         call: u16,
         dst: SlotId,
     },
-    /// End a routine that a graph instruction runs.
+    /// End a routine that another instruction runs in a nested run of the dispatch loop.
     GraphYield,
+    /// Answer the `EXISTS` of hash join `join`: its subquery's register gets an empty bag or a bag
+    /// of one row. Where the join can't answer, call the subquery, as [`Inst::Gosub`] does.
+    JoinProbe {
+        join: u16,
+    },
+    /// Jump if the subquery of `join` runs for its table, not to give its rows.
+    JumpIfJoining {
+        join: u16,
+        target: u32,
+    },
+    /// Make the inner key in `reg` its `eqg` key. If it is `first` in the WHERE and marking it would
+    /// change nothing, jump.
+    JoinKey {
+        join: u16,
+        reg: SlotId,
+        first: bool,
+        target: u32,
+    },
+    /// Give the inner key in `reg` to the table of `join`, then jump. If the subquery runs to give
+    /// its rows, do nothing.
+    JoinRow {
+        join: u16,
+        reg: SlotId,
+        target: u32,
+    },
+    /// Start `batch` again, and the joins that read its rows.
+    BatchReset {
+        batch: u16,
+    },
+    /// The next row of `batch`, or jump after the last.
+    BatchNext {
+        batch: u16,
+        target: u32,
+    },
+    /// The end of a batch's input.
+    BatchEnd,
     /// A JSON operator call: site `site` of `Program::json_sites` on the input in `input` and the `n` `PASSING`
     /// arguments in the registers from `passing` on, into `dst`. Handled in the VM loop, which holds each site's
     /// buffers.
@@ -1031,6 +1076,8 @@ pub struct Program {
     pub slot_count: u16,
     /// The graph matches, group aggregates and graph functions the program runs.
     pub(crate) graph: GraphCode,
+    /// The hash joins the program runs.
+    pub(crate) joins: JoinCode,
     /// The JSON operator calls, by the `site` of `Inst::Json`.
     pub(crate) json_sites: Vec<crate::json::JsonOp>,
     /// Strict mode, in which arithmetic on a value that is not a number fails.
@@ -1057,11 +1104,12 @@ const _: fn(&Program) = |program| {
         reg_count,
         slot_count,
         graph,
+        joins,
         json_sites,
         strict,
     } = program;
     sync(&(insts, consts, const_refs, keys));
-    sync(&(reg_count, slot_count, graph, json_sites, strict));
+    sync(&(reg_count, slot_count, graph, joins, json_sites, strict));
 };
 
 impl Clone for Program {
@@ -1090,6 +1138,7 @@ impl Clone for Program {
             reg_count: self.reg_count,
             slot_count: self.slot_count,
             graph: self.graph.clone(),
+            joins: self.joins.clone(),
             json_sites: self.json_sites.clone(),
             strict: self.strict,
         }
@@ -1108,6 +1157,7 @@ impl Program {
             reg_count: 0,
             slot_count: 0,
             graph: GraphCode::default(),
+            joins: JoinCode::default(),
             json_sites: Vec::new(),
             strict: false,
         }
@@ -1746,6 +1796,10 @@ impl Program {
                     _ => regs[*value as usize],
                 };
             }
+            Inst::InRows { dst, row, rows } => {
+                regs[*dst as usize] =
+                    compare::in_rows(regs[*row as usize], regs[*rows as usize], arena)?;
+            }
             Inst::CollToScalar { dst, src } => {
                 regs[*dst as usize] = match regs[*src as usize] {
                     ValueRef::Bag([ValueRef::Tuple(t)]) | ValueRef::List([ValueRef::Tuple(t)]) => {
@@ -2188,7 +2242,14 @@ impl Program {
             | Inst::GraphMatch { .. }
             | Inst::GraphGroup { .. }
             | Inst::GraphCall { .. }
-            | Inst::GraphYield => {
+            | Inst::GraphYield
+            | Inst::JoinProbe { .. }
+            | Inst::JumpIfJoining { .. }
+            | Inst::JoinKey { .. }
+            | Inst::JoinRow { .. }
+            | Inst::BatchReset { .. }
+            | Inst::BatchNext { .. }
+            | Inst::BatchEnd => {
                 return Err(EngineError::IllegalState(
                     "an instruction of the interpreter loop reached eval_inst".to_string(),
                 ));
@@ -2255,6 +2316,8 @@ pub struct ProgramBuilder {
     pub(crate) strict: bool,
     /// The graph matches, group aggregates and graph functions the program runs.
     pub(crate) graph: GraphCode,
+    /// The hash joins the program runs.
+    pub(crate) joins: JoinCode,
     /// The JSON operator calls, by the `site` of `Inst::Json`.
     json_sites: Vec<crate::json::JsonOp>,
 }
@@ -2272,6 +2335,7 @@ impl ProgramBuilder {
             calls: Vec::new(),
             strict: false,
             graph: GraphCode::default(),
+            joins: JoinCode::default(),
             json_sites: Vec::new(),
         }
     }
@@ -2357,6 +2421,7 @@ impl ProgramBuilder {
             reg_count: self.reg_count.max(self.next_reg),
             slot_count: self.slot_count,
             graph: self.graph,
+            joins: self.joins,
             json_sites: self.json_sites,
             strict: self.strict,
         }
@@ -2447,7 +2512,8 @@ impl ExprCompiler<'_> {
             | Expr::BitwiseAnd(..)
             | Expr::Concat(..)
             | Expr::In(..)
-            | Expr::Overlaps(..) => self.compile_binary(expr),
+            | Expr::Overlaps(..)
+            | Expr::InRows(..) => self.compile_binary(expr),
             Expr::Not(expr) => {
                 self.compile_unary(expr, |dst, src| Inst::NotBool { dst, src, strict })
             }
@@ -2650,6 +2716,11 @@ impl ExprCompiler<'_> {
                 value: a,
                 collection: b,
                 strict,
+            }),
+            Expr::InRows(..) => self.emit(|dst| Inst::InRows {
+                dst,
+                row: a,
+                rows: b,
             }),
             Expr::Overlaps(..) => self.emit(|dst| Inst::Overlaps {
                 dst,
@@ -3172,6 +3243,15 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
                 [arg] => self.lower_boxed(arg).map(Expr::CollToScalar),
                 _ => Err(unsupported(expr)),
             },
+            ValueExpr::Call(CallExpr {
+                name: CallName::InRows,
+                arguments,
+            }) => match arguments.as_slice() {
+                [row, rows] => self
+                    .lower_pair(row, rows)
+                    .map(|(row, rows)| Expr::InRows(row, rows)),
+                _ => Err(unsupported(expr)),
+            },
             ValueExpr::Call(call) => self.lower_exprs(&call.arguments).map(|args| Expr::UdfCall {
                 name: call_name(call),
                 args,
@@ -3475,7 +3555,8 @@ fn operands(expr: &Expr) -> Option<(&Expr, &Expr)> {
         | Expr::BitwiseAnd(left, right)
         | Expr::Concat(left, right)
         | Expr::In(left, right)
-        | Expr::Overlaps(left, right) => Some((left, right)),
+        | Expr::Overlaps(left, right)
+        | Expr::InRows(left, right) => Some((left, right)),
         _ => None,
     }
 }
@@ -3494,7 +3575,8 @@ fn left_operand(expr: &mut Expr) -> Option<&mut Expr> {
         | Expr::BitwiseAnd(left, _)
         | Expr::Concat(left, _)
         | Expr::In(left, _)
-        | Expr::Overlaps(left, _) => Some(left),
+        | Expr::Overlaps(left, _)
+        | Expr::InRows(left, _) => Some(left),
         _ => None,
     }
 }
@@ -3911,6 +3993,7 @@ impl ValueOperands {
             Inst::GetKey { dst, base, key, .. } => ops(Some(dst), &[base, key]),
             Inst::LikeMatch { dst, value, .. } => ops(Some(dst), &[value]),
             Inst::Overlaps { dst, lhs, rhs, .. } => ops(Some(dst), &[lhs, rhs]),
+            Inst::InRows { dst, row, rows } => ops(Some(dst), &[row, rows]),
             Inst::LikeDynamicMatch {
                 dst,
                 value,
