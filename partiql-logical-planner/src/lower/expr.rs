@@ -39,7 +39,7 @@ impl Lowerer<'_> {
         self.check_property_expr(expr)?;
         // Lowering recurses here once per level of the query, so each arm is only a call: what an
         // arm needs is then on the stack only while that arm runs.
-        let lowered = match expr {
+        match expr {
             Expr::Lit(lit) => self.lower_lit(&lit.node),
             // A reference to an element variable of a graph match reads the current match.
             Expr::VarRef(var) if self.graph_element_vars.contains_key(&var.id) => {
@@ -81,8 +81,7 @@ impl Lowerer<'_> {
                 "error node in expression".into(),
             )),
             _ => Err(nyi("Unsupported expression")),
-        };
-        lowered.map(|lowered| cx.key_or(lowered))
+        }
     }
 
     fn lower_lit(&mut self, lit: &Lit) -> Result<ValueExpr> {
@@ -217,18 +216,6 @@ impl Lowerer<'_> {
         let coerce = |op: &BinOp| op.kind != BinOpKind::Is;
         let innermost = chain.last().is_none_or(|op| coerce(op));
         let mut lhs = self.lower_expr(first, cx.coerce(innermost))?;
-        // The operators before the last can be a GROUP BY key, as `a + b` in `a + b + c`. Only those with as many
-        // operators as a key are compared with the keys, as to compare each takes quadratic time.
-        let operators = |expr: &ValueExpr| expr.operator_chain().1.len();
-        let key_lengths: Vec<usize> = match chain.len() {
-            1 => vec![],
-            _ => cx
-                .group_keys
-                .iter()
-                .map(|(_, key)| operators(key))
-                .collect(),
-        };
-        let mut length = operators(&lhs);
         while let Some(op) = chain.pop() {
             if let (BinOpKind::Is, Some(is_type)) = (&op.kind, named_type_test(&op.rhs)) {
                 lhs = ValueExpr::IsTypeExpr(IsTypeExpr {
@@ -236,18 +223,10 @@ impl Lowerer<'_> {
                     expr: Box::new(lhs),
                     is_type,
                 });
-            } else {
-                let rhs = self.lower_expr(&op.rhs, cx.coerce(coerce(op)))?;
-                lhs = bin_op_expr(&op.kind, lhs, rhs)?;
+                continue;
             }
-            let is_chain = matches!(lhs, ValueExpr::BinaryExpr(..));
-            length = if is_chain { length + 1 } else { 0 };
-            if !chain.is_empty() && key_lengths.contains(&length) {
-                lhs = cx.key_or(lhs);
-                if matches!(lhs, ValueExpr::VarRef(..)) {
-                    length = 0;
-                }
-            }
+            let rhs = self.lower_expr(&op.rhs, cx.coerce(coerce(op)))?;
+            lhs = bin_op_expr(&op.kind, lhs, rhs)?;
         }
         Ok(lhs)
     }
@@ -575,7 +554,6 @@ impl Lowerer<'_> {
             clause: Clause::AggregateArgument,
             aggregate_scope: None,
             select_aliases: None,
-            group_keys: &[],
             ..cx
         };
         let mut args = self.lower_call_args(&call.args, arg_cx)?;

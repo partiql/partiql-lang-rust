@@ -448,12 +448,12 @@ impl<'a> Lowerer<'a> {
         let pre_group = scope.prefix(scope.len());
         self.lower_group_and_having(select, scope, &pre_group, clauses)?;
 
-        let group_keys = clauses.group_by.as_ref().map_or(&[][..], |g| &g.keys);
-        let cx = Cx::new(scope, Clause::Select)
-            .aggregates_over(&pre_group)
-            .grouped_by(group_keys);
-        let projection = self.lower_projection(&select.project.node, cx, project_all_mode)?;
+        let projection =
+            self.lower_projection(&select.project.node, scope, &pre_group, project_all_mode)?;
         let projection = clauses.projection.insert(projection);
+        if let Some(group_by) = &clauses.group_by {
+            group_by.substitute_keys(projection);
+        }
 
         if let Some(order_by) = order_by {
             let select_aliases = match &*projection {
@@ -462,9 +462,7 @@ impl<'a> Lowerer<'a> {
             };
             let cx = Cx {
                 select_aliases: Some(select_aliases),
-                ..Cx::new(scope, Clause::OrderBy)
-                    .aggregates_over(&pre_group)
-                    .grouped_by(group_keys)
+                ..Cx::new(scope, Clause::OrderBy).aggregates_over(&pre_group)
             };
             clauses.order_by = Some(self.lower_order_by(order_by, cx)?);
         }
@@ -489,8 +487,7 @@ impl<'a> Lowerer<'a> {
         if let Some(having) = &select.having {
             let cx = Cx::new(scope, Clause::Having)
                 .coerce(true)
-                .aggregates_over(pre_group)
-                .grouped_by(clauses.group_by.as_ref().map_or(&[], |g| &g.keys));
+                .aggregates_over(pre_group);
             clauses.having = Some(self.lower_expr(&having.node.expr, cx)?);
         }
         Ok(())
@@ -744,9 +741,11 @@ impl<'a> Lowerer<'a> {
     fn lower_projection(
         &mut self,
         projection: &Projection,
-        cx: Cx<'_>,
+        scope: &Scope<'_>,
+        pre_group: &Scope<'_>,
         project_all_mode: ProjectAllMode,
     ) -> Result<BindingsOp> {
+        let cx = Cx::new(scope, Clause::Select).aggregates_over(pre_group);
         let op = match &projection.kind {
             ProjectionKind::ProjectStar => BindingsOp::ProjectAll(project_all_mode),
             ProjectionKind::ProjectList(items) => self.lower_project_list(items, cx)?,
@@ -928,6 +927,24 @@ struct GroupKeys {
 }
 
 impl GroupKeys {
+    /// Replaces each SELECT-list expression that is a GROUP BY key by a reference to that
+    /// key (spec section 11.2.1, "Direct Use of Grouping Expressions"): in
+    /// `SELECT t.a + 1 AS a FROM t GROUP BY t.a + 1 AS k`, the projection becomes `k AS a`.
+    /// SELECT VALUE, HAVING and ORDER BY expressions are not rewritten.
+    fn substitute_keys(&self, projection: &mut BindingsOp) {
+        let BindingsOp::Project(project) = projection else {
+            return;
+        };
+        for (_, expr) in project.exprs.iter_mut() {
+            if let Some((alias, _)) = self.keys.iter().find(|(_, key)| key == expr) {
+                *expr = ValueExpr::VarRef(
+                    BindingsName::CaseSensitive(Cow::Owned(alias.clone())),
+                    VarRefType::Local,
+                );
+            }
+        }
+    }
+
     fn into_op(self, aggregate_exprs: Vec<AggregateExpression>) -> BindingsOp {
         BindingsOp::GroupBy(logical::GroupBy {
             strategy: self.strategy,

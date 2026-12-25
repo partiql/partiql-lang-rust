@@ -2352,7 +2352,6 @@ fn node_count_grows_with_the_expression() {
         format!("(SELECT u FROM << 1 >> AS u LIMIT {chain})"),
         format!("(SELECT u FROM << 1 >> AS u JOIN << 2 >> AS v ON {chain} = 1)"),
         format!("(SELECT k FROM << 1 >> AS u GROUP BY {chain} AS k)"),
-        format!("(SELECT VALUE {chain} - 1 FROM << 1 >> AS u GROUP BY {chain} AS k, u)"),
         format!("(SELECT SUM({chain}) FROM << 1 >> AS u)"),
         format!("(SELECT k FROM << 1 >> AS u GROUP BY u AS k HAVING {chain} = 1)"),
         format!("(PIVOT u AT {chain} FROM << 1 >> AS u)"),
@@ -2378,27 +2377,4 @@ fn node_count_grows_with_the_expression() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
-/// To compare an expression with the GROUP BY keys takes no more stack for a long chain.
-#[test]
-fn long_chains_are_compared_with_group_by_keys() {
-    let catalog = PartiqlCatalog::default().to_shared_catalog();
-    let chain = |terms| vec!["t.a"; terms].join(" + ");
-    let keys = (0..20).map(|i| format!("{} AS k{i}", chain(6_000 - i)));
-    let query = format!(
-        "SELECT {} AS x FROM << 1 >> AS t GROUP BY {}",
-        chain(6_001),
-        keys.collect::<Vec<_>>().join(", ")
-    );
-    let parsed = partiql_parser::Parser::default()
-        .parse(&query)
-        .expect("parse");
-    let plan = LogicalPlanner::new(&catalog).lower(&parsed).expect("lower");
-    let nodes = plan.operators().iter().find_map(|op| match op {
-        Project(p) => Some(p.exprs[0].1.node_count()),
-        _ => None,
-    });
-    // The shortest key is found first, and then `+ t.a` 20 times: far fewer nodes than the 6,001 terms have
-    assert!(nodes.is_some_and(|nodes| nodes < 500), "{nodes:?}");
 }
