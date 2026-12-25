@@ -588,8 +588,8 @@ pub trait AggregateFunction: Debug {
     }
     /// Provides the next value for the given `group`.
     fn next_value(&self, input_value: &Value, state: &mut Option<Value>);
-    /// Provides the same value `times` times, at least one, for the given `group`. `times` may be billions, so every
-    /// function here overrides this to do it in one step.
+    /// Provides the same value `times` times, at least one, for the given `group`. `times` may be billions, so an
+    /// implementation should override this to do it in one step, as every function here does.
     fn next_repeated(&self, input_value: &Value, times: i64, state: &mut Option<Value>) {
         for _ in 0..times {
             self.next_value(input_value, state);

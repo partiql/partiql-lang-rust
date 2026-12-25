@@ -32,6 +32,14 @@ const OUT_OF_RANGE: ValueRef<'static> = ValueRef::List(&[]);
 pub(crate) const SUM_REGS: usize = 2;
 const CARRY: usize = 1;
 
+/// How many accumulators a step of `func` folds into.
+pub(crate) fn accums(func: AggFunc) -> usize {
+    match func {
+        AggFunc::Sum | AggFunc::Avg => SUM_REGS,
+        _ => 1,
+    }
+}
+
 /// Fold `input` into the accumulator at the start of `accum`, `times` times, at least one. The work is one step.
 #[inline]
 pub(crate) fn step_times<'a>(

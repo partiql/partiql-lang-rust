@@ -932,8 +932,8 @@ impl<'q> Emitter<'q> {
     ///         for each input row: evaluate its record (MISSING keys as NULL); SorterInsert
     ///         SorterSort, empty→done
     ///   read: SorterData
-    ///         if SorterNewGroup: Gosub OUTPUT; AggReset; copy the keys
-    ///         SorterGroupAccums, the group's rows were aggregated as they were read→next
+    ///         if SorterNewGroup: Gosub OUTPUT; AggReset; copy the keys;
+    ///             SorterGroupAccums, the group's rows were aggregated as they were read→next
     ///         AggStep each aggregate (a DISTINCT one if HashInsert finds its input new)
     ///   next: has_data = true
     ///         SorterNext → read
@@ -1049,7 +1049,6 @@ impl<'q> Emitter<'q> {
                 });
             }
         }
-        self.asm.bind(accumulate);
         let aggregated = self.asm.label();
         if group.is_some() {
             self.asm.push_to(
@@ -1061,6 +1060,7 @@ impl<'q> Emitter<'q> {
                 aggregated,
             );
         }
+        self.asm.bind(accumulate);
         if let Some(dst) = weight {
             self.asm.push(Inst::SorterWeight { sorter_id, dst });
         }

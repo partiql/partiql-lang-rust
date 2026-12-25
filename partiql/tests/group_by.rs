@@ -134,6 +134,55 @@ fn a_group_takes_rows_as_they_are_read_and_then_from_records() {
     assert_same(&rows[10_000..30_000], false, &query, "GROUP BY t.k AS k");
 }
 
+/// Keys in the order the VM sorts them, where each is next to those that are the same key written another way, and next
+/// to those that are nearly so. Then the same keys in another order.
+#[test]
+fn sorted_keys_are_grouped_as_the_records_are() {
+    let two = |n: i64| [Value::from(n), Value::from(n as f64)];
+    let mut keys = vec![
+        vec![Value::Missing, Value::Null, Value::Missing, Value::Null],
+        vec![Value::from(f64::NAN), Value::from(-f64::NAN)],
+        vec![Value::from(f64::NEG_INFINITY)],
+        vec![Value::from(-0.0), Value::from(0), Value::from(0.0)],
+        vec![Value::from(0.1), Value::from(0.1)],
+    ];
+    keys.extend((1..1_500).map(|n| {
+        let decimal = Value::from(Decimal::new(n * 100, 2));
+        two(n).into_iter().chain([decimal]).collect()
+    }));
+    keys.extend((0..300).map(|n| vec![Value::from(format!("key {n:03}"))]));
+    keys.extend((0..300).map(|n| two(n).map(|n| Value::from(List::from(vec![n]))).into()));
+    keys.extend((0..300).map(|n| {
+        vec![
+            Value::from(tuple![("x", n), ("y", 1)]),
+            Value::from(tuple![("y", 1.0), ("x", n)]),
+        ]
+    }));
+    keys.extend((0..300).map(|n| {
+        let [a, b] = two(n);
+        let bag = |items: Vec<Value>| Value::from(Bag::from(items));
+        vec![
+            bag(vec![a, Value::from("z")]),
+            bag(vec![Value::from("z"), b]),
+        ]
+    }));
+    // Six rows of each key, so the first rows end among the numbers
+    let sorted: Vec<Value> = keys
+        .iter()
+        .flat_map(|same| same.iter().cycle().take(6).cloned())
+        .collect();
+    assert!(sorted.len() > 2 * 8_192 - 1_000);
+    let again = (0..sorted.len()).map(|i| sorted[i * 7_919 % sorted.len()].clone());
+    let row = |(i, k): (i64, Value)| (k, Value::from(i), Value::from(format!("w{}", i % 1_000)));
+    let rows: Vec<_> = (0..)
+        .zip(sorted.iter().cloned().chain(again))
+        .map(row)
+        .collect();
+    let query = format!("k, {AGGREGATES}");
+    assert_same(&rows[..sorted.len()], false, &query, "GROUP BY t.k AS k");
+    assert_same(&rows, false, &query, "GROUP BY t.k AS k");
+}
+
 /// In strict mode the error is that of the first group in the order of the keys, and of its first bad row, whether that
 /// is among the first rows or a later one.
 #[test]
