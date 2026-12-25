@@ -43,8 +43,9 @@ pub(crate) fn dml_target<'a>(
 }
 
 /// The most assignments of one UPDATE. A row of its query has a value for each and the position, and
-/// pqlite encodes at most 1024 values in a row. It also bounds the comparison of each target with the
-/// others.
+/// pqlite encodes at most `MAX_FIELDS_PER_ROW` (1024) values in a row. pqlite's test
+/// `the_longest_update_changes_a_row` fails if that limit gets lower. This also bounds the
+/// comparison of each target with the others.
 const MAX_ASSIGNMENTS: usize = 1023;
 
 /// The targets of an UPDATE's assignments. No two of them may change the same value

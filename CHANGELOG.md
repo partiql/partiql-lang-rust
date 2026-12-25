@@ -158,9 +158,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - pqlite (EXPERIMENTAL): `UPDATE t [AS a] SET path = expr, ... [WHERE cond]` and `DELETE FROM t [AS a] [WHERE cond]` change and remove rows. The first one that changes a row stamps the file with schema version 6 ([#1007](https://github.com/partiql/partiql-lang-rust/pull/1007)).
-- partiql-parser, partiql-logical-planner: `UPDATE` and `DELETE` parse, and `lower_statement` lowers them to `LogicalStatement::Update` and `Delete`. `DELETE`, `UPDATE` and `SET` stay usable as names ([#1007](https://github.com/partiql/partiql-lang-rust/pull/1007)).
+- partiql-parser, partiql-logical-planner: `UPDATE` and `DELETE` parse, and `lower_statement` lowers them to `LogicalStatement::Update` and `Delete`. `DELETE`, `UPDATE` and `SET` stay usable as names. One `UPDATE` has at most 1023 assignments, and its targets may not overlap in any case ([#1007](https://github.com/partiql/partiql-lang-rust/pull/1007), [#1014](https://github.com/partiql/partiql-lang-rust/pull/1014)).
 - partiql-logical: `UpdateTarget`, `UpdateStep` and `ROW_POSITION`. partiql-ast-passes: `AstTransformError::InvalidDml` ([#1007](https://github.com/partiql/partiql-lang-rust/pull/1007)).
 - partiql-value, partiql-vm (EXPERIMENTAL): `TopologyBuilder` builds a graph's topology from tables of elements, and `VmGraph::try_from_owned` converts a graph without copying its text ([#1008](https://github.com/partiql/partiql-lang-rust/pull/1008)).
+- partiql-parser, partiql-logical-planner, partiql-logical: `DROP TABLE t [RESTRICT | CASCADE]` parses, and `lower_statement` lowers it to `LogicalStatement::DropTable`. `CASCADE` is not implemented yet ([#1014](https://github.com/partiql/partiql-lang-rust/pull/1014)).
 - pqlite (EXPERIMENTAL): `DROP TABLE t [RESTRICT]` removes a table and its rows. A table that a property graph reads stays, and the error names the graph ([#1014](https://github.com/partiql/partiql-lang-rust/pull/1014)).
 - partiql-value, partiql-graph, partiql-vm (EXPERIMENTAL): `GraphTopology::heap_bytes`, `SeedIndexes::heap_bytes`, `VmGraph::heap_bytes` and `VmGraph::index_bytes` give about how much memory a graph and its indexes take, and `seed::allocated_bytes` what one allocation takes ([#997](https://github.com/partiql/partiql-lang-rust/pull/997)).
 - pqlite (EXPERIMENTAL): `--max-match-work N`, and `.match-work N` in the REPL, set how much work the graph matching of a statement may do. The error of a query that reaches the limit says how to raise it ([#995](https://github.com/partiql/partiql-lang-rust/pull/995)).
@@ -295,7 +296,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
-- pqlite: a write checks in its own transaction that no newer pqlite stamped the file meanwhile. One `UPDATE` has at most 1023 assignments ([#1014](https://github.com/partiql/partiql-lang-rust/pull/1014)).
+- pqlite: a write checks in its own transaction that no newer pqlite stamped the file meanwhile. ([#1014](https://github.com/partiql/partiql-lang-rust/pull/1014)).
 - partiql-vm (EXPERIMENTAL), partiql-eval: an alias hides the table's name. In `SELECT (SELECT o.id FROM t AS o WHERE o.id <> t.id) FROM t`, the inner `t` read the wrong row or no row ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
 - pqlite: `INSERT INTO t` stores one row per element when its source is a bag, such as `<< 1, 2 >>` or a table's name. It stored the bag as one row ([#1000](https://github.com/partiql/partiql-lang-rust/pull/1000)).
 - partiql-vm (EXPERIMENTAL): an aggregation without `GROUP BY` whose sorter is not bound is an error, where it skipped the aggregate's error ([#985](https://github.com/partiql/partiql-lang-rust/pull/985)).

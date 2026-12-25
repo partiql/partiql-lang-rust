@@ -1459,4 +1459,18 @@ mod tests {
         assert_eq!(4, p.operators().len());
         assert_eq!(4, p.flows().len());
     }
+
+    #[test]
+    fn a_target_prints_as_it_is_written() {
+        let step = |name: &str| BindingsName::CaseSensitive(name.to_string().into());
+        let target = |attribute: String| UpdateTarget {
+            attribute: BindingsName::CaseInsensitive(attribute.into()),
+            steps: vec![UpdateStep::Key(step("B")), UpdateStep::Index(0)],
+        };
+        assert_eq!(target("a".to_string()).to_string(), r#"a."B"[0]"#);
+        // A long name is cut, and has no quote either
+        let long = target("x".repeat(1000)).to_string();
+        assert!(long.ends_with(r#"xxx...."B"[0]"#), "{long}");
+        assert!(long.len() < 1000, "{long}");
+    }
 }

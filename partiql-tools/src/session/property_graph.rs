@@ -1759,6 +1759,14 @@ mod tests {
             error.contains("\"g\" is a property graph, not a table"),
             "{error}"
         );
+        run(
+            &session,
+            "CREATE PROPERTY GRAPH \"G\" VERTEX TABLES (names KEY (id))",
+        )
+        .unwrap();
+        let error = run(&session, "DROP TABLE \"G\"").unwrap_err();
+        assert!(error.contains("\"G\" is a property graph"), "{error}");
+        run(&session, "DROP PROPERTY GRAPH \"G\" RESTRICT").unwrap();
 
         run_each(
             &session,

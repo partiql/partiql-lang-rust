@@ -460,6 +460,7 @@ impl HeedDB {
     pub fn drop_property_graph(&self, name: &str) -> Result<(), StorageError> {
         Self::guard_name(name)?;
         let mut wtxn = self.env.write_txn()?;
+        self.refuse_newer_schema(&wtxn)?;
         let deleted = match self.property_graphs_ro(&wtxn)? {
             Some(graphs) => graphs.delete(&mut wtxn, name)?,
             None => false,
@@ -606,6 +607,7 @@ impl HeedDB {
             return Err(StorageError::SystemTableReadOnly(name.to_string()));
         }
         let mut wtxn = self.env.write_txn()?;
+        self.refuse_newer_schema(&wtxn)?;
         if let Some(graphs) = self.property_graphs_ro(&wtxn)? {
             if graphs.get(&wtxn, name)?.is_some() {
                 return Err(StorageError::CannotChange(format!(
@@ -1666,6 +1668,7 @@ mod tests {
             db.change_rows("t", &version, vec![0], 0, delete).err(),
             db.drop_table("t", |_, _| Ok(false)).err(),
             db.create_property_graph("g", &[], &[], &[]).err(),
+            db.drop_property_graph("g").err(),
             db.open_table_for_append("t").err(),
         ];
         for error in errors {

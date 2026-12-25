@@ -545,11 +545,12 @@ cannot yet.
 
 `DROP TABLE t [RESTRICT]` removes a table and its rows. `DROP TABLE t` means the same as with
 RESTRICT: a table that a property graph reads stays, and the error names the graph. Drop the graph
-first. `CASCADE` and `IF EXISTS` are not supported. The name is free for a new table.
+first. `CASCADE` and `IF EXISTS` are not supported. The name is free for a new table. The file does
+not get smaller, as after a DELETE.
 
-The first DROP TABLE, or UPDATE or DELETE that changes a row, stamps the file with schema version 6, so an older
-pqlite refuses to open it. An older pqlite that already has the file open does not count the
-writes, so it can keep using a graph from before the change. Close it first.
+The first DROP TABLE, or UPDATE or DELETE that changes a row, stamps the file with schema version 6,
+so an older pqlite refuses to open it. An older pqlite that already has the file open does not count
+the writes, so it can keep using a graph from before the change. Close it first.
 
 **Files**
 

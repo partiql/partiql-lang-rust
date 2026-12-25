@@ -2344,9 +2344,10 @@ fn another_process_changes_the_tables_of_a_kept_graph() {
     run("DELETE FROM knows WHERE dst = 9");
     assert_eq!(read(), Ok("[ 5, 6 ]".to_string()));
     // The same tables and graph made again, with as many rows
-    let graph = "DROP PROPERTY GRAPH g RESTRICT; DROP TABLE person;";
+    let drops = "DROP PROPERTY GRAPH g RESTRICT; DROP TABLE person; DROP TABLE knows;";
     run(&format!(
-        "{graph} CREATE TABLE person AS (SELECT * FROM << {{'id': 7}}, {{'id': 8}} >>); {CREATE_PEOPLE}"
+        "{drops} CREATE TABLE person AS (SELECT * FROM << {{'id': 7}}, {{'id': 8}} >>); \
+         CREATE TABLE knows; {CREATE_PEOPLE}"
     ));
     assert_eq!(read(), Ok("[ 7, 8 ]".to_string()));
 }

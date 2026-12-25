@@ -659,8 +659,6 @@ fn exec_drop_table(
         .db
         .ok_or("Error: The `--db <PATH>` option is required for DROP TABLE.")?;
     let exec_start = Instant::now();
-    // Refuses the file of a newer pqlite; the transaction stamps this one's version
-    crate::session::bootstrap::require_schema(db, 0)?;
     db.drop_table(&key, |graph, row| {
         property_graph::reads_table(graph, row, &key)
     })

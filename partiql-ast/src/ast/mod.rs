@@ -95,7 +95,7 @@ pub struct CreateTable {
 pub struct DropTable {
     #[visit(skip)]
     pub table_name: SymbolPrimitive,
-    /// The standard requires it. PartiQL does not.
+    /// `None` when the statement has neither word, which means `RESTRICT`. SQL:2023 requires one.
     #[visit(skip)]
     pub behavior: Option<DropBehavior>,
 }

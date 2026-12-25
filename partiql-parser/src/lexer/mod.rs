@@ -98,9 +98,10 @@ where
 /// - `DEFAULT` joins before `LABEL`, and `ARE` between `PROPERTIES` and `ALL`;
 /// - `RESTRICT` and `CASCADE` join after the graph name of a `DROP`.
 ///
-/// `DROP` joins as the first word of a statement before `TABLE` too, and `RESTRICT` and `CASCADE` after
-/// the table's name. `DELETE` joins as the first word of a statement before `FROM`, and `UPDATE` before a name. The
-/// first `SET` of an `UPDATE` that is not where the table's name or an alias after `AS` goes joins.
+/// `DROP` joins as the first word of a statement before `TABLE` too, and `RESTRICT` and `CASCADE`
+/// after the table's name. `DELETE` joins as the first word of a statement before `FROM`, and
+/// `UPDATE` before a name. The first `SET` of an `UPDATE` that is not where the table's name or an
+/// alias after `AS` goes joins.
 ///
 /// For `JSON(text [FORMAT JSON] [WITH | WITHOUT UNIQUE [KEYS]])` (SQL:2023 §6.40) it joins an
 /// unquoted `json` and the `(` after it into [`Token::JsonParen`], so `json`, `format`,
