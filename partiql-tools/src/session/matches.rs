@@ -1,0 +1,697 @@
+//! Which nodes and edges a query's graph matches gave (EXPERIMENTAL), for the graph page.
+//!
+//! A `GRAPH_TABLE` row has columns, not elements, so the query runs once more with a hidden
+//! attribute, [`MATCH_ELEMENTS`], in each match's row: the elements of the match's paths. The
+//! second run ([`QueryAgain`]) is the same query with the same `FROM`, `WHERE`, `ORDER BY` and
+//! `LIMIT`, where only the `SELECT` also returns that attribute. So the elements are those of the
+//! rows that the user got, and `ANY` picks the same paths.
+//!
+//! The second run has the graph and nothing else. It has no tables, so it never touches the
+//! database and can run on another thread, and no table functions, so `exec()` and `curl()` do
+//! not run twice. A query that reads any of them has no second run.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use partiql_ast::ast;
+use partiql_ast::visit::{Traverse, Visit, Visitor};
+use partiql_ast_passes::error::AstTransformError;
+use partiql_common::catalog::EntryId;
+use partiql_common::node::NodeId;
+use partiql_graph::{GraphError, DEFAULT_MAX_GRAPH_BINDINGS};
+use partiql_logical::LogicalStatement;
+use partiql_value::{BindingsName, GEdgeId, GNodeId, Value};
+use partiql_vm::source::{CatalogScans, DataSource, DataSourceHandle, ScanId, TableFunctionHandle};
+use partiql_vm::value::VmGraph;
+use partiql_vm::{
+    CompilationCatalog, CompilationContext, EngineError, EvaluationMode, ExecutionCatalog,
+    ExecutionContext, ExecutionResult, PartiQLVM, PlanCompiler, MATCH_ELEMENTS,
+};
+
+use crate::catalog::{
+    canonical_name, hash_to_entry_id, PropertyGraphMetadata, PropertyGraphSource,
+};
+use crate::common::lower_statement;
+use crate::row_codec::GraphRead;
+use crate::session::property_graph::Names;
+use crate::session::value::row_to_value;
+
+/// The name that the second run gives each hidden column and each `FROM` item without one, before
+/// its number. It starts with a NUL to stay clear of the names that queries use.
+const HIDDEN: &str = "\0m";
+
+const CATALOG_NAME: &str = "default";
+
+/// Why the elements of a query are not known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoMatches {
+    /// Not a query with a match on this graph in its main `FROM`.
+    NoGraphPattern,
+    /// It reads a table, another graph or a table function too.
+    ReadsMore,
+    /// The second run did too much work, or was stopped.
+    TooMuch,
+    /// The second run failed.
+    Failed,
+}
+
+/// The elements that a query's matches are made of.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Matches {
+    /// The rows of the second run.
+    pub rows: usize,
+    /// Whether the query groups or drops rows after matching, so that these are all the matches
+    /// behind its rows.
+    pub behind: bool,
+    /// Each node once, in the order the rows gave them, with how many steps into its path it
+    /// first came.
+    pub nodes: Vec<(GNodeId, u32)>,
+    /// The edges, in the same way.
+    pub edges: Vec<(GEdgeId, u32)>,
+}
+
+/// A query to run a second time for the elements it matched. It holds no database handle.
+pub struct QueryAgain {
+    statement: ast::AstNode<ast::Statement>,
+    behind: bool,
+    graph: String,
+    names: Names,
+    max_match_work: usize,
+}
+
+/// Finds an aggregate of the query itself, not of its subqueries.
+#[derive(Default)]
+struct FindAggregate {
+    depth: usize,
+    found: bool,
+}
+
+impl<'ast> Visitor<'ast> for FindAggregate {
+    fn enter_query(&mut self, _query: &'ast ast::Query) -> Traverse {
+        self.depth += 1;
+        Traverse::Continue
+    }
+
+    fn exit_query(&mut self, _query: &'ast ast::Query) -> Traverse {
+        self.depth -= 1;
+        Traverse::Continue
+    }
+
+    fn enter_call_agg(&mut self, _call: &'ast ast::CallAgg) -> Traverse {
+        self.found |= self.depth == 0;
+        Traverse::Continue
+    }
+}
+
+/// Makes nodes with ids that the parser did not give out.
+struct NewIds(u32);
+
+impl NewIds {
+    fn node<T>(&mut self, node: T) -> ast::AstNode<T> {
+        self.0 -= 1;
+        ast::AstNode {
+            id: NodeId(self.0),
+            node,
+        }
+    }
+}
+
+fn quoted(value: String) -> ast::SymbolPrimitive {
+    ast::SymbolPrimitive {
+        value,
+        case: ast::CaseSensitivity::CaseSensitive,
+    }
+}
+
+fn binding(name: &ast::SymbolPrimitive) -> BindingsName<'_> {
+    match name.case {
+        ast::CaseSensitivity::CaseInsensitive => {
+            BindingsName::CaseInsensitive((&name.value).into())
+        }
+        _ => BindingsName::CaseSensitive((&name.value).into()),
+    }
+}
+
+/// Adds the variable of each match on `graph` in `source` to `found`, and names those that have
+/// no name.
+fn name_matches(source: &mut ast::FromSource, graph: &str, found: &mut Vec<ast::SymbolPrimitive>) {
+    match source {
+        ast::FromSource::Join(join) => {
+            name_matches(&mut join.node.left, graph, found);
+            name_matches(&mut join.node.right, graph, found);
+        }
+        ast::FromSource::FromLet(from) => {
+            let from = &mut from.node;
+            let ast::Expr::GraphMatch(matched) = &*from.expr else {
+                return;
+            };
+            let ast::Expr::VarRef(name) = &*matched.node.expr else {
+                return;
+            };
+            if canonical_name(&binding(&name.node.name)).as_deref() != Some(graph) {
+                return;
+            }
+            let hidden = || quoted(format!("{HIDDEN}{}", found.len()));
+            let variable = from.as_alias.get_or_insert_with(hidden).clone();
+            found.push(variable);
+        }
+        _ => {}
+    }
+}
+
+impl QueryAgain {
+    /// The second run of `statement` for its matches on `graph`. `names` are the names of the
+    /// database when the statement ran, so that each name means what it meant then.
+    pub(super) fn new(
+        statement: &ast::AstNode<ast::Statement>,
+        graph: &str,
+        names: Names,
+        mut max_match_work: usize,
+    ) -> Result<QueryAgain, NoMatches> {
+        if !matches!(&statement.node, ast::Statement::Query(_)) {
+            return Err(NoMatches::NoGraphPattern);
+        }
+        let mut statement = statement.clone();
+        let ast::Statement::Query(top) = &mut statement.node else {
+            return Err(NoMatches::NoGraphPattern);
+        };
+        let query = &mut top.query.node;
+        let ast::QuerySet::Select(select) = &mut query.set.node else {
+            return Err(NoMatches::NoGraphPattern);
+        };
+        let select = &mut select.node;
+        let mut variables = Vec::new();
+        if let Some(from) = &mut select.from {
+            name_matches(&mut from.node.source, graph, &mut variables);
+        }
+        if variables.is_empty() {
+            return Err(NoMatches::NoGraphPattern);
+        }
+
+        let mut aggregates = FindAggregate::default();
+        let _ = select.project.visit(&mut aggregates);
+        let project = &mut select.project.node;
+        let behind = select.group_by.is_some()
+            || select.having.is_some()
+            || project.setq == Some(ast::SetQuantifier::Distinct)
+            || matches!(project.kind, ast::ProjectionKind::ProjectPivot(_))
+            || aggregates.found;
+        if behind {
+            // The rows are groups, so their order and limit say nothing about one match
+            select.group_by = None;
+            select.having = None;
+            query.order_by = None;
+            query.limit_offset = None;
+            // Without its LIMIT or its counting the query can do far more than the user's run did
+            max_match_work = max_match_work.min(DEFAULT_MAX_GRAPH_BINDINGS);
+        }
+
+        let mut ids = NewIds(u32::MAX);
+        let mut elements = Vec::with_capacity(variables.len());
+        for name in variables {
+            let root = ids.node(ast::VarRef {
+                name,
+                qualifier: ast::ScopeQualifier::Qualified,
+            });
+            let field = ids.node(ast::Lit::CharStringLit(MATCH_ELEMENTS.to_string()));
+            elements.push(Box::new(ast::Expr::Path(ids.node(ast::Path {
+                root: Box::new(ast::Expr::VarRef(root)),
+                steps: vec![ast::PathStep::PathIndex(ast::PathExpr {
+                    index: Box::new(ast::Expr::Lit(field)),
+                })],
+            }))));
+        }
+        match &mut project.kind {
+            // The user's columns stay, since ORDER BY can name them
+            ast::ProjectionKind::ProjectList(items) if !behind => {
+                for (i, expr) in elements.into_iter().enumerate() {
+                    items.push(ids.node(ast::ProjectItem::ProjectExpr(ast::ProjectExpr {
+                        expr,
+                        as_alias: Some(quoted(format!("{HIDDEN}{i}"))),
+                    })));
+                }
+            }
+            kind => {
+                let list = ids.node(ast::List {
+                    values: elements,
+                    kind: ast::ListKind::Array,
+                });
+                *kind = ast::ProjectionKind::ProjectValue(Box::new(ast::Expr::List(list)));
+                project.setq = None;
+                select.exclude = None;
+            }
+        }
+        Ok(QueryAgain {
+            statement,
+            behind,
+            graph: graph.to_string(),
+            names,
+            max_match_work,
+        })
+    }
+
+    /// Runs it over `graph`. `stop` is asked at each row whether to give up.
+    pub fn run(&self, graph: &Arc<VmGraph>, stop: &dyn Fn() -> bool) -> Result<Matches, NoMatches> {
+        let plan = match lower_statement(&self.names, &self.statement) {
+            Ok(LogicalStatement::Query(plan)) => plan,
+            Ok(_) => return Err(NoMatches::Failed),
+            // The planner knows no table function, so a call of one ends here
+            Err(e) => {
+                let unknown =
+                    |e: &AstTransformError| matches!(e, AstTransformError::UnsupportedFunction(_));
+                return Err(match e.errors.iter().any(unknown) {
+                    true => NoMatches::ReadsMore,
+                    false => NoMatches::Failed,
+                });
+            }
+        };
+        let one = Arc::new(OneGraph {
+            name: self.graph.clone(),
+            graph: Arc::clone(graph),
+            reads_more: AtomicBool::new(false),
+        });
+        let mut context = CompilationContext::new();
+        let catalog: Arc<dyn CompilationCatalog> = Arc::clone(&one) as _;
+        let id = context.add_catalog(CATALOG_NAME, catalog);
+        let compiled = PlanCompiler::new(&context, EvaluationMode::Permissive).compile(&plan);
+        if one.reads_more.load(Ordering::Relaxed) {
+            return Err(NoMatches::ReadsMore);
+        }
+        let failed = |e: EngineError| match e {
+            EngineError::Graph(GraphError::LimitExceeded { .. }) => NoMatches::TooMuch,
+            _ => NoMatches::Failed,
+        };
+        let compiled = compiled.map_err(failed)?;
+        let mut context = ExecutionContext::new()
+            .with_max_graph_bindings(self.max_match_work)
+            .with_match_elements();
+        let mut scans = OneGraphScans {
+            graph: one,
+            scans: HashMap::new(),
+        };
+        scans.prepare(&compiled.scans_for_catalog(id));
+        context.add_catalog(id, Box::new(scans));
+
+        let mut vm = PartiQLVM::new(compiled, &context).map_err(failed)?;
+        let shape = vm.shape().clone();
+        let ExecutionResult::Query(mut rows) = vm.execute().map_err(failed)?;
+        let topology = graph.topology();
+        let mut seen = Seen {
+            nodes: vec![false; topology.node_count()],
+            edges: vec![false; topology.edge_count()],
+            matches: Matches {
+                behind: self.behind,
+                ..Matches::default()
+            },
+        };
+        while let Some(row) = rows.next() {
+            if stop() {
+                return Err(NoMatches::TooMuch);
+            }
+            let row = row.map_err(failed)?;
+            let row = row_to_value(&row, &shape).map_err(|_| NoMatches::Failed)?;
+            seen.matches.rows += 1;
+            match &row {
+                Value::Tuple(columns) => columns
+                    .pairs()
+                    .filter(|(name, _)| name.starts_with(HIDDEN))
+                    .for_each(|(_, elements)| seen.add(elements)),
+                Value::List(list) => list.iter().for_each(|elements| seen.add(elements)),
+                _ => {}
+            }
+        }
+        Ok(seen.matches)
+    }
+}
+
+struct Seen {
+    nodes: Vec<bool>,
+    edges: Vec<bool>,
+    matches: Matches,
+}
+
+impl Seen {
+    /// Adds the elements in one value of [`MATCH_ELEMENTS`]. An outer join gives rows with none.
+    fn add(&mut self, elements: &Value) {
+        let Value::List(paths) = elements else {
+            return;
+        };
+        for path in paths.iter() {
+            let Value::List(path) = path else {
+                continue;
+            };
+            for (at, element) in path.iter().enumerate() {
+                let Value::Integer(number) = element else {
+                    continue;
+                };
+                let Ok(number) = u32::try_from(*number) else {
+                    continue;
+                };
+                let step = u32::try_from(at.div_ceil(2)).unwrap_or(u32::MAX);
+                // A node, then an edge and a node for each step
+                let is_node = at % 2 == 0;
+                let seen = if is_node {
+                    self.nodes.get_mut(number as usize)
+                } else {
+                    self.edges.get_mut(number as usize)
+                };
+                if seen.is_none_or(|seen| std::mem::replace(seen, true)) {
+                    continue;
+                }
+                if is_node {
+                    self.matches.nodes.push((GNodeId::new(number), step));
+                } else {
+                    self.matches.edges.push((GEdgeId::new(number), step));
+                }
+            }
+        }
+    }
+}
+
+/// A catalog of one property graph.
+struct OneGraph {
+    name: String,
+    graph: Arc<VmGraph>,
+    /// Whether the plan names anything else.
+    reads_more: AtomicBool,
+}
+
+impl CompilationCatalog for OneGraph {
+    fn get_table(&self, path: &[BindingsName<'_>]) -> Option<DataSourceHandle> {
+        let name = match path {
+            [name] => canonical_name(name),
+            _ => None,
+        };
+        if name.as_deref() != Some(&self.name) {
+            self.reads_more.store(true, Ordering::Relaxed);
+            return None;
+        }
+        let id = hash_to_entry_id(&self.name);
+        Some(DataSourceHandle::new(id, Arc::new(PropertyGraphMetadata)))
+    }
+
+    fn get_table_function(&self, _name: &str) -> Option<TableFunctionHandle> {
+        self.reads_more.store(true, Ordering::Relaxed);
+        None
+    }
+}
+
+struct OneGraphScans {
+    graph: Arc<OneGraph>,
+    scans: HashMap<ScanId, EntryId>,
+}
+
+impl ExecutionCatalog for OneGraphScans {
+    fn prepare(&mut self, scans: &CatalogScans) {
+        self.scans = scans.iter().map(|(scan, entry, _)| (scan, entry)).collect();
+    }
+
+    fn create(&self, scan: ScanId) -> partiql_vm::Result<Box<dyn DataSource>> {
+        if self.scans.get(&scan) != Some(&hash_to_entry_id(&self.graph.name)) {
+            return Err(EngineError::IllegalState(
+                "a scan of something other than the graph".to_string(),
+            ));
+        }
+        let graph = Arc::clone(&self.graph.graph);
+        // The graph is in memory, so nothing is read against this budget
+        Ok(Box::new(PropertyGraphSource::new(
+            graph,
+            Arc::new(GraphRead::default()),
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{
+        parse_script, DebugFlags, GraphNow, HeldGraph, PqliteSession, RunOutcome,
+    };
+    use partiql_value::GElemRef;
+    use std::cell::Cell;
+    use std::path::Path;
+
+    /// `a -> b -> c -> d`, and `a -> d`, with a weight on each edge.
+    const SETUP: &str = "
+        CREATE TABLE n; CREATE TABLE e; CREATE TABLE other;
+        INSERT INTO n SELECT * FROM << {'id': 'a'}, {'id': 'b'}, {'id': 'c'}, {'id': 'd'} >> AS x;
+        INSERT INTO e SELECT * FROM << {'id': 1, 's': 'a', 't': 'b'}, {'id': 2, 's': 'b', 't': 'c'},
+                         {'id': 3, 's': 'c', 't': 'd'}, {'id': 4, 's': 'a', 't': 'd'} >> AS x;
+        INSERT INTO other SELECT * FROM << {'id': 'a'} >> AS x;
+        CREATE PROPERTY GRAPH g
+          VERTEX TABLES (n KEY (id) LABEL P PROPERTIES (id))
+          EDGE TABLES (e KEY (id) SOURCE KEY (s) REFERENCES n (id)
+                         DESTINATION KEY (t) REFERENCES n (id) LABEL to PROPERTIES (id));
+        CREATE PROPERTY GRAPH h VERTEX TABLES (other KEY (id));";
+
+    fn run(session: &PqliteSession, script: &str) -> usize {
+        let script = parse_script(script, &DebugFlags::default()).unwrap();
+        let mut rows = 0;
+        for statement in script.statements() {
+            if let RunOutcome::Query(query) = session.run_statement(statement).0.unwrap() {
+                rows = query.drain(|_, _| Ok(())).unwrap().1.row_count as usize;
+            }
+        }
+        rows
+    }
+
+    fn open(dir: &Path) -> PqliteSession {
+        let session = PqliteSession::open(&dir.join("g.pqlite"), DebugFlags::default()).unwrap();
+        run(&session, SETUP);
+        session
+    }
+
+    fn matches(session: &PqliteSession, query: &str) -> Result<Matches, NoMatches> {
+        let script = parse_script(query, &DebugFlags::default()).unwrap();
+        let again = session.query_again(&script.statements()[0], "g")?;
+        let GraphNow::Ready(HeldGraph { graph, .. }) =
+            session.property_graph("g", u64::MAX, None).unwrap()
+        else {
+            panic!("no graph");
+        };
+        again.run(&graph, &|| false)
+    }
+
+    /// The ids of the nodes, then of the edges, that `query` matched, each with its step.
+    fn shown(session: &PqliteSession, query: &str) -> String {
+        let found = matches(session, query).unwrap_or_else(|e| panic!("{query}: {e:?}"));
+        let GraphNow::Ready(HeldGraph { graph, .. }) =
+            session.property_graph("g", u64::MAX, None).unwrap()
+        else {
+            panic!("no graph");
+        };
+        let topology = graph.topology();
+        let mut out = Vec::new();
+        let mut put = |element: GElemRef, step: u32| {
+            let id = topology.id(element).unwrap();
+            let key = id.split(',').next_back().unwrap();
+            out.push(format!("{}{step}", key.trim_matches(['"', ']'])));
+        };
+        for (n, step) in &found.nodes {
+            put(GElemRef::Node(*n), *step);
+        }
+        for (e, step) in &found.edges {
+            put(GElemRef::Edge(*e), *step);
+        }
+        out.sort();
+        out.join(" ")
+    }
+
+    /// The elements are those behind the rows that the user gets: unnamed ones, the inside of a
+    /// quantifier, and only what WHERE, ORDER BY and LIMIT leave.
+    #[test]
+    fn finds_the_elements_behind_the_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = open(dir.path());
+        for (query, expected) in [
+            (
+                "SELECT r.x FROM GRAPH_TABLE (g MATCH (a WHERE a.id = 'a')-[]->(b) \
+                 COLUMNS (b.id AS x)) AS r",
+                "11 41 a0 b1 d1",
+            ),
+            // No name for the match
+            (
+                "SELECT x FROM GRAPH_TABLE (g MATCH (a WHERE a.id = 'a')-[]->()-[]->(b) \
+                 COLUMNS (b.id AS x))",
+                "11 22 a0 b1 c2",
+            ),
+            (
+                "SELECT * FROM GRAPH_TABLE (G MATCH ANY SHORTEST (a WHERE a.id = 'a') -[]->+ \
+                 (b WHERE b.id = 'c') COLUMNS (b.id AS x)) AS r",
+                "11 22 a0 b1 c2",
+            ),
+            (
+                "SELECT VALUE r.b.id FROM (g MATCH (a)-[e]->(b)) AS r WHERE r.e.id = 3",
+                "31 c0 d1",
+            ),
+            // The hidden columns leave the names of ORDER BY alone
+            (
+                "SELECT r.x AS y FROM GRAPH_TABLE (g MATCH (a)-[e]->(b) \
+                 COLUMNS (e.id AS x)) AS r ORDER BY y DESC LIMIT 1",
+                "41 a0 d1",
+            ),
+            (
+                "SELECT * FROM GRAPH_TABLE (g MATCH (a)-[e]->(b) \
+                 COLUMNS (e.id AS x)) AS r ORDER BY x DESC LIMIT 1",
+                "41 a0 d1",
+            ),
+            (
+                "SELECT hop.id FROM (g MATCH (a WHERE a.id = 'a') (-[]->(n)){3} (b)) AS r, \
+                 r.n AS hop",
+                "11 22 33 a0 b1 c2 d3",
+            ),
+            // Two path patterns, and two matches
+            (
+                "SELECT r.x FROM GRAPH_TABLE (g MATCH (a WHERE a.id = 'b'), (c WHERE c.id = 'd') \
+                 COLUMNS (a.id AS x)) AS r",
+                "b0 d0",
+            ),
+            (
+                "SELECT 1 AS x FROM (g MATCH (a WHERE a.id = 'a')) AS r, \
+                 (g MATCH (c WHERE c.id = 'c')-[]->(d)) AS s",
+                "31 a0 c0 d1",
+            ),
+        ] {
+            assert_eq!(shown(&session, query), expected, "{query}");
+            let rows = run(&session, query);
+            let found = matches(&session, query).unwrap();
+            assert_eq!((found.rows, found.behind), (rows, false), "{query}");
+        }
+    }
+
+    /// A query that groups gets every match behind its groups, whatever its LIMIT.
+    #[test]
+    fn groups_show_every_match_behind_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = open(dir.path());
+        for query in [
+            "SELECT COUNT(*) AS n FROM (g MATCH (a WHERE a.id = 'a')-[]->(b)) AS r",
+            "SELECT DISTINCT r.a.id FROM (g MATCH (a WHERE a.id = 'a')-[]->(b)) AS r",
+            "SELECT x, COUNT(*) AS n FROM (g MATCH (a WHERE a.id = 'a')-[]->(b)) AS r \
+             GROUP BY r.b.id AS x HAVING COUNT(*) > 0 ORDER BY n LIMIT 1",
+        ] {
+            assert_eq!(shown(&session, query), "11 41 a0 b1 d1", "{query}");
+            assert!(matches(&session, query).unwrap().behind, "{query}");
+        }
+        let nested = "SELECT (SELECT COUNT(*) FROM << 1 >> AS o) AS n \
+                      FROM (g MATCH (a WHERE a.id = 'a')) AS r";
+        assert!(!matches(&session, nested).unwrap().behind);
+    }
+
+    /// A query that reads anything but the graph has no second run, so `exec()` runs once.
+    #[test]
+    fn what_reads_more_is_not_run_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = open(dir.path());
+        let ran = dir.path().join("ran");
+        let from = "FROM (g MATCH (a)) AS r";
+        let exec = format!(
+            "SELECT r.a.id {from}, exec('echo x >> \"{}\"; echo \"{{x: 1}}\"') AS t",
+            ran.display()
+        );
+        run(&session, &exec);
+        let before = std::fs::read(&ran).unwrap();
+        for query in [
+            exec,
+            format!("SELECT r.a.id {from}, other AS t"),
+            format!("SELECT r.a.id {from} WHERE r.a.id IN (SELECT VALUE t.id FROM other AS t)"),
+            format!("SELECT r.a.id {from}, (h MATCH (b)) AS s"),
+            format!("SELECT r.a.id {from}, mem(1, 1) AS t"),
+        ] {
+            assert_eq!(
+                matches(&session, &query),
+                Err(NoMatches::ReadsMore),
+                "{query}"
+            );
+        }
+        assert_eq!(std::fs::read(&ran).unwrap(), before);
+    }
+
+    #[test]
+    fn other_statements_have_no_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = open(dir.path());
+        for query in [
+            "SELECT t.id FROM other AS t",
+            "SELECT r.b FROM (h MATCH (b)) AS r",
+            "INSERT INTO other SELECT * FROM << {'id': 'b'} >> AS x",
+            "1 + 1",
+            "SELECT VALUE t FROM (SELECT r.a.id FROM (g MATCH (a)) AS r) AS t",
+        ] {
+            assert_eq!(
+                matches(&session, query),
+                Err(NoMatches::NoGraphPattern),
+                "{query}"
+            );
+        }
+        let limited = "SELECT r.a.id FROM (g MATCH (a)) AS r";
+        let mut session = session;
+        session.set_max_match_work(1).unwrap();
+        assert_eq!(matches(&session, limited), Err(NoMatches::TooMuch));
+    }
+
+    /// Only a table function the planner does not know means that the query reads more.
+    #[test]
+    fn a_second_run_that_does_not_lower_has_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = open(dir.path());
+        let query = "SELECT CHAR_LENGTH(r.a.id, 1) FROM (g MATCH (a)) AS r";
+        assert_eq!(matches(&session, query), Err(NoMatches::Failed));
+    }
+
+    /// The second run ends at the row where it is told to stop.
+    #[test]
+    fn a_second_run_can_be_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = open(dir.path());
+        let query = "SELECT DISTINCT r.a.id FROM (g MATCH (a)-[]->(b)) AS r LIMIT 1";
+        let script = parse_script(query, &DebugFlags::default()).unwrap();
+        let again = session.query_again(&script.statements()[0], "g").unwrap();
+        let GraphNow::Ready(HeldGraph { graph, .. }) =
+            session.property_graph("g", u64::MAX, None).unwrap()
+        else {
+            panic!("no graph");
+        };
+        let asked = Cell::new(0);
+        let stop = || asked.replace(asked.get() + 1) == 2;
+        assert_eq!(again.run(&graph, &stop), Err(NoMatches::TooMuch));
+        assert_eq!(asked.get(), 3);
+    }
+
+    /// Whether the graph is built here depends on how many rows its tables have, and one that is
+    /// kept needs no build.
+    #[test]
+    fn a_large_graph_is_not_built_after_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = open(dir.path());
+        let now = |rows| session.property_graph("g", rows, None).unwrap();
+        assert!(matches!(now(7), GraphNow::Changed));
+        assert!(matches!(now(8), GraphNow::Ready(_)));
+        assert!(matches!(now(0), GraphNow::Ready(_)), "kept");
+        run(
+            &session,
+            "INSERT INTO n SELECT * FROM << {'id': 'e'} >> AS x",
+        );
+        assert!(matches!(now(8), GraphNow::Changed));
+        run(&session, "SELECT r.a FROM (g MATCH (a)) AS r");
+        let GraphNow::Ready(HeldGraph { graph, .. }) = now(0) else {
+            panic!("the query kept its graph");
+        };
+        assert_eq!(graph.topology().node_count(), 5);
+        // Three edges and two nodes go, one of them with no edge left
+        run(
+            &session,
+            "DELETE FROM e AS x WHERE x.id > 1; DELETE FROM n AS x WHERE x.id > 'c'",
+        );
+        assert!(matches!(now(3), GraphNow::Changed));
+        let GraphNow::Ready(HeldGraph { graph, .. }) = now(4) else {
+            panic!("three nodes and one edge are left");
+        };
+        let topology = graph.topology();
+        assert_eq!((topology.node_count(), topology.edge_count()), (3, 1));
+        run(&session, "DROP PROPERTY GRAPH g RESTRICT");
+        assert!(matches!(now(u64::MAX), GraphNow::Gone));
+        assert_eq!(session.property_graph_names().unwrap(), ["h"]);
+    }
+}
