@@ -60,11 +60,14 @@ fn zsh_completions_carry_value_hints() {
     // ValueHint::Other on the query suppresses file completion (empty action).
     assert!(
         script
-            .contains("':query -- The PartiQL statement(s) to run, e.g. \"SELECT 1; SELECT 2\":'"),
+            .contains("query -- The PartiQL statement(s) to run, e.g. \"SELECT * FROM t; SELECT COUNT(*) FROM t\":'"),
         "{script}"
     );
     // value_enum / PossibleValuesParser surface as literal alternatives.
-    assert!(script.contains(":FORMAT:(text ion none)"), "{script}");
+    assert!(
+        script.contains(":FORMAT:(text ion json csv none)"),
+        "{script}"
+    );
     assert!(script.contains(":DEBUG:(ast plan program all)"), "{script}");
     assert!(
         script.contains(

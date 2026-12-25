@@ -4,18 +4,22 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use partiql_ast::ast;
 use partiql_common::catalog::CatalogId;
+use partiql_common::quote::quoted_name;
 use partiql_vm::value::{RowShape, Shape};
-use partiql_vm::EvaluationMode;
 use partiql_vm::{CompilationContext, ExecutionCatalog, ExecutionContext, PlanCompiler};
+use partiql_vm::{EngineError, EvaluationMode};
 
 use crate::catalog::{HeedCompilationCatalog, HeedExecutionCatalog};
 use crate::common;
+use crate::interrupt;
 use crate::row_codec::{serialize_bag_elements, GraphRead, GraphWrite};
 use crate::session::debug::DebugFlags;
 use crate::session::engine_error::engine_error;
 use crate::session::outcome::DebugCapture;
 use crate::session::property_graph;
+use crate::session::suggest;
 use crate::session::GraphSettings;
 use crate::storage::{HeedDB, StorageError};
 
@@ -63,6 +67,7 @@ impl partiql_vm::CompilationCatalog for CombinedCatalog {
 /// CatalogId is reused by the matching ExecutionCatalog.
 pub(super) fn build_compiled(
     logical: &partiql_logical::LogicalPlan<partiql_logical::BindingsOp>,
+    statement: &ast::Statement,
     debug: &DebugFlags,
     db: Option<Arc<HeedDB>>,
     capture: &mut DebugCapture,
@@ -77,16 +82,14 @@ pub(super) fn build_compiled(
     let unresolved_table_name: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let combined = CombinedCatalog {
         table_fns: common::TableFnCompilationCatalog::new(column_names),
-        heed: db.map(HeedCompilationCatalog::new),
+        heed: db.clone().map(HeedCompilationCatalog::new),
         unresolved_table_name: Arc::clone(&unresolved_table_name),
     };
     let catalog: Arc<dyn partiql_vm::CompilationCatalog> = Arc::new(combined);
     let catalog_id = context.add_catalog("default", catalog);
 
     let mut compiler = PlanCompiler::new(&context, EvaluationMode::Permissive);
-    let compiled = compiler
-        .compile(logical)
-        .map_err(|e| format!("Compile error: {:?}", e))?;
+    let compiled = compiler.compile(logical);
 
     // Recover from a poisoned lock so a panic in one probe doesn't downgrade a
     // hard "Table not found" error into a Permissive-mode MISSING row.
@@ -95,14 +98,33 @@ pub(super) fn build_compiled(
         .unwrap_or_else(|e| e.into_inner())
         .take();
     if let Some(name) = first_unresolved {
-        return Err(format!("Error: Table '{}' not found", name).into());
+        let hint = suggest::table_or_graph(db.as_deref(), &name);
+        // Such a name fails to compile where it could be a graph or a variable too
+        let unknown = format!("'{name}' is not a table, property graph or variable here{hint}");
+        return Err(match &compiled {
+            Ok(_) => format!("Error: Table '{name}' not found{hint}"),
+            Err(e) if is_about(e, &name) => format!("Error: {unknown}"),
+            Err(e) => format!("Error: {unknown}\n{}", suggest::compile_error(e, statement)),
+        }
+        .into());
     }
+    let compiled = compiled.map_err(|e| suggest::compile_error(&e, statement))?;
 
     if debug.program {
         capture.program = Some(format!("[Program]\n{}", compiled));
     }
 
     Ok((compiled, catalog_id))
+}
+
+/// Whether `error` only says that the compiler does not know `name`.
+fn is_about(error: &EngineError, name: &str) -> bool {
+    match error {
+        EngineError::UnsupportedExpr(e) => e
+            .strip_prefix("unresolved variable ")
+            .is_some_and(|unknown| unknown == name || unknown == quoted_name(name)),
+        _ => false,
+    }
 }
 
 /// The Heed catalog is `prepare()`-d from `compiled` before being boxed so
@@ -118,22 +140,16 @@ pub(super) fn build_exec_context(
 ) -> Result<ExecutionContext, Box<dyn std::error::Error>> {
     let mut exec_context = ExecutionContext::new().with_max_graph_bindings(graphs.max_match_work());
     exec_context.register_table_function("mem", Arc::new(common::MemTableFunction));
-    exec_context.register_table_function(
-        "read",
-        Arc::new(crate::ingest::JsonIonTableFunction::read()),
-    );
+    exec_context
+        .register_table_function("read", Arc::new(crate::ingest::IngestTableFunction::read()));
     exec_context.register_table_function(
         "stdin",
-        Arc::new(crate::ingest::JsonIonTableFunction::stdin()),
+        Arc::new(crate::ingest::IngestTableFunction::stdin()),
     );
-    exec_context.register_table_function(
-        "exec",
-        Arc::new(crate::ingest::JsonIonTableFunction::exec()),
-    );
-    exec_context.register_table_function(
-        "curl",
-        Arc::new(crate::ingest::JsonIonTableFunction::curl()),
-    );
+    exec_context
+        .register_table_function("exec", Arc::new(crate::ingest::IngestTableFunction::exec()));
+    exec_context
+        .register_table_function("curl", Arc::new(crate::ingest::IngestTableFunction::curl()));
 
     if let Some(db) = db {
         let read = GraphRead::new(graphs.max_graph_bindings())
@@ -163,9 +179,9 @@ pub(super) type DrainedSource = (Vec<Vec<u8>>, std::time::Duration, Instant, u32
 /// rows of a SELECT are not affected.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BagSource {
-    /// One row per element
+    /// One row per element, as INSERT takes a bag of rows
     Rows,
-    /// One row, the bag itself
+    /// One row, the bag itself, as CREATE TABLE AS stores the query's one result
     Value,
 }
 
@@ -177,6 +193,7 @@ pub(super) enum BagSource {
 /// start instant so the caller can finish timing after its own write + commit.
 pub(super) fn drain_source_rows(
     query: &partiql_logical::LogicalPlan<partiql_logical::BindingsOp>,
+    statement: &ast::Statement,
     bag: BagSource,
     debug: &DebugFlags,
     graphs: &GraphSettings,
@@ -189,13 +206,16 @@ pub(super) fn drain_source_rows(
         rows.push(encoded.to_vec());
         Ok(())
     };
-    let (compile, start, schema) = drain_source(query, bag, debug, graphs, db, capture, push)?;
+    let (compile, start, schema) =
+        drain_source(query, statement, bag, debug, graphs, db, capture, push)?;
     Ok((rows, compile, start, schema))
 }
 
 /// [`drain_source_rows`] that hands each encoded row to `push` and keeps none.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn drain_source(
     query: &partiql_logical::LogicalPlan<partiql_logical::BindingsOp>,
+    statement: &ast::Statement,
     bag: BagSource,
     debug: &DebugFlags,
     graphs: &GraphSettings,
@@ -204,13 +224,14 @@ pub(super) fn drain_source(
     mut push: impl FnMut(&[u8]) -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<Drained, Box<dyn std::error::Error>> {
     let compile_start = Instant::now();
-    let (compiled, catalog_id) = build_compiled(query, debug, Some(Arc::clone(db)), capture)?;
+    let (compiled, catalog_id) =
+        build_compiled(query, statement, debug, Some(Arc::clone(db)), capture)?;
     let compile_time = compile_start.elapsed();
 
     let exec_start = Instant::now();
     let exec_context = build_exec_context(Some(Arc::clone(db)), catalog_id, &compiled, graphs)?;
     let mut vm = partiql_vm::PartiQLVM::new(compiled, &exec_context)
-        .map_err(|e| format!("Execution setup error: {:?}", e))?;
+        .map_err(|e| format!("Execution setup error: {}", engine_error(&e)))?;
 
     // Snapshot RowShape before vm.execute() borrows the VM mutably.
     let row_shape = vm.shape().row_shape().clone();
@@ -229,6 +250,7 @@ pub(super) fn drain_source(
     match vm.execute() {
         Ok(partiql_vm::ExecutionResult::Query(mut source)) => {
             while let Some(r) = source.next() {
+                interrupt::check().map_err(|e| format!("Error: {}", engine_error(&e)))?;
                 let row =
                     r.map_err(|e| format!("Error: {}", StorageError::Execution(engine_error(&e))))?;
                 let codec_error = |e| format!("Error: {}", StorageError::Codec(format!("{e}")));

@@ -227,12 +227,34 @@ fn alias_that_is_the_whole_key_wins() {
     );
 }
 
-/// An item without a name has one from its position, which ORDER BY can use.
+/// The first item without a name is `_1`, wherever it is, and ORDER BY can use that name.
 #[test]
-fn name_from_the_position() {
+fn name_of_an_unnamed_item() {
     check(
-        "SELECT t.a, -t.a FROM << {'a': 1, '_2': 1}, {'a': 2, '_2': 2} >> AS t ORDER BY _2",
-        "[{'a': 2, '_2': -2}, {'a': 1, '_2': -1}]",
+        "SELECT t.a, -t.a FROM << {'a': 1, '_1': 1}, {'a': 2, '_1': 2} >> AS t ORDER BY _1",
+        "[{'a': 2, '_1': -2}, {'a': 1, '_1': -1}]",
+    );
+    check(
+        "SELECT -t.a, t.a, t.a + 1, t.a AS b, 'x' FROM << {'a': 1}, {'a': 2} >> AS t ORDER BY _2",
+        "[{'_1': -1, 'a': 1, '_2': 2, 'b': 1, '_3': 'x'},
+          {'_1': -2, 'a': 2, '_2': 3, 'b': 2, '_3': 'x'}]",
+    );
+    check(
+        "SELECT t.a, COUNT(*) FROM << {'a': 1}, {'a': 1} >> AS t GROUP BY t.a ORDER BY _1",
+        "[{'a': 1, '_1': 2}]",
+    );
+}
+
+/// Of two items with one alias, ORDER BY sorts by the first.
+#[test]
+fn first_of_two_items_with_one_alias() {
+    check(
+        "SELECT t AS x, -t AS x FROM << 2, 3, 1 >> AS t ORDER BY x",
+        "[{'x': 1, 'x': -1}, {'x': 2, 'x': -2}, {'x': 3, 'x': -3}]",
+    );
+    check(
+        "SELECT -t AS x, t AS x FROM << 2, 3, 1 >> AS t ORDER BY x",
+        "[{'x': -3, 'x': 3}, {'x': -2, 'x': 2}, {'x': -1, 'x': 1}]",
     );
 }
 

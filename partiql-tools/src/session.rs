@@ -6,8 +6,10 @@
 
 mod bootstrap;
 mod debug;
+mod describe;
 mod engine_error;
 mod exec;
+mod export;
 mod graph_rows;
 mod ion_output;
 mod json_text;
@@ -18,6 +20,7 @@ mod planner;
 mod property_graph;
 mod render;
 mod script;
+mod suggest;
 mod syntax_error;
 pub(crate) mod value;
 
@@ -30,6 +33,7 @@ use partiql_graph::DEFAULT_MAX_GRAPH_BINDINGS;
 
 pub use crate::session::debug::DebugFlags;
 pub use crate::session::exec::{QueryFooter, QueryHandle, RunOutcome};
+pub use crate::session::export::{render_query_csv, render_query_json};
 pub use crate::session::matches::{Matches, NoMatches, QueryAgain};
 pub use crate::session::naming::normalize_query;
 pub use crate::session::outcome::{DebugCapture, OutputFormat, StatementOutcome, StatementTiming};
@@ -38,7 +42,8 @@ pub use crate::session::render::{
     flush_debug, render_outcome_ion, render_outcome_text, render_query_ion, render_query_text,
     render_statement_timing, render_total_timing,
 };
-pub use crate::session::script::{parse_script, Script};
+pub use crate::session::script::{parse_script, script_entries, Script};
+pub use crate::session::suggest::closest;
 
 /// The unit of work `PqliteSession::run` dispatches on. Rendering choices
 /// (output format, timing footer, etc.) are the caller's — session only cares
@@ -54,7 +59,7 @@ pub enum Commands {
 use crate::graph_cache::{GraphCache, DEFAULT_GRAPH_CACHE_BYTES};
 use crate::row_codec::{GraphLimits, DEFAULT_MAX_QUERY_BUDGET, DEFAULT_STORED_GRAPH_BINDINGS};
 use crate::session::property_graph::Names;
-use crate::storage::HeedDB;
+use crate::storage::{HeedDB, DEFAULT_MAX_DB_BYTES};
 
 /// The default of `--max-match-work`: the engine's own.
 pub const DEFAULT_MAX_MATCH_WORK: usize = DEFAULT_MAX_GRAPH_BINDINGS;
@@ -222,7 +227,16 @@ impl Drop for PqliteSession {
 impl PqliteSession {
     /// Open the database at `db_path`, bootstrapping it to the current schema.
     pub fn open(db_path: &Path, debug: DebugFlags) -> Result<Self, Box<dyn std::error::Error>> {
-        let db = bootstrap::open_and_bootstrap(db_path)?;
+        Self::open_sized(db_path, DEFAULT_MAX_DB_BYTES, debug)
+    }
+
+    /// Like [`PqliteSession::open`], with `max_db_bytes` as the most the file may grow to.
+    pub fn open_sized(
+        db_path: &Path,
+        max_db_bytes: usize,
+        debug: DebugFlags,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let db = bootstrap::open_and_bootstrap(db_path, max_db_bytes)?;
         Ok(PqliteSession {
             db: Some(db),
             debug,

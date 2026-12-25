@@ -160,12 +160,14 @@ pub struct SeedIndex {
     bytes: usize,
 }
 
-/// What an allocator adds to an allocation, in bytes, and as one part in so many of its size: it
-/// rounds sizes up. No graph we measured on macOS took more. Another allocator can differ.
+/// What an allocator adds to each allocation, in bytes. No graph we measured on macOS took more,
+/// with [`ALLOCATION_ROUNDING`]. Another allocator can differ.
 const ALLOCATION_OVERHEAD: usize = 16;
+/// An allocator rounds sizes up: by at most one part in this many of the size.
 const ALLOCATION_ROUNDING: usize = 8;
 
-/// About how much memory an allocation of `bytes` takes, with what the allocator adds.
+/// About how much memory an allocation of `bytes` takes, with what the allocator adds
+/// (EXPERIMENTAL).
 pub fn allocated_bytes(bytes: usize) -> usize {
     match bytes {
         0 => 0,

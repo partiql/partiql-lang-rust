@@ -89,8 +89,11 @@ cargo build --release --bin pqlite
 
 ```
 pqlite open [--no-color] <db>                 # REPL against <db>
+pqlite open <db> < script.sql                 # run a script of statements and REPL commands
 pqlite graph [--no-open] <db> [<name>]        # REPL, with a property graph in the browser
-pqlite exec [--db <path>] [--format text|ion|none] "<stmt>[; <stmt>...]"
+pqlite exec [--db <path>] [--format text|ion|json|csv|none] "<stmt>[; <stmt>...]"
+pqlite exec [--db <path>] --file script.sql   # run the statements in a file, no REPL commands
+pqlite --max-db-size 200G open <db>           # let the file grow past 64 GiB
 pqlite --version
 pqlite --debug ast,plan,program ...           # or --debug all (alias '*')
 pqlite completions <shell>                    # print a shell completion script (see Installation)
@@ -116,18 +119,42 @@ In the REPL an entry runs once it ends with `;`, so a script can span several li
   ```
   At most 10 errors are shown. A control character in the source line is shown as `�`.
 - Otherwise statements run in order. The first failing statement stops the run
-  and its error is labeled `Statement N: ...`. Earlier statements' output and
+  and, if there are several, its error is labeled `Statement N: ...`. Earlier statements' output and
   writes are kept. `exec` then exits 1; the REPL skips the rest of that entry and
   keeps the session open.
+- When stdin is not a terminal, `pqlite open` runs it as a script and exits, with 1 at the first
+  failure. A REPL command such as `.match-work 5000000` goes on a line of its own, after a `;`.
+  `.graph` works only in the REPL. `Statement N` counts from the last REPL command.
 
 **Output formats** (`exec --format`)
 
 ```
 text   (default) rows on stdout; per-statement summary and timing on stderr
 ion    one Ion envelope per statement on stdout; stderr silent on success
+json   one JSON text per row and line (JSON Lines); stderr silent on success
+csv    a header, then one line per row; stderr silent on success
 none   runs every statement to completion (all rows drained) but writes nothing
        to stdout; timing and --debug output still go to stderr. For benchmarking.
 ```
+
+JSON and CSV have fewer types than PartiQL:
+
+- A decimal is a JSON number with all its digits, a bag is an array, and a datetime is a string in
+  ISO 8601 form. JSON leaves out a MISSING column. Binary data and graphs need `--format ion`.
+- `read()` reads the output back if each row is a tuple, but not each type: a DOUBLE such as `1.5` comes
+  back as a DECIMAL, and a datetime as a STRING.
+- In CSV, NULL, MISSING and an empty string are all an empty field, which `read()` reads as NULL. A
+  tuple or a list is JSON text. Quotes follow RFC 4180, and lines end in `\n`. A text that starts with `=`, `+`, `-` or `@` is
+  written as it is, and a spreadsheet may run it as a formula.
+- The CSV header has the columns of the SELECT list. With `SELECT *` or `SELECT VALUE`, it has those of
+  the first row, and a later row with another column is an error. Then name the columns.
+
+```
+pqlite exec --db shop.pqlite --format csv "SELECT o.id, o.total FROM orders AS o" > orders.csv
+```
+
+On a terminal, a control character in a name, a value or an error is shown as `�`, except a line break
+and a tab. So is a mark that changes the direction of text. A file or a pipe gets it as it is.
 
 In `text` and `none` mode, timing is printed to stderr, one line per statement. The
 input is parsed once up front, so parse time appears only on the total line. Rows are
@@ -145,12 +172,33 @@ A single statement prints only the `Total Timing:` line.
 
 ```
 .help
+.tables           list the tables, each with its number of rows
+.schema [table]   show the columns and their types, of one table or of every table
+.graphs           show the definition of every property graph
 .budget [N]       show the graph work budget per statement, or set it up to --max-query-budget
 .match-work [N]   show the graph match limit per statement, or set it up to its cap
 .graph [NAME]     show a property graph in the browser (--no-open: only print the address)
 .graph off        stop the page
 .quit             (alias .exit)
 ```
+
+A table declares no columns, so `.schema` finds them in a sample, its first 1,000 rows, and says so for a
+larger table:
+
+```
+person (3 rows)
+  id    INTEGER
+  name  STRING or NULL
+  city  STRING or MISSING
+```
+
+A script stops at a REPL command that fails, or that pqlite does not know.
+
+`help`, `exit` and `quit` on a line of their own work without the dot too. With a `;`, as in `help;`,
+the word is a query that reads the table of that name. Ctrl-C stops the statement that runs. What it
+wrote is undone, and the session goes on. It takes effect at the next row the statement reads, so a
+statement that works on one row for long goes on until a second Ctrl-C, which ends pqlite. LMDB
+undoes an unfinished write then too.
 
 **Graph page**
 
@@ -224,18 +272,67 @@ A name resolves as [PartiQL's scoping rules](https://partiql.org/concepts/scopes
 
 ```
 mem(rows, cols)      generated integer data (cols named 'a', 'b'; use cols<=2)
-read(path)           JSON or Ion from a file
+read(path[, options])  JSON, Ion, CSV or TSV from a file
 stdin()              JSON or Ion from stdin
 exec(command)        sh -c <command>, read stdout
 curl(url)            HTTP GET, read body
 ```
 
-`read()`, `stdin()`, `exec()` and `curl()` read JSON or Ion: a stream of objects (as in JSON
-Lines) or a top-level array of them, each object a row. A null holds no row; any other value
+`read()` reads a file whose name ends in `.csv` or `.tsv` as CSV (see below), and any other as JSON or
+Ion. `stdin()`, `exec()` and `curl()` read JSON or Ion. Their input is a
+stream of objects (as in JSON Lines) or a top-level array of them, each object a row. A null holds no row; any other value
 where a row should be is an error. Values nest at most 128 levels deep.
 
 An unquoted name reads a field of any case, so `t.id` reads `Id` or `ID`. A quoted name,
 `t."id"`, reads only `id`. A field that comes twice in a row reads as its first value.
+
+**CSV files**
+
+```
+pqlite exec --db shop.pqlite "CREATE TABLE orders AS (SELECT * FROM read('orders.csv'))"
+```
+
+The first row of a CSV file has the names of the columns. Spaces around a name are dropped, and a
+column without one is `_1`, `_2` and so on, by its position. Quotes follow RFC 4180, so a value in
+double quotes may hold the delimiter, a line break, or a double quote written twice. This holds for TSV
+too. Two columns can have the same name: `t.a` reads the first, and `SELECT *` has both. A row can have at
+most 65,536 columns and 64 MiB.
+
+CSV has no types, so each column gets one from all of its values:
+
+| The values | The type |
+|---|---|
+| each is an integer of 64 bits | INTEGER |
+| each is an integer or a decimal | DECIMAL |
+| each is `true` or `false`, in any case | BOOLEAN |
+| anything else | STRING, each value with its spaces |
+
+A number only counts if pqlite prints it back the same. A column with `02139`, `+15551234` or `1e5` is
+STRING, so no zero or sign is lost. Values of one column never get different types. A date is a
+STRING, and dates such as `2024-01-31` sort and compare in date order as strings.
+`CAST` of a string to DATE gives MISSING for now.
+
+An empty field is NULL, quoted or not, because a CSV file cannot say which of the two it means. Write
+`COALESCE(t.note, '')` where you need the empty string.
+
+`read(path, options)` takes a struct of options:
+
+| Option | Values |
+|---|---|
+| `type` | `'csv'`, `'tsv'`, `'json'` or `'ion'`, whatever the name of the file |
+| `delimiter` | one ASCII character, as `';'` |
+| `header` | `false` if the first row has values. The columns are then `_1`, `_2` and so on |
+| `conversion` | `'none'` reads every value as a STRING; `'auto'` is the default |
+
+```
+SELECT * FROM read('export.txt', {'type': 'csv', 'delimiter': ';', 'conversion': 'none'})
+```
+
+`read()` goes over a CSV file twice, first for the types, and keeps one row in memory at a time. So it
+needs a file, not a pipe. The file must be UTF-8. A row with too few or too many values is an error
+that names the line, and so is a quote that is not closed.
+
+**Graphs and JSON values in a file**
 
 A struct annotated `$graph` in a field is a graph value, in the shape of the Ion `$graph::`
 literal (see `docs/graph-queries.md`). Its payloads are always PartiQL-encoded Ion, so
@@ -555,6 +652,10 @@ per element:
 | `[ {'a': 1}, {'a': 2} ]`, an array | 1, the array |
 | `{'a': 1}` or `5`, a tuple or a scalar | 1 |
 
+A source that is a bag is in memory as a whole. For a large table `u`,
+`INSERT INTO t SELECT VALUE x FROM u AS x` stores the same rows with less than half the memory of
+`INSERT INTO t u`. Parentheses around a source change nothing.
+
 `CREATE TABLE t AS (<< ... >>)` stores the bag as one row. To store its elements, write
 `CREATE TABLE t AS (SELECT VALUE x FROM << ... >> AS x)`.
 
@@ -591,14 +692,30 @@ a subquery reads does not make it run again. A file does not get smaller when ro
 grows while many rows change. Later writes use the free space, but the first write after the delete
 cannot yet.
 
-`DROP TABLE t [RESTRICT]` removes a table and its rows. `DROP TABLE t` means the same as with
-RESTRICT: a table that a property graph reads stays, and the error names the graph. Drop the graph
-first. `CASCADE` and `IF EXISTS` are not supported. The name is free for a new table. The file does
-not get smaller, as after a DELETE.
+`DROP TABLE [IF EXISTS] t [RESTRICT]` removes a table and its rows. `DROP TABLE t` means the same as
+with RESTRICT: a table that a property graph reads stays, and the error names the graph. Drop the
+graph first. `CASCADE` is not supported. The name is free for a new table. The file does not get
+smaller, as after a DELETE.
 
-The first DROP TABLE, or UPDATE or DELETE that changes a row, stamps the file with schema version 6,
-so an older pqlite refuses to open it. An older pqlite that already has the file open does not count
-the writes, so it can keep using a graph from before the change. Close it first.
+With `IF EXISTS`, a table that does not exist is not an error, and the file does not change. The Ion
+output is then `{dropped_table: null}`. A system table or the name of a property graph is still an
+error. `IF EXISTS` is an extension: SQL:2023 does not have it.
+
+The first DROP TABLE that removes a table, or UPDATE or DELETE that changes a row, stamps the file
+with schema version 6, so an older pqlite refuses to open it. An older pqlite that already has the
+file open does not count the writes, so it can keep using a graph from before the change. Close it
+first.
+
+**Size of a database**
+
+A database file grows as it is used, up to `--max-db-size`: 1 GiB by default, and 64 GiB on 64-bit
+Unix, such as macOS and Linux. On 64-bit Unix, pqlite reserves this much address space, not disk
+space or memory. On other systems the file may take the whole size at once. A write that would
+pass the limit, or that fills the disk, fails as a whole, and the rows from before stay. The size is
+not stored in the file, so give the option each time, as in
+`pqlite --max-db-size 200G open big.pqlite`. A file larger than the limit still opens for reading.
+A session can use at most 512 tables, the system tables and the tables it dropped
+included. The file can hold more: open it again to use others.
 
 **Files**
 
@@ -683,7 +800,7 @@ Full stack from REPL down to disk:
 
 ## Overview
 
-Currently supports INSERT INTO with a SELECT or a single value (a bag is one row per element), CREATE TABLE AS (SELECT), UPDATE, DELETE and DROP TABLE
+Currently supports INSERT INTO with a SELECT or a single value (a bag is one row per element), CREATE TABLE AS with a SELECT or a single value (stored as one row), UPDATE, DELETE and DROP TABLE
 
 The CLI orchestrates writes from the Session. `exec.rs::dispatch_write` reads a `LogicalStatement`, and routes CTAS/INSERT/UPDATE/DELETE/CREATE TABLE/DROP TABLE statements to their handler functions. After that, each handler will drain rows through the engine and open an LMDB write and commit.
 
@@ -759,8 +876,7 @@ A bare string step is a setup script. In a struct step, `expect: $bag::[...]` is
 
 ## Common Issues
 
-
-- `Error: storage engine error: MDB_MAP_FULL: Environment mapsize limit reached` happens because there is a 1GiB map size cap ( `storage.rs:6` , `DEFAULT_MAP_SIZE`). Increase and rebuild
+- `the database is full: it reached the size limit that --max-db-size sets`: see "Size of a database" above.
  - `Table alias fails: SELECT t.x FROM foo t returns MISSING` - Known bug in stored-table aliasing ([#657](https://github.com/partiql/partiql-lang-rust/issues/657))
 - Wrapped-array API response returns one row because currently curl() unwraps a top-level JSON array but not a wrapper struct. `SELECT * FROM curl('.../search/issues')` returns one row containing `{total_count, items: [...]}`. Workaround: remove wrapper with jq till fixed.
 

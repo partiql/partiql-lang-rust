@@ -222,7 +222,7 @@ pub(crate) fn in_rows<'a>(
             let b = match other {
                 ValueRef::Tuple(tuple) => tuple.fields[i].value,
                 ValueRef::List(values) => values[i],
-                _ => continue,
+                _ => unreachable!("a tuple or a list"),
             };
             match a.eq(b, scratch)? {
                 ValueRef::Bool(true) => {}

@@ -83,8 +83,12 @@ DdlOp: ast::DdlOp = {
     <c:CreatePropertyGraph> => ast::DdlOp::CreatePropertyGraph(c),
     <d:DropPropertyGraph> => ast::DdlOp::DropPropertyGraph(d),
     // A qualified name is a syntax error, as in `CREATE TABLE`
-    "DROP" "TABLE" <table_name:SymbolPrimitive> <behavior:DropBehavior?>
-        => ast::DdlOp::DropTable(ast::DropTable { table_name, behavior }),
+    "DROP" "TABLE" <if_exists:("IF" "EXISTS")?> <table_name:SymbolPrimitive> <behavior:DropBehavior?>
+        => ast::DdlOp::DropTable(ast::DropTable {
+            table_name,
+            if_exists: if_exists.is_some(),
+            behavior,
+        }),
 }
 
 // ------------------------------------------------------------------------------ //
@@ -3102,6 +3106,8 @@ extern {
         "CASCADE" => lexer::Token::Cascade,
         "DEFAULT" => lexer::Token::Default,
         "ARE" => lexer::Token::Are,
+        "IF" => lexer::Token::If,
+        "EXISTS" => lexer::Token::Exists,
         "IS_NOT_SOURCE_OF" => lexer::Token::IsNotSourceOf,
         "IS_DESTINATION_OF" => lexer::Token::IsDestinationOf,
         "IS_NOT_DESTINATION_OF" => lexer::Token::IsNotDestinationOf,
