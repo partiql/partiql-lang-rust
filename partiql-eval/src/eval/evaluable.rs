@@ -588,7 +588,8 @@ pub trait AggregateFunction: Debug {
     }
     /// Provides the next value for the given `group`.
     fn next_value(&self, input_value: &Value, state: &mut Option<Value>);
-    /// Provides the same value `times` times for the given `group`.
+    /// Provides the same value `times` times, at least one, for the given `group`. `times` may be billions, so an
+    /// implementation should override this to do it in one step, as every function here does.
     fn next_repeated(&self, input_value: &Value, times: i64, state: &mut Option<Value>) {
         for _ in 0..times {
             self.next_value(input_value, state);
@@ -645,6 +646,9 @@ pub(crate) fn add_to_total(total: &mut Value, input: &Value) {
 
 /// Adds `input` to `total` as [`add_to_total`] does `times` times. The total of integers is exact, so the order of the
 /// inputs doesn't change it, and one product gives it.
+///
+/// A grouped graph match adds up nothing but integers. Any other number leaves the state of a total out of range, an
+/// error in both modes, since a step for each time could take hours.
 fn add_repeated(total: &mut Value, input: &Value, times: i64) {
     let sum = match &*total {
         Value::Integer(sum) => Some(i128::from(*sum)),
@@ -656,17 +660,19 @@ fn add_repeated(total: &mut Value, input: &Value, times: i64) {
             Some(exact) => integer_total(exact),
             None => Value::from(list![]),
         };
-        return;
-    }
-    for _ in 0..times {
-        add_to_total(total, input);
+    } else if times > 0 {
+        *total = Value::from(list![]);
     }
 }
 
-/// Adds `more` to `count`. A count out of range is the state that [`finish_total`] makes an error.
+/// Adds `more` to `count`. A count out of range is the state that [`finish_total`] makes an error,
+/// the same one as for a total.
 fn add_count(count: &mut Value, more: i64) {
     match count {
-        Value::Integer(n) if n.checked_add(more).is_some() => *n += more,
+        Value::Integer(n) => match n.checked_add(more) {
+            Some(sum) => *n = sum,
+            None => *count = Value::from(list![]),
+        },
         _ => *count = Value::from(list![]),
     }
 }
@@ -908,6 +914,10 @@ impl AggregateFunction for Any {
         };
     }
 
+    fn next_repeated(&self, input_value: &Value, _: i64, state: &mut Option<Value>) {
+        self.next_value(input_value, state);
+    }
+
     fn finalize(&self, state: Option<Value>) -> Result<Value, EvaluationError> {
         Ok(state.unwrap_or(Null))
     }
@@ -933,6 +943,10 @@ impl AggregateFunction for Every {
                 }
             }
         };
+    }
+
+    fn next_repeated(&self, input_value: &Value, _: i64, state: &mut Option<Value>) {
+        self.next_value(input_value, state);
     }
 
     fn finalize(&self, state: Option<Value>) -> Result<Value, EvaluationError> {
@@ -1950,7 +1964,6 @@ mod tests {
 
     #[test]
     fn an_input_taken_many_times_gives_what_it_gives_one_at_a_time() {
-        let decimal = |n, scale| Value::from(Decimal::new(n, scale));
         let funcs: [&dyn AggregateFunction; 5] = [&Sum {}, &Avg {}, &Min {}, &Max {}, &Count {}];
         for rows in [
             vec![
@@ -1960,12 +1973,6 @@ mod tests {
             ],
             vec![(Value::from(i64::MAX), 3), (Value::from(i64::MIN), 7)],
             vec![(Value::from(i64::MIN), 5), (Value::from(i64::MAX), 5)],
-            vec![
-                (decimal(0, 2), 2),
-                (Value::from(5), 3),
-                (decimal(125, 2), 2),
-            ],
-            vec![(Value::from(0.1), 7), (Value::from(i64::MAX), 2)],
         ] {
             for func in funcs {
                 let (mut once, mut many) = (None, None);
@@ -1978,6 +1985,32 @@ mod tests {
                 let result = |state| format!("{:?}", func.finalize(state));
                 assert_eq!(result(many), result(once), "{func:?} of {rows:?}");
             }
+        }
+    }
+
+    /// With a step for each time, this test would not end.
+    #[test]
+    fn an_input_taken_very_many_times_is_one_step_or_an_error() {
+        let (int, float, bool) = (Value::from(2), Value::from(0.1), Value::from(true));
+        for (func, inputs, taken) in [
+            (&Sum {} as &dyn AggregateFunction, vec![&int], true),
+            (&Avg {}, vec![&int], true),
+            (&Count {}, vec![&float], true),
+            (&Min {}, vec![&float], true),
+            (&Max {}, vec![&float], true),
+            (&Any {}, vec![&bool], true),
+            (&Every {}, vec![&bool], true),
+            (&Sum {}, vec![&float], false),
+            (&Avg {}, vec![&float], false),
+            (&Sum {}, vec![&float, &int], false),
+        ] {
+            let mut state = None;
+            if let [first, _] = inputs[..] {
+                func.next_value(first, &mut state);
+            }
+            func.next_repeated(inputs[inputs.len() - 1], i64::MAX, &mut state);
+            let result = func.finalize(state);
+            assert_eq!(result.is_ok(), taken, "{func:?} of {inputs:?}: {result:?}");
         }
     }
 

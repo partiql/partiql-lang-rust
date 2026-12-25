@@ -455,6 +455,15 @@ pub(crate) fn eqg_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Ordering {
     }
 }
 
+/// [`eqg_cmp`] of two rows with as many keys, the first key first.
+pub(crate) fn eqg_rows_cmp(a: &[ValueRef<'_>], b: &[ValueRef<'_>]) -> Ordering {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| eqg_cmp(x, y))
+        .find(|cmp| cmp.is_ne())
+        .unwrap_or(Ordering::Equal)
+}
+
 /// Whether two rows of keys are `eqg`, key by key.
 pub(crate) fn eqg_rows(a: &[ValueRef<'_>], b: &[ValueRef<'_>]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| eqg_cmp(x, y).is_eq())
