@@ -32,6 +32,7 @@ use partiql_vm::value::{PayloadValue, VmGraph};
 use smallvec::SmallVec;
 
 use crate::catalog::{canonical_name, read_units, RowBlock, SnapshotCatalog};
+use crate::interrupt;
 use crate::row_codec::{
     decode_scalar, take_array, take_byte, take_str, Scalar, MAX_CONTAINER_ELEMENTS,
     MAX_FIELDS_PER_ROW, MAX_NAME_LEN_BYTES, MAX_RECURSION_DEPTH, TAG_BAG, TAG_GRAPH, TAG_LIST,
@@ -415,6 +416,10 @@ impl Workers {
                 let work = || {
                     #[cfg(test)]
                     assert!(!self.panics, "a panic of a test");
+                    // Left to the engine, which stops with the error at its first row
+                    if interrupt::requested() {
+                        return None;
+                    }
                     work(rows)
                 };
                 match catch_unwind(AssertUnwindSafe(work)) {
