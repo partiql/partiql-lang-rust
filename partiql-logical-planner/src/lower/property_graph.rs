@@ -15,6 +15,7 @@ use partiql_ast::ast::{
     ElementProperties, ElementTable, ElementTableSource, Expr, ScopeQualifier, SymbolPrimitive,
     TopLevelQuery,
 };
+use partiql_ast::visit::Visit;
 use partiql_ast_passes::error::{AstTransformError, AstTransformationError};
 use partiql_catalog::catalog::SharedCatalog;
 use partiql_logical::{
@@ -304,6 +305,7 @@ impl GraphLowerer<'_> {
         }
         let mut lowerer = Lowerer::new(self.catalog, VarRefResolution::Static);
         lowerer.position = Position::ElementSubquery;
+        query.visit(&mut lowerer.numbered_names);
         let subquery = lowerer.lower_subquery(&query.query.node, &Scope::new(None));
         self.finish(what, lowerer, subquery)
     }

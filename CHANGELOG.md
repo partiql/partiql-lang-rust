@@ -321,6 +321,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
+- *BREAKING* partiql-logical-planner: the names `_1`, `_2`, ... that it generates no longer replace a name of the query. `GROUP BY t.c * 10, t._1` gave both keys the value of `_1`, and the column `_1` of a FROM item without a name was the whole row ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
 - *BREAKING* partiql-eval: `IN` compares as `=` does, so `1.0 IN (1)` is true. `=` and `<>` treat NaN as partiql-vm does: equal to nothing at the top level, and to NaN inside a collection ([#1021](https://github.com/partiql/partiql-lang-rust/pull/1021)).
 - partiql-logical-planner: an aggregate in `FROM`, `ON`, `WHERE`, `GROUP BY`, `LIMIT` or another aggregate, such as `WHERE SUM(t.a) = 1`, is now a planning error, the new `AstTransformError::AggregateNotAllowed`. A debug build panicked ([#1016](https://github.com/partiql/partiql-lang-rust/pull/1016)).
 - partiql-logical-planner, pqlite (EXPERIMENTAL): `INSERT INTO t (SELECT a FROM u ORDER BY a)` stores one row per result. The parentheses made it store one array ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
