@@ -1,91 +1,113 @@
-# pqlite Project Handoff
+# pqlite user guide
 
-Interactive PartiQL embedded database and REPL.
+pqlite is a small local database that speaks PartiQL. It keeps tables in one file, reads CSV, JSON and
+Ion, and answers graph queries over your tables. It is EXPERIMENTAL: its commands and its file format
+may change between builds.
 
-Project Repo: [https://github.com/partiql/partiql-lang-rust](https://github.com/partiql/partiql-lang-rust)
+- [Install](#install)
+- [Two-minute start](#two-minute-start)
+- [Good to know](#good-to-know)
+- [Commands](#commands)
+- [Shell completions](#shell-completions)
+- [For developers](#for-developers)
 
-Maintainers: hashPirate, johnedquinn
-
-## Background
-
-partiql-lang-rust currently uses a tree-walker structure, and is transitioning to a fast bytecode VM on the `dev` branch. This experimental VM gives us the correct shape to stream rows out of a real storage backend.
-
-### Conformance status on the VM
-
-pqlite does not sit on the conformance-test call graph. Any regression is due to ongoing experimental VM changes on `dev` branch. 
-
-## Installation
-
-### Install via Homebrew
-
-Not available yet.
-
-<!-- TODO: when the Homebrew formula is added, generate shell completions at install time by
-adding this to the formula's `install` block (runs `pqlite completions bash|zsh|fish` and
-installs the results into Homebrew's completion directories):
-
-    generate_completions_from_executable(bin/"pqlite", "completions")
--->
-
-### Install from source
-
-Straight from GitHub (builds the latest `main`):
+## Install
 
 ```
-cargo install --git https://github.com/partiql/partiql-lang-rust partiql-tools --bin pqlite
+cargo install --git https://github.com/partiql/partiql-lang-rust.git partiql-tools --bin pqlite
 ```
 
-Or from a checkout of this repository:
+This builds the latest `main`, in a few minutes. It needs [Rust](https://rustup.rs/) 1.88.0 or newer and
+a C compiler. The command goes to `~/.cargo/bin`. If cargo warns that this directory is not on your
+`PATH`, add it, for example with `export PATH="$HOME/.cargo/bin:$PATH"` in `~/.zshrc` or `~/.bashrc`.
+
+To update, run the same line with `--force`. To remove pqlite, run `cargo uninstall partiql-tools`. Your
+database files stay.
+
+From a checkout of this repository, use `cargo install --path partiql-tools --bin pqlite`.
+
+## Two-minute start
+
+Make two small CSV files, of people and of who knows whom:
 
 ```
-cargo install --path partiql-tools --bin pqlite
+cat > people.csv <<'END'
+id,name,city
+1,Ada,London
+2,Bob,Paris
+3,Cy,London
+END
+
+cat > knows.csv <<'END'
+id,src,dst
+1,1,2
+2,2,3
+END
 ```
 
-This puts `pqlite` in `~/.cargo/bin` (make sure it's on your `PATH`). Re-run it to pick up
-local changes.
-
-**Shell completions**
-
-`pqlite completions <bash|zsh|fish|powershell|elvish>` prints a
-[`clap_complete`](https://crates.io/crates/clap_complete) completion script to stdout.
-Completions cover subcommands, flags, `--format`/`--debug` values, shell names, and file
-paths for `open <db>` and `exec --db`. Add the line for your shell to its startup file:
+Open a database. pqlite makes the file if it is new:
 
 ```
-# bash (~/.bashrc)
-source <(pqlite completions bash)
-
-# zsh (~/.zshrc, after `compinit`)
-source <(pqlite completions zsh)
-
-# fish (~/.config/fish/config.fish)
-pqlite completions fish | source
-
-# PowerShell ($PROFILE)
-pqlite completions powershell | Out-String | Invoke-Expression
-
-# elvish (~/.config/elvish/rc.elv)
-eval (pqlite completions elvish | slurp)
+pqlite open friends.pqlite
 ```
 
-The script is regenerated every time a shell starts, so it always matches the installed
-`pqlite`: after `cargo install` picks up new flags, open a new shell. Completions apply to
-the `pqlite` command, not to `cargo run --bin pqlite --`.
-
-To install a file once instead, write it to the shell's completion directory, e.g.
-`pqlite completions fish > ~/.config/fish/completions/pqlite.fish` or
-`pqlite completions zsh > ~/.zfunc/_pqlite` (with `~/.zfunc` on `$fpath`), and regenerate it
-after upgrading pqlite.
-
-## Usage
-
-**Build**
+Load the files, look at the tables, and ask a question. A statement ends with `;`:
 
 ```
-cargo build --release --bin pqlite
+CREATE TABLE person AS (SELECT * FROM read('people.csv'));
+CREATE TABLE knows AS (SELECT * FROM read('knows.csv'));
+
+.schema
+
+SELECT p.name FROM person AS p WHERE p.city = 'London' ORDER BY p.name;
 ```
 
-**Usage**
+Call the tables a graph, and follow its edges:
+
+```
+CREATE PROPERTY GRAPH friends
+  VERTEX TABLES (person KEY (id) LABEL Person)
+  EDGE TABLES (knows KEY (id)
+    SOURCE KEY (src) REFERENCES person (id)
+    DESTINATION KEY (dst) REFERENCES person (id)
+    LABEL Knows);
+
+SELECT * FROM GRAPH_TABLE (friends
+  MATCH (a:Person WHERE a.name = 'Ada')-[:Knows]->{1,3}(b:Person)
+  COLUMNS (b.name AS reached));
+```
+
+Add a row, then leave. The next `pqlite open friends.pqlite` has all of it:
+
+```
+INSERT INTO person << {'id': 4, 'name': 'Di', 'city': 'Rome'} >>;
+.quit
+```
+
+From a shell script, run statements with `exec`:
+
+```
+pqlite exec --db friends.pqlite --format csv "SELECT p.id, p.name FROM person AS p"
+pqlite exec --db friends.pqlite --file report.sql
+```
+
+[Graph queries](../docs/graph-queries.md) explains what a `MATCH` can say.
+
+## Good to know
+
+- A string is in single quotes: `WHERE p.name = 'Ada'`. Double quotes make a name, so
+  `p.name = "Ada"` looks for a column called `Ada`.
+- A table has no fixed columns, so a misspelled column is not an error. It is MISSING, and a WHERE on it
+  keeps no row. `.schema` shows the names.
+- A label that no table has is not an error either, and matches nothing. Labels are case-sensitive:
+  `:person` does not match `LABEL Person`. `.graphs` shows them.
+- `CREATE TABLE` takes a query in parentheses, or nothing: `CREATE TABLE t;`. It has no column list.
+- `INSERT INTO t` takes a query or a bag of rows, `<< {...}, {...} >>`, not `VALUES`.
+- An API often wraps its rows, as in `{"total": 2, "items": [...]}`. That is one row. Unwrap it in the
+  FROM: `SELECT i.title FROM curl('https://...') AS r, r.items AS i`.
+- `1 + 1;` alone is a query. A `SELECT` needs a FROM.
+
+## Commands
 
 ```
 pqlite open [--no-color] <db>                 # REPL against <db>
@@ -622,7 +644,42 @@ A database holds at most 1,024 tables, its system tables included.
 ~/.pqlite_history     REPL history
 ```
 
-## File Structure
+## Shell completions
+
+`pqlite completions <bash|zsh|fish|powershell|elvish>` prints a
+[`clap_complete`](https://crates.io/crates/clap_complete) completion script to stdout.
+Completions cover subcommands, flags, `--format`/`--debug` values, shell names, and file
+paths for `open <db>` and `exec --db`. Add the line for your shell to its startup file:
+
+```
+# bash (~/.bashrc)
+source <(pqlite completions bash)
+
+# zsh (~/.zshrc, after `compinit`)
+source <(pqlite completions zsh)
+
+# fish (~/.config/fish/config.fish)
+pqlite completions fish | source
+
+# PowerShell ($PROFILE)
+pqlite completions powershell | Out-String | Invoke-Expression
+
+# elvish (~/.config/elvish/rc.elv)
+eval (pqlite completions elvish | slurp)
+```
+
+The script is regenerated every time a shell starts, so it always matches the installed
+`pqlite`: after `cargo install` picks up new flags, open a new shell. Completions apply to
+the `pqlite` command, not to `cargo run --bin pqlite --`.
+
+To install a file once instead, write it to the shell's completion directory, e.g.
+`pqlite completions fish > ~/.config/fish/completions/pqlite.fish` or
+`pqlite completions zsh > ~/.zfunc/_pqlite` (with `~/.zfunc` on `$fpath`), and regenerate it
+after upgrading pqlite.
+
+## For developers
+
+### File structure
 
 ```
 partiql-tools/
@@ -637,6 +694,9 @@ partiql-tools/
 │   │   ├── planner.rs          # compilation catalog, drain_source_rows
 │   │   ├── property_graph.rs   # CREATE PROPERTY GRAPH storage, and building graphs from tables
 │   │   ├── render.rs           # text / ion output formatting (both query rows and outcomes)
+│   │   ├── export.rs           # query rows as JSON Lines and CSV
+│   │   ├── describe.rs         # .tables, .schema and .graphs
+│   │   ├── suggest.rs          # hints in errors: the closest name, the form of a statement
 │   │   ├── outcome.rs          # StatementOutcome, StatementTiming, DebugCapture
 │   │   ├── ion_output.rs       # Ion envelope for non-query outcomes + shared escape helper
 │   │   ├── value.rs            # VM register rows -> partiql_value::Value; Ion encoder adapter
@@ -651,6 +711,8 @@ partiql-tools/
 │   ├── row_codec.rs            # tagged binary row format
 │   ├── common.rs               # parse/lower helpers; mem, table-function stubs
 │   ├── ingest.rs               # read, stdin, exec, curl: JSON/Ion decoder and byte sources
+│   ├── ingest/csv.rs           # read() of CSV and TSV
+│   ├── interrupt.rs            # Ctrl-C stops the statement
 │   └── lib.rs
 └── tests/
     ├── pqlite_cli.rs           # CLI integration tests via subprocess
@@ -670,41 +732,25 @@ partiql-vm/src/                # bytecode VM
 ```
 
 
-## What was built
-
-Full stack from REPL down to disk:
-
-• Frontend: Interactive terminal REPL with pqlite open / pqlite exec subcommands, file-backed history, multiline statements terminated by ;, and five streaming table functions (mem, read, stdin, exec, curl) that pull rows from files, subprocesses, and live HTTP endpoints.
-
-• Compiler: Extended the LALRPOP grammar to parse `CREATE TABLE`, `CREATE TABLE AS (query)`, and `INSERT INTO … SELECT`, added multi-statement parsing to run the bootstrap DDL script, and threaded each statement through the AST → logical-planner pipeline as a new LogicalStatement variant.
-
-• Execution: Wired the read-only bytecode VM into pqlite's write path via a session-owned dispatcher that drains query rows into the writer.
-
-• Engine: LMDB-backed read/write pipelines. Created a bounded 64-row streaming reader that uses a keyset resume cursor across the read path.
-
-• Storage: Custom zero-allocation self-describing tagged binary row codec covering the full PartiQL value space.
-
-• Testing: Designed an E2E test harness for devs building the new VM. Primary regression suite for new VM, and storage engine changes.
-
-## Overview
+### Overview
 
 Currently supports INSERT INTO with a SELECT or a single value (a bag is one row per element), and CREATE TABLE AS with a SELECT or a single value (stored as one row)
 
 The CLI orchestrates writes from the Session. `exec.rs::dispatch_write` reads a `LogicalStatement`, and routes CTAS/INSERT/CREATE TABLE statements to their handler functions. After that, each handler will drain rows through the engine and open an LMDB write and commit.
 
-LMDB (Lightning Memory-Mapped Database) was used for storage via the heed crate. It was chosen because of its ability to have multiple concurrent readers at the same time. It gives us atomic writes, and a single file memory-mapped database. A bonus is its quick compile time (relative to RocksDB).
+LMDB (Lightning Memory-Mapped Database) was used for storage via the heed crate. It was chosen because of its ability to have multiple concurrent readers at the same time. It gives us atomic writes, and a single file memory-mapped database.
 
 `row_codec.rs` contains on-disk format. It is a self-describing tagged binary with 8 scalar tags (0x00 to 0x07) and 3 container tags (0x08 to 0x0A). `tag>=TAG_TUPLE` is used to distinguish container rows from scalar rows, so do not add scalar tags at 0x08 or above.
 
 pqlite starts with a `CREATE TABLE _tables` bootstrap command in v1.pql. This is the system catalog containing names of all tables on disk.
 
-## How is code organized?
+### How the code is organized
 
 - The row codec functions are meant for serialization/deserialization of row bytes only
 - Storage methods like `HeedDB::create_table` are LMDB primitives. They accept byte slices. \_tables registration happens here because it is an operation done by LMDB but the decision to register a table happens in the session.
 - Session functions are for orchestrating. They own the engine, write transaction lifetime and ingestion functions. Anything that the user faces (parsing, planning, errors, output rendering) is within session.
 
-## Instructions for Local Development
+### Local development
 
 Prerequisites:
 
@@ -731,7 +777,7 @@ Running a single test:
     cargo test -p partiql-tools --test pqlite_e2e   # file-driven e2e harness
 ```
 
-## How to write new tests
+### Writing tests
 Every test is a  `.test.ion`  file in  `partiql-tools/tests/pqlite/cases`  and can be represented as shown below:
 
 ```
@@ -762,13 +808,11 @@ Every test is a  `.test.ion`  file in  `partiql-tools/tests/pqlite/cases`  a
 ```
 A bare string step is a setup script. In a struct step, `expect: $bag::[...]` is shorthand for `expect: { rows: $bag::[...] }`; the struct form of `expect:` holds either `error: "<substring>"` or one of the success keys `rows` / `affected_rows` / `created_table` / `created_property_graph` / `dropped_property_graph`. A step can be prefixed with the `skip::` annotation to load but not execute it.
 
-## Common Issues
+### Common issues
 
 - `the database is full: it reached the size limit that --max-db-size sets`: see "Size of a database" above.
- - `Table alias fails: SELECT t.x FROM foo t returns MISSING` - Known bug in stored-table aliasing ([#657](https://github.com/partiql/partiql-lang-rust/issues/657))
-- Wrapped-array API response returns one row because currently curl() unwraps a top-level JSON array but not a wrapper struct. `SELECT * FROM curl('.../search/issues')` returns one row containing `{total_count, items: [...]}`. Workaround: remove wrapper with jq till fixed.
 
-## Next Steps
+### Next steps
 
 - Application-owned transactions - The write path currently buffers all source rows in RAM before opening the LMDB write transaction. Problem is `Box<dyn DataSource>` requires `'static` but `heed::RoTxn<'env>` borrows, so a live read txn can't be held inside a trait. Fix is a LazyHeedSource that owns its own RoTxn for reads, and the pqlite session owns a separate RwTxn so CTAS and row writes commit atomically as one write txn.
 - Storage trait - HeedDB is concrete so a Storage trait that would abstract Env / RwTxn / RoTxn / Database / Cursor, would allow for other non-LMDB backends. Deferred until a second backend is needed.

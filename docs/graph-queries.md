@@ -10,8 +10,8 @@ FROM GRAPH_TABLE (g MATCH (a:Person) -[:Knows]-> (b:Person)
                   COLUMNS (a.name AS who, b.name AS knows)) AS r
 ```
 
-Graph queries run on `partiql-eval`. `pqlite` does not run them. This page describes the
-`main` branch: `GRAPH_TABLE` evaluation and the APIs shown here are listed under Unreleased in
+To try them at a prompt, use [`pqlite`](../partiql-tools/PQLITE.md#two-minute-start), which makes a
+graph from tables. From Rust, they run on `partiql-eval`. This page describes the `main` branch: `GRAPH_TABLE` evaluation and the APIs shown here are listed under Unreleased in
 the [CHANGELOG](../CHANGELOG.md), and the 0.15 crates do not have them.
 
 - [Graph values](#graph-values)

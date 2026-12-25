@@ -62,48 +62,36 @@ between builds.
 
 ### pqlite
 
+```bash
+cargo install --git https://github.com/partiql/partiql-lang-rust.git partiql-tools --bin pqlite
+```
+
 `pqlite` is an interactive PartiQL shell and one-shot query runner, with an optional on-disk
-database. It isn't published to crates.io; both options below build the latest development
-version from the `main` branch. To build it you need:
+database. It isn't published to crates.io, so this builds the latest `main`, in a few minutes. You need:
 
 - a Rust toolchain ([rustup](https://rustup.rs/)), version 1.88.0 or newer
 - a C compiler, because the LMDB storage library is compiled from source (on Windows, the MSVC
   build tools)
 
-Install it straight from GitHub:
+The command goes to `~/.cargo/bin`, which needs to be on your `PATH`; cargo warns if it is not. To
+update, run the same line with `--force`. To remove it, run `cargo uninstall partiql-tools`. When you
+report a bug, include the output of `pqlite --version`, which has the commit.
+
+Query a CSV or JSON file:
 
 ```bash
-cargo install --git https://github.com/partiql/partiql-lang-rust partiql-tools --bin pqlite
+pqlite exec "SELECT p.name FROM read('people.csv') AS p WHERE p.city = 'London'"
 ```
 
-Or, from a clone of the repository:
+Or keep the data in a database file:
 
 ```bash
-git clone https://github.com/partiql/partiql-lang-rust.git
-cd partiql-lang-rust
-cargo install --path partiql-tools --bin pqlite
+pqlite exec --db friends.pqlite "CREATE TABLE person AS (SELECT * FROM read('people.csv'))"
+pqlite open friends.pqlite   # interactive shell
 ```
 
-Either way, `pqlite` is installed into `~/.cargo/bin`, which needs to be on your `PATH`. When you
-report a bug, include the commit you installed from (`cargo install --list` shows it for `--git`
-installs).
-
-Run a query:
-
-```bash
-pqlite exec "SELECT t.a FROM << {'a': 1}, {'a': 2} >> AS t WHERE t.a > 1"
-```
-
-Or work with a database file:
-
-```bash
-pqlite exec --db scratch.pqlite "CREATE TABLE users"
-pqlite exec --db scratch.pqlite "INSERT INTO users SELECT * FROM << {'id': 1, 'name': 'alice'} >>"
-pqlite open scratch.pqlite   # interactive shell
-```
-
-Run `pqlite --help` for all options. [partiql-tools/PQLITE.md](partiql-tools/PQLITE.md) covers
-shell completions and more.
+The [pqlite user guide](partiql-tools/PQLITE.md) starts with a two-minute tour that loads files and asks
+a graph question.
 
 ### Rust libraries
 

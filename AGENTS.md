@@ -101,7 +101,7 @@ Built-in table functions available inside queries: `mem(rows, cols)` (sequential
 
 ```bash
 cargo run --bin pqlite -- --debug program exec "SELECT t.a FROM mem(3, 2) t"
-cargo run --bin pqlite -- --debug ast,plan exec "SELECT 1"
+cargo run --bin pqlite -- --debug ast,plan exec "1 + 1"
 ```
 
 Inside the REPL, pass `--debug` at launch (`pqlite --debug plan open db.pqlite`); every subsequent statement prints its stage dump.
