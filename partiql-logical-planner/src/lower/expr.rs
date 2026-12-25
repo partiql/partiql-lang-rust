@@ -53,8 +53,8 @@ impl Lowerer<'_> {
             Expr::Between(between) => self.lower_between(&between.node, cx.coerce(true)),
             // Each side is a period, a collection of two values, not a single value.
             Expr::Overlaps(overlaps) => self.lower_overlaps(&overlaps.node, cx.coerce(false)),
-            // The right side is a collection; neither side is coerced.
-            Expr::In(in_expr) => self.lower_in(&in_expr.node, cx.coerce(false)),
+            // The left side is a single value. The right side is a collection.
+            Expr::In(in_expr) => self.lower_in(&in_expr.node, cx),
             Expr::Case(case) => self.lower_case(&case.node, cx.coerce(false)),
             Expr::Struct(tuple) => self.lower_struct(&tuple.node, cx.coerce(false)),
             Expr::Bag(bag) => self
@@ -126,9 +126,22 @@ impl Lowerer<'_> {
     }
 
     fn lower_in(&mut self, in_expr: &In, cx: Cx<'_>) -> Result<ValueExpr> {
-        let lhs = Box::new(self.lower_expr(&in_expr.lhs, cx)?);
-        let rhs = Box::new(self.lower_expr(&in_expr.rhs, cx)?);
-        Ok(ValueExpr::BinaryExpr(logical::BinaryOp::In, lhs, rhs))
+        let lhs = self.lower_expr(&in_expr.lhs, cx.coerce(true))?;
+        let mut rhs = self.lower_expr(&in_expr.rhs, cx.coerce(false))?;
+        if let (Expr::Query(query), ValueExpr::SubQueryExpr(subquery)) = (&*in_expr.rhs, &mut rhs) {
+            // `OUTER UNION` and the like combine whole rows, so `IN` compares those
+            if is_sql_select(&query.node) && !project_values(&mut subquery.plan) {
+                return Ok(ValueExpr::Call(logical::CallExpr {
+                    name: logical::CallName::InRows,
+                    arguments: vec![lhs, rhs],
+                }));
+            }
+        }
+        Ok(ValueExpr::BinaryExpr(
+            logical::BinaryOp::In,
+            Box::new(lhs),
+            Box::new(rhs),
+        ))
     }
 
     fn lower_struct(&mut self, tuple: &Struct, cx: Cx<'_>) -> Result<ValueExpr> {
@@ -143,16 +156,9 @@ impl Lowerer<'_> {
 
     fn lower_query_expr(&mut self, query: &Query, cx: Cx<'_>) -> Result<ValueExpr> {
         let subquery = self.lower_subquery(query, cx.scope)?;
-        // A SQL-style `SELECT` (a list or `*`) in a single-value position is coerced to
-        // its single value (spec section 9.1); `SELECT VALUE` builds a collection.
-        let is_sql_select = matches!(
-            &query.set.node,
-            QuerySet::Select(select) if matches!(
-                select.node.project.node.kind,
-                ProjectionKind::ProjectStar | ProjectionKind::ProjectList(_)
-            )
-        );
-        Ok(if cx.coerce && is_sql_select {
+        // In a single-value position a SQL `SELECT` is coerced to its single value (spec section
+        // 9.1); `SELECT VALUE` builds a collection.
+        Ok(if cx.coerce && is_sql_select(query) {
             ValueExpr::Call(logical::CallExpr {
                 name: logical::CallName::CollToScalar,
                 arguments: vec![subquery],
@@ -881,4 +887,47 @@ const NAMED_TYPES: [(&str, logical::Type); 3] = [
 
 fn is_named_type(ty: &logical::Type) -> bool {
     NAMED_TYPES.iter().any(|(_, named)| named == ty)
+}
+
+/// Whether `query` is a SQL `SELECT`, of a list or of `*`, and not a `SELECT VALUE`.
+fn is_sql_select(query: &Query) -> bool {
+    matches!(
+        &query.set.node,
+        QuerySet::Select(select) if matches!(
+            select.node.project.node.kind,
+            ProjectionKind::ProjectStar | ProjectionKind::ProjectList(_)
+        )
+    )
+}
+
+/// Rewrites `plan`, a SQL `SELECT` on the right of an `IN`, to give the values that `IN` compares and
+/// not structs of them: `SELECT a` becomes `SELECT VALUE a`, and `SELECT a, b` becomes
+/// `SELECT VALUE [a, b]`. Returns whether each row is then a single value, for a plain `IN`. The
+/// columns of `SELECT *` are not known here, so its rows stay structs.
+///
+/// A row without the column gives MISSING, which makes the comparison unknown, as NULL does.
+fn project_values(plan: &mut logical::LogicalPlan<logical::BindingsOp>) -> bool {
+    // A nested query has its own plan, so the `SELECT` is the only projection in this one.
+    let mut projects = plan
+        .operators_by_id()
+        .filter(|(_, op)| matches!(op, logical::BindingsOp::Project(_)))
+        .map(|(id, _)| id);
+    let project = projects.next();
+    debug_assert!(projects.next().is_none(), "one SELECT has one projection");
+    drop(projects);
+    let Some(op) = project.and_then(|id| plan.operator_as_mut(id)) else {
+        return false;
+    };
+    let logical::BindingsOp::Project(project) = op else {
+        return false;
+    };
+    let mut elements: Vec<ValueExpr> = project.exprs.drain(..).map(|(_, expr)| expr).collect();
+    let is_single = elements.len() == 1;
+    let expr = if is_single {
+        elements.remove(0)
+    } else {
+        ValueExpr::ListExpr(ListExpr { elements })
+    };
+    *op = logical::BindingsOp::ProjectValue(logical::ProjectValue { expr });
+    is_single
 }
