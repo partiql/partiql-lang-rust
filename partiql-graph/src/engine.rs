@@ -269,16 +269,21 @@ type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 
 pub trait GraphFilter<GT: GraphTypes> {
     /// Property `key` of `element`, as [`GraphHost::property`](crate::GraphHost::property)
-    /// gives it.
+    /// gives it. The default knows nothing, so each WHERE of a path is evaluated.
     fn property(
         &self,
-        element: &GraphElement<'_, GT>,
-        key: &BindingsName<'_>,
-    ) -> Option<Operable<'_>>;
+        _element: &GraphElement<'_, GT>,
+        _key: &BindingsName<'_>,
+    ) -> Option<Operable<'_>> {
+        None
+    }
 
     /// Charges what evaluating a WHERE over `paths` whole paths costs in
-    /// [`Self::filter_path_nodes`].
-    fn charge_where(&self, paths: usize) -> Result<(), Stop>;
+    /// [`Self::filter_path_nodes`]. An engine that gives [`Self::property`] and has a budget
+    /// must charge here. The default charges nothing.
+    fn charge_where(&self, _paths: usize) -> Result<(), Stop> {
+        Ok(())
+    }
 
     fn filter_path_nodes(
         &self,

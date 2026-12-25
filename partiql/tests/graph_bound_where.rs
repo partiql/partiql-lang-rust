@@ -237,6 +237,7 @@ const PATTERNS: &[(&str, bool)] = &[
 const WHERES: &[&str] = &[
     "x.n < y.n",
     "x.n = y.n",
+    "x.n <> y.n",
     "b.n >= x.n AND x.s <> y.s",
     "x.s = y.s AND y.n < 5 AND 1 <= b.n",
 ];
@@ -281,6 +282,16 @@ fn a_bound_node_is_reached_from_the_end_with_fewer_edges() {
                 "(a) -[x]-> (m) -[]-> (b) -[y:E]-> (a)",
                 "(a) -[x]-> (m) -[]-> (b) -[y:E]-> (c)",
             ),
+            // `expand_to` filters what `expand_into` gives for these.
+            (
+                "(a) -[x]-> (b) -[y:E|F]-> (a)",
+                "(a) -[x]-> (b) -[y:E|F]-> (c)",
+            ),
+            (
+                "(a) -[x]-> (b) -[y WHERE y.n < 6]-> (a)",
+                "(a) -[x]-> (b) -[y WHERE y.n < 6]-> (c)",
+            ),
+            ("(a) -[x]-> (b) <-[y]-> (a)", "(a) -[x]-> (b) <-[y]-> (c)"),
             (
                 "(a) -[x]-> (b) -[y]-> (b) -[]-> (d)",
                 "(a) -[x]-> (b) -[y]-> (c) -[]-> (d)",
@@ -300,12 +311,7 @@ fn check_rows(graph: &Value, pattern: &str, reference: &str) {
     // `SAME` stands only in the `GRAPH_TABLE` form.
     let pairs = tested.iter().zip(&expected);
     for (query, reference) in pairs.filter(|(query, _)| query.contains("GRAPH_TABLE")) {
-        for run in [eval, vm] {
-            let (rows, used) = run(graph, false, usize::MAX, query);
-            let (expected, most) = run(graph, false, usize::MAX, reference);
-            assert_eq!(rows, expected, "{query}");
-            assert!(used <= most, "{used} > {most}: {query}");
-        }
+        check(graph, query, reference, false);
     }
 }
 

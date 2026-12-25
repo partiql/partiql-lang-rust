@@ -150,6 +150,7 @@ impl CmpOp {
 
 /// One comparison of the WHERE of a path ([`ValueFilter::Compare`](crate::plan::ValueFilter)).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Comparison {
     pub left: Operand,
     pub op: CmpOp,
@@ -158,6 +159,7 @@ pub struct Comparison {
 
 /// A side of a [`Comparison`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum Operand {
     /// `variable.key`, where `variable` is an element variable.
     Property {
@@ -169,6 +171,7 @@ pub enum Operand {
 
 /// What a comparison reads of a property, where the read records no error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Operable<'a> {
     Int(i64),
     Str(&'a str),
@@ -186,15 +189,20 @@ impl<'a> From<&'a Scalar> for Operable<'a> {
 }
 
 impl CmpOp {
-    /// Whether `left op right` is true. `None` where the comparison may record an error, or is
-    /// one this does not know: the WHERE is then evaluated.
+    /// Whether `left op right` is true. `None` where the comparison may record an error: the
+    /// WHERE is then evaluated.
     #[inline]
     pub fn compare(self, left: Operable<'_>, right: Operable<'_>) -> Option<bool> {
         Some(match (left, right) {
             (Operable::Int(l), Operable::Int(r)) => self.holds(l.cmp(&r)),
             (Operable::Str(l), Operable::Str(r)) => self.holds(l.cmp(r)),
             (Operable::Absent, _) | (_, Operable::Absent) => false,
-            _ => return None,
+            // Values of two types are never equal, which is no error. They have no order, which is.
+            _ => match self {
+                CmpOp::Eq => false,
+                CmpOp::Neq => true,
+                _ => return None,
+            },
         })
     }
 }
