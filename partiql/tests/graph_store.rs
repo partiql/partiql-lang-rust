@@ -305,7 +305,10 @@ fn an_aggregate_over_a_store_reads_a_row_per_match() {
         let (rows, _) = both(&memory, strict, usize::MAX, &query(""));
         match rows {
             Ok(rows) => assert_eq!(grouped.0, Ok(rows)),
-            Err(error) => assert!(strict && error.contains("found no value"), "{error}"),
+            Err(error) => {
+                assert!(strict && error.contains("found no value"), "{error}");
+                assert_eq!(grouped.0, Err(error));
+            }
         }
     }
 }

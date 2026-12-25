@@ -1,17 +1,20 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::aggregate;
 use crate::arena::{Arena, ArenaMark};
 use crate::builtins::BuiltinFunctions;
 use crate::catalog::ExecutionContext;
-use crate::compare;
+use crate::compare::{self, eqg_key};
 use crate::error::{EngineError, Result};
 use crate::expr::{Coercion, Inst, Program};
+use crate::groups::Stepping;
 use crate::hash_join::{HashJoin, RowBatch, Use};
 use crate::hash_table::HashTable;
 use crate::json::SiteScratch;
+use crate::sorter::Sorter;
 use crate::source::RegisterWriter;
 use crate::source::{BorrowedSource, DataSourceImpl, InlineDataSource, ScanLayout};
 use crate::value::{value_ref_to_owned, variant, RegisterReader, Shape, ValueOwned, ValueRef};
@@ -432,7 +435,7 @@ pub struct PartiQLVM {
     /// Registered table functions, keyed by name.
     table_functions: HashMap<String, Arc<dyn crate::source::TableFunction>>,
     /// Sorters for GROUP BY (indexed by sorter_id from bytecode).
-    sorters: Vec<Option<crate::sorter::Sorter>>,
+    sorters: Vec<Option<Sorter>>,
     /// Hash tables for DISTINCT and the set operators (indexed by table id from bytecode).
     hash_tables: Vec<HashTable>,
     /// The hash joins, and the batches of outer rows they read (indexed by id from bytecode).
@@ -511,11 +514,11 @@ impl PartiQLVM {
         for _ in 0..compiled.cursors.len() {
             banks.push(Arena::new(16384));
         }
-        let mut sorters: Vec<Option<crate::sorter::Sorter>> = Vec::new();
+        let mut sorters: Vec<Option<Sorter>> = Vec::new();
         for meta in compiled.sorter_metadata.iter() {
             let bank_id = banks.len();
             banks.push(Arena::new(16384));
-            sorters.push(Some(crate::sorter::Sorter::new(bank_id, meta.keys.clone())));
+            sorters.push(Some(Sorter::new(bank_id, meta.keys.clone())));
         }
         let mut hash_tables = Vec::with_capacity(compiled.hash_tables);
         for _ in 0..compiled.hash_tables {
@@ -1325,6 +1328,9 @@ impl<'vm> QueryIterator<'vm> {
                     sorter_id,
                     src_reg,
                     reg_count,
+                    key_reg,
+                    weight,
+                    group,
                 } => {
                     let sorter = match self.vm.sorters.get_mut(*sorter_id as usize) {
                         Some(Some(s)) => s,
@@ -1350,10 +1356,34 @@ impl<'vm> QueryIterator<'vm> {
                             copy_value_ref_to_bank(value, bank),
                         )
                     };
+                    let weight = match weight.map(|reg| regs[reg as usize]) {
+                        Some(ValueRef::I64(weight)) => weight,
+                        _ => 1,
+                    };
+                    let steps = group.as_ref().filter(|_| sorter.aggregates_next());
+                    let has_keys = steps.is_some();
+                    if let Some(steps) = steps {
+                        let stepping = Stepping {
+                            steps,
+                            strict: self.vm.compiled.mode == EvaluationMode::Strict,
+                            copy,
+                        };
+                        let row = start..start + count;
+                        match aggregate_row(sorter, &stepping, weight, regs, row, *key_reg, banks) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(e) => return Some(Err(e)),
+                        }
+                    }
+                    sorter.set_weight(weight);
                     let row = &regs[start..start + count];
                     // A GROUP BY key is grouped by its `eqg` key (made in scratch, then copied)
-                    for reg in &row[..group_keys] {
-                        match crate::compare::eqg_key(*reg, &banks[1]) {
+                    for (i, reg) in row[..group_keys].iter().enumerate() {
+                        let key = match has_keys {
+                            true => Ok(regs[*key_reg as usize + i]),
+                            false => eqg_key(*reg, &banks[1]),
+                        };
+                        match key {
                             Ok(key) => sorter.push(copy(key)),
                             Err(e) => return Some(Err(e)),
                         }
@@ -1374,12 +1404,20 @@ impl<'vm> QueryIterator<'vm> {
                     sorter.end_record(count);
                 }
 
-                Inst::SorterSetWeight { sorter_id, src } => {
-                    if let (Some(Some(sorter)), ValueRef::I64(weight)) = (
-                        self.vm.sorters.get_mut(*sorter_id as usize),
-                        regs[*src as usize],
-                    ) {
-                        sorter.set_weight(weight);
+                Inst::SorterGroupAccums {
+                    sorter_id,
+                    accums,
+                    target,
+                } => {
+                    let sorter = self.vm.sorters.get_mut(*sorter_id as usize);
+                    let sorter = sorter.and_then(Option::as_mut);
+                    match sorter.and_then(Sorter::group_accums) {
+                        Some(Ok(kept)) => {
+                            regs[*accums as usize..][..kept.len()].copy_from_slice(kept);
+                            self.vm.ip = *target as usize;
+                        }
+                        Some(Err(e)) => return Some(Err(e)),
+                        None => {}
                     }
                 }
 
@@ -1594,12 +1632,11 @@ impl<'vm> QueryIterator<'vm> {
                     let strict = self.vm.compiled.mode == EvaluationMode::Strict;
                     let weight = weight_reg.map(|reg| regs[reg as usize]);
                     let accum = &mut regs[*accum_reg as usize..];
-                    let stepped = match weight {
-                        Some(ValueRef::I64(times)) if times != 1 => {
-                            aggregate::step_repeated(*func, accum, input, times, strict)
-                        }
-                        _ => aggregate::step(*func, accum, input, strict),
+                    let times = match weight {
+                        Some(ValueRef::I64(times)) => times,
+                        _ => 1,
                     };
+                    let stepped = aggregate::step_times(*func, accum, input, times, strict);
                     match (stepped, sorter_id) {
                         (Ok(()), _) => {}
                         (Err(e), None) => return Some(Err(e)),
@@ -1832,6 +1869,32 @@ pub(crate) fn copy_static(value: ValueRef<'_>, bank: &Arena) -> ValueRef<'static
     // Safety: the bank outlives the values its owner keeps, which are dropped when it is
     // reset; the same contract as the sorter's records.
     unsafe { std::mem::transmute::<ValueRef<'_>, ValueRef<'static>>(copied) }
+}
+
+/// GROUP BY: make the `eqg` keys of the row in registers `row` in those from `key_reg`, and aggregate the row into its
+/// group if that has a record. Gives whether it did.
+// Keep this out of line. Inlined, its locals enlarge the frame of the dispatch loop, which slows every query, also one
+// without a GROUP BY.
+#[inline(never)]
+fn aggregate_row<'a, C: Fn(ValueRef<'_>) -> ValueRef<'static>>(
+    sorter: &mut Sorter,
+    stepping: &Stepping<'_, C>,
+    weight: i64,
+    regs: &mut [ValueRef<'a>],
+    row: Range<usize>,
+    key_reg: u16,
+    banks: &'a [Arena],
+) -> Result<bool> {
+    let (keys, scratch) = (sorter.group_key_fields(), &banks[1]);
+    let inputs = row.start + keys..row.end;
+    let key = usize::from(key_reg)..usize::from(key_reg) + keys;
+    for (reg, key) in row.zip(key.clone()) {
+        regs[key] = eqg_key(regs[reg], scratch)?;
+    }
+    for reg in &mut regs[inputs.clone()] {
+        *reg = variant::lower(*reg, scratch)?;
+    }
+    Ok(sorter.aggregate(&regs[key], (&regs[inputs], weight), stepping))
 }
 
 /// Copy a ValueRef's data into the given arena bank, returning a new ValueRef
