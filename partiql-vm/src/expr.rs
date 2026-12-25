@@ -6,7 +6,7 @@ use crate::graph_match::{GraphCallCode, GraphCode, GraphFunc};
 use crate::hash_join::JoinCode;
 use crate::json;
 use crate::overlaps;
-use crate::source::api::matches_any_case;
+use crate::source::api::{matches_any_case, owned_name};
 use crate::value::{variant, ValueOwned, ValueRef};
 use partiql_common::quote::quoted_name;
 use partiql_json::{feature, JsonError};
@@ -112,6 +112,12 @@ pub enum Expr {
     InRows(Box<Expr>, Box<Expr>),
     /// A graph function or predicate of the current graph match.
     GraphCall(Box<GraphCallCode>),
+    /// A property of an element variable of the graph match at `depth`.
+    GraphProperty {
+        depth: u16,
+        var: GraphElementVar,
+        name: BindingsName<'static>,
+    },
     /// Field `key`, as the query writes it, of a scan's row, which the scan loaded into `slot` by name. In
     /// strict mode it is an error when the row has no such field: `slot` is MISSING while `row_present` is true.
     RowField {
@@ -2286,6 +2292,21 @@ pub trait SlotResolver {
     fn is_graph_var(&self, _name: &BindingsName<'_>) -> bool {
         false
     }
+    /// The variable `name` of the graph match whose expression is lowered, for a read of one of its
+    /// properties. `None` for a name of anything else, or of a match further out.
+    fn graph_element(&self, _name: &BindingsName<'_>) -> Option<GraphElementVar> {
+        None
+    }
+}
+
+/// A variable of a graph match, whose properties are read.
+#[derive(Clone, Debug)]
+pub struct GraphElementVar {
+    pub(crate) name: String,
+    /// Its position among the declared variables.
+    pub(crate) index: usize,
+    /// The register for its payload.
+    pub(crate) reg: SlotId,
 }
 
 /// A `Gosub` to a subquery, whose operands only the emitter knows.
@@ -2573,6 +2594,9 @@ impl ExprCompiler<'_> {
             Expr::Between(value, lo, hi) => self.compile_between(value, lo, hi),
             Expr::Json(call) => self.compile_json(call),
             Expr::GraphCall(code) => self.compile_graph_call(code),
+            Expr::GraphProperty { depth, var, name } => {
+                self.compile_graph_property(*depth, var, name)
+            }
         }
     }
 
@@ -2849,13 +2873,19 @@ impl ExprCompiler<'_> {
     }
 
     fn compile_key_step(&mut self, base: u16, name: &BindingsName<'_>) -> Result<u16> {
+        let step = self.key_step(name)?;
+        self.emit(|dst| step(dst, base))
+    }
+
+    /// The instruction of the path step `.name`, from its register and its base's.
+    fn key_step(&mut self, name: &BindingsName<'_>) -> Result<impl Fn(u16, u16) -> Inst> {
         let (key, exact) = match name {
             BindingsName::CaseSensitive(s) => (s.to_string(), true),
             other => (bindings_name_to_string(other), false),
         };
         let key_idx = self.builder.intern_key(key)?;
         let strict = self.builder.strict;
-        self.emit(|dst| Inst::PropertyStep {
+        Ok(move |dst, base| Inst::PropertyStep {
             dst,
             base,
             key_idx,
@@ -2979,6 +3009,26 @@ impl ExprCompiler<'_> {
         self.emit(|dst| Inst::GraphCall { call, dst })
     }
 
+    fn compile_graph_property(
+        &mut self,
+        depth: u16,
+        var: &GraphElementVar,
+        name: &BindingsName<'static>,
+    ) -> Result<u16> {
+        let step = self.key_step(name)?(0, 0);
+        let call = count_u16(self.builder.graph.calls.len(), "graph functions")?;
+        self.builder.graph.calls.push(GraphCallCode {
+            depth,
+            func: GraphFunc::Property {
+                name: name.clone(),
+                reg: var.reg,
+                step,
+            },
+            args: vec![(var.name.clone(), var.index)],
+        });
+        self.emit(|dst| Inst::GraphCall { call, dst })
+    }
+
     /// A JSON operator call. Its `PASSING` arguments are copied into contiguous registers.
     fn compile_json(&mut self, call: &crate::json::JsonCall) -> Result<u16> {
         let input = self.compile_expr(&call.input)?;
@@ -3086,6 +3136,19 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
     pub(crate) fn with_graph(mut self, graph: Option<GraphCallScope>) -> Self {
         self.graph = graph;
         self
+    }
+
+    /// `base.name` as a [`Expr::GraphProperty`], if `base` is a variable of the graph match whose
+    /// expression this is.
+    fn graph_property(&self, base: &ValueExpr, name: &BindingsName<'_>) -> Option<Expr> {
+        let ValueExpr::VarRef(var, VarRefType::GraphElement | VarRefType::Local) = base else {
+            return None;
+        };
+        Some(Expr::GraphProperty {
+            depth: self.graph?.depth,
+            var: self.resolver.graph_element(var)?,
+            name: owned_name(name),
+        })
     }
 
     /// Whether `expr` reads a graph element variable.
@@ -3229,10 +3292,6 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
             ValueExpr::VarRef(name, scope) => self.lower_var(expr, name, scope),
             ValueExpr::DBRef(db_ref) => self.lower_db_ref(db_ref),
             ValueExpr::DynamicLookup(lookups) => self.lower_lookup(lookups),
-            ValueExpr::Path(base, components) if self.is_graph_element(base) => {
-                // No scan loads a property of a graph element into a register
-                self.path_tail(self.lower_expr(base)?, components)
-            }
             ValueExpr::Path(base, components) => self.lower_path(base, components),
             ValueExpr::BinaryExpr(..) => self.lower_binary(expr),
             ValueExpr::UnExpr(op, operand) => self.lower_unary(op, operand),
@@ -3374,6 +3433,16 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
     }
 
     fn lower_path(&self, base: &ValueExpr, components: &[PathComponent]) -> Result<Expr> {
+        if let [PathComponent::Key(name), rest @ ..] = components {
+            if let Some(property) = self.graph_property(base, name) {
+                return self.path_tail(property, rest);
+            }
+        }
+        if self.is_graph_element(base) {
+            // No scan loads a property of a graph element into a register
+            return self.path_tail(self.lower_expr(base)?, components);
+        }
+
         // `alias.field` the scan of `alias` projected into its own slot
         if let (ValueExpr::VarRef(alias, _), Some(PathComponent::Key(field))) =
             (base, components.first())
