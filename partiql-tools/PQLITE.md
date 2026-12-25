@@ -615,8 +615,8 @@ such as macOS and Linux, and 1 GiB elsewhere. pqlite reserves this much address 
 write that would pass the limit, or that fills the disk, fails as a whole, and the rows from before
 stay. The size is not stored in the file, so give the option each time, as in
 `pqlite --max-db-size 200G open big.pqlite`. A file larger than the limit still opens for reading.
-A database holds at most 512 tables, its system tables included. A dropped
-table still counts until a new table takes its name.
+A session can use at most 512 tables, the system tables and the tables it dropped
+included. The file can hold more: open it again to use others.
 
 **Files**
 

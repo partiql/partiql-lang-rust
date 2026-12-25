@@ -17,8 +17,8 @@ pub const DEFAULT_MAX_DB_BYTES: usize = if cfg!(all(unix, target_pointer_width =
 /// The map size must be a multiple of the page size: this is one of every page size in use.
 const MAP_SIZE_STEP: usize = 1 << 20;
 
-/// The most tables, the system tables included. Each transaction clears about 53 bytes for each,
-/// and a scan opens one per 64 rows.
+/// The most tables that one open file can use, the system tables included. The file can hold more.
+/// Each transaction clears about 53 bytes for each, and a scan opens one per 64 rows.
 const MAX_DBS: u32 = 512;
 
 pub(crate) const TABLES_DB: &str = "_tables";
@@ -206,7 +206,8 @@ impl std::fmt::Display for StorageError {
             ),
             StorageError::Heed(heed::Error::Mdb(heed::MdbError::DbsFull)) => write!(
                 f,
-                "the database is full: it holds at most {MAX_DBS} tables, its system tables included"
+                "one session can use at most {MAX_DBS} tables, the system tables and dropped tables \
+                 included. Open the database again to use others"
             ),
             // LMDB reports a write that a full disk cut short as EIO, the code of a failing disk.
             #[cfg(unix)]
@@ -935,9 +936,10 @@ mod tests {
     }
 
     #[test]
-    fn a_database_with_every_table_says_how_many_it_holds() {
+    fn a_session_out_of_tables_says_how_many_it_can_use() {
         let e = StorageError::Heed(heed::Error::Mdb(heed::MdbError::DbsFull));
-        let text = "the database is full: it holds at most 512 tables, its system tables included";
+        let text = "one session can use at most 512 tables, the system tables and dropped tables included. \
+                    Open the database again to use others";
         assert_eq!(e.to_string(), text);
     }
 
