@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- partiql-eval, partiql-vm (EXPERIMENTAL): `(g MATCH ...)` finds the start of a path in an index and tests an element's `WHERE` in place, as `GRAPH_TABLE` does. Results and `used()` are unchanged, apart from the fix below.
+- partiql-eval, partiql-vm (EXPERIMENTAL): `(g MATCH ...)` finds the start of a path in an index and tests an element's `WHERE` in place, as `GRAPH_TABLE` does. Results and `used()` are unchanged, apart from the fix below ([#1009](https://github.com/partiql/partiql-lang-rust/pull/1009)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): `SUM`, `AVG`, `MIN`, `MAX` and `COUNT` of a node's property over a graph match read it once per node, not once per match, when the graph's values allow it. Results are unchanged, and `used()` usually drops ([#1001](https://github.com/partiql/partiql-lang-rust/pull/1001)).
 - partiql-value (EXPERIMENTAL): building a graph takes less time and memory. Its index is built without a sort of all its edges, and its elements are sorted by id only when it is first compared or hashed ([#1005](https://github.com/partiql/partiql-lang-rust/pull/1005)).
 - partiql-value (EXPERIMENTAL): a graph finds the edges of a node with one label without a hash lookup, and usually keeps less memory. Results and `used()` are unchanged ([#994](https://github.com/partiql/partiql-lang-rust/pull/994)).
@@ -287,7 +287,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
-- partiql-eval: in the `(g MATCH ...)` form, `a.id` in the `WHERE` of a node or edge `a` with no payload is `MISSING`. It read a global table named `a` if there was one.
+- partiql-eval: in the `(g MATCH ...)` form, `a.id` in the `WHERE` of a node or edge `a` with no payload is `MISSING`. It read a global table named `a` if there was one ([#1009](https://github.com/partiql/partiql-lang-rust/pull/1009)).
 - partiql-vm (EXPERIMENTAL), partiql-eval: an alias hides the table's name. In `SELECT (SELECT o.id FROM t AS o WHERE o.id <> t.id) FROM t`, the inner `t` read the wrong row or no row ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
 - pqlite: `INSERT INTO t` stores one row per element when its source is a bag, such as `<< 1, 2 >>` or a table's name. It stored the bag as one row ([#1000](https://github.com/partiql/partiql-lang-rust/pull/1000)).
 - partiql-vm (EXPERIMENTAL): an aggregation without `GROUP BY` whose sorter is not bound is an error, where it skipped the aggregate's error ([#985](https://github.com/partiql/partiql-lang-rust/pull/985)).
