@@ -185,7 +185,9 @@ pub enum PathPatternMatch<GT: GraphTypes> {
     /// query that removes duplicate rows anyway. The evaluator may keep one path per
     /// pair of endpoints, found by a reachability search, where that search gives the same
     /// pairs as matching every path. Elsewhere it matches every path, as for
-    /// [`Self::Group`]. The planner proves that nothing reads the rest of the match.
+    /// [`Self::Group`]. The planner proves that nothing reads the rest of the match, not even the
+    /// length of the path: an evaluator that builds only the ends gives a path of one edge for
+    /// any longer one.
     Reach(PathGroup<GT>),
 }
 
