@@ -68,7 +68,7 @@ pub(super) fn table_or_graph(db: Option<&HeedDB>, name: &str) -> String {
 
 /// The name in `names` with the fewest typing mistakes from `name`, ignoring case: at most one for
 /// every three characters.
-fn closest<'n>(name: &str, names: impl IntoIterator<Item = &'n str>) -> Option<&'n str> {
+pub fn closest<'n>(name: &str, names: impl IntoIterator<Item = &'n str>) -> Option<&'n str> {
     let name = name.to_lowercase();
     let most = (name.chars().count() / 3).max(1);
     names

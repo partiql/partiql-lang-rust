@@ -90,7 +90,7 @@ cargo build --release --bin pqlite
 ```
 pqlite open [--no-color] <db>                 # REPL against <db>
 pqlite open <db> < script.sql                 # run a script of statements and REPL commands
-pqlite exec [--db <path>] [--format text|ion|none] "<stmt>[; <stmt>...]"
+pqlite exec [--db <path>] [--format text|ion|json|csv|none] "<stmt>[; <stmt>...]"
 pqlite exec [--db <path>] --file script.sql   # run the statements in a file
 pqlite --version
 pqlite --debug ast,plan,program ...           # or --debug all (alias '*')
@@ -128,9 +128,28 @@ In the REPL an entry runs once it ends with `;`, so a script can span several li
 ```
 text   (default) rows on stdout; per-statement summary and timing on stderr
 ion    one Ion envelope per statement on stdout; stderr silent on success
+json   one JSON text per row and line (JSON Lines); stderr silent on success
+csv    a header, then one line per row; stderr silent on success
 none   runs every statement to completion (all rows drained) but writes nothing
        to stdout; timing and --debug output still go to stderr. For benchmarking.
 ```
+
+JSON and CSV have fewer types than PartiQL:
+
+- A decimal is a JSON number with all its digits, a bag is an array, and a datetime is a string in
+  ISO 8601 form. JSON leaves out a MISSING column. Binary data and graphs need `--format ion`.
+- In CSV, NULL, MISSING and an empty string are all an empty field, and a tuple or a list is JSON
+  text. Quotes follow RFC 4180, and lines end in `\n`. A text that starts with `=`, `+`, `-` or `@` is
+  written as it is, and a spreadsheet may run it as a formula.
+- The CSV header has the columns of the SELECT list. With `SELECT *` or `SELECT VALUE`, it has those of
+  the first row, and a later row with another column is an error. Then name the columns.
+
+```
+pqlite exec --db shop.pqlite --format csv "SELECT o.id, o.total FROM orders AS o" > orders.csv
+```
+
+On a terminal, a control character in a name, a value or an error is shown as `�`, except a line break
+and a tab. A file or a pipe gets it as it is.
 
 In `text` and `none` mode, timing is printed to stderr, one line per statement. The
 input is parsed once up front, so parse time appears only on the total line. Rows are
@@ -148,10 +167,25 @@ A single statement prints only the `Total Timing:` line.
 
 ```
 .help
+.tables           list the tables, each with its number of rows
+.schema [table]   show the columns and their types, of one table or of every table
+.graphs           show the definition of every property graph
 .budget [N]       show the graph work budget per statement, or set it up to --max-query-budget
 .match-work [N]   show the graph match limit per statement, or set it up to its cap
 .quit             (alias .exit)
 ```
+
+A table declares no columns, so `.schema` finds them in a sample, its first 1,000 rows, and says so for a
+larger table:
+
+```
+person (3 rows)
+  id    INTEGER
+  name  STRING or NULL
+  city  STRING or MISSING
+```
+
+A script stops at a REPL command that fails, or that pqlite does not know.
 
 `help`, `exit` and `quit` work without the dot too. Ctrl-C stops the statement that runs. What it
 wrote is undone, and the session goes on. It takes effect at the next row the statement reads, so a
@@ -193,18 +227,65 @@ A name resolves as [PartiQL's scoping rules](https://partiql.org/concepts/scopes
 
 ```
 mem(rows, cols)      generated integer data (cols named 'a', 'b'; use cols<=2)
-read(path)           JSON or Ion from a file
+read(path[, options])  JSON, Ion, CSV or TSV from a file
 stdin()              JSON or Ion from stdin
 exec(command)        sh -c <command>, read stdout
 curl(url)            HTTP GET, read body
 ```
 
-`read()`, `stdin()`, `exec()` and `curl()` read JSON or Ion: a stream of objects (as in JSON
-Lines) or a top-level array of them, each object a row. A null holds no row; any other value
+`read()` reads a file whose name ends in `.csv` or `.tsv` as CSV (see below), and any other as JSON or
+Ion. `stdin()`, `exec()` and `curl()` read JSON or Ion. Their input is a
+stream of objects (as in JSON Lines) or a top-level array of them, each object a row. A null holds no row; any other value
 where a row should be is an error. Values nest at most 128 levels deep.
 
 An unquoted name reads a field of any case, so `t.id` reads `Id` or `ID`. A quoted name,
 `t."id"`, reads only `id`. A field that comes twice in a row reads as its first value.
+
+**CSV files**
+
+```
+pqlite exec --db shop.pqlite "CREATE TABLE orders AS (SELECT * FROM read('orders.csv'))"
+```
+
+The first row of a CSV file has the names of the columns. Spaces around a name are dropped, and a
+column without one is `_1`, `_2` and so on, by its position. Quotes follow RFC 4180, so a value in
+double quotes may hold the delimiter, a line break, or a double quote written twice.
+
+CSV has no types, so each column gets one from all of its values:
+
+| The values | The type |
+|---|---|
+| each is an integer of 64 bits | INTEGER |
+| each is an integer or a decimal | DECIMAL |
+| each is `true` or `false`, in any case | BOOLEAN |
+| anything else | STRING, each value with its spaces |
+
+A number only counts if pqlite prints it back the same. A column with `02139`, `+15551234` or `1e5` is
+STRING, so no zero or sign is lost. A type is never chosen for a single value. A date is a
+STRING, and dates such as `2024-01-31` sort and compare in date order as strings.
+`CAST` of a string to DATE gives MISSING for now.
+
+An empty field is NULL, quoted or not, because a CSV file cannot say which of the two it means. Write
+`COALESCE(t.note, '')` where you need the empty string.
+
+`read(path, options)` takes a struct of options:
+
+| Option | Values |
+|---|---|
+| `type` | `'csv'`, `'tsv'`, `'json'` or `'ion'`, whatever the name of the file |
+| `delimiter` | one ASCII character, as `';'` |
+| `header` | `false` if the first row has values. The columns are then `_1`, `_2` and so on |
+| `conversion` | `'none'` reads every value as a STRING; `'auto'` is the default |
+
+```
+SELECT * FROM read('export.txt', {'type': 'csv', 'delimiter': ';', 'conversion': 'none'})
+```
+
+`read()` goes over a CSV file twice, first for the types, and keeps one row in memory at a time. So it
+needs a file, not a pipe. The file must be UTF-8. A row with too few or too many values is an error
+that names the line, and so is a quote that is not closed.
+
+**Graphs and JSON values in a file**
 
 A struct annotated `$graph` in a field is a graph value, in the shape of the Ion `$graph::`
 literal (see `docs/graph-queries.md`). Its payloads are always PartiQL-encoded Ion, so

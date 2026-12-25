@@ -1028,3 +1028,182 @@ fn a_commit_by_another_process_builds_a_property_graph_again() {
     assert_eq!(rows_in(&session, nodes), 1);
     assert_eq!(cache.hits_and_misses(), (1, 3));
 }
+
+/// Runs `query` with each `F` in it as the path, in quotes, of a new file `name` that holds `bytes`.
+fn read_file(name: &str, bytes: &[u8], query: &str) -> (bool, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(name);
+    std::fs::write(&path, bytes).unwrap();
+    run_exec(&query.replace('F', &format!("'{}'", path.display())))
+}
+
+/// The rows of `SELECT * FROM read(F)`, or of `read(F, options)`, without the `<<` and `>>`.
+fn csv_rows(name: &str, bytes: &[u8], options: &str) -> String {
+    let (ok, stdout, stderr) = read_file(name, bytes, &format!("select * from read(F{options})"));
+    assert!(ok, "stderr: {stderr}");
+    let rows = stdout
+        .trim()
+        .trim_start_matches("<<")
+        .trim_end_matches(">>");
+    rows.trim().replace("\n  ", " ")
+}
+
+fn csv_error(bytes: &[u8], options: &str) -> String {
+    let (ok, stdout, stderr) =
+        read_file("x.csv", bytes, &format!("select * from read(F{options})"));
+    assert!(!ok, "stdout: {stdout}");
+    stderr
+}
+
+/// A column gets one type from all of its values, and only if each one prints back as it was.
+#[test]
+fn csv_columns_get_one_type() {
+    let rows = |text: &str| csv_rows("x.csv", text.as_bytes(), "");
+    assert_eq!(
+        rows("id,zip,price,ok,note\n1,02139,3,true,\n-20,10001,2.50,FALSE,\"\"\n,,,,\n"),
+        "{ 'id': 1, 'zip': '02139', 'price': 3, 'ok': true, 'note': NULL }, \
+         { 'id': -20, 'zip': '10001', 'price': 2.50, 'ok': false, 'note': NULL }, \
+         { 'id': NULL, 'zip': NULL, 'price': NULL, 'ok': NULL, 'note': NULL }"
+    );
+    // Each of these keeps its column a string
+    for text in [
+        "+5",
+        "1e5",
+        "-0",
+        "00",
+        "0x1F",
+        "1_000",
+        ".5",
+        "5.",
+        " 7",
+        "NaN",
+        "2024-01-02",
+    ] {
+        assert_eq!(
+            rows(&format!("a\n1\n{text}\n")),
+            format!("{{ 'a': '1' }}, {{ 'a': '{text}' }}")
+        );
+    }
+    assert_eq!(rows("a\n1\ntrue\n"), "{ 'a': '1' }, { 'a': 'true' }");
+    // Past 64 bits, a decimal, and past a decimal, a string
+    assert_eq!(
+        rows("a\n9223372036854775807\n"),
+        "{ 'a': 9223372036854775807 }"
+    );
+    assert_eq!(
+        rows("a,b\n9223372036854775808,123456789012345678901234567890\n"),
+        "{ 'a': 9223372036854775808, 'b': '123456789012345678901234567890' }"
+    );
+}
+
+#[test]
+fn csv_follows_rfc_4180() {
+    // A byte order mark, CRLF, a delimiter, a quote and a line break in quotes, and a last line
+    // with no line break
+    let text = "\u{feff}a, b \r\n\"x, \"\"y\"\"\r\nz\", 1 \r\n\r\n\"\",\u{e9}";
+    assert_eq!(
+        csv_rows("x.CSV", text.as_bytes(), ""),
+        "{ 'a': 'x, \"y\"\r\nz', 'b': ' 1 ' }, { 'a': NULL, 'b': '\u{e9}' }"
+    );
+    assert_eq!(
+        csv_rows("x.tsv", b"a\tb\n1\tx,y\n", ""),
+        "{ 'a': 1, 'b': 'x,y' }"
+    );
+    // Rows of one empty value, the last of them too
+    assert_eq!(
+        csv_rows("x.csv", b"a\n\"\"\n1\n\"\"\n\"\"", ""),
+        "{ 'a': NULL }, { 'a': 1 }, { 'a': NULL }, { 'a': NULL }"
+    );
+    for empty in ["", "\n", "\r\n\n", "\u{feff}"] {
+        assert_eq!(csv_rows("x.csv", empty.as_bytes(), ""), "");
+        assert_eq!(
+            csv_rows("x.csv", empty.as_bytes(), ", {'header': false}"),
+            ""
+        );
+    }
+    assert_eq!(csv_rows("x.csv", b"a,b\n", ""), "");
+}
+
+#[test]
+fn csv_options() {
+    assert_eq!(
+        csv_rows(
+            "x.txt",
+            b"a;b\n1;2\n",
+            ", {'type': 'csv', 'delimiter': ';'}"
+        ),
+        "{ 'a': 1, 'b': 2 }"
+    );
+    assert_eq!(
+        csv_rows("x.csv", b"1,x\n2,y\n", ", {'header': false}"),
+        "{ '_1': 1, '_2': 'x' }, { '_1': 2, '_2': 'y' }"
+    );
+    assert_eq!(
+        csv_rows("x.csv", b"a,\n1,\n", ", {'conversion': 'none'}"),
+        "{ 'a': '1', '_2': NULL }"
+    );
+    assert_eq!(
+        csv_rows("x.csv", b"{a: 1}", ", {'type': 'ion'}"),
+        "{ 'a': 1 }"
+    );
+    for (options, error) in [
+        (", 5", "must be a struct of options"),
+        (", {'typ': 'csv'}", "no option 'typ'; the options are"),
+        (
+            ", {'type': 'xml'}",
+            "the option 'type' is 'csv', 'tsv', 'json' or 'ion'",
+        ),
+        (
+            ", {'delimiter': ';;'}",
+            "the option 'delimiter' is one ASCII character",
+        ),
+        (", {'header': 1}", "the option 'header' is true or false"),
+        (
+            ", {'conversion': 'all'}",
+            "the option 'conversion' is 'auto', or 'none'",
+        ),
+        (
+            ", {'type': 'json', 'header': true}",
+            "the option 'header' is only for CSV",
+        ),
+    ] {
+        let stderr = csv_error(b"a\n1\n", options);
+        assert!(stderr.contains(error), "{options}: {stderr}");
+    }
+}
+
+#[test]
+fn csv_errors_name_the_line() {
+    for (bytes, error) in [
+        (
+            &b"a,b\n1,2\n3\n"[..],
+            "line 3 has 1 values, but line 1 has 2",
+        ),
+        (
+            b"a,b\n1,\"x\n2,y\n",
+            "a double quote in the row at line 2 is not closed",
+        ),
+        (
+            b"a\n1\n\"x\"\"",
+            "a double quote in the row at line 3 is not closed",
+        ),
+        (b"a\nx\n\xe9\n", "line 3 is not UTF-8 text"),
+    ] {
+        let stderr = csv_error(bytes, "");
+        assert!(stderr.contains(error), "{stderr}");
+    }
+    let (ok, _, stderr) = run_exec("SELECT * FROM read('/dev/null', {'type': 'csv'})");
+    assert!(!ok && stderr.contains("it cannot be a pipe"), "{stderr}");
+}
+
+/// Columns by name, in any case, a column that is not there, and a join that reads the file again.
+#[test]
+fn csv_columns_by_name() {
+    let (ok, stdout, stderr) = read_file(
+        "x.csv",
+        b"Id,boss\n1,\n2,1\n",
+        "select a.id, a.\"id\" as exact, b.Id as boss, a.nope from read(F) a, read(F) b where a.boss = b.id",
+    );
+    assert!(ok, "stderr: {stderr}");
+    assert_eq!(stdout, "<<\n  { 'id': 2, 'boss': 1 }\n>>\n");
+}

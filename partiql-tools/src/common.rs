@@ -56,19 +56,20 @@ pub fn create_planner_catalog(db: Option<Arc<HeedDB>>) -> Box<dyn SharedCatalog>
 /// Register the table function stubs; returns the catalog's id.
 fn register_table_fn_stubs(catalog: &mut PartiqlCatalog) -> CatalogId {
     use partiql_catalog::call_defs::CallSpecArg::Positional;
-    let stubs: &[(&'static str, usize)] = &[
-        ("mem", 2),
-        ("read", 1),
-        ("stdin", 0),
-        ("exec", 1),
-        ("curl", 1),
+    // The numbers of arguments each function takes
+    let stubs: &[(&'static str, &[usize])] = &[
+        ("mem", &[2]),
+        ("read", &[1, 2]),
+        ("stdin", &[0]),
+        ("exec", &[1]),
+        ("curl", &[1]),
     ];
     let mut catalog_id = None;
-    for (name, arity) in stubs {
+    for (name, arities) in stubs {
         let id = catalog
             .add_table_function(TableFunction::new(Box::new(StubTableFn::new(
                 name,
-                vec![Positional; *arity],
+                arities.iter().map(|n| vec![Positional; *n]),
             ))))
             .unwrap_or_else(|_| panic!("Failed to add {name} table function"));
         catalog_id.get_or_insert(id.catalog_id());
@@ -85,19 +86,24 @@ struct StubTableFn {
 }
 
 impl StubTableFn {
-    fn new(name: &'static str, input: Vec<partiql_catalog::call_defs::CallSpecArg>) -> Self {
+    fn new(
+        name: &'static str,
+        inputs: impl Iterator<Item = Vec<partiql_catalog::call_defs::CallSpecArg>>,
+    ) -> Self {
         StubTableFn {
             call_def: CallDef {
                 names: vec![name],
-                overloads: vec![CallSpec {
-                    input,
-                    output: Box::new(move |args| {
-                        partiql_logical::ValueExpr::Call(partiql_logical::CallExpr {
-                            name: partiql_logical::CallName::ByName(name.to_string()),
-                            arguments: args,
-                        })
-                    }),
-                }],
+                overloads: inputs
+                    .map(|input| CallSpec {
+                        input,
+                        output: Box::new(move |args| {
+                            partiql_logical::ValueExpr::Call(partiql_logical::CallExpr {
+                                name: partiql_logical::CallName::ByName(name.to_string()),
+                                arguments: args,
+                            })
+                        }),
+                    })
+                    .collect(),
             },
         }
     }

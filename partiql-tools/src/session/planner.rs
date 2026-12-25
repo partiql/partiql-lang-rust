@@ -125,22 +125,16 @@ pub(super) fn build_exec_context(
 ) -> Result<ExecutionContext, Box<dyn std::error::Error>> {
     let mut exec_context = ExecutionContext::new().with_max_graph_bindings(graphs.max_match_work());
     exec_context.register_table_function("mem", Arc::new(common::MemTableFunction));
-    exec_context.register_table_function(
-        "read",
-        Arc::new(crate::ingest::JsonIonTableFunction::read()),
-    );
+    exec_context
+        .register_table_function("read", Arc::new(crate::ingest::IngestTableFunction::read()));
     exec_context.register_table_function(
         "stdin",
-        Arc::new(crate::ingest::JsonIonTableFunction::stdin()),
+        Arc::new(crate::ingest::IngestTableFunction::stdin()),
     );
-    exec_context.register_table_function(
-        "exec",
-        Arc::new(crate::ingest::JsonIonTableFunction::exec()),
-    );
-    exec_context.register_table_function(
-        "curl",
-        Arc::new(crate::ingest::JsonIonTableFunction::curl()),
-    );
+    exec_context
+        .register_table_function("exec", Arc::new(crate::ingest::IngestTableFunction::exec()));
+    exec_context
+        .register_table_function("curl", Arc::new(crate::ingest::IngestTableFunction::curl()));
 
     if let Some(db) = db {
         let read = GraphRead::new(graphs.max_graph_bindings())

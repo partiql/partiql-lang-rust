@@ -2461,3 +2461,117 @@ fn scripts_run_from_a_file_and_from_stdin() {
     assert_eq!(code, Some(1));
     assert!(err.starts_with("Error: could not read none.sql: "), "{err}");
 }
+
+/// Rows as JSON Lines, which `read()` reads back, and as CSV.
+#[test]
+fn rows_print_as_json_and_csv() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |format: &str, sql: &str| {
+        let (code, out, err) = run_in(dir.path(), &["exec", "--format", format, sql], "");
+        (code.unwrap(), out, err)
+    };
+    let sql = "SELECT x.s, x.n, x.l, x.d, x.r FROM \
+               << {'s': '=a \"b\",c', 'n': NULL, 'l': [1.50, {'q': << true >>}], 'r': 1e300}, \
+                  {'s': '', 'd': TIMESTAMP WITH TIME ZONE '2024-01-02 03:04:05.50-01:30'} >> AS x";
+    let json = "{\"s\":\"=a \\\"b\\\",c\",\"n\":null,\"l\":[1.50,{\"q\":[true]}],\"r\":1e300}\n\
+                {\"s\":\"\",\"d\":\"2024-01-02T03:04:05.5-01:30\"}\n";
+    assert_eq!(run("json", sql), (0, json.to_string(), String::new()));
+    let csv = "s,n,l,d,r\n\"=a \"\"b\"\",c\",,\"[1.50,{\"\"q\"\":[true]}]\",,1e300\n\
+               ,,,2024-01-02T03:04:05.5-01:30,\n";
+    assert_eq!(run("csv", sql), (0, csv.to_string(), String::new()));
+
+    // Without a SELECT list, the first row has the columns
+    let (code, out, err) = run(
+        "csv",
+        "SELECT * FROM << {'a': 1, 'b': 2}, {'b': 3}, {'c': 4} >>",
+    );
+    assert_eq!((code, out.as_str()), (1, "a,b\n1,2\n,3\n"));
+    assert!(err.contains("row 3 has a column 'c'"), "{err}");
+    let two = "SELECT x.a, y.a FROM << {'a': 1} >> x, << {'a': 2} >> y";
+    assert_eq!(run("csv", two).1, "a,a\n1,2\n");
+    assert_eq!(run("csv", "SELECT x.a FROM << >> x").1, "a\n");
+    assert_eq!(
+        run("csv", "SELECT VALUE x FROM << 1, 'b' >> x").1,
+        "_1\n1\nb\n"
+    );
+    assert_eq!(
+        run("json", "SELECT VALUE x FROM << 1, 'b' >> x").1,
+        "1\n\"b\"\n"
+    );
+    let (code, _, err) = run("json", "`{{aGVsbG8=}}`");
+    assert_eq!(code, 1);
+    assert!(err.contains("--format ion"), "{err}");
+
+    // The JSON reads back as the rows it was
+    std::fs::write(dir.path().join("x.jsonl"), json).unwrap();
+    assert_eq!(run("json", "SELECT * FROM read('x.jsonl')").1, json);
+}
+
+/// `pqlite ... | head` ends without an error.
+#[test]
+#[cfg(unix)]
+fn a_closed_pipe_is_no_error() {
+    use std::io::BufRead;
+    let mut child = Command::new(PQLITE)
+        .args(["exec", "SELECT * FROM mem(1000000, 2)"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    stdout.read_line(&mut line).unwrap();
+    drop(stdout);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        (out.status.code(), out.stderr.as_slice()),
+        (Some(141), &b""[..])
+    );
+}
+
+/// `.tables`, `.schema` and `.graphs` show what is in the database.
+#[test]
+fn meta_commands_describe_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |script: &str| run_in(dir.path(), &["open", "t.pqlite"], script);
+    assert!(run(".tables").1.starts_with("No tables."));
+    assert!(run(".graphs").1.starts_with("No property graphs."));
+    let (code, _, err) = run("CREATE TABLE person AS (SELECT * FROM \
+           << {'id': 1, 'name': 'Ada'}, {'id': 2.5, 'name': NULL, 'order': [1]} >>);\
+         CREATE TABLE \"Knows\" AS (SELECT * FROM << {'a': 1, 'b': 1} >>);\
+         CREATE TABLE n; INSERT INTO n << 5 >>;\
+         CREATE PROPERTY GRAPH g VERTEX TABLES (person KEY (id) LABEL Person) \
+           EDGE TABLES (\"Knows\" AS k KEY (a, b) SOURCE KEY (a) REFERENCES person (id) \
+             DESTINATION KEY (b) REFERENCES person (id) LABEL Knows);");
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        run(".tables").1,
+        "\"Knows\"  1 row\nn        1 row\nperson   2 rows\n"
+    );
+    let person = "person (2 rows)\n  id       INTEGER or DECIMAL\n  name     STRING or NULL\n  \
+                  \"order\"  LIST or MISSING\n";
+    assert_eq!(run(".schema Person").1, person);
+    let all = run(".schema").1;
+    assert!(
+        all.starts_with("\"Knows\" (1 row)\n  a  INTEGER\n  b  INTEGER\nn (1 row)\n")
+            && all.ends_with(person),
+        "{all}"
+    );
+    // The definition makes the graph again
+    let definition = run(".graphs").1;
+    let again = format!("DROP PROPERTY GRAPH g RESTRICT;\n{definition}.graphs");
+    assert_eq!(run(&again).1, definition);
+
+    for (bad, error) in [
+        (".table", "Did you mean .tables?"),
+        (
+            ".schema persn",
+            "there is no table persn. Did you mean person?",
+        ),
+        (".schema \"PERSON\"", "there is no table \"PERSON\""),
+    ] {
+        let (code, out, err) = run(&format!("{bad}\n.tables"));
+        assert_eq!((code, out.as_str()), (Some(1), ""), "{bad}");
+        assert!(err.contains(error), "{bad}: {err}");
+    }
+}

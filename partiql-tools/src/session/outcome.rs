@@ -12,6 +12,8 @@ use partiql_value::BindingsName;
 pub enum OutputFormat {
     Text,
     Ion,
+    Json,
+    Csv,
     // Run every statement to completion (draining all query rows) but write
     // nothing to stdout; timing footers and `--debug` output still go to
     // stderr. Plain comment, not `///`: a variant doc would become per-value
@@ -24,6 +26,8 @@ impl std::fmt::Display for OutputFormat {
         let s = match self {
             OutputFormat::Text => "text",
             OutputFormat::Ion => "ion",
+            OutputFormat::Json => "json",
+            OutputFormat::Csv => "csv",
             OutputFormat::None => "none",
         };
         f.write_str(s)

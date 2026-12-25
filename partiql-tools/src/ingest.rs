@@ -1,10 +1,12 @@
-//! JSON/Ion ingestion: the `read(path)`, `stdin()`, `exec(command)` and `curl(url)` table
-//! functions. The four differ only in where their bytes come from; one streaming decoder
-//! turns those bytes into rows.
+//! Ingestion: the `read(path)`, `stdin()`, `exec(command)` and `curl(url)` table functions. For
+//! JSON and Ion, the four differ only in where their bytes come from; one streaming decoder
+//! turns those bytes into rows. `read()` also reads CSV (see [`csv`]).
 //!
 //! Ion text is a superset of JSON, so one decoder reads both: a stream of objects
 //! (`{...} {...}`, as in JSON Lines) or a top-level array of them (`[{...}, {...}]`), each
 //! object a row. Values may nest objects and lists.
+
+mod csv;
 
 use crate::interrupt;
 use crate::row_codec::MAX_RECURSION_DEPTH;
@@ -79,12 +81,13 @@ enum Kind {
 /// side effects and all. So their bytes are kept, by argument, as they are first read
 /// (see [`Replay`]), and a later read replays them: for the statement, for `exec()` and
 /// `curl()` (a registration lasts one statement), and for the process, for `stdin()`.
-pub struct JsonIonTableFunction {
+pub struct IngestTableFunction {
     kind: Kind,
     replays: Replays,
+    csv_schemas: csv::Schemas,
 }
 
-impl JsonIonTableFunction {
+impl IngestTableFunction {
     pub fn read() -> Self {
         Self::new(Kind::Read)
     }
@@ -92,9 +95,10 @@ impl JsonIonTableFunction {
     pub fn stdin() -> Self {
         // Stdin can be read only once per process, however many statements read it
         static STDIN: OnceLock<Replays> = OnceLock::new();
-        JsonIonTableFunction {
+        IngestTableFunction {
             kind: Kind::Stdin,
             replays: Arc::clone(STDIN.get_or_init(Default::default)),
+            csv_schemas: Default::default(),
         }
     }
 
@@ -107,9 +111,10 @@ impl JsonIonTableFunction {
     }
 
     fn new(kind: Kind) -> Self {
-        JsonIonTableFunction {
+        IngestTableFunction {
             kind,
             replays: Default::default(),
+            csv_schemas: Default::default(),
         }
     }
 
@@ -130,7 +135,7 @@ impl JsonIonTableFunction {
     }
 }
 
-impl TableFunction for JsonIonTableFunction {
+impl TableFunction for IngestTableFunction {
     fn create(
         &self,
         reader: &RegisterReader<'_>,
@@ -140,6 +145,10 @@ impl TableFunction for JsonIonTableFunction {
         let opener: Opener = match self.kind {
             Kind::Read => {
                 let path = str_arg(reader, arg_slots, "read", "path")?;
+                if let csv::Format::Csv(options) = csv::format(&path, reader, arg_slots.get(1))? {
+                    let source = csv::CsvDataSource::new(options, &self.csv_schemas, layout)?;
+                    return Ok(Box::new(source));
+                }
                 Box::new(move || open_file(&path))
             }
             Kind::Stdin => {
@@ -199,6 +208,10 @@ fn open_stdin() -> Result<ByteSource> {
 }
 
 fn open_file(path: &str) -> Result<ByteSource> {
+    Ok(Box::new(open_path(path)?))
+}
+
+fn open_path(path: &str) -> Result<File> {
     let file =
         File::open(path).map_err(|e| reader_error(format!("read `{path}`: cannot open: {e}")))?;
     if file.metadata().is_ok_and(|m| m.is_dir()) {
@@ -206,7 +219,7 @@ fn open_file(path: &str) -> Result<ByteSource> {
             "read `{path}`: it is a directory; read one file at a time"
         )));
     }
-    Ok(Box::new(file))
+    Ok(file)
 }
 
 fn open_curl(url: &str) -> Result<ByteSource> {

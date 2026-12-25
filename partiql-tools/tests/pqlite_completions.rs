@@ -63,7 +63,10 @@ fn zsh_completions_carry_value_hints() {
         "{script}"
     );
     // value_enum / PossibleValuesParser surface as literal alternatives.
-    assert!(script.contains(":FORMAT:(text ion none)"), "{script}");
+    assert!(
+        script.contains(":FORMAT:(text ion json csv none)"),
+        "{script}"
+    );
     assert!(script.contains(":DEBUG:(ast plan program all)"), "{script}");
     assert!(
         script.contains(

@@ -707,6 +707,11 @@ fn over_budget(name: &str, graphs: &GraphRead) -> Box<dyn std::error::Error> {
     )
 }
 
+/// The text of the definition in `row`, not checked.
+pub(super) fn definition(row: &[u8]) -> Result<String> {
+    Ok(StoredGraph::decode(row)?.definition)
+}
+
 /// The definition in `row`, stored under `name`, and its text.
 fn load(row: &[u8], name: &str, names: &Names) -> Result<(PropertyGraphDef, String)> {
     let stored = StoredGraph::decode(row)?;
