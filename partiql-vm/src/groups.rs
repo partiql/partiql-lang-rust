@@ -154,7 +154,8 @@ impl Groups {
         records: &Records<'_>,
         stepping: &Stepping<'_, C>,
     ) -> bool {
-        let Some(first) = self.find(key, next, records) else {
+        let hash = self.hasher.hash_row(key);
+        let Some(first) = self.find(hash, key, next, records) else {
             return false;
         };
         if self.states[first] == ALONE {
@@ -172,10 +173,15 @@ impl Groups {
         true
     }
 
-    /// The first record of the group of `key`. When there is none, the row is to be record `next`, the group's first,
+    /// The first record of the group of `key`, which has the hash `hash`. When there is none, the row is to be record `next`, the group's first,
     /// unless this closed.
-    fn find(&mut self, key: &[ValueRef<'_>], next: usize, records: &Records<'_>) -> Option<usize> {
-        let mut hash = self.hasher.hash_row(key);
+    fn find(
+        &mut self,
+        mut hash: u64,
+        key: &[ValueRef<'_>],
+        next: usize,
+        records: &Records<'_>,
+    ) -> Option<usize> {
         while let Some(&first) = self.by_hash.get(&hash) {
             if eqg_rows(records.key(first as usize), key) {
                 return Some(first as usize);
@@ -283,64 +289,123 @@ mod tests {
     use super::*;
     use crate::plan::SortKeys;
     use crate::sorter::Sorter;
+    use std::collections::BTreeMap;
 
-    /// Inserts a row for each key, which is its own input to SUM, and gives how many records there were.
-    fn insert(keys: impl Iterator<Item = i64>) -> usize {
+    const FIRST: i64 = FIRST_ROWS as i64;
+
+    /// Groups a row of each key, with `width` accumulators of which SUM of the row's number takes two. Checks the total
+    /// of each group, and gives how many of the rows were made records.
+    fn records_with(width: u16, keys: impl Iterator<Item = i64>) -> i64 {
         let steps = GroupSteps {
-            width: 2,
+            width,
             steps: vec![(AggFunc::Sum, 0, 0)],
-        };
-        let copy = |value: ValueRef<'_>| match value {
-            ValueRef::I64(n) => ValueRef::I64(n),
-            _ => ValueRef::Missing,
         };
         let stepping = Stepping {
             steps: &steps,
             strict: false,
-            copy,
+            copy: |value: ValueRef<'_>| match value {
+                ValueRef::I64(n) => ValueRef::I64(n),
+                _ => ValueRef::Missing,
+            },
+        };
+        let int = |value: &ValueRef<'_>| match value {
+            ValueRef::I64(n) => *n,
+            other => panic!("{other:?}"),
         };
         let mut sorter = Sorter::new(0, SortKeys::Group(1));
-        let mut records = 0;
-        for key in keys {
-            let value = ValueRef::I64(key);
+        let (mut records, mut expected) = (0, BTreeMap::new());
+        for (key, row) in keys.zip(0..) {
+            *expected.entry(key).or_insert(0) += row;
+            let (key, row) = (ValueRef::I64(key), ValueRef::I64(row));
             let next = sorter.aggregates_next();
-            if !next || !sorter.aggregate(&[value], (&[value], 1), &stepping) {
-                for _ in 0..3 {
+            if !next || !sorter.aggregate(&[key], (&[row], 1), &stepping) {
+                for value in [key, key, row] {
                     sorter.push(value);
                 }
                 sorter.end_record(2);
                 records += 1;
             }
         }
+        assert!(sorter.sort().unwrap());
+        let mut totals: Vec<(i64, i64)> = vec![];
+        loop {
+            let (key, row) = sorter.current().map(|r| (int(&r[0]), int(&r[1]))).unwrap();
+            if sorter.new_group() {
+                totals.push((key, 0));
+            }
+            let read = sorter.group_accums().map(|accums| int(&accums.unwrap()[0]));
+            totals.last_mut().unwrap().1 += read.unwrap_or(row);
+            if !sorter.advance() {
+                break;
+            }
+        }
+        // Not `assert_eq`, which would print every group
+        assert!(totals.into_iter().eq(expected));
         records
+    }
+
+    fn records(keys: impl Iterator<Item = i64>) -> i64 {
+        records_with(2, keys)
     }
 
     #[test]
     fn rows_are_aggregated_when_enough_keys_repeat() {
-        let first = FIRST_ROWS as i64;
-        let rows = 3 * first;
+        let rows = 3 * FIRST;
         // The first rows are records, and later ones with the same keys are not
-        assert_eq!(insert((0..rows).map(|i| i % 10)), FIRST_ROWS);
-        assert_eq!(insert((0..rows).map(|i| i % (first / 2))), FIRST_ROWS);
-        assert_eq!(insert((0..rows).map(|i| i % first)), rows as usize);
-        assert_eq!(insert(0..rows), rows as usize);
+        assert_eq!(records((0..rows).map(|i| i % 10)), FIRST);
+        assert_eq!(records((0..rows).map(|i| i % (FIRST / 2))), FIRST);
+        assert_eq!(records(0..FIRST), FIRST);
+        // Too few of the first rows repeat a key
+        assert_eq!(records((0..rows).map(|i| i % FIRST)), rows);
+        assert_eq!(records(0..rows), rows);
         // Sorted keys need more rows in a group
-        assert_eq!(insert((0..rows).map(|i| i / 2)), rows as usize);
-        assert!(insert((0..rows).map(|i| i / 5)) < rows as usize / 2);
+        assert_eq!(records((0..rows).map(|i| i / 2)), rows);
+        assert!(records((0..rows).map(|i| i / 5)) < rows / 2);
     }
 
-    /// Few of the later rows repeat a key, so the groups close, and then even a key that has a record gets another.
+    /// Each of these stops part of the way. Then even a row of a group that has a record is one, and is still of that
+    /// group.
     #[test]
-    fn groups_close_when_few_later_rows_repeat() {
-        let first = FIRST_ROWS as i64;
-        let keys = || (0..first).map(|i| i % 10).chain(10..5 * first);
+    fn a_group_has_the_rows_before_and_after_the_groups_close() {
+        let ten = || (0..FIRST).map(|i| i % 10);
+        let again = || (0..100).map(|i| i % 10);
+        // Few later rows repeat a key
+        let unique = 10..5 * FIRST;
+        let rows = ten().chain(unique.clone()).chain(again());
+        assert_eq!(records(rows), FIRST + unique.end - 10 + 100);
+        // The most groups, each with two rows
+        let most = MAX_GROUPS as i64;
+        let twice = (10..most + 1_000).flat_map(|i| [i, i]);
+        let made = FIRST + (most - 10) + 2 * 1_000 + 100;
+        assert_eq!(records(ten().chain(twice).chain(again())), made);
+        // The most values, so with 1,000 for each group. The first row of a group has none.
+        let width = 1_000;
+        let groups = MAX_VALUES.div_ceil(width) as i64;
+        let twice = (10..groups + 500).flat_map(|i| [i, i]);
+        let made = FIRST + (groups - 10) + 2 * 500 + 100;
         assert_eq!(
-            insert(keys().chain((0..100).map(|_| 1))),
-            keys().count() + 100
+            records_with(width as u16, ten().chain(twice).chain(again())),
+            made
+        );
+    }
+
+    #[test]
+    fn keys_with_one_hash_are_two_groups() {
+        let mut groups = Groups::new();
+        let records = Records {
+            blocks: &[(0..3).map(ValueRef::I64).collect()],
+            width: 1,
+            keys: 1,
+            weights: &[],
+        };
+        let mut find = |key: i64, next| groups.find(7, &[ValueRef::I64(key)], next, &records);
+        assert_eq!(
+            (0..3).map(|i| find(i, i as usize)).collect::<Vec<_>>(),
+            [None; 3]
         );
         assert_eq!(
-            insert(keys().take(2 * FIRST_ROWS).chain((0..100).map(|_| 1))),
-            2 * FIRST_ROWS
+            (0..3).map(|i| find(i, 3)).collect::<Vec<_>>(),
+            [Some(0), Some(1), Some(2)]
         );
     }
 }

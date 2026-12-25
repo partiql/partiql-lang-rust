@@ -10,10 +10,11 @@ const BLOCK: usize = 1024;
 
 /// The records of a GROUP BY's sorter by insertion, while its groups change.
 pub(crate) struct Records<'s> {
-    blocks: &'s [Vec<ValueRef<'static>>],
-    width: usize,
-    keys: usize,
-    weights: &'s [i64],
+    pub blocks: &'s [Vec<ValueRef<'static>>],
+    pub width: usize,
+    /// How many keys a record has.
+    pub keys: usize,
+    pub weights: &'s [i64],
 }
 
 impl Records<'_> {
