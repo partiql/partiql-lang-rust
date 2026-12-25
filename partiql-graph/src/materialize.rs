@@ -29,7 +29,7 @@ use partiql_value::{
     Tuple, Value,
 };
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use thiserror::Error;
 
@@ -239,7 +239,6 @@ impl<'a> Materializer<'a> {
             return Err(MaterializeError::LimitExceeded);
         }
 
-        // The builder's own texts hold ids, which hold data
         let first = match ends {
             [Some(source), Some(target)] => {
                 // §9.5 GR 6)b)iii)3)A)
@@ -398,8 +397,15 @@ impl<'a> Materializer<'a> {
         if self.current().is_some() {
             return Err(MaterializeError::InvalidRows("a table has not ended"));
         }
-        // `row` checks the ids and the ends, so what is left is a graph too large for a graph
-        // value. The builder's own texts hold ids, which hold data.
+        // An id is its table's alias and its key, so with these and `row`'s check of the keys no
+        // two elements have one id, which the builder does not check
+        let mut aliases = HashSet::new();
+        let tables = self.def.vertex_tables.iter().chain(&self.def.edge_tables);
+        if !tables.into_iter().all(|t| aliases.insert(&t.alias)) {
+            return Err(MaterializeError::InvalidRows("two tables with one alias"));
+        }
+        // What is left is a graph too large for a graph value. The builder's own error is not
+        // repeated, since it can hold an id, which holds data.
         let topology = self.topology.build().map_err(|_| too_large())?;
         SimpleGraph::try_from_parts(topology, self.payloads.into_boxed_slice())
             .map_err(|_| MaterializeError::InvalidRows("a row without an element"))
@@ -797,6 +803,37 @@ mod tests {
         def.edge_tables[0].ends = None;
         let built = build_with(&def, vec![vec![], vec![row([1.into()])]], 1000);
         assert!(matches!(built, Err(MaterializeError::InvalidRows(_))));
+    }
+
+    #[test]
+    fn tables_with_one_alias_are_an_error() {
+        let mut def = graph_of(&["id"], &[0]);
+        def.edge_tables = vec![];
+        def.vertex_tables.push(table("V", &["id"], &["p"]));
+        let one = || vec![row([1.into(), Value::Missing])];
+        // aliases differ by case, as the ids do
+        assert!(build_with(&def, vec![one(), one()], 1000).is_ok());
+        def.vertex_tables[1].alias = "v".into();
+        assert_eq!(
+            build_with(&def, vec![one(), one()], 1000).unwrap_err(),
+            MaterializeError::InvalidRows("two tables with one alias")
+        );
+    }
+
+    #[test]
+    fn a_repeated_key_of_a_later_table_names_its_own_rows() {
+        let mut def = graph_of(&["id"], &[0]);
+        def.vertex_tables.push(table("w", &["id"], &["p"]));
+        let rows = |keys: &[i64]| {
+            let keys = keys.iter().map(|k| row([(*k).into(), Value::Missing]));
+            keys.collect::<Vec<_>>()
+        };
+        let error = build_with(&def, vec![rows(&[1, 2, 3]), rows(&[7, 1, 7])], 1000).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "22000: property graph \"g\": rows 1 and 3 of vertex table \"w\" have the same KEY: \
+             element ids come from keys, so keys must be unique"
+        );
     }
 
     #[test]

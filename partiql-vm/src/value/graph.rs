@@ -798,9 +798,11 @@ mod tests {
     use super::*;
     use crate::arena::Arena;
     use crate::value::{value_ref_to_owned, ValueRef};
+    use partiql_extension_ion::boxed_ion::BoxedIonType;
     use partiql_graph_store::testkit::ShardedTestStore;
     use partiql_graph_store::GraphStore;
-    use partiql_value::{bag, list, tuple, DateTime, EdgeDirection, GraphBuilder};
+    use partiql_value::boxed_variant::DynBoxedVariantTypeFactory;
+    use partiql_value::{bag, list, tuple, DateTime, EdgeDirection, GraphBuilder, Variant};
     use rust_decimal::Decimal;
     use std::collections::hash_map::DefaultHasher;
     use std::str::FromStr;
@@ -932,6 +934,39 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// Moving a graph's payloads gives the payloads, and the errors, that copying them gives.
+    #[test]
+    fn owned_graphs_convert_as_borrowed_ones() {
+        let ion = |bytes: &[u8]| {
+            let ion = BoxedIonType::default().to_dyn_type_tag();
+            Value::from(Variant::new(bytes.to_vec(), ion).expect("Ion"))
+        };
+        let nested = tuple![
+            ("a", "text"),
+            ("a", Value::Blob(Box::new(vec![0, 1]))),
+            (
+                "b",
+                list![bag!["x", tuple![("c", list!["y"])]], Value::Null]
+            ),
+        ];
+        let mut cases = payloads();
+        cases.push(Some(Value::from(nested)));
+        cases.push(Some(Value::from(list!["x", time_tz(123_456_789, 0)])));
+        cases.push(Some(Value::from(tuple![("i", bag![ion(b"1")])])));
+        let mut errors = 0;
+        for payload in cases {
+            let g = one_node(payload);
+            let borrowed = VmGraph::try_from_simple(&g).map(|g| format!("{:?}", g.payloads));
+            errors += usize::from(borrowed.is_err());
+            let owned = VmGraph::try_from_owned(g).map(|g| format!("{:?}", g.payloads));
+            assert_eq!(
+                owned.map_err(|e| e.to_string()),
+                borrowed.map_err(|e| e.to_string())
+            );
+        }
+        assert_eq!(errors, 2);
     }
 
     /// A payload of type JSON converts into the VM and back to an equal item.
