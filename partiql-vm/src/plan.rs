@@ -9,7 +9,7 @@ use crate::builtins::BuiltinFunctions;
 use crate::catalog::ExecutionContext;
 use crate::compare::eqg_key;
 use crate::error::{EngineError, Result};
-use crate::expr::{Coercion, Inst, Program};
+use crate::expr::{Coercion, Inst, Program, TopRows};
 use crate::groups::Stepping;
 use crate::hash_join::{HashJoin, RowBatch};
 use crate::hash_table::HashTable;
@@ -879,6 +879,16 @@ impl<'vm> QueryIterator<'vm> {
         };
         let steps = group.as_ref().filter(|_| sorter.aggregates_next());
         let has_keys = steps.is_some();
+        if sorter.drops_rows() {
+            let keys = &mut regs[start..start + order_keys];
+            // The keys of a row that is kept are decoded again below, which does nothing to a decoded value
+            for key in &mut *keys {
+                *key = variant::lower_deep(*key, &banks[1])?;
+            }
+            if sorter.drop_row(keys, copy) {
+                return Ok(());
+            }
+        }
         if let Some(steps) = steps {
             let stepping = Stepping {
                 steps,
@@ -1415,10 +1425,13 @@ impl<'vm> QueryIterator<'vm> {
                     regs[*dst as usize] = ValueRef::I64(weight);
                 }
 
-                Inst::SorterReset { sorter_id } => {
+                Inst::SorterReset { sorter_id, top } => {
                     match self.vm.sorters.get_mut(*sorter_id as usize) {
                         Some(Some(s)) => {
                             s.reset();
+                            if let Some(top) = top {
+                                s.keep_top(rows_read(top, regs));
+                            }
                             banks[s.bank_id].reset();
                         }
                         _ => {
@@ -1857,6 +1870,18 @@ pub(crate) fn copy_static(value: ValueRef<'_>, bank: &Arena) -> ValueRef<'static
     // Safety: the bank outlives the values its owner keeps, which are dropped when it is
     // reset; the same contract as the sorter's records.
     unsafe { std::mem::transmute::<ValueRef<'_>, ValueRef<'static>>(copied) }
+}
+
+/// How many rows are read out of a sorter at the most, from the registers of LIMIT and OFFSET.
+// Keep this out of line, for the reason at `sorter_insert`.
+#[inline(never)]
+fn rows_read(top: &TopRows, regs: &[ValueRef<'_>]) -> usize {
+    let count = |reg: u16| match regs[usize::from(reg)] {
+        ValueRef::I64(n) => usize::try_from(n).unwrap_or(usize::MAX),
+        _ => usize::MAX,
+    };
+    let rows = count(top.counter_reg).saturating_add(1);
+    rows.saturating_add(top.skip_reg.map_or(0, count))
 }
 
 /// GROUP BY: make the `eqg` keys of the row in registers `row` in those from `key_reg`, and aggregate the row into its

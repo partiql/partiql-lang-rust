@@ -139,13 +139,8 @@ impl Groups {
 
     /// How many of a sample of the records repeat a key.
     fn repeats_in_sample(&self, len: usize, records: &Records<'_>) -> usize {
-        // A bit mixer: a sample at a fixed distance could miss every repeat of keys that come in turns
-        let sampled = |i: &usize| {
-            let x = (*i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            ((x ^ (x >> 32)).wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 32).is_multiple_of(SAMPLED)
-        };
         let mut hashes: Vec<u64> = (0..len)
-            .filter(sampled)
+            .filter(|&i| sampled(i, SAMPLED))
             .map(|i| self.hasher.hash_row(records.key(i)))
             .collect();
         hashes.sort_unstable();
@@ -294,6 +289,13 @@ impl Groups {
             &block[state as usize % BLOCK * self.width..][..self.width]
         ))
     }
+}
+
+/// Whether a record is in a sample of about one in `one_in`.
+pub(crate) fn sampled(index: usize, one_in: u64) -> bool {
+    // A bit mixer: a sample at a fixed distance could miss every repeat of keys that come in turns
+    let x = (index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((x ^ (x >> 32)).wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 32).is_multiple_of(one_in)
 }
 
 /// How many rows each group of the records has on average, if the records are in the order of their keys.
