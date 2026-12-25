@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-vm (EXPERIMENTAL): `ORDER BY` with a `LIMIT` drops rows that cannot be in the result as it reads them, when it can, so it keeps fewer rows. Results are unchanged ([#1028](https://github.com/partiql/partiql-lang-rust/pull/1028)).
+- partiql-vm (EXPERIMENTAL): `LEFT`, `INNER` and `RIGHT JOIN` with an equality in the `ON`, and `IN` over a subquery, use a hash join, so one side is read a few times, not once per row ([#1024](https://github.com/partiql/partiql-lang-rust/pull/1024)).
 - partiql-vm (EXPERIMENTAL): `GROUP BY` over many rows aggregates them as it reads them when enough keys repeat, so it no longer keeps every row. Results and their order are unchanged ([#1012](https://github.com/partiql/partiql-lang-rust/pull/1012)).
 - *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm: `_1`, `_2`, ... name the SELECT items that have no name, and items with a name no longer count: `SELECT a, COUNT(*)` gives `a` and `_1`, where it gave `a` and `_2` ([#1020](https://github.com/partiql/partiql-lang-rust/pull/1020)).
 - *BREAKING* partiql-eval, partiql-vm (EXPERIMENTAL): a scalar `SELECT` subquery without rows is NULL, as in SQL, where it was MISSING ([#1019](https://github.com/partiql/partiql-lang-rust/pull/1019)).
@@ -324,6 +326,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - partiql-logical-planner, partiql-eval, partiql-vm: `GROUP BY x` groups by the aliased expression of `SELECT e AS x` when the query is not valid SQL without the alias. Otherwise `x` is still the column ([#1023](https://github.com/partiql/partiql-lang-rust/pull/1023)).
+- pqlite (EXPERIMENTAL): a database closes with its last session. On macOS each new file left two of the system's semaphores behind until a restart ([#1027](https://github.com/partiql/partiql-lang-rust/pull/1027)).
 - pqlite (EXPERIMENTAL): the graph page names lit nodes that have others close by, and messages say `1 row`, not `1 rows` ([#1026](https://github.com/partiql/partiql-lang-rust/pull/1026)).
 - *BREAKING* partiql-eval: `IN` compares as `=` does, so `1.0 IN (1)` is true. `=` and `<>` treat NaN as partiql-vm does: equal to nothing at the top level, and to NaN inside a collection ([#1021](https://github.com/partiql/partiql-lang-rust/pull/1021)).
 - partiql-logical-planner: an aggregate in `FROM`, `ON`, `WHERE`, `GROUP BY`, `LIMIT` or another aggregate, such as `WHERE SUM(t.a) = 1`, is now a planning error, the new `AstTransformError::AggregateNotAllowed`. A debug build panicked ([#1016](https://github.com/partiql/partiql-lang-rust/pull/1016)).
