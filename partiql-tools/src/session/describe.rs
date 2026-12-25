@@ -3,8 +3,8 @@
 use std::fmt::Write as _;
 use std::io::Write;
 
-use partiql_common::quote::quoted_name;
 use partiql_value::{DateTime, Value};
+use rustc_hash::FxHashMap;
 
 use crate::session::engine_error::engine_error;
 use crate::session::property_graph;
@@ -45,7 +45,8 @@ fn type_name(value: &Value) -> &'static str {
         Value::Tuple(_) => "STRUCT",
         Value::Graph(_) => "GRAPH",
         Value::Json(_) => "JSON",
-        _ => "ION",
+        Value::Variant(_) => "ION",
+        _ => "a type that has no name here",
     }
 }
 
@@ -54,22 +55,37 @@ struct Column {
     name: String,
     types: Vec<&'static str>,
     rows: u64,
+    /// The last row it is in. A row can have a name twice.
+    last: u64,
 }
 
-fn add(columns: &mut Vec<Column>, name: &str, value: &Value) {
-    let i = columns.iter().position(|c| c.name == name);
-    let i = i.unwrap_or_else(|| {
-        columns.push(Column {
-            name: name.to_string(),
-            types: vec![],
-            rows: 0,
+/// The columns found so far, in the order found.
+#[derive(Default)]
+struct Columns {
+    all: Vec<Column>,
+    by_name: FxHashMap<String, usize>,
+}
+
+impl Columns {
+    /// Adds a value of row `row`, which counts from 1.
+    fn add(&mut self, row: u64, name: &str, value: &Value) {
+        let i = self.by_name.get(name).copied().unwrap_or_else(|| {
+            self.by_name.insert(name.to_string(), self.all.len());
+            self.all.push(Column {
+                name: name.to_string(),
+                types: vec![],
+                rows: 0,
+                last: 0,
+            });
+            self.all.len() - 1
         });
-        columns.len() - 1
-    });
-    columns[i].rows += 1;
-    let found = type_name(value);
-    if !columns[i].types.contains(&found) {
-        columns[i].types.push(found);
+        let column = &mut self.all[i];
+        column.rows += u64::from(column.last != row);
+        column.last = row;
+        let found = type_name(value);
+        if !column.types.contains(&found) {
+            column.types.push(found);
+        }
     }
 }
 
@@ -87,7 +103,7 @@ impl PqliteSession {
         .collect()
     }
 
-    /// Writes the user's tables, and how many property graphs there are.
+    /// Writes the user's tables, each with its number of rows.
     pub fn show_tables(&self, out: &mut dyn Write) -> Result<()> {
         let tables = self.tables()?;
         if tables.is_empty() {
@@ -135,23 +151,27 @@ impl PqliteSession {
 
     /// The columns in the first `n` rows of `table`, one per line.
     fn columns(&self, table: &str, n: u64) -> Result<String> {
-        let query = format!("SELECT VALUE t FROM {} AS t LIMIT {n}", quoted_name(table));
+        // Not `quoted_name`, which is for messages: it escapes and cuts a name
+        let table = table.replace('"', "\"\"");
+        let query = format!("SELECT VALUE t FROM \"{table}\" AS t LIMIT {n}");
         let RunOutcome::Query(handle) = self.run(&Commands::Exec { query }).0? else {
             return Err("not a query".into());
         };
-        let mut columns: Vec<Column> = vec![];
+        let (mut columns, mut n_read) = (Columns::default(), 0);
         handle.drain(|rows, shape| {
             while let Some(row) = rows.next() {
                 let row = row.map_err(|e| engine_error(&e).to_string())?;
+                n_read += 1;
                 match row_to_value(&row, shape)? {
                     Value::Tuple(row) => row
                         .pairs()
-                        .for_each(|(name, value)| add(&mut columns, name, value)),
-                    value => add(&mut columns, "", &value),
+                        .for_each(|(name, value)| columns.add(n_read, name, value)),
+                    value => columns.add(n_read, "", &value),
                 }
             }
             Ok(())
         })?;
+        let columns = columns.all;
         let names: Vec<String> = columns
             .iter()
             .map(|c| match c.name.as_str() {

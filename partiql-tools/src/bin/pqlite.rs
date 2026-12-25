@@ -410,6 +410,7 @@ fn dispatch(
                     // `drain` consumes any rows the renderer leaves, so the query
                     // still runs to completion and the timing is real.
                     OutputFormat::None => Ok(()),
+                    format => Err(format!("no way to write rows as {format}").into()),
                 })
                 .map_err(end_if_nothing_reads)?;
             Ok((Some(footer.row_count), footer.timing))
@@ -420,7 +421,7 @@ fn dispatch(
                 OutputFormat::Ion => render_outcome_ion(&outcome, stdout)?,
                 OutputFormat::Text | OutputFormat::None => render_outcome_text(&outcome, stderr)?,
                 // They hold rows, and there are none
-                OutputFormat::Json | OutputFormat::Csv => {}
+                _ => {}
             }
             Ok((outcome.rows(), *outcome.timing()))
         }
@@ -434,6 +435,8 @@ fn dispatch(
 struct Output<W> {
     to: W,
     terminal: bool,
+    /// The first bytes of a character whose other bytes are not written yet, for a terminal.
+    partial: Vec<u8>,
 }
 
 /// stdout and stderr.
@@ -443,10 +446,12 @@ fn outputs() -> (Output<std::io::Stdout>, Output<std::io::Stderr>) {
         Output {
             terminal: out.is_terminal(),
             to: out,
+            partial: vec![],
         },
         Output {
             terminal: err.is_terminal(),
             to: err,
+            partial: vec![],
         },
     )
 }
@@ -467,12 +472,26 @@ impl<W: Write> Write for Output<W> {
             }
             c => c,
         };
-        let text: String = String::from_utf8_lossy(buf).chars().map(safe).collect();
+        self.partial.extend_from_slice(buf);
+        let end = self
+            .partial
+            .utf8_chunks()
+            .last()
+            .map_or(&[][..], |c| c.invalid());
+        let cut = std::str::from_utf8(end).is_err_and(|e| e.error_len().is_none());
+        let rest = self
+            .partial
+            .split_off(self.partial.len() - if cut { end.len() } else { 0 });
+        let whole = std::mem::replace(&mut self.partial, rest);
+        let text: String = String::from_utf8_lossy(&whole).chars().map(safe).collect();
         self.to.write_all(text.as_bytes())?;
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        if !std::mem::take(&mut self.partial).is_empty() {
+            write!(self.to, "{}", char::REPLACEMENT_CHARACTER)?;
+        }
         self.to.flush()
     }
 }
@@ -1187,6 +1206,7 @@ mod tests {
             let mut out = Output {
                 to: vec![],
                 terminal,
+                partial: vec![],
             };
             writeln!(
                 out,
@@ -1203,6 +1223,21 @@ mod tests {
         assert_eq!(
             written(false),
             "{ 'a\x1b[2J': '\u{e9}\t\r\u{9b}\u{202e}\u{2066}' },\n"
+        );
+        // A character may come in two writes. One that has no end shows on a flush
+        let mut out = Output {
+            to: vec![],
+            terminal: true,
+            partial: vec![],
+        };
+        for part in [&b"\xffa\xe2\x82"[..], b"\xac", b"\xc3"] {
+            out.write_all(part).unwrap();
+        }
+        assert_eq!(String::from_utf8_lossy(&out.to), "\u{fffd}a\u{20ac}");
+        out.flush().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.to),
+            "\u{fffd}a\u{20ac}\u{fffd}"
         );
     }
 

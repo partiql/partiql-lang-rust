@@ -2553,9 +2553,17 @@ fn rows_print_as_json_and_csv() {
         run("json", "SELECT VALUE x FROM << 1, 'b' >> x").1,
         "1\n\"b\"\n"
     );
-    let (code, _, err) = run("json", "`{{aGVsbG8=}}`");
-    assert_eq!(code, 1);
-    assert!(err.contains("--format ion"), "{err}");
+    for format in ["json", "csv"] {
+        let (code, _, err) = run(format, "`{{aGVsbG8=}}`");
+        assert_eq!(code, 1);
+        assert!(err.contains("--format ion"), "{err}");
+        let (code, _, err) = run(format, "1e308 * 1e10");
+        assert_eq!(code, 1);
+        assert_eq!(
+            err,
+            "Execution error: JSON and CSV cannot hold the number inf\n"
+        );
+    }
 
     // The JSON reads back as the rows it was
     std::fs::write(dir.path().join("x.jsonl"), json).unwrap();
@@ -2566,22 +2574,24 @@ fn rows_print_as_json_and_csv() {
 #[test]
 #[cfg(unix)]
 fn a_closed_pipe_is_no_error() {
-    use std::io::BufRead;
-    let mut child = Command::new(PQLITE)
-        .args(["exec", "SELECT * FROM mem(1000000, 2)"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut line = String::new();
-    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
-    stdout.read_line(&mut line).unwrap();
-    drop(stdout);
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(
-        (out.status.code(), out.stderr.as_slice()),
-        (Some(141), &b""[..])
-    );
+    use std::io::Read;
+    for format in ["text", "ion", "json", "csv"] {
+        let mut child = Command::new(PQLITE)
+            .args(["exec", "--format", format, "SELECT * FROM mem(1000000, 2)"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        stdout.read_exact(&mut [0; 9]).unwrap();
+        drop(stdout);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            (out.status.code(), out.stderr.as_slice()),
+            (Some(141), &b""[..]),
+            "{format}"
+        );
+    }
 }
 
 /// `.tables`, `.schema` and `.graphs` show what is in the database.
@@ -2606,6 +2616,16 @@ fn meta_commands_describe_the_database() {
     let person = "person (2 rows)\n  id       INTEGER or DECIMAL\n  name     STRING or NULL\n  \
                   \"order\"  LIST or MISSING\n";
     assert_eq!(run(".schema Person").1, person);
+    // Any name works, not only one that a message shows whole
+    for name in ["n".repeat(201), "a\tb".to_string(), "a\"\"b".to_string()] {
+        let (code, out, err) = run(&format!(
+            "CREATE TABLE \"{name}\" AS (SELECT * FROM << {{'x': 1, 'x': 'a'}}, {{'y': 1}} >>);\n\
+             .schema \"{name}\"\nDROP TABLE \"{name}\";"
+        ));
+        assert_eq!(code, Some(0), "{err}");
+        let columns = " (2 rows)\n  x  INTEGER or STRING or MISSING\n  y  INTEGER or MISSING\n";
+        assert!(out.ends_with(columns), "{out}");
+    }
     let all = run(".schema").1;
     assert!(
         all.starts_with("\"Knows\" (1 row)\n  a  INTEGER\n  b  INTEGER\nn (1 row)\n")

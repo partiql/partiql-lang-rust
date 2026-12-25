@@ -166,8 +166,10 @@ JSON and CSV have fewer types than PartiQL:
 
 - A decimal is a JSON number with all its digits, a bag is an array, and a datetime is a string in
   ISO 8601 form. JSON leaves out a MISSING column. Binary data and graphs need `--format ion`.
-- In CSV, NULL, MISSING and an empty string are all an empty field, and a tuple or a list is JSON
-  text. Quotes follow RFC 4180, and lines end in `\n`. A text that starts with `=`, `+`, `-` or `@` is
+- `read()` reads the output back if each row is a tuple, but not each type: a DOUBLE such as `1.5` comes
+  back as a DECIMAL, and a datetime as a STRING.
+- In CSV, NULL, MISSING and an empty string are all an empty field, which `read()` reads as NULL. A
+  tuple or a list is JSON text. Quotes follow RFC 4180, and lines end in `\n`. A text that starts with `=`, `+`, `-` or `@` is
   written as it is, and a spreadsheet may run it as a formula.
 - The CSV header has the columns of the SELECT list. With `SELECT *` or `SELECT VALUE`, it has those of
   the first row, and a later row with another column is an error. Then name the columns.
@@ -280,7 +282,9 @@ pqlite exec --db shop.pqlite "CREATE TABLE orders AS (SELECT * FROM read('orders
 
 The first row of a CSV file has the names of the columns. Spaces around a name are dropped, and a
 column without one is `_1`, `_2` and so on, by its position. Quotes follow RFC 4180, so a value in
-double quotes may hold the delimiter, a line break, or a double quote written twice.
+double quotes may hold the delimiter, a line break, or a double quote written twice. This holds for TSV
+too. Two columns can have the same name: `t.a` reads the first, and `SELECT *` has both. A row can have at
+most 65,536 columns and 64 MiB.
 
 CSV has no types, so each column gets one from all of its values:
 
@@ -292,7 +296,7 @@ CSV has no types, so each column gets one from all of its values:
 | anything else | STRING, each value with its spaces |
 
 A number only counts if pqlite prints it back the same. A column with `02139`, `+15551234` or `1e5` is
-STRING, so no zero or sign is lost. A type is never chosen for a single value. A date is a
+STRING, so no zero or sign is lost. Values of one column never get different types. A date is a
 STRING, and dates such as `2024-01-31` sort and compare in date order as strings.
 `CAST` of a string to DATE gives MISSING for now.
 

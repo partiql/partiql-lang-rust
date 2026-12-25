@@ -9,6 +9,7 @@ use clap::ValueEnum;
 use partiql_value::BindingsName;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[non_exhaustive]
 pub enum OutputFormat {
     Text,
     Ion,
