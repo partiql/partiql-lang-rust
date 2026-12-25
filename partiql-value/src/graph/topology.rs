@@ -4,6 +4,7 @@ use super::canonical::{CanonicalOrder, LazyOrder};
 use super::tally::LabelTally;
 use super::{EdgeEnds, GEdgeId, GElemRef, GLabelId, GNodeId, GraphBuildError, GraphIndex};
 use std::fmt::{Debug, Formatter};
+use std::ops::Range;
 
 /// A graph's ids, labels, edge ends, adjacency index and canonical order, without its payloads.
 ///
@@ -180,6 +181,14 @@ impl GraphTopology {
         let i = self.position(elem)?;
         let (start, end) = (*self.id_offsets.get(i)?, *self.id_offsets.get(i + 1)?);
         self.ids.get(start as usize..end as usize)
+    }
+
+    /// The ids of the elements at the positions `elements` among all elements, one after another,
+    /// and where each starts in [`Self::ids`] and the last ends. `None` past the last element.
+    pub(super) fn ids_of(&self, elements: Range<usize>) -> Option<(&str, &[u32])> {
+        let offsets = self.id_offsets.get(elements.start..=elements.end)?;
+        let (start, end) = (*offsets.first()?, *offsets.last()?);
+        Some((self.ids.get(start as usize..end as usize)?, offsets))
     }
 
     /// The labels of `elem`, sorted by name, so in id order. Empty for an element the graph

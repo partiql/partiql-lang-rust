@@ -3,6 +3,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::str::SplitWhitespace;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use partiql_common::quote::quoted_name;
 use partiql_tools::graph_cache::DEFAULT_GRAPH_CACHE_BYTES;
 use partiql_tools::highlight::{color_enabled, PqliteHighlighter};
 use partiql_tools::interrupt;
@@ -982,7 +983,34 @@ fn handle_entry_at(
         interrupt::reset();
         viewer.after(session, ran);
     }
+    note_large_graphs(session, stderr);
     outcome
+}
+
+/// Says once for each property graph that is too large for the cache that every query builds it.
+fn note_large_graphs(session: &PqliteSession, stderr: &mut dyn Write) {
+    /// The value to use is a multiple of this.
+    const STEP: usize = 100_000_000;
+    let cache = session.graph_settings().graph_cache();
+    if cache.cap() == 0 {
+        return;
+    }
+    for (name, size) in cache.take_too_large() {
+        // Room for the indexes that later queries add, and for new rows
+        let enough = size.saturating_add(size / 4).div_ceil(STEP);
+        let memory = match size / 1_000_000 {
+            0 => "less than 1 MB".to_string(),
+            mb => format!("about {mb} MB"),
+        };
+        let _ = writeln!(
+            stderr,
+            "Note: property graph {} takes {}, more than the graph cache keeps, so each \
+             query builds it again. To keep it, start pqlite with --graph-cache-bytes {}",
+            quoted_name(&name),
+            memory,
+            enough.saturating_mul(STEP)
+        );
+    }
 }
 
 /// Run stdin as a script: its statements, and its meta-commands, each on a line of its own where a
@@ -1100,6 +1128,46 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let outcome = handle_entry(&mut session, &mut None, ".quit", &mut out, &mut err);
         assert!(matches!(outcome, EntryOutcome::Quit));
+    }
+
+    /// A graph over the cache's limit is named once, with a limit that keeps it.
+    #[test]
+    fn a_graph_too_large_for_the_cache_is_said_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.pqlite");
+        let with_cache = |bytes| {
+            let session = PqliteSession::open(&path, DebugFlags::default()).unwrap();
+            session.with_graph_settings(GraphSettings::default().with_graph_cache_bytes(bytes))
+        };
+        let mut small = with_cache(100);
+        let create = "CREATE TABLE t; INSERT INTO t << {'id': 1} >>; \
+                      CREATE PROPERTY GRAPH g VERTEX TABLES (t KEY (id));";
+        assert_eq!(entry_in(&mut small, create).1.matches("Note").count(), 0);
+        let query = "SELECT * FROM (g MATCH (a)) AS m;";
+        let twice = entry_in(&mut small, &format!("{query} {query}")).1;
+        let note =
+            "Note: property graph \"g\" takes less than 1 MB, more than the graph cache keeps, so \
+                    each query builds it again. To keep it, start pqlite with --graph-cache-bytes \
+                    100000000\n";
+        assert!(twice.ends_with(note), "{twice}");
+        assert_eq!(twice.matches("Note").count(), 1, "{twice}");
+        assert!(!entry_in(&mut small, query).1.contains("Note"));
+        // Again once it has grown a lot, and for another graph of the name
+        let rows: Vec<String> = (2..20).map(|id| format!("{{'id': {id}}}")).collect();
+        let grow = format!("INSERT INTO t << {} >>; {query}", rows.join(", "));
+        let again = format!(
+            "DROP PROPERTY GRAPH g RESTRICT; {} {query}",
+            &create[create.rfind("CREATE").unwrap()..]
+        );
+        for script in [grow, again] {
+            assert_eq!(entry_in(&mut small, &script).1.matches("Note").count(), 1);
+            assert!(!entry_in(&mut small, query).1.contains("Note"));
+        }
+        // A limit of 0 asks for this
+        for bytes in [0, 100_000_000] {
+            let mut session = with_cache(bytes);
+            assert!(!entry_in(&mut session, query).1.contains("Note"));
+        }
     }
 
     /// `.budget` shows the budget; `.budget N` lowers it, or raises it up to the cap, and
