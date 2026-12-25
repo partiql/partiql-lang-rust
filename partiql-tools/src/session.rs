@@ -10,7 +10,7 @@ mod describe;
 mod engine_error;
 mod exec;
 mod export;
-mod graph_rows;
+pub(crate) mod graph_rows;
 mod ion_output;
 mod json_text;
 mod matches;

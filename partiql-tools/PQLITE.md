@@ -553,7 +553,15 @@ A session keeps the graphs it builds, so in the REPL the second query of a graph
 match. Each statement checks a kept graph in its own snapshot. It builds the graph again if the
 definition is another one, or if a table that the definition reads, in a subquery too, was written
 to since, in this process or another one. The file counts the writes to each table for this. A write
-to any other table keeps the graph. These graphs are built for every statement:
+to any other table keeps the graph.
+
+If only rows were added, by `INSERT` in this process, the session makes the new graph from the kept
+one and the new rows. It does not read the other rows again. It builds the graph from all rows after
+an `UPDATE` or a `DELETE`, after a write by another process, if more rows were added than there were,
+and for a graph that the engine builds (see below). The result, the graph
+work and the errors are the same either way.
+
+These graphs are built for every statement:
 
 - One that is larger than `--graph-cache-bytes`. A kept property graph counts about the memory it
   takes, and so do the indexes that later queries add to a kept graph of either kind. This is an
@@ -674,8 +682,9 @@ pqlite> SELECT r.name FROM GRAPH_TABLE (lineage
   close together only some show their names. Hover over a node or zoom in to see the others. The
   picture starts from the nodes that the last query matched, or from a sample. Click a node to see
   its properties and add up to 100 of its neighbors, until the page has 400 nodes.
-- After a write the page draws the graph again if its tables have at most 250,000 rows. Otherwise
-  `.graph` does, and so does the next query on the graph if its graph is kept.
+- After a write the page draws the graph again if its tables have at most 250,000 rows, or if
+  the write only added rows and the session kept the graph. Otherwise `.graph` does, and so does the
+  next query on the graph if its graph is kept.
 - The terminal never waits for the page. The page keeps the graph in memory until it shows another.
 
 The page only reads, and it is only for this computer. pqlite listens on 127.0.0.1, on a port that

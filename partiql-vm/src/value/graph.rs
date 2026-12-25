@@ -109,6 +109,15 @@ impl VmGraph {
         }))
     }
 
+    /// The payloads of `graph`, to make another graph of them (EXPERIMENTAL). They are moved if
+    /// nothing else holds the graph, and copied if not.
+    pub fn into_payloads(graph: Arc<VmGraph>) -> GraphPayloads {
+        GraphPayloads(match Arc::try_unwrap(graph) {
+            Ok(graph) => graph.payloads.into_vec(),
+            Err(shared) => shared.payloads.to_vec(),
+        })
+    }
+
     fn try_convert<V>(
         topology: Arc<GraphTopology>,
         payloads: impl ExactSizeIterator<Item = Option<V>>,
@@ -212,6 +221,57 @@ impl VmGraph {
             arena.reset();
         }
         Ok(())
+    }
+}
+
+/// The payloads of a graph without the graph: one per element, or none for an element that has none
+/// (EXPERIMENTAL).
+#[derive(Debug)]
+pub struct GraphPayloads(Vec<Option<ValueOwned>>);
+
+impl GraphPayloads {
+    /// The graph of `topology` with these payloads and `added` (EXPERIMENTAL). Each item of `added`
+    /// has a position among these payloads, no lower than the item before it, and the payloads
+    /// that go in front of the one there.
+    ///
+    /// # Errors
+    /// [`EngineError::IllegalState`] if there is not one payload per element of `topology`, or a
+    /// position is out of order or past the end.
+    pub fn try_extended(
+        self,
+        topology: Arc<GraphTopology>,
+        added: Vec<(usize, Vec<Option<PayloadValue>>)>,
+    ) -> Result<Arc<VmGraph>> {
+        let GraphPayloads(mut payloads) = self;
+        let elements = topology.node_count() + topology.edge_count();
+        let new: usize = added.iter().map(|(_, payloads)| payloads.len()).sum();
+        let mut from = payloads.len();
+        let ordered = added.windows(2).all(|two| two[0].0 <= two[1].0)
+            && added.last().is_none_or(|(at, _)| *at <= from);
+        if !ordered || from + new != elements {
+            let message = "the added payloads do not fit the graph's elements";
+            return Err(EngineError::IllegalState(message.to_string()));
+        }
+        payloads.reserve_exact(new);
+        payloads.resize_with(elements, || None);
+        // From the last, so that each payload moves once
+        let mut to = elements;
+        for (at, new) in added.into_iter().rev() {
+            while from > at {
+                from -= 1;
+                to -= 1;
+                payloads.swap(from, to);
+            }
+            to -= new.len();
+            for (place, payload) in payloads[to..].iter_mut().zip(new) {
+                *place = payload.map(|PayloadValue(v)| v);
+            }
+        }
+        Ok(Arc::new(VmGraph {
+            topology,
+            payloads: payloads.into_boxed_slice(),
+            derived: Derived::default(),
+        }))
     }
 }
 
@@ -813,7 +873,9 @@ mod tests {
     use partiql_graph_store::testkit::ShardedTestStore;
     use partiql_graph_store::GraphStore;
     use partiql_value::boxed_variant::DynBoxedVariantTypeFactory;
-    use partiql_value::{bag, list, tuple, DateTime, EdgeDirection, GraphBuilder, Variant};
+    use partiql_value::{
+        bag, list, tuple, DateTime, EdgeDirection, GraphBuilder, TopologyBuilder, Variant,
+    };
     use rust_decimal::Decimal;
     use std::collections::hash_map::DefaultHasher;
     use std::str::FromStr;
@@ -832,6 +894,59 @@ mod tests {
         assert_eq!(made.expect("a graph").payloads.len(), 1);
         for wrong in [vec![], vec![None, None]] {
             let err = VmGraph::try_from_payloads(topology(), wrong).unwrap_err();
+            assert!(matches!(err, EngineError::IllegalState(_)), "{err}");
+        }
+    }
+
+    /// Added payloads go in front of the elements they name, and a graph that something else holds
+    /// keeps its own.
+    #[test]
+    fn a_graph_is_extended_in_place_or_copied() {
+        let nodes = |n: i64| {
+            let mut topology = TopologyBuilder::new();
+            (0..n).for_each(|i| assert!(topology.node(&i.to_string()).is_ok()));
+            topology.build().expect("a topology")
+        };
+        let list = |of: &[i64]| {
+            of.iter()
+                .map(|i| Some(PayloadValue::from(*i)))
+                .collect::<Vec<_>>()
+        };
+        let shown = |graph: &VmGraph| -> Vec<i64> {
+            let ints = graph.payloads.iter().map(|payload| match payload {
+                Some(ValueOwned::I64(i)) => *i,
+                other => panic!("{other:?}"),
+            });
+            ints.collect()
+        };
+        let old = || VmGraph::try_from_payloads(nodes(3), list(&[1, 2, 3])).expect("a graph");
+        let added = || {
+            vec![
+                (0, list(&[10])),
+                (1, list(&[])),
+                (2, list(&[20, 21])),
+                (3, list(&[30])),
+                (3, list(&[31])),
+            ]
+        };
+        let new = [10, 1, 2, 20, 21, 3, 30, 31];
+        let extended = VmGraph::into_payloads(old())
+            .try_extended(nodes(8), added())
+            .expect("a graph");
+        assert_eq!(shown(&extended), new);
+        let held = old();
+        let extended = VmGraph::into_payloads(Arc::clone(&held)).try_extended(nodes(8), added());
+        assert_eq!(shown(&extended.expect("a graph")), new);
+        assert_eq!(shown(&held), [1, 2, 3]);
+
+        for (elements, added) in [
+            (5, vec![(3, list(&[4]))]),
+            (4, vec![(4, list(&[4]))]),
+            (5, vec![(2, list(&[4])), (1, list(&[5]))]),
+        ] {
+            let err = VmGraph::into_payloads(old())
+                .try_extended(nodes(elements), added)
+                .unwrap_err();
             assert!(matches!(err, EngineError::IllegalState(_)), "{err}");
         }
     }

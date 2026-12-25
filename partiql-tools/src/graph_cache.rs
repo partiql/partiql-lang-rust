@@ -27,6 +27,7 @@
 //! (`used()`) is the same with and without the cache; see [`crate::row_codec::GraphRead`] and
 //! [`BuildCost`].
 
+use crate::session::graph_rows::Elements;
 use crate::storage::TableVersion;
 use partiql_vm::value::VmGraph;
 use std::collections::{BTreeMap, HashMap};
@@ -128,14 +129,32 @@ pub struct BuildCost {
     pub needed: usize,
 }
 
+/// What it takes to extend a property graph with rows added to its tables.
+#[derive(Debug)]
+pub(crate) struct Parts {
+    /// The bytes of each table of [`GraphSource::tables`], and of its largest row.
+    pub(crate) sizes: Vec<(usize, usize)>,
+    /// The elements of each vertex table and then of each edge table.
+    pub(crate) elements: Vec<Elements>,
+}
+
+impl Parts {
+    /// The memory it takes.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.elements.iter().map(Elements::heap_bytes).sum()
+    }
+}
+
 /// A property graph built from its tables.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct BuiltGraph {
     pub graph: Arc<VmGraph>,
     pub source: GraphSource,
     pub cost: BuildCost,
     /// The memory the graph is counted at, without the indexes that queries add to it.
     pub bytes: usize,
+    /// `None` for a graph that is only ever built from all rows.
+    pub(crate) parts: Option<Parts>,
 }
 
 /// Where an entry is found.
@@ -217,11 +236,11 @@ impl Inner {
         }
     }
 
-    fn remove(&mut self, key: &Key) {
-        if let Some(e) = self.entries.remove(key) {
-            self.by_use.remove(&e.tick);
-            self.bytes -= e.size;
-        }
+    fn remove(&mut self, key: &Key) -> Option<Kept> {
+        let e = self.entries.remove(key)?;
+        self.by_use.remove(&e.tick);
+        self.bytes -= e.size;
+        Some(e.kept)
     }
 
     /// Marks the entry at `key` as the last used. It may have gone in the meantime.
@@ -366,8 +385,13 @@ impl GraphCache {
     }
 
     /// The property graph `name` of database `db`, if it was built from `source`. A graph built
-    /// from anything else is dropped, so its memory is free before the graph is built again.
-    pub fn get_built(&self, db: u64, name: &str, source: &GraphSource) -> Option<Arc<BuiltGraph>> {
+    /// from anything else leaves the cache. It is the error, if nothing else holds it.
+    pub fn get_built(
+        &self,
+        db: u64,
+        name: &str,
+        source: &GraphSource,
+    ) -> Result<Arc<BuiltGraph>, Option<Box<BuiltGraph>>> {
         let key = Key::Built {
             db,
             name: Arc::from(name),
@@ -384,29 +408,32 @@ impl GraphCache {
             }
             None => {
                 inner.misses += 1;
-                inner.remove(&key);
+                if let Some(Kept::Built(older)) = inner.remove(&key) {
+                    return Err(Arc::into_inner(older).map(Box::new));
+                }
             }
         }
-        found
+        found.ok_or(None)
     }
 
-    /// Whether [`GraphCache::get_built`] would find the graph. It changes and counts nothing.
-    pub fn has_built(&self, db: u64, name: &str, source: &GraphSource) -> bool {
+    /// Whether it keeps a property graph `name` of database `db` that `is` accepts. It changes and
+    /// counts nothing.
+    pub fn has_built(&self, db: u64, name: &str, is: impl FnOnce(&BuiltGraph) -> bool) -> bool {
         let name = Arc::from(name);
         let inner = self.lock();
         let entry = inner.entries.get(&Key::Built { db, name });
-        entry.is_some_and(|e| matches!(&e.kept, Kept::Built(b) if b.source == *source))
+        entry.is_some_and(|e| matches!(&e.kept, Kept::Built(b) if is(b)))
     }
 
     /// Keeps `built` as the property graph `name` of database `db`, dropping the least recently
     /// used entries to fit the cap. A graph larger than the cap is not kept.
-    pub fn insert_built(&self, db: u64, name: &str, built: BuiltGraph) {
+    pub fn insert_built(&self, db: u64, name: &str, built: Arc<BuiltGraph>) {
         let size = built.bytes;
         if size > self.cap {
             return;
         }
         let name = Arc::from(name);
-        let kept = Kept::Built(Arc::new(built));
+        let kept = Kept::Built(built);
         self.lock()
             .keep(self.cap, Key::Built { db, name }, kept, size);
     }
@@ -651,7 +678,7 @@ mod tests {
         assert_eq!(cache.hits_and_misses(), (1, 1));
     }
 
-    fn built(rows: Option<u8>, bytes: usize) -> BuiltGraph {
+    fn built(rows: Option<u8>, bytes: usize) -> Arc<BuiltGraph> {
         let dir = tempfile::tempdir().unwrap();
         let db = HeedDB::open(&dir.path().join("t.pqlite")).unwrap();
         for name in [TABLES_DB, "t"] {
@@ -663,7 +690,7 @@ mod tests {
             writer.commit().unwrap();
         }
         let version = db.table_version(&db.read_txn().unwrap(), "t").unwrap();
-        BuiltGraph {
+        Arc::new(BuiltGraph {
             graph: graph(1),
             source: GraphSource {
                 definition: vec![1],
@@ -676,7 +703,8 @@ mod tests {
                 needed: 1,
             },
             bytes,
-        }
+            parts: None,
+        })
     }
 
     /// A built graph is found by its database, name and source, and one built from another source
@@ -687,18 +715,21 @@ mod tests {
         let (old, new) = (built(None, 10), built(Some(1), 10));
         assert_ne!(old.source, new.source);
         cache.insert_built(1, "g", old.clone());
-        assert!(cache.get_built(2, "g", &old.source).is_none());
-        assert!(cache.get_built(1, "h", &old.source).is_none());
-        assert!(cache.get_built(1, "g", &old.source).is_some());
+        assert!(cache.get_built(2, "g", &old.source).is_err());
+        assert!(cache.get_built(1, "h", &old.source).is_err());
+        assert!(cache.get_built(1, "g", &old.source).is_ok());
         assert_eq!((cache.len(), cache.hits_and_misses()), (1, (1, 2)));
-        assert!(cache.get_built(1, "g", &new.source).is_none());
+        let older = cache.get_built(1, "g", &new.source).unwrap_err();
+        assert!(older.is_none(), "this test holds it too");
         assert_eq!((cache.len(), cache.bytes()), (0, 0));
 
         cache.insert_built(1, "g", old.clone());
         let mut other = old.source.clone();
         other.definition = vec![2];
-        assert!(cache.get_built(1, "g", &other).is_none());
-        cache.insert_built(1, "g", old);
+        drop(old);
+        let older = cache.get_built(1, "g", &other).unwrap_err();
+        assert_eq!(older.unwrap().source.definition, [1]);
+        cache.insert_built(1, "g", new);
         cache.drop_built(1, "g");
         assert!(cache.is_empty());
     }
@@ -713,7 +744,7 @@ mod tests {
         cache.insert(key(0, 5), STORED, cached(3, STORED.len()));
         cache.insert(key(0, 6), STORED, cached(3, STORED.len()));
         assert_eq!(cache.len(), 2, "the commit dropped the stored graph only");
-        assert!(cache.get_built(1, "g", &graph.source).is_some());
+        assert!(cache.get_built(1, "g", &graph.source).is_ok());
         cache.insert_built(1, "h", graph.clone());
         assert!(cache.get(&key(0, 6), STORED, |_| true).is_none(), "evicted");
         assert_eq!((cache.len(), cache.bytes()), (2, 2 * one));
