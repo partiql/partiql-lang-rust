@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- pqlite (EXPERIMENTAL): a database may grow to 64 GiB on 64-bit macOS and Linux, set with `--max-db-size`, and hold 1,024 tables. The limits were 1 GiB and 128 ([#PRA](https://github.com/partiql/partiql-lang-rust/pull/PRA)).
+- pqlite (EXPERIMENTAL): a database may grow to 64 GiB on 64-bit macOS and Linux, set with `--max-db-size`, and hold 512 tables. The limits were 1 GiB and 128 ([#PRA](https://github.com/partiql/partiql-lang-rust/pull/PRA)).
 - pqlite (EXPERIMENTAL): Ctrl-C in the REPL stops the statement that runs, not pqlite, and undoes what it wrote ([#PRA](https://github.com/partiql/partiql-lang-rust/pull/PRA)).
 - pqlite (EXPERIMENTAL): errors print plain text, not a Rust debug form, and suggest the closest table, property graph or function for a misspelled one ([#PRA](https://github.com/partiql/partiql-lang-rust/pull/PRA)).
 - partiql-value (EXPERIMENTAL): a graph finds the edges of a node with one label without a hash lookup, and usually keeps less memory. Results and `used()` are unchanged ([#994](https://github.com/partiql/partiql-lang-rust/pull/994)).
