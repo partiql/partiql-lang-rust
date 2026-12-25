@@ -924,9 +924,10 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                             self.add_count(count, element, steps)?;
                         }
                         (_, count, Some(to)) => {
-                            // The order of the steps shows in the rows, and in the groups of
-                            // their edges.
-                            let ordered = count.is_none() || grouped == Some(2 * k + 1);
+                            // The order of the steps shows in the rows, in the groups of their
+                            // edges, and in the errors of a WHERE.
+                            let ordered =
+                                count.is_none() || !wheres.is_empty() || grouped == Some(2 * k + 1);
                             self.graph.expand_to(from, &steps[k], to, ordered, found)?;
                         }
                         _ => self.graph.expand_into(from, &steps[k], found)?,

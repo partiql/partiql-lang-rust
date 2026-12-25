@@ -228,6 +228,8 @@ const PATTERNS: &[(&str, bool)] = &[
     ("(a) -[x]-> (m) -[y]-> (b) -[y]-> (c)", false),
     ("TRAIL (a) -[x]- (m) -[y]- (b) -[:F]-> (c)", false),
     ("ACYCLIC (a) -[x]-> (m) -[y]- (b)", true),
+    // The step back reads the edges of either end, so a WHERE that waits must get them in order.
+    ("(b) -[x]-> (m) -[y]-> (b)", true),
     ("SIMPLE (a) -[x]- (m) -[y]- (b) -[:E]- (a)", false),
     // A WHERE of a step is evaluated for every path before the next step starts.
     ("(a) -[x WHERE x.n < 7]-> (m) -[y]-> (b)", true),
