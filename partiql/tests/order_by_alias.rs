@@ -245,6 +245,19 @@ fn name_of_an_unnamed_item() {
     );
 }
 
+/// Of two items with one alias, ORDER BY sorts by the first.
+#[test]
+fn first_of_two_items_with_one_alias() {
+    check(
+        "SELECT t AS x, -t AS x FROM << 2, 3, 1 >> AS t ORDER BY x",
+        "[{'x': 1, 'x': -1}, {'x': 2, 'x': -2}, {'x': 3, 'x': -3}]",
+    );
+    check(
+        "SELECT -t AS x, t AS x FROM << 2, 3, 1 >> AS t ORDER BY x",
+        "[{'x': -3, 'x': 3}, {'x': -2, 'x': 2}, {'x': -1, 'x': 1}]",
+    );
+}
+
 /// A row whose aliased expression is MISSING sorts as MISSING, not by the attribute `a`.
 #[test]
 fn missing_alias_does_not_read_the_attribute() {
