@@ -1214,6 +1214,66 @@ fn strict_comparison_of_incomparable_types() {
     }
 }
 
+/// NULL and MISSING are one value in a collection, as in PartiQL Kotlin. GROUP BY, DISTINCT and UNION keep
+/// the first, and INTERSECT the right side's.
+#[test]
+fn null_and_missing_in_a_collection_are_one_value() {
+    let t = "<<{'k': [MISSING]}, {'k': [NULL]}, {'k': [MISSING]}>> AS t";
+    let u = "<<{'k': <<1, NULL>>}, {'k': <<MISSING, 1>>}>> AS u";
+    for (query, expected) in [
+        ("[NULL] = [MISSING]".to_string(), "true"),
+        ("[NULL] <> [MISSING]".to_string(), "false"),
+        ("[NULL] IN <<[MISSING]>>".to_string(), "true"),
+        ("<<NULL, 1>> = <<1, MISSING>>".to_string(), "true"),
+        ("{'a': [NULL]} = {'a': [MISSING]}".to_string(), "true"),
+        ("NULLIF([NULL], [MISSING])".to_string(), "NULL"),
+        // They are still elements, and an attribute that is MISSING is not there
+        ("[NULL] = [NULL, MISSING]".to_string(), "false"),
+        ("[MISSING] = []".to_string(), "false"),
+        ("{'a': NULL} = {'a': MISSING}".to_string(), "false"),
+        ("{'a': NULL} = {}".to_string(), "false"),
+        (
+            format!("SELECT t.k AS k, COUNT(*) AS c FROM {t} GROUP BY t.k"),
+            "<<{ 'k': [MISSING], 'c': 3 }>>",
+        ),
+        (
+            format!("SELECT DISTINCT VALUE u.k FROM {u}"),
+            "<<<<1, NULL>>>>",
+        ),
+        (
+            format!("SELECT VALUE COUNT(DISTINCT t.k) FROM {t}"),
+            "<<1>>",
+        ),
+        (
+            "<<[NULL]>> OUTER UNION <<[MISSING]>>".to_string(),
+            "<<[NULL]>>",
+        ),
+        (
+            "<<[NULL]>> OUTER INTERSECT <<[MISSING]>>".to_string(),
+            "<<[MISSING]>>",
+        ),
+        (
+            "<<[NULL], [2]>> OUTER EXCEPT <<[MISSING]>>".to_string(),
+            "<<[2]>>",
+        ),
+        ("<<NULL>> OUTER UNION <<MISSING>>".to_string(), "<<NULL>>"),
+        ("<<MISSING>> OUTER EXCEPT <<NULL>>".to_string(), "<<>>"),
+        // A MISSING that is itself an element stays one
+        (
+            "<<NULL>> OUTER INTERSECT <<MISSING>>".to_string(),
+            "<<MISSING>>",
+        ),
+        ("<<MISSING>> OUTER EXCEPT <<1>>".to_string(), "<<MISSING>>"),
+        (
+            "<<NULL>> OUTER UNION ALL <<MISSING>>".to_string(),
+            "<<NULL, MISSING>>",
+        ),
+    ] {
+        let value = eval_vm(&query, &[]);
+        assert_eq!(format!("{value:?}"), expected, "{query}");
+    }
+}
+
 /// In strict mode, an operand of OUTER UNION, INTERSECT or EXCEPT that is no collection
 /// (NULL and MISSING too) is an error (permissive mode makes it a bag: RFC-0007).
 #[test]

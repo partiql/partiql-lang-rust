@@ -153,3 +153,47 @@ impl QueryIterator<'_> {
         ran
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::plan::absent_fields::compile;
+    use crate::{EvaluationMode, ExecutionContext, ExecutionResult, PartiQLVM};
+
+    /// A join that has no more numbers for its rows reads the other side again, also with no memory limit.
+    #[test]
+    fn a_join_without_row_numbers_left_runs_in_batches() {
+        let table = |rows: i64, key: fn(i64) -> i64| {
+            let rows: Vec<_> = (0..rows)
+                .map(|i| format!("{{'n': {i}, 'a': {}}}", key(i)))
+                .collect();
+            format!("<<{}>>", rows.join(", "))
+        };
+        // Key 0 has more rows than there are numbers, so its rows run the nested loop
+        let other = table(400, |i| if i % 2 == 0 { 0 } else { i % 40 });
+        let kept = table(250, |i| i % 45);
+        for join in ["JOIN", "LEFT JOIN"] {
+            let run = |on: &str| {
+                let query = format!(
+                    "SELECT t.n AS t, r.n AS r FROM {kept} AS t {join} {other} AS r ON {on}"
+                );
+                let (compiled, _) = compile(&query, EvaluationMode::Permissive);
+                let is_hash_join = !compiled.program.joins.row_joins.is_empty();
+                // So a share of the memory limit is never `usize::MAX`
+                assert!(!is_hash_join || !compiled.program.joins.batches.is_empty());
+                let context = ExecutionContext::new().with_max_join_memory(usize::MAX);
+                let mut vm = PartiQLVM::new(compiled, &context).expect("VM");
+                let shape = vm.shape().row_shape().clone();
+                let ExecutionResult::Query(mut rows) = vm.execute().expect("execute");
+                let mut out = vec![];
+                while let Some(row) = rows.next() {
+                    let value = row.expect("a row").to_value(&shape).expect("a value");
+                    out.push(format!("{value:?}"));
+                }
+                (is_hash_join, out)
+            };
+            let (is_hash_join, rows) = run("r.a = t.a");
+            assert!(is_hash_join);
+            assert_eq!((false, rows), run("r.a <= t.a AND r.a >= t.a"));
+        }
+    }
+}
