@@ -12,6 +12,7 @@
 //! No extra dev-dependencies: just `std::process::Command` and `tempfile`
 //! (already a dev-dependency).
 
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
 use partiql_tools::session::{render_query_text, Commands, DebugFlags, PqliteSession, RunOutcome};
@@ -2138,7 +2139,7 @@ fn multi_statement_exec_shares_one_db() {
     assert!(ok, "stderr: {stderr}");
     assert_eq!(stdout, "<<\n  { 'id': 1 }\n>>\n");
     assert!(
-        stderr.contains("Created table t") && stderr.contains("Inserted 1 rows into t"),
+        stderr.contains("Created table t") && stderr.contains("Inserted 1 row into t"),
         "stderr: {stderr}"
     );
 }
@@ -2208,7 +2209,7 @@ fn timing_is_one_line_per_statement_plus_total() {
             .unwrap_or_else(|| panic!("missing {prefix:?} line; stderr: {stderr}"))
     };
     // Statement lines omit parse (the script is parsed once, up front).
-    let s1 = find("Statement 1: (1 rows in ", "ms, lower: ");
+    let s1 = find("Statement 1: (1 row in ", "ms, lower: ");
     let s2 = find("Statement 2: (2 rows in ", "ms, lower: ");
     let total = find("Total Timing: (3 rows in ", "ms, parse: ");
     assert!(s1 < s2 && s2 < total, "lines out of order: {stderr}");
@@ -2226,7 +2227,7 @@ fn single_statement_prints_only_total_timing() {
     let (ok, _, stderr) = run_exec("SELECT VALUE 1 FROM << 1 >>", None);
     assert!(ok, "stderr: {stderr}");
     assert!(
-        stderr.starts_with("Total Timing: (1 rows in ") && stderr.contains("ms, parse: "),
+        stderr.starts_with("Total Timing: (1 row in ") && stderr.contains("ms, parse: "),
         "stderr: {stderr}"
     );
     assert_eq!(stderr.lines().count(), 1, "stderr: {stderr}");
@@ -2251,7 +2252,7 @@ fn format_none_prints_nothing_to_stdout_but_keeps_timing() {
         "stderr: {stderr}"
     );
     assert!(
-        stderr.contains("Statement 2: (1 rows in "),
+        stderr.contains("Statement 2: (1 row in "),
         "stderr: {stderr}"
     );
     assert!(
@@ -2321,7 +2322,6 @@ fn ion_multi_statement_emits_one_envelope_per_statement() {
 
 /// Runs `pqlite` with `args` in `dir`, with `stdin` piped to it.
 fn run_in(dir: &std::path::Path, args: &[&str], stdin: &str) -> (Option<i32>, String, String) {
-    use std::io::Write;
     let mut child = Command::new(PQLITE)
         .args(args)
         .current_dir(dir)

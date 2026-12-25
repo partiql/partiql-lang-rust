@@ -273,7 +273,7 @@ fn main() {
                 &mut stderr,
                 &mut |_, _| {},
             ) {
-                report(&e, &mut stderr);
+                print_error(&e, &mut stderr);
                 fail(session);
             }
         }
@@ -526,7 +526,7 @@ fn note_if_nothing_reads(e: &(dyn std::error::Error + 'static)) {
 }
 
 /// Writes a statement's error, but not that nothing reads the output.
-fn report(e: &str, stderr: &mut dyn Write) {
+fn print_error(e: &str, stderr: &mut dyn Write) {
     if !nothing_reads() {
         let _ = writeln!(stderr, "{e}");
     }
@@ -873,7 +873,8 @@ fn report(result: Result<(), Box<dyn std::error::Error>>, stderr: &mut dyn Write
     match result {
         Ok(()) => MetaOutcome::Handled,
         Err(e) => {
-            let _ = writeln!(stderr, "Error: {e}");
+            note_if_nothing_reads(e.as_ref());
+            print_error(&format!("Error: {e}"), stderr);
             MetaOutcome::Failed
         }
     }
@@ -966,7 +967,7 @@ fn handle_entry_at(
     let outcome = match result {
         Ok(()) => EntryOutcome::Continue,
         Err(e) => {
-            report(&e, stderr);
+            print_error(&e, stderr);
             EntryOutcome::Failed
         }
     };
@@ -1339,8 +1340,8 @@ mod tests {
         let (out, err) = entry("SELECT VALUE 'a;b' FROM << 1 >>;\nSELECT VALUE 2\n  FROM << 1 >>;");
         assert!(out.contains("'a;b'") && out.contains('2'), "stdout: {out}");
         assert!(
-            err.contains("Statement 1: (1 rows in")
-                && err.contains("Statement 2: (1 rows in")
+            err.contains("Statement 1: (1 row in")
+                && err.contains("Statement 2: (1 row in")
                 && err.contains("Total Timing: (2 rows in"),
             "stderr: {err}"
         );
