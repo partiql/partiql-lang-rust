@@ -72,9 +72,9 @@ CREATE PROPERTY GRAPH friends
     DESTINATION KEY (dst) REFERENCES person (id)
     LABEL Knows);
 
-SELECT * FROM GRAPH_TABLE (friends
+SELECT r.reached FROM GRAPH_TABLE (friends
   MATCH (a:Person WHERE a.name = 'Ada')-[:Knows]->{1,3}(b:Person)
-  COLUMNS (b.name AS reached));
+  COLUMNS (b.name AS reached)) AS r ORDER BY r.reached;
 ```
 
 To see the graph in the browser, with what each query matched lit up, enter `.graph`. See

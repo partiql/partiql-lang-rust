@@ -87,8 +87,8 @@ pqlite exec "SELECT p.name FROM read('people.csv') AS p WHERE p.city = 'London'"
 Or keep the data in a database file:
 
 ```bash
-pqlite exec --db friends.pqlite "CREATE TABLE person AS (SELECT * FROM read('people.csv'))"
-pqlite open friends.pqlite   # interactive shell
+pqlite exec --db people.pqlite "CREATE TABLE person AS (SELECT * FROM read('people.csv'))"
+pqlite open people.pqlite   # interactive shell
 ```
 
 The guide starts with a two-minute tour that loads files and asks a graph question.

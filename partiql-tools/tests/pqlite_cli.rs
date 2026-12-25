@@ -2362,12 +2362,14 @@ fn the_two_minute_start_runs() {
         .current_dir(dir.path())
         .output()
         .unwrap();
+    let ok = out.status.success();
     let (out, err) = [out.stdout, out.stderr]
         .map(|t| String::from_utf8(t).unwrap())
         .into();
+    assert!(ok, "{out}\n{err}");
     for rows in [
         "  { 'name': 'Ada' },\n  { 'name': 'Cy' }\n",
-        "  { 'reached': 'Bob' },\n  { 'reached': 'Cy' }\n",
+        "  { 'reached': 'Bob' },\n  { 'reached': 'Cy' }\n]",
         "id,name\n1,Ada\n2,Bob\n3,Cy\n4,Di\n",
         "  { 'people': 4 }\n",
     ] {
