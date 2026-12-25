@@ -18,12 +18,12 @@ use crate::compare::type_name;
 use crate::error::{EngineError, Result};
 use crate::graph_match::{GraphFunc, GraphSiteCode, Routine, SeedHint, SiteOutput};
 use crate::plan::{copy_value_ref_to_bank, EvaluationMode};
-use crate::value::{from_value, GraphHandle, NodeField, ValueOwned, VmGraph};
+use crate::value::{from_value, ElemField, GraphHandle, ValueOwned, VmGraph};
 use crate::value::{variant, ValueRef};
 use crate::value::{TupleField, TupleRef};
 use partiql_graph::element::{self, ElementError, ElementValue};
 use partiql_graph::evaluator::GraphEvaluator;
-use partiql_graph::kernel::{self, ProvenKernels};
+use partiql_graph::kernel::{self, Operable, ProvenKernels};
 use partiql_graph::plan::FilterId;
 use partiql_graph::result::{GraphElement, PathPatternNodes};
 use partiql_graph::seed::{SeedIndexes, SeedKey, SeedRead, SeedValue};
@@ -32,7 +32,7 @@ use partiql_graph::store_read::StoreReader;
 use partiql_graph::store_types::StoreTypes;
 use partiql_graph::{GraphError, GraphHost, GraphWork};
 use partiql_graph_store::{Elem, ElemKey, GraphStore, StoreError, StoreKey};
-use partiql_value::{GNodeId, GraphPayload};
+use partiql_value::{BindingsName, GNodeId, GraphPayload};
 use rustc_hash::FxHashMap;
 use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;
@@ -888,21 +888,21 @@ impl VmHost<'_, '_, '_> {
                     None => SeedValue::Inexact,
                 }
             }
-            SeedRead::Property(key) => graph.node_field(node, key),
+            SeedRead::Property(key) => graph.field(Elem::Node(node), key),
         };
         match field {
-            NodeField::Value(ValueOwned::I64(i)) => SeedValue::Key(SeedKey::Int(*i)),
-            NodeField::Value(ValueOwned::String(s)) => SeedValue::Key(SeedKey::Str(s.clone())),
-            NodeField::Value(ValueOwned::Null) => SeedValue::Null,
-            NodeField::Value(ValueOwned::Missing) => SeedValue::Missing,
-            NodeField::Value(_) => SeedValue::Inexact,
+            ElemField::Value(ValueOwned::I64(i)) => SeedValue::Key(SeedKey::Int(*i)),
+            ElemField::Value(ValueOwned::String(s)) => SeedValue::Key(SeedKey::Str(s.clone())),
+            ElemField::Value(ValueOwned::Null) => SeedValue::Null,
+            ElemField::Value(ValueOwned::Missing) => SeedValue::Missing,
+            ElemField::Value(_) => SeedValue::Inexact,
             // A step on NULL finds MISSING with no error
-            NodeField::Null => SeedValue::Missing,
+            ElemField::Null => SeedValue::Missing,
             // A step that finds no value is an error in strict mode
-            NodeField::NoPayload | NodeField::NotStruct | NodeField::Absent if self.strict => {
+            ElemField::NoPayload | ElemField::NotStruct | ElemField::Absent if self.strict => {
                 SeedValue::Inexact
             }
-            NodeField::NoPayload | NodeField::NotStruct | NodeField::Absent => SeedValue::Missing,
+            ElemField::NoPayload | ElemField::NotStruct | ElemField::Absent => SeedValue::Missing,
         }
     }
 }
@@ -973,6 +973,25 @@ impl GraphHost for VmHost<'_, '_, '_> {
 
     fn failed(&self) -> bool {
         self.failed.get()
+    }
+
+    fn property(&self, element: ElemKey, key: &BindingsName<'_>) -> Option<Operable<'_>> {
+        let FrameGraph::Value(graph) = self.graph else {
+            return None;
+        };
+        if self.failed.get() {
+            return None;
+        }
+        match graph.field(Elem::from_key(element)?, key) {
+            ElemField::Value(ValueOwned::I64(i)) => Some(Operable::Int(*i)),
+            ElemField::Value(ValueOwned::String(s)) => Some(Operable::Str(s)),
+            ElemField::Value(ValueOwned::Null) => Some(Operable::Absent),
+            // A step that finds no value is an error in strict mode
+            ElemField::NoPayload | ElemField::NotStruct | ElemField::Absent if !self.strict => {
+                Some(Operable::Absent)
+            }
+            _ => None,
+        }
     }
 
     fn node_where(&self, variable: &str, filters: &[FilterId], node: u64) -> Option<bool> {

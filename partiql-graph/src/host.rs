@@ -1,8 +1,10 @@
 //! What a graph match needs from the engine that runs it.
 
+use crate::kernel::Operable;
 use crate::plan::FilterId;
 use crate::work::GraphWork;
 use partiql_graph_store::{ElemKey, StoreError};
+use partiql_value::BindingsName;
 use std::ops::ControlFlow;
 
 /// The engine a graph match runs in: its budget, and the WHERE clauses of the pattern, which
@@ -71,6 +73,18 @@ pub trait GraphHost {
         each: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Option<Result<(), StoreError>> {
         let _ = (variable, filter, each);
+        None
+    }
+
+    /// Property `key` of `element`, as a WHERE reads it, when the host knows that the read
+    /// records no error and gives an integer, a string, NULL or MISSING. `None` otherwise, and
+    /// after the query has recorded an error, which an expression can read.
+    ///
+    /// The engine then answers a comparison of two such values itself, as
+    /// [`CmpOp::compare`](crate::kernel::CmpOp::compare) does, and charges what [`Self::filter`]
+    /// costs. The default knows nothing.
+    fn property(&self, element: ElemKey, key: &BindingsName<'_>) -> Option<Operable<'_>> {
+        let _ = (element, key);
         None
     }
 
