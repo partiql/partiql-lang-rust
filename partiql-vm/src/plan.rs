@@ -1488,7 +1488,7 @@ impl<'vm> QueryIterator<'vm> {
                     let weight = weight_reg.map(|reg| regs[reg as usize]);
                     let accum = &mut regs[*accum_reg as usize..];
                     let stepped = match weight {
-                        Some(ValueRef::I64(times)) => {
+                        Some(ValueRef::I64(times)) if times != 1 => {
                             aggregate::step_repeated(*func, accum, input, times, strict)
                         }
                         _ => aggregate::step(*func, accum, input, strict),

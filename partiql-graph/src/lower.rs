@@ -574,7 +574,8 @@ pub struct GroupedScan {
     /// The scan, of a `GRAPH_TABLE` with only the columns that the `GROUP BY` reads. An engine
     /// adds [`MatchGroup::matches`] to each row.
     pub scan: BindingsOp,
-    /// The number of matches that a row stands for. The `GROUP BY` runs as it is written, but each
+    /// The number of matches that a row stands for, or one when it gives no integer, as for a value
+    /// that is no graph, which is scanned as one row. The `GROUP BY` runs as it is written, but each
     /// aggregate takes its input this many times.
     pub weight: ValueExpr,
     /// The element that the scan gives one row for, and where each row has its number of matches.
@@ -717,7 +718,7 @@ pub fn grouped_graph_match(
     }) {
         matches.push('$');
     }
-    let count = ValueExpr::Path(
+    let weight = ValueExpr::Path(
         Box::new(ValueExpr::VarRef(
             BindingsName::CaseSensitive(as_key.clone().into()),
             VarRefType::Local,
@@ -726,10 +727,6 @@ pub fn grouped_graph_match(
             matches.clone().into(),
         ))],
     );
-    // A value that is no graph is scanned as one row, with no count.
-    let weight = ValueExpr::CoalesceExpr(logical::CoalesceExpr {
-        elements: vec![count, ValueExpr::Lit(Box::new(Lit::Int64(1)))],
-    });
     let mut table = graph_match.as_ref().clone();
     let kept = columns.iter().zip(kept).filter(|(_, kept)| *kept);
     table.output = GraphMatchOutput::Columns(kept.map(|(c, _)| c.clone()).collect());

@@ -736,7 +736,8 @@ pub enum Inst {
     /// `sorter_id` is the sorter that this aggregation passes by, when the input comes straight from a scan's row: an Ion
     /// variant is decoded first, and an error of the aggregate waits in the sorter for `AggCheck`.
     ///
-    /// `weight_reg` holds how many times to take the input, when one row stands for many.
+    /// `weight_reg` holds how many times to take the input, when one row may stand for many. It is
+    /// once when that is no integer.
     AggStep {
         func: AggFunc,
         accum_reg: u16,
