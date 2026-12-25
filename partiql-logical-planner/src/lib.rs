@@ -1,7 +1,7 @@
 #![deny(rust_2018_idioms)]
 #![deny(clippy::all)]
 
-use crate::dml::{dml_target, lower_targets};
+use crate::dml::{dml_target, lower_drop_table, lower_targets};
 use crate::lower::{symprim_to_binding, Lowerer};
 
 use partiql_ast::ast;
@@ -91,6 +91,10 @@ impl<'c> LogicalPlanner<'c> {
             ast::Statement::Ddl(ast::DdlOp::DropPropertyGraph(drop)) => {
                 let name = graph_ddl::lower_drop_property_graph(drop)?;
                 Ok(logical::LogicalStatement::DropPropertyGraph { name })
+            }
+            ast::Statement::Ddl(ast::DdlOp::DropTable(drop)) => {
+                let table_name = lower_drop_table(drop)?;
+                Ok(logical::LogicalStatement::DropTable { table_name })
             }
             ast::Statement::Ddl(_) => Err(ddl_not_yet_implemented()),
             ast::Statement::Dml(dml) => match &dml.op {

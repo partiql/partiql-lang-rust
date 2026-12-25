@@ -940,6 +940,8 @@ fn pretty_property_graph_ddl() {
         "pretty_drop_property_graph",
         "DROP PROPERTY GRAPH g RESTRICT",
     );
+    pretty_print_test("pretty_drop_table", "DROP TABLE t");
+    pretty_print_test("pretty_drop_table_cascade", r#"drop table "T" cascade"#);
 }
 
 // A string value with a quote in it prints as a PartiQL string literal, with the quote

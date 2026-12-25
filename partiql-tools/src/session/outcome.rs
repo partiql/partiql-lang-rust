@@ -108,6 +108,12 @@ pub enum StatementOutcome {
         timing: StatementTiming,
         debug: DebugCapture,
     },
+    DropTable {
+        table_name: BindingsName<'static>,
+        canonical_key: String,
+        timing: StatementTiming,
+        debug: DebugCapture,
+    },
 }
 
 impl StatementOutcome {
@@ -119,7 +125,8 @@ impl StatementOutcome {
             | StatementOutcome::Update { debug, .. }
             | StatementOutcome::CreateTable { debug, .. }
             | StatementOutcome::CreatePropertyGraph { debug, .. }
-            | StatementOutcome::DropPropertyGraph { debug, .. } => debug,
+            | StatementOutcome::DropPropertyGraph { debug, .. }
+            | StatementOutcome::DropTable { debug, .. } => debug,
         }
     }
 
@@ -132,7 +139,8 @@ impl StatementOutcome {
             | StatementOutcome::Update { rows, .. } => Some(*rows),
             StatementOutcome::CreateTable { .. }
             | StatementOutcome::CreatePropertyGraph { .. }
-            | StatementOutcome::DropPropertyGraph { .. } => None,
+            | StatementOutcome::DropPropertyGraph { .. }
+            | StatementOutcome::DropTable { .. } => None,
         }
     }
 
@@ -144,7 +152,8 @@ impl StatementOutcome {
             | StatementOutcome::Update { timing, .. }
             | StatementOutcome::CreateTable { timing, .. }
             | StatementOutcome::CreatePropertyGraph { timing, .. }
-            | StatementOutcome::DropPropertyGraph { timing, .. } => timing,
+            | StatementOutcome::DropPropertyGraph { timing, .. }
+            | StatementOutcome::DropTable { timing, .. } => timing,
         }
     }
 }
