@@ -210,6 +210,16 @@ fn column_of_the_same_name() {
         &format!("SELECT t.a + 1 AS b, COUNT(*) AS n FROM {R} GROUP BY t.a + 1, b"),
         "<< {'b': 2, 'n': 1}, {'b': 2, 'n': 1}, {'b': 3, 'n': 1} >>",
     );
+    let subquery = "(SELECT u.v FROM << {'v': t.a} >> AS u)";
+    check(
+        &format!("SELECT {subquery} AS b, COUNT(*) AS n FROM {R} GROUP BY {subquery}, b"),
+        "<< {'b': 1, 'n': 1}, {'b': 1, 'n': 1}, {'b': 2, 'n': 1} >>",
+    );
+    // The key is the single value of the subquery.
+    check(
+        &format!("SELECT g, COUNT(*) AS n FROM {R} GROUP BY {subquery} AS g"),
+        "<< {'g': 1, 'n': 2}, {'g': 2, 'n': 1} >>",
+    );
     check(
         &format!("SELECT b + 1 AS b, COUNT(*) AS n FROM {R} GROUP BY b"),
         "<< {'b': 11, 'n': 2}, {'b': 21, 'n': 1} >>",

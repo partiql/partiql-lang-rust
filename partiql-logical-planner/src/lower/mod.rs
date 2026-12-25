@@ -703,33 +703,28 @@ impl<'a> Lowerer<'a> {
             Some(_) => return Err(nyi("Unsupported grouping strategy")),
         };
 
-        // Keys see the FROM names but not each other.
+        // Keys see the FROM names but not each other. A key is a single value (spec section 9.1).
+        let key_cx = Cx::new(scope, Clause::GroupBy).coerce(true);
         let group_as = group_by.group_as_alias.as_ref();
         let keys: Vec<_> = group_by.keys.iter().map(|key| &key.node).collect();
         let named = group_alias::named_items(select, &keys, group_as, scope, self.catalog);
         let columns: Vec<_> = keys
             .iter()
-            .map(|key| self.lower_expr(&key.expr, Cx::new(scope, Clause::GroupBy)))
+            .map(|key| self.lower_expr(&key.expr, key_cx))
             .collect();
 
         // The query is not valid without its aliases if a key that names one is not a column, or if
         // an item needs its alias and is not another key as a whole.
-        let item_cx = Cx::new(scope, Clause::GroupBy).coerce(true);
         let mut needed = FxHashMap::default();
-        let errors = self.errors.len();
         for item in named.iter().flatten().filter(|item| item.needs_alias) {
             if let Entry::Vacant(needed) = needed.entry(item.index) {
-                needed.insert(self.lower_expr(item.expr, item_cx)?);
+                needed.insert(self.lower_expr(item.expr, key_cx)?);
             }
         }
         let use_aliases = named.iter().flatten().any(|item| item.not_a_column)
             || needed
                 .values()
                 .any(|expr| !columns.iter().flatten().any(|column| column == expr));
-        if !use_aliases {
-            // The projection lowers these items again, and reports their errors
-            self.errors.truncate(errors);
-        }
 
         let mut keys_and_names = vec![];
         let mut items: Vec<(usize, SymbolPrimitive)> = vec![];
@@ -747,7 +742,7 @@ impl<'a> Lowerer<'a> {
             if items.iter().all(|(index, _)| *index != item.index) {
                 let expr = match needed.remove(&item.index) {
                     Some(expr) => expr,
-                    None => self.lower_expr(item.expr, item_cx)?,
+                    None => self.lower_expr(item.expr, key_cx)?,
                 };
                 keys_and_names.push((Some(item.name.clone()), expr));
                 items.push((item.index, item.name.clone()));
@@ -767,6 +762,16 @@ impl<'a> Lowerer<'a> {
             };
             group_keys.keys.push((alias.value.clone(), expr));
             scope.bind(alias, generated, BindingKind::GroupKey);
+        }
+        // An item that is another key as a whole reads that key
+        for (index, item) in needed {
+            if let Some((name, _)) = group_keys.keys.iter().find(|(_, key)| *key == item) {
+                let name = SymbolPrimitive {
+                    value: name.clone(),
+                    case: CaseSensitivity::CaseSensitive,
+                };
+                group_keys.items.push((index, name));
+            }
         }
         if let Some(group_as) = &group_by.group_as_alias {
             scope.bind(group_as.clone(), false, BindingKind::GroupAs);
