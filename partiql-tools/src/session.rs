@@ -46,7 +46,7 @@ use crate::row_codec::{GraphLimits, DEFAULT_MAX_QUERY_BUDGET, DEFAULT_STORED_GRA
 use crate::storage::HeedDB;
 
 /// A session's stored-graph settings: the caps a graph must fit when it is stored, the graph
-/// work budget, and the cache of decoded graphs that the session's statements share.
+/// work budget, and the cache of graphs that the session's statements share.
 ///
 /// The budget follows the rule for graph stores: pqlite declares a default budget and a hard
 /// cap, and a statement's budget may be lowered, or raised up to the cap.
@@ -59,7 +59,8 @@ pub struct GraphSettings {
     max_graph_bindings: usize,
     /// The most the budget may be raised to (`--max-query-budget`).
     max_query_budget: usize,
-    /// Decoded stored graphs, kept between statements (`--graph-cache-bytes`).
+    /// Decoded stored graphs and built property graphs, kept between statements
+    /// (`--graph-cache-bytes`).
     cache: Arc<GraphCache>,
 }
 
@@ -91,13 +92,13 @@ impl GraphSettings {
         self.max_query_budget
     }
 
-    /// The settings with a cache of decoded graphs that keeps at most `bytes` (0 keeps none).
+    /// The settings with a cache of graphs that keeps at most `bytes` (0 keeps none).
     pub fn with_graph_cache_bytes(mut self, bytes: usize) -> Self {
         self.cache = Arc::new(GraphCache::new(bytes));
         self
     }
 
-    /// The cache of decoded graphs.
+    /// The cache of decoded stored graphs and built property graphs.
     pub fn graph_cache(&self) -> &Arc<GraphCache> {
         &self.cache
     }
