@@ -210,6 +210,12 @@ mod tests {
             "$time::{hour: 12, minute: 11, second: 10.5, offset: 9223372036854775808}",
             "$time::{hour: 12, minute: 11, second: 10.5, offset: 1.5}",
             "$timestamp::{year: 2025, month: 1, day: 2, hour: 24, minute: 4, second: 5., offset: null}",
+            "$timestamp::{year: 2025, month: 1, day: 2}",
+            "$timestamp::{year: 2025, month: 1, day: 2, hour: 3, minute: 4, second: 5., offset: null, zone: 1}",
+            "$date::{year: 2021, month: 8, day: 22, hour: 1}",
+            "$date::{year: \"2021\", month: 8, day: 22}",
+            "$date::{}",
+            "$timestamp::{}",
         ] {
             assert!(
                 matches!(decode(text), Err(IonDecodeError::ConversionError(_))),
