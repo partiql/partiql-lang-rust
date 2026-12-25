@@ -198,7 +198,7 @@ const QUERIES: &[&str] = &[
     "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r WHERE r.k = t.k<end>) ORDER BY t.v, t.id DESC",
     "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r WHERE r.k = t.k<end>) LIMIT 3 OFFSET 1",
     // What the inner rows come from
-    "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r, s WHERE r.v = s.v AND r.k = t.k<end>)",
+    "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r, s WHERE <on>r.v = s.v AND r.k = t.k<no><end>)",
     "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r, r.arr AS a WHERE a.k = t.k<end>)",
     "SELECT VALUE t.id FROM t WHERE NOT EXISTS (SELECT 1 FROM r LEFT JOIN s ON <on>r.id = s.id<no> WHERE s.k = t.k<end>)",
     "SELECT VALUE t.id FROM t WHERE EXISTS \
@@ -276,7 +276,20 @@ const FROM_QUERIES: &[&str] = &[
     "SELECT VALUE [t.id, r.id] FROM t LEFT JOIN r ON <on>t.k = r.k<no> ORDER BY t.v, r.v, t.id, r.id",
     "SELECT VALUE [t.id, r.id] FROM t LEFT JOIN r ON <on>t.k = r.k<no> \
      WHERE NOT EXISTS (SELECT 1 FROM s WHERE s.k = r.k<end>)",
+    // The equality is in the WHERE
+    "SELECT VALUE [t.id, r.id] FROM t, r WHERE <on>t.k = r.k<no>",
+    "SELECT * FROM t, r WHERE <on>r.v = t.v AND r.k > 1<no>",
+    "SELECT VALUE [t.id, r.id] FROM t CROSS JOIN r WHERE <on>r.v > 1 AND t.id > 2 AND t.k = r.k AND r.id > t.v<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t, r, s WHERE <on>t.k = r.k AND r.v = s.v<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t, r, s WHERE <on>r.v = s.v AND t.k = r.k<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t, r, s WHERE <on>t.k = r.k AND r.v = s.v AND t.id + s.id < 20<no> LIMIT 9",
+    "SELECT VALUE [t.id, r.id, a.k] FROM t, r, r.arr AS a WHERE <on>t.k = r.k AND a.k = t.k<no>",
+    "SELECT VALUE [o.id, a.k, r.id] FROM t AS o, o.arr AS a, r WHERE <on>r.k = a.k<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t, r LEFT JOIN s ON <on>s.v = r.v<no> WHERE <on>t.k = r.k<no>",
+    "SELECT r.v AS v, COUNT(*) AS n FROM t, r WHERE <on>t.k = r.k AND t.v = 1<no> GROUP BY r.v",
+    "SELECT VALUE [t.id, r.id] FROM t, r WHERE <on>t.k = r.k AND EXISTS (SELECT 1 FROM s WHERE s.v = r.v<end>)<no>",
     // In a subquery, which starts it again
+    "SELECT VALUE [t.id, (SELECT VALUE [r.id, s.id] FROM r, s WHERE <on>r.v = s.v AND s.id < t.v<no>)] FROM t",
     "SELECT VALUE [t.id, (SELECT VALUE [r.id, s.id] FROM r LEFT JOIN s ON <on>r.v = s.v AND s.id < t.v<no>)] FROM t",
 ];
 
@@ -473,10 +486,26 @@ fn the_plan_has_a_join_only_where_it_can_be_one() {
         "SELECT 1 FROM t AS o LEFT JOIN (SELECT r.k AS k FROM r WHERE r.v = o.v) AS x ON x.k = o.k",
         "SELECT 1 FROM t AS o INNER JOIN o.arr AS x ON x.k = o.k",
         "SELECT 1 FROM t FULL JOIN r ON r.k = t.k",
+        // In a WHERE: the row of a later source is read first, or not at all if no pair is left
+        "SELECT 1 FROM t, r WHERE r.k < t.k",
+        "SELECT 1 FROM t, r WHERE r.k = 1 AND t.k = 1",
+        "SELECT 1 FROM t, r, <<1 / 0>> AS x WHERE r.k = t.k",
+        "SELECT 1 FROM t AS o, r AS i, o.arr AS x WHERE i.k = o.k",
+        "SELECT 1 FROM t AS o, o.arr AS x WHERE x.k = o.k",
+        "SELECT 1 FROM t FULL JOIN r ON r.k < t.k WHERE r.k = t.k",
         // An ON has no rows to keep for its subqueries
         "SELECT 1 FROM t LEFT JOIN r ON EXISTS (SELECT 1 FROM r AS x WHERE x.k = t.k)",
     ] {
         assert!(!joins(query, EvaluationMode::Permissive), "`{query}`");
+    }
+    for query in [
+        "SELECT 1 FROM t, r WHERE r.k = t.k",
+        "SELECT 1 FROM t, r, t AS x WHERE r.k = t.k AND x.k < t.k",
+        "SELECT 1 FROM t, r, <<1 / 0>> AS x WHERE x = t.k",
+        // The first equality is for the last source, so the first two are a nested loop
+        "SELECT 1 FROM t, r, t AS x WHERE x.k = r.k AND r.k = t.k",
+    ] {
+        assert!(joins(query, EvaluationMode::Permissive), "`{query}`");
     }
     // A condition that may be no boolean is an error in an AND, in strict mode
     let query = "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM r WHERE r.k = t.k AND r.v)";

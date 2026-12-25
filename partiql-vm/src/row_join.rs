@@ -10,6 +10,9 @@
 //! out rows for which the ON is not true and raises no error, so the rows, their order and the errors are
 //! those of a nested loop. An equality with a NULL does not end an `AND`, so if the ON has a condition after
 //! it, a row with a NULL key is a candidate for every row.
+//!
+//! For `FROM t, s WHERE t.a = s.a`, the WHERE takes the place of the ON. If there are more sources, the joins
+//! before the last look for an equality in it too, and the last one evaluates it.
 
 use crate::arena::{Arena, ArenaMark, SlotId};
 use crate::compare;

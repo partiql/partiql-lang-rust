@@ -160,6 +160,11 @@ impl RowJoinPlan {
     }
 }
 
+/// Whether `join` has no ON, and is a hash join by an equality in the WHERE.
+fn is_joined_by_filter(join: &Join) -> bool {
+    join.on.is_none() && join.hash.is_some()
+}
+
 /// One side of a [`RowJoinPlan`].
 pub(crate) struct JoinSide {
     /// The conditions before the equality that read only this side: they may raise an error.
@@ -807,6 +812,15 @@ impl Layout<'_> {
     }
 }
 
+/// The WHERE of a FROM clause, in which the joins without an ON look for an equality.
+struct FromFilter<'p> {
+    condition: &'p ValueExpr,
+    /// The names of the whole FROM clause.
+    names: &'p ResolverKind,
+    /// The registers of all its rows.
+    regs: Vec<SlotId>,
+}
+
 struct ScanSlots<'p> {
     scan_id: ScanId,
     /// The scan's expression, lowered when the cursor opens if it is computed at runtime.
@@ -901,7 +915,7 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Lowered> {
         let op = graph.operator(id)?;
         if let BindingsOp::Scan(_) | BindingsOp::Join(_) = op {
-            return self.lower_scan(graph, id, ctx);
+            return self.lower_scan(graph, id, ctx, None);
         }
         if let BindingsOp::BagOp(bag_op) = op {
             return self.lower_set_op(graph, id, bag_op);
@@ -921,7 +935,13 @@ impl<'a> Lowerer<'a> {
         if let Some(weight) = &weight {
             ExprFieldExtractor::new(ctx).extract(weight);
         }
-        let input = self.lower_op(graph, graph.single_input(id)?, ctx)?;
+        let input = graph.single_input(id)?;
+        let input = match (op, graph.operator(input)?) {
+            (BindingsOp::Filter(filter), BindingsOp::Join(_)) => {
+                self.lower_scan(graph, input, ctx, Some(&filter.expr))?
+            }
+            _ => self.lower_op(graph, input, ctx)?,
+        };
         if self.group_next.take().is_some() {
             return Err(EngineError::InvalidPlan(
                 "a grouped graph match that no scan ran".to_string(),
@@ -930,14 +950,21 @@ impl<'a> Lowerer<'a> {
         self.lower_op_over(op, input, read_above, ctx, weight.as_deref())
     }
 
+    /// Lower a FROM clause. `filter` is the WHERE right above it, if any.
     fn lower_scan(
         &mut self,
         graph: &PlanGraph<'_>,
         id: OpId,
         ctx: &mut CompileContext,
+        filter: Option<&ValueExpr>,
     ) -> Result<Lowered> {
         let (resolver, layout) = self.layout_from(graph, id, ctx)?;
-        let op = self.lower_from(&layout, &mut vec![])?;
+        let filter = filter.map(|condition| FromFilter {
+            condition,
+            names: &resolver,
+            regs: layout.registers(),
+        });
+        let op = self.lower_from(&layout, &mut vec![], filter.as_ref())?;
         Ok(Lowered::new(op, resolver, None))
     }
 
@@ -966,11 +993,15 @@ impl<'a> Lowerer<'a> {
                 let cond = self.lower_cond(&filter.expr, &resolver)?;
                 let input = self.batch(input, &resolver, read)?;
                 let key = self.join_key(&filter.expr, &cond, &resolver, subqueries)?;
-                Lowered::new(
-                    Op::Filter(Box::new(Filter { input, cond, key })),
-                    resolver,
-                    shape,
-                )
+                let op = match input {
+                    // `FROM t, s WHERE t.a = s.a` is `FROM t JOIN s ON t.a = s.a`
+                    Op::Join(mut join) if is_joined_by_filter(&join) && key.is_none() => {
+                        join.on = Some(cond);
+                        Op::Join(join)
+                    }
+                    input => Op::Filter(Box::new(Filter { input, cond, key })),
+                };
+                Lowered::new(op, resolver, shape)
             }
             BindingsOp::Having(having) => {
                 self.batch_joins = Some(vec![]);
@@ -1475,10 +1506,11 @@ impl<'a> Lowerer<'a> {
         &mut self,
         layout: &Layout<'_>,
         left: &mut Vec<PipelineSlotResolver>,
+        filter: Option<&FromFilter<'_>>,
     ) -> Result<Op> {
         match layout {
             Layout::Scan(scan) => self.lower_from_scan(scan, left),
-            Layout::Join(join) => self.lower_from_join(join, left),
+            Layout::Join(join) => self.lower_from_join(join, left, filter),
         }
     }
 
@@ -1505,9 +1537,13 @@ impl<'a> Lowerer<'a> {
         &mut self,
         join: &JoinLayout<'_>,
         left: &mut Vec<PipelineSlotResolver>,
+        filter: Option<&FromFilter<'_>>,
     ) -> Result<Op> {
         let before = left.len();
-        let left_op = self.lower_from(&join.left, left)?;
+        let filter = filter.filter(|_| join.kind == JoinType::Inner && join.on.is_none());
+        // Without a pair of the left side's rows, the right side is not read, so it must be one that cannot fail
+        let left_filter = filter.filter(|_| self.is_table(&join.right));
+        let left_op = self.lower_from(&join.left, left, left_filter)?;
         let read_before = self.slots_read.borrow().len();
         let right_op = match join.kind {
             // Only a right side nested in the left one may read it. RIGHT and FULL JOIN
@@ -1515,11 +1551,11 @@ impl<'a> Lowerer<'a> {
             // cursor is done), where the left's registers hold no row.
             JoinType::Right | JoinType::Full => {
                 let mut outer = left[..before].to_vec();
-                let right_op = self.lower_from(&join.right, &mut outer)?;
+                let right_op = self.lower_from(&join.right, &mut outer, None)?;
                 left.extend(outer.drain(before..));
                 right_op
             }
-            JoinType::Inner | JoinType::Left => self.lower_from(&join.right, left)?,
+            JoinType::Inner | JoinType::Left => self.lower_from(&join.right, left, None)?,
         };
         let resolver = scope_of(left.clone());
         // The left side's registers were assigned before the right side's
@@ -1530,9 +1566,16 @@ impl<'a> Lowerer<'a> {
             .on
             .map(|on| self.lower_cond(on, &resolver))
             .transpose()?;
-        let hash = match join.on {
-            Some(on) if !is_lateral => self.row_join(join, on, &resolver)?,
-            _ => None,
+        let hash = match (join.on, filter) {
+            _ if is_lateral => None,
+            (Some(on), _) => self.row_join(join, on, &resolver, &[])?,
+            (None, Some(filter)) => {
+                let own = [join.left.registers(), join.right.registers()].concat();
+                let regs = filter.regs.iter().copied();
+                let later: Vec<_> = regs.filter(|reg| !own.contains(reg)).collect();
+                self.row_join(join, filter.condition, filter.names, &later)?
+            }
+            (None, None) => None,
         };
         let (left_op, right_op) = match &hash {
             None => (left_op, right_op),
@@ -1553,13 +1596,23 @@ impl<'a> Lowerer<'a> {
         })))
     }
 
+    /// Whether `layout` is a table of the catalog.
+    fn is_table(&self, layout: &Layout<'_>) -> bool {
+        match layout {
+            Layout::Scan(scan) => matches!(self.scans[&scan.scan_id], ScanKind::Bound),
+            Layout::Join(_) => false,
+        }
+    }
+
     /// How the join of `join`, whose ON is `on`, runs as a hash join, if it can: `on` is an equality between
-    /// its two sides or an `AND` with one. Each condition before the equality reads one side at most.
+    /// its two sides or an `AND` with one. Each condition before the equality reads one side at most, and
+    /// none reads the registers `later`, which have no row yet. For a join without an ON, `on` is the WHERE.
     fn row_join(
         &mut self,
         join: &JoinLayout<'_>,
         on: &ValueExpr,
         names: &ResolverKind,
+        later: &[SlotId],
     ) -> Result<Option<RowJoinPlan>> {
         let (left, right) = (join.left.registers(), join.right.registers());
         let (kept, other) = match join.kind {
@@ -1584,8 +1637,8 @@ impl<'a> Lowerer<'a> {
         let count = conditions.len();
         for (i, condition) in conditions.into_iter().enumerate() {
             if let ValueExpr::BinaryExpr(BinaryOp::Eq, a, b) = condition {
-                let a = self.lower_one_side(a, names, &kept, &other)?;
-                let b = self.lower_one_side(b, names, &kept, &other)?;
+                let a = self.lower_one_side(a, names, &kept, &other, later)?;
+                let b = self.lower_one_side(b, names, &kept, &other, later)?;
                 let keys = match (a, b) {
                     (Some((a, true, false)), Some((b, false, true))) => Some((a, b)),
                     (Some((a, false, true)), Some((b, true, false))) => Some((b, a)),
@@ -1610,7 +1663,7 @@ impl<'a> Lowerer<'a> {
                     }));
                 }
             }
-            match self.lower_one_side(condition, names, &kept, &other)? {
+            match self.lower_one_side(condition, names, &kept, &other, later)? {
                 Some((check, _, false)) => kept_checks.push(check),
                 Some((check, false, true)) => other_checks.push(check),
                 _ => return Ok(None),
@@ -1620,13 +1673,14 @@ impl<'a> Lowerer<'a> {
     }
 
     /// `expr`, a part of an ON, lowered by itself, and whether it reads the rows in the registers `kept`, and
-    /// in `other`. `None` if it reads the value of a query.
+    /// in `other`. `None` if it reads the value of a query, or a register in `later`.
     fn lower_one_side(
         &mut self,
         expr: &ValueExpr,
         names: &ResolverKind,
         kept: &[SlotId],
         other: &[SlotId],
+        later: &[SlotId],
     ) -> Result<Option<(Expr, bool, bool)>> {
         let mut refs = ExprRefs::default();
         expr_refs(expr, &mut refs);
@@ -1637,6 +1691,9 @@ impl<'a> Lowerer<'a> {
         let (expr, ..) = self.join_side(expr, names)?;
         let slots = self.slots_read.borrow();
         let reads = |regs: &[SlotId]| slots[before..].iter().any(|slot| regs.contains(slot));
+        if reads(later) {
+            return Ok(None);
+        }
         Ok(Some((expr, reads(kept), reads(other))))
     }
 

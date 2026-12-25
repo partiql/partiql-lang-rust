@@ -1243,7 +1243,8 @@ the query's graph matching passed its limit of 40 units of work (max_graph_bindi
 ```
 
 `partiql-vm` spends less for an `EXISTS` or `IN` whose subquery's `WHERE` has an equality with the
-outer row, and for a `LEFT`, `INNER` or `RIGHT JOIN` with an equality in its `ON`: it reads the inner
+outer row, and for a `LEFT`, `INNER` or `RIGHT JOIN` with an equality in its `ON` or in the
+`WHERE`: it reads the inner
 side a few times and keeps its keys or rows. Such a query can finish on the VM
 where it reaches the limit on `partiql-eval`.
 
