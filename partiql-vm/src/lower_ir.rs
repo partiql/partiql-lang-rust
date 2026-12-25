@@ -11,13 +11,12 @@ use crate::aggregate;
 use crate::arena::SlotId;
 use crate::catalog::CompilationContext;
 use crate::error::{count_u16, EngineError, Result};
-use crate::expr::GraphCallScope;
 use crate::expr::{
-    bindings_name_to_string, global_ref, lit_to_value, AggFunc, Coercion, Expr,
-    LogicalExprCompiler, LoweredGlobals, LoweredSubqueries, SlotResolver,
+    bindings_name_to_string, global_ref, lit_to_value, AggFunc, Coercion, Expr, GraphCallScope,
+    GraphElementVar, LogicalExprCompiler, LoweredGlobals, LoweredSubqueries, SlotResolver,
 };
 use crate::field_resolver::{CompileContext, ExprFieldExtractor};
-use crate::graph_match::SeedHint;
+use crate::graph_match::{SeedHint, VarRead};
 use crate::plan::{
     CursorInfo, EvaluationMode, ObjectId, ScanId, ScanMetadata, SortKeys, SortOrder,
     SorterMetadata, TableFnScanMetadata,
@@ -432,9 +431,9 @@ pub(crate) struct GraphSite {
     /// Set when the match gives a row per element of one variable, not per match.
     pub(crate) group: Option<MatchGroup>,
     pub(crate) declared: Vec<String>,
-    /// One register per declared variable, and whether an expression of the match reads it.
+    /// One register per declared variable, and how the expressions of the match read it.
     pub(crate) var_regs: Vec<SlotId>,
-    pub(crate) read: Rc<[Cell<bool>]>,
+    pub(crate) read: Rc<[Cell<VarRead>]>,
     pub(crate) paths: Vec<(usize, usize)>,
     pub(crate) reads: StoreReads,
     pub(crate) depth: u16,
@@ -446,7 +445,7 @@ pub(crate) struct GroupSite {
     pub(crate) var: usize,
     pub(crate) name: String,
     pub(crate) var_reg: SlotId,
-    pub(crate) read: Rc<[Cell<bool>]>,
+    pub(crate) read: Rc<[Cell<VarRead>]>,
     pub(crate) element: Expr,
     pub(crate) value: SlotId,
 }
@@ -710,9 +709,9 @@ struct GraphScope {
     /// variables.
     elements: usize,
     total: usize,
-    /// One register per declared variable, and whether an expression reads it by name.
+    /// One register per declared variable, and how the expressions read it.
     regs: Vec<SlotId>,
-    read: Rc<[Cell<bool>]>,
+    read: Rc<[Cell<VarRead>]>,
 }
 
 /// The names of a query around the subquery being lowered.
@@ -1773,7 +1772,7 @@ impl<'a> Lowerer<'a> {
         let mut declared = gm.variables.clone();
         plan.declare_variables(&mut declared);
         let var_regs: Vec<SlotId> = self.alloc(declared.len())?.collect();
-        let read: Rc<[Cell<bool>]> = declared.iter().map(|_| Cell::new(false)).collect();
+        let read: Rc<[Cell<VarRead>]> = declared.iter().map(|_| Cell::default()).collect();
         let names = ResolverKind::Graph(GraphNames {
             names: declared.iter().cloned().collect(),
             regs: var_regs.iter().copied().collect(),
@@ -2970,17 +2969,21 @@ enum ResolverKind {
 struct GraphNames {
     names: Rc<[String]>,
     regs: Rc<[SlotId]>,
-    /// Set for each variable an expression reads by name.
-    read: Rc<[Cell<bool>]>,
+    /// How the expressions read each variable.
+    read: Rc<[Cell<VarRead>]>,
 }
 
 impl GraphNames {
     /// The register of the variable `name`, matched as `partiql-eval` matches it: the first
     /// declared variable the name matches.
     fn resolve(&self, name: &BindingsName<'_>) -> Option<SlotId> {
-        let i = self.names.iter().position(|n| field_matches(name, n))?;
-        self.read[i].set(true);
+        let i = self.position(name)?;
+        self.read[i].set(VarRead::Payload);
         Some(self.regs[i])
+    }
+
+    fn position(&self, name: &BindingsName<'_>) -> Option<usize> {
+        self.names.iter().position(|n| field_matches(name, n))
     }
 }
 
@@ -3041,9 +3044,21 @@ impl SlotResolver for ResolverKind {
     }
     fn is_graph_var(&self, name: &BindingsName<'_>) -> bool {
         match self {
-            ResolverKind::Graph(g) => g.names.iter().any(|n| field_matches(name, n)),
+            ResolverKind::Graph(g) => g.position(name).is_some(),
             _ => false,
         }
+    }
+    fn graph_element(&self, name: &BindingsName<'_>) -> Option<GraphElementVar> {
+        let ResolverKind::Graph(g) = self else {
+            return None;
+        };
+        let index = g.position(name)?;
+        g.read[index].set(g.read[index].get().max(VarRead::Properties));
+        Some(GraphElementVar {
+            name: g.names[index].clone(),
+            index,
+            reg: g.regs[index],
+        })
     }
 }
 
@@ -3197,6 +3212,13 @@ impl SlotResolver for ScopedResolver<'_> {
             .rev()
             .find(|scope| answers(&scope.resolver))
             .is_some_and(|scope| scope.resolver.is_graph_var(name))
+    }
+    fn graph_element(&self, name: &BindingsName<'_>) -> Option<GraphElementVar> {
+        // A subquery reads the variables of a match around it from their registers, which the
+        // match writes, and is run again when they change
+        let element = self.inner.graph_element(name)?;
+        self.inner_read.set(true);
+        Some(element)
     }
 }
 
