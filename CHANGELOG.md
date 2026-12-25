@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- partiql-vm (EXPERIMENTAL): `GROUP BY` over many rows aggregates them as it reads them when enough keys repeat, so it no longer keeps every row. Results and their order are unchanged ([#PR](PRLINK)).
+- partiql-vm (EXPERIMENTAL): `GROUP BY` over many rows aggregates them as it reads them when enough keys repeat, so it no longer keeps every row. Results and their order are unchanged ([#1012](https://github.com/partiql/partiql-lang-rust/pull/1012)).
 - pqlite, partiql-graph (EXPERIMENTAL): building a property graph copies each id and property once, and takes less memory ([#1008](https://github.com/partiql/partiql-lang-rust/pull/1008)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): `SUM`, `AVG`, `MIN`, `MAX` and `COUNT` of a node's property over a graph match read it once per node, not once per match, when the graph's values allow it. Results are unchanged, and `used()` usually drops ([#1001](https://github.com/partiql/partiql-lang-rust/pull/1001)).
 - partiql-value (EXPERIMENTAL): building a graph takes less time and memory. Its index is built without a sort of all its edges, and its elements are sorted by id only when it is first compared or hashed ([#1005](https://github.com/partiql/partiql-lang-rust/pull/1005)).
