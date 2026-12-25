@@ -17,6 +17,7 @@ use partiql_ast::ast::{
 };
 use partiql_ast::visit::{Traverse, Visit, Visitor};
 use partiql_catalog::catalog::SharedCatalog;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::scope::{names_match, BindingKind, Scope};
 use super::{infer_alias, symprim_to_binding};
@@ -46,7 +47,7 @@ pub(super) fn named_items<'q>(
     catalog: &dyn SharedCatalog,
 ) -> Vec<Option<NamedItem<'q>>> {
     let from = single_from(scope);
-    let mut readable = vec![];
+    let mut readable = FxHashSet::default();
     for key in keys {
         readable.extend(column(&key.expr, scope));
         // After GROUP BY, a key is read by its name too.
@@ -55,6 +56,8 @@ pub(super) fn named_items<'q>(
     }
     readable.extend(group_as.map(|name| Column::new(from.clone(), name)));
 
+    // Whether an item has an aggregate, and whether it needs its alias, by index.
+    let mut visited = FxHashMap::default();
     let named_item = |key: &&'q GroupKey| {
         let (Expr::VarRef(var), None) = (&*key.expr, &key.as_alias) else {
             return None;
@@ -74,14 +77,18 @@ pub(super) fn named_items<'q>(
             names_match(name, &alias.value).then_some((i, &*item.expr))
         })?;
 
-        let mut reads = Reads::new(&readable, scope, catalog);
-        expr.visit(&mut reads);
-        (!reads.aggregate).then(|| NamedItem {
+        let (aggregate, needs_alias) = *visited.entry(index).or_insert_with(|| {
+            let mut reads = Reads::new(&readable, scope, catalog);
+            expr.visit(&mut reads);
+            let needs_alias = reads.reads_other_columns() || lacks_column(select, name, catalog);
+            (reads.aggregate, needs_alias)
+        });
+        (!aggregate).then(|| NamedItem {
             index,
             name,
             expr,
             same_column: column(expr, scope) == column(&key.expr, scope),
-            needs_alias: reads.reads_other_columns() || lacks_column(select, name, catalog),
+            needs_alias,
         })
     };
     keys.iter().map(named_item).collect()
@@ -90,7 +97,7 @@ pub(super) fn named_items<'q>(
 /// A variable, or an attribute of one: `t`, `t.a`, or `a` where `t` is the only FROM item. Names
 /// are in lowercase, so two columns that differ only in case are one here: that keeps the SQL
 /// answer.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Column {
     variable: Option<String>,
     name: String,
@@ -178,7 +185,7 @@ fn lacks_column(select: &Select, name: &SymbolPrimitive, catalog: &dyn SharedCat
 /// In a subquery, only a variable of the FROM is such a read: a bare name there is taken as the
 /// subquery's own.
 struct Reads<'q, 'a> {
-    readable: &'a [Column],
+    readable: &'a FxHashSet<Column>,
     scope: &'a Scope<'a>,
     catalog: &'a dyn SharedCatalog,
     /// A name that is not a read by itself: the `a` of `t.a`, or a `t` whose `t.a` is readable.
@@ -189,11 +196,15 @@ struct Reads<'q, 'a> {
     depth: usize,
     /// The variables read in nested queries, and the names that those queries bind.
     nested: Vec<Column>,
-    nested_names: Vec<Column>,
+    nested_names: FxHashSet<Column>,
 }
 
 impl<'q, 'a> Reads<'q, 'a> {
-    fn new(readable: &'a [Column], scope: &'a Scope<'a>, catalog: &'a dyn SharedCatalog) -> Self {
+    fn new(
+        readable: &'a FxHashSet<Column>,
+        scope: &'a Scope<'a>,
+        catalog: &'a dyn SharedCatalog,
+    ) -> Self {
         Reads {
             readable,
             scope,
@@ -203,7 +214,7 @@ impl<'q, 'a> Reads<'q, 'a> {
             aggregate: false,
             depth: 0,
             nested: vec![],
-            nested_names: vec![],
+            nested_names: FxHashSet::default(),
         }
     }
 

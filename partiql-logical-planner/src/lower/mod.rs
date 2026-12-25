@@ -36,6 +36,7 @@ use partiql_value::BindingsName;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::hash_map::Entry;
 
 use crate::builtins::{FnSymTab, FN_SYM_TAB};
 use scope::{BindingKind, Clause, Cx, Scope};
@@ -721,18 +722,17 @@ impl<'a> Lowerer<'a> {
             .map(|key| self.lower_expr(&key.expr, Cx::new(scope, Clause::GroupBy)))
             .collect();
 
-        // The items that cannot be read without their alias, except one that is another key as a
-        // whole. If there is one, the query is not valid without its aliases.
+        // The query is not valid without its aliases if an item needs its alias and is not another
+        // key as a whole.
         let item_cx = Cx::new(scope, Clause::GroupBy).coerce(true);
-        let mut needed = vec![None; keys.len()];
-        for (item, needed) in named.iter().zip(&mut needed) {
-            if let Some(item) = item.as_ref().filter(|item| item.needs_alias) {
-                *needed = Some(self.lower_expr(item.expr, item_cx)?);
+        let mut needed = FxHashMap::default();
+        for item in named.iter().flatten().filter(|item| item.needs_alias) {
+            if let Entry::Vacant(needed) = needed.entry(item.index) {
+                needed.insert(self.lower_expr(item.expr, item_cx)?);
             }
         }
         let use_aliases = needed
-            .iter()
-            .flatten()
+            .values()
             .any(|expr| !columns.iter().flatten().any(|column| column == expr));
 
         let mut keys_and_names = vec![];
@@ -749,7 +749,7 @@ impl<'a> Lowerer<'a> {
             };
             // `GROUP BY x, x` groups by one key
             if items.iter().all(|(index, _)| *index != item.index) {
-                let expr = match needed[i].take() {
+                let expr = match needed.remove(&item.index) {
                     Some(expr) => expr,
                     None => self.lower_expr(item.expr, item_cx)?,
                 };
@@ -800,7 +800,7 @@ impl<'a> Lowerer<'a> {
         Ok(op)
     }
 
-    /// `grouped` has the items that a GROUP BY key names ([`grouped_item`]), each with the name of
+    /// `grouped` has the items that a GROUP BY key names ([`group_alias::named_items`]), each with the name of
     /// its key: such an item reads the key.
     fn lower_project_list(
         &mut self,
