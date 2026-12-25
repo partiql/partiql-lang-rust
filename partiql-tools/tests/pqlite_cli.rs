@@ -12,6 +12,7 @@
 //! No extra dev-dependencies: just `std::process::Command` and `tempfile`
 //! (already a dev-dependency).
 
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
 use partiql_tools::session::{render_query_text, Commands, DebugFlags, PqliteSession, RunOutcome};
@@ -880,6 +881,9 @@ fn ctas_rejects_oversize_tuple_rolls_back_wtxn() {
         catalog.get(&rtxn, "t").expect("catalog get").is_none(),
         "row-0 rejection must leave catalog clean even if env file persists"
     );
+    drop(rtxn);
+    // Else macOS keeps its semaphores
+    env.prepare_for_closing();
 }
 
 #[test]
@@ -2318,7 +2322,6 @@ fn ion_multi_statement_emits_one_envelope_per_statement() {
 
 /// Runs `pqlite` with `args` in `dir`, with `stdin` piped to it.
 fn run_in(dir: &std::path::Path, args: &[&str], stdin: &str) -> (Option<i32>, String, String) {
-    use std::io::Write;
     let mut child = Command::new(PQLITE)
         .args(args)
         .current_dir(dir)
@@ -2509,7 +2512,9 @@ fn a_full_database_says_so_and_keeps_its_rows() {
     let (code, _, err) = small("INSERT INTO t SELECT * FROM mem(100000, 2)");
     assert_eq!(code, Some(1));
     assert!(
-        err.contains("the database is full") && err.contains("--max-db-size 200G"),
+        err.contains("the database is full")
+            && err.contains("--max-db-size 200G")
+            && err.contains("still open"),
         "{err}"
     );
     let (_, out, _) = small("SELECT VALUE COUNT(*) FROM t");
@@ -2520,6 +2525,41 @@ fn a_full_database_says_so_and_keeps_its_rows() {
     assert_eq!(code, Some(0), "{err}");
     let (_, out, _) = small("SELECT VALUE COUNT(*) FROM t");
     assert_eq!(out, "<<\n  101000\n>>\n");
+}
+
+/// Fails if pqlite did not close `t.pqlite` in `dir` when it exited. macOS then keeps a set of
+/// semaphores for the file until a restart, and it has a limit for them.
+#[cfg(target_os = "macos")]
+fn assert_no_semaphores(dir: &std::path::Path, what: &str) {
+    use std::os::unix::fs::MetadataExt;
+    // The key LMDB takes: ftok() of the lock file with 'M'
+    let lock = std::fs::metadata(dir.join("t.pqlite-lock")).unwrap();
+    let key = (u64::from(b'M') << 24) | ((lock.dev() & 0xff) << 16) | (lock.ino() & 0xffff);
+    let sets = Command::new("ipcs").arg("-s").output().unwrap();
+    let sets = String::from_utf8_lossy(&sets.stdout).into_owned();
+    assert!(sets.contains("KEY"), "{sets}");
+    assert!(!sets.contains(&format!("0x{key:08x}")), "{what}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_exit_leaves_no_semaphores() {
+    let make = "CREATE TABLE t; INSERT INTO t << {'id': 1} >>; \
+                CREATE PROPERTY GRAPH g VERTEX TABLES (t KEY (id)); \
+                SELECT * FROM GRAPH_TABLE (g MATCH (a) COLUMNS (a.id AS id)) AS r;";
+    let fail = format!("{make} SELECT * FROM ghost;");
+    let exec = ["exec", "--db", "t.pqlite"];
+    for (args, stdin, status) in [
+        ([&exec[..], &[make]].concat(), "", 0),
+        ([&exec[..], &[&fail]].concat(), "", 1),
+        (vec!["open", "t.pqlite"], make, 0),
+        (vec!["open", "t.pqlite"], &fail, 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (code, _, err) = run_in(dir.path(), &args, stdin);
+        assert_eq!(code, Some(status), "{err}");
+        assert_no_semaphores(dir.path(), &format!("{args:?} {stdin}"));
+    }
 }
 
 /// Statements come from a file, or from stdin, where a line can also be a meta-command.
@@ -2631,18 +2671,37 @@ fn rows_print_as_json_and_csv() {
     assert_eq!(run("json", "SELECT * FROM read('x.jsonl')").1, json);
 }
 
-/// `pqlite ... | head` ends without an error.
+/// `pqlite ... | head` ends without an error, and closes its database.
 #[test]
 #[cfg(unix)]
 fn a_closed_pipe_is_no_error() {
-    use std::io::Read;
-    for format in ["text", "ion", "json", "csv"] {
+    let query = "SELECT * FROM mem(1000000, 2)";
+    // Commands of the shell that write more than a pipe holds
+    let tables = ".tables\n".repeat(5000);
+    let help = ".help\n".repeat(200);
+    let exec = |format| vec!["exec", "--db", "t.pqlite", "--format", format, query];
+    for (args, stdin) in [
+        (exec("text"), ""),
+        (exec("ion"), ""),
+        (exec("json"), ""),
+        (exec("csv"), ""),
+        (vec!["exec", query], ""),
+        (vec!["open", "t.pqlite"], query),
+        (vec!["open", "t.pqlite"], &tables),
+        (vec!["open", "t.pqlite"], &help),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
         let mut child = Command::new(PQLITE)
-            .args(["exec", "--format", format, "SELECT * FROM mem(1000000, 2)"])
+            .args(&args)
+            .current_dir(dir.path())
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(stdin.as_bytes()).unwrap();
+        drop(pipe);
         let mut stdout = child.stdout.take().unwrap();
         stdout.read_exact(&mut [0; 9]).unwrap();
         drop(stdout);
@@ -2650,8 +2709,12 @@ fn a_closed_pipe_is_no_error() {
         assert_eq!(
             (out.status.code(), out.stderr.as_slice()),
             (Some(141), &b""[..]),
-            "{format}"
+            "{args:?}"
         );
+        #[cfg(target_os = "macos")]
+        if args.contains(&"t.pqlite") {
+            assert_no_semaphores(dir.path(), &format!("{args:?}"));
+        }
     }
 }
 

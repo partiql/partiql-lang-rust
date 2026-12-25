@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::io::{IsTerminal, Read, Write};
 use std::str::SplitWhitespace;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use partiql_tools::graph_cache::DEFAULT_GRAPH_CACHE_BYTES;
 use partiql_tools::highlight::{color_enabled, PqliteHighlighter};
@@ -272,8 +273,8 @@ fn main() {
                 &mut stderr,
                 &mut |_, _| {},
             ) {
-                let _ = writeln!(stderr, "{e}");
-                std::process::exit(1);
+                print_error(&e, &mut stderr);
+                fail(session);
             }
         }
         CliCommand::Open { db, no_color } => {
@@ -281,7 +282,7 @@ fn main() {
             if std::io::stdin().is_terminal() {
                 run_repl(&mut session, &db, color_enabled(no_color), None);
             } else if !run_stdin(&mut session) {
-                std::process::exit(1);
+                fail(session);
             }
         }
         CliCommand::Graph {
@@ -303,6 +304,17 @@ fn main() {
             clap_complete::generate(shell, &mut command, bin_name, &mut std::io::stdout());
         }
     }
+    // The REPL can stop on a closed pipe without failing. Each arm has dropped its session by now, so
+    // the database is closed
+    if nothing_reads() {
+        std::process::exit(SIGPIPE_STATUS);
+    }
+}
+
+/// Ends pqlite after an error. An exit drops nothing, and it is the drop that closes the database.
+fn fail(session: PqliteSession) -> ! {
+    drop(session);
+    std::process::exit(if nothing_reads() { SIGPIPE_STATUS } else { 1 })
 }
 
 /// Opens the database file, or ends the process: a session that silently keeps nothing would be worse.
@@ -412,7 +424,7 @@ fn dispatch(
                     OutputFormat::None => Ok(()),
                     format => Err(format!("no way to write rows as {format}").into()),
                 })
-                .map_err(end_if_nothing_reads)?;
+                .inspect_err(|e| note_if_nothing_reads(e.as_ref()))?;
             Ok((Some(footer.row_count), footer.timing))
         }
         RunOutcome::Statement(outcome) => {
@@ -496,14 +508,29 @@ impl<W: Write> Write for Output<W> {
     }
 }
 
-/// Ends pqlite without a message if `e` is that nothing reads its output any more, as in
-/// `pqlite exec "..." | head`, with the status of a process that SIGPIPE ends.
-fn end_if_nothing_reads(e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+/// The status of a process that SIGPIPE ends.
+const SIGPIPE_STATUS: i32 = 128 + 13;
+
+/// Whether nothing reads the output any more, as in `pqlite exec "..." | head`. pqlite then ends
+/// without a message, with [`SIGPIPE_STATUS`].
+static NOTHING_READS: AtomicBool = AtomicBool::new(false);
+
+fn nothing_reads() -> bool {
+    NOTHING_READS.load(Ordering::Relaxed)
+}
+
+fn note_if_nothing_reads(e: &(dyn std::error::Error + 'static)) {
     let io_error = e.downcast_ref::<std::io::Error>();
     if io_error.is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) {
-        std::process::exit(128 + 13);
+        NOTHING_READS.store(true, Ordering::Relaxed);
     }
-    e
+}
+
+/// Writes a statement's error, but not that nothing reads the output.
+fn print_error(e: &str, stderr: &mut dyn Write) {
+    if !nothing_reads() {
+        let _ = writeln!(stderr, "{e}");
+    }
 }
 
 struct PqlitePrompt;
@@ -597,45 +624,43 @@ fn home_dir() -> Option<std::path::PathBuf> {
     std::env::home_dir()
 }
 
-fn print_help() {
-    println!("PartiQL REPL: available commands");
-    println!("  .help         Show this help message");
-    println!("  .tables       List the tables");
-    println!("  .schema       Show the columns of every table; `.schema t` shows those of t");
-    println!("  .graphs       Show the definition of every property graph");
-    println!("  .budget       Show the graph work budget per statement; `.budget N` sets it,");
-    println!("                up to the cap (--max-query-budget)");
-    println!("  .match-work   Show the graph match limit per statement; `.match-work N` sets it,");
-    println!(
-        "                up to its cap (--max-query-budget, but at least {DEFAULT_MAX_MATCH_WORK})"
-    );
-    println!("  .graph        Show a property graph in the browser and light up what each query");
-    println!("                matches; `.graph NAME` picks one, `.graph off` stops the page,");
-    println!(
-        "                and `--no-open` only prints its address. A graph named off is \"off\""
-    );
-    println!("  .quit         Exit the REPL (alias: .exit)");
-    println!("  .exit         Exit the REPL (alias: .quit)");
-    println!("help, exit and quit work without the dot too, on a line of their own.");
-    println!();
-    println!("To run a query, type any PartiQL statement ending in ';' and press Enter.");
-    println!(
-        "Statements that write need a database file: CREATE TABLE t [AS (query)], INSERT INTO t,"
-    );
-    println!("UPDATE t SET a = 1 [WHERE ...], DELETE FROM t [WHERE ...], DROP TABLE t, and CREATE");
-    println!("and DROP PROPERTY GRAPH. UPDATE and DELETE without WHERE change every row.");
-    println!("Several ';'-separated statements in one entry run in order; the first");
-    println!("failing statement stops the rest of that entry. Ctrl-C stops the statement that");
-    println!("runs, and what it wrote is undone.");
-    println!("Available table functions:");
-    println!("  mem(rows, cols)       — sequential integer data");
-    println!("  read(path)            — read JSON, Ion, CSV or TSV from a file");
-    println!("  read(path, options)   — the same, as in read('a.txt', {{'type': 'csv', 'delimiter': ';'}})");
-    println!("  stdin()               — read Ion or JSON from stdin");
-    println!("  exec(command)         — run `sh -c <command>`, read its stdout");
-    println!("  curl(url)             — HTTP GET, read the response body");
-    println!();
-    println!("Example: SELECT t.a, t.b FROM mem(100, 2) t LIMIT 5;");
+fn print_help(stdout: &mut dyn Write) -> std::io::Result<()> {
+    write!(
+        stdout,
+        r#"PartiQL REPL: available commands
+  .help         Show this help message
+  .tables       List the tables
+  .schema       Show the columns of every table; `.schema t` shows those of t
+  .graphs       Show the definition of every property graph
+  .budget       Show the graph work budget per statement; `.budget N` sets it,
+                up to the cap (--max-query-budget)
+  .match-work   Show the graph match limit per statement; `.match-work N` sets it,
+                up to its cap (--max-query-budget, but at least {DEFAULT_MAX_MATCH_WORK})
+  .graph        Show a property graph in the browser and light up what each query
+                matches; `.graph NAME` picks one, `.graph off` stops the page,
+                and `--no-open` only prints its address. A graph named off is "off"
+  .quit         Exit the REPL (alias: .exit)
+  .exit         Exit the REPL (alias: .quit)
+help, exit and quit work without the dot too, on a line of their own.
+
+To run a query, type any PartiQL statement ending in ';' and press Enter.
+Statements that write need a database file: CREATE TABLE t [AS (query)], INSERT INTO t,
+UPDATE t SET a = 1 [WHERE ...], DELETE FROM t [WHERE ...], DROP TABLE t, and CREATE
+and DROP PROPERTY GRAPH. UPDATE and DELETE without WHERE change every row.
+Several ';'-separated statements in one entry run in order; the first
+failing statement stops the rest of that entry. Ctrl-C stops the statement that
+runs, and what it wrote is undone.
+Available table functions:
+  mem(rows, cols)       — sequential integer data
+  read(path)            — read JSON, Ion, CSV or TSV from a file
+  read(path, options)   — the same, as in read('a.txt', {{'type': 'csv', 'delimiter': ';'}})
+  stdin()               — read Ion or JSON from stdin
+  exec(command)         — run `sh -c <command>`, read its stdout
+  curl(url)             — HTTP GET, read the response body
+
+Example: SELECT t.a, t.b FROM mem(100, 2) t LIMIT 5;
+"#
+    )
 }
 
 enum MetaOutcome {
@@ -766,10 +791,7 @@ fn handle_meta_command(
     let bare = words.clone().next().is_none();
     match first {
         ".quit" | ".exit" if bare => MetaOutcome::Quit,
-        ".help" if bare => {
-            print_help();
-            MetaOutcome::Handled
-        }
+        ".help" if bare => report(print_help(stdout).map_err(Into::into), stderr),
         ".graph" => {
             let rest = input.strip_prefix(first).unwrap_or_default();
             graph_command(session, viewer, rest, stdout, stderr)
@@ -847,7 +869,8 @@ fn report(result: Result<(), Box<dyn std::error::Error>>, stderr: &mut dyn Write
     match result {
         Ok(()) => MetaOutcome::Handled,
         Err(e) => {
-            let _ = writeln!(stderr, "Error: {e}");
+            note_if_nothing_reads(e.as_ref());
+            print_error(&format!("Error: {e}"), stderr);
             MetaOutcome::Failed
         }
     }
@@ -940,7 +963,7 @@ fn handle_entry_at(
     let outcome = match result {
         Ok(()) => EntryOutcome::Continue,
         Err(e) => {
-            let _ = writeln!(stderr, "{e}");
+            print_error(&e, stderr);
             EntryOutcome::Failed
         }
     };
@@ -1023,8 +1046,9 @@ fn run_repl(
                 let _ = line_editor.sync_history();
                 interrupt::reset();
                 match handle_entry(session, &mut viewer, &buffer, &mut stdout, &mut stderr) {
-                    EntryOutcome::Continue | EntryOutcome::Failed => {}
                     EntryOutcome::Quit => break,
+                    EntryOutcome::Failed if nothing_reads() => break,
+                    EntryOutcome::Continue | EntryOutcome::Failed => {}
                 }
             }
             Ok(Signal::CtrlC) => {
