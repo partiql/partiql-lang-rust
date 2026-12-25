@@ -45,7 +45,7 @@ use crate::row_codec::{
     serialize_name_row, take_array, take_byte, take_str, DeserializeError, GraphRead,
     MAX_CONTAINER_ELEMENTS, MAX_STRING_LEN, TAG_INTEGER, TAG_LIST, TAG_STRING, TAG_TUPLE,
 };
-use crate::session::graph_rows::{self, Panicked};
+use crate::session::graph_rows::{self, Bug};
 use crate::session::value::{row_to_columns, TOO_LARGE};
 use crate::session::GraphSettings;
 use crate::storage::{is_system_table, HeedDB, StorageError, PROPERTY_GRAPHS_DB};
@@ -838,7 +838,7 @@ fn build_one(
     // what comes first in the order of the rows, the end of the budget or a bad row, and threads
     // that stop early do not know that.
     let built = graph_rows::build(def, catalog, graphs.left(), graphs.build_threads());
-    let bug = |Panicked| in_graph(name, "building it failed: this is a bug in pqlite");
+    let bug = |Bug| in_graph(name, "building it failed: this is a bug in pqlite");
     if let Some(built) = built.map_err(bug)? {
         if graphs.charge_hit(built.units) {
             return Ok((built.graph, built.needed));

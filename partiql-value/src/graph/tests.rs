@@ -4,6 +4,7 @@ use ordered_float::OrderedFloat;
 use rust_decimal::Decimal;
 use std::cmp::Ordering;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
@@ -280,6 +281,119 @@ fn duplicate_labels_of_an_element_count_once() {
     );
 }
 
+/// An element's id, its labels as given, and the ids of an edge's ends.
+type Elem = (
+    &'static str,
+    Vec<&'static str>,
+    Option<(&'static str, &'static str)>,
+);
+/// Each element's id and label names, and each edge's ends, or the error.
+type Built = Result<
+    (
+        Vec<(String, Vec<String>)>,
+        Vec<(usize, usize, EdgeDirection)>,
+    ),
+    String,
+>;
+
+/// What a build of `elems` gives, by the plainest rules.
+fn plain_build(elems: &[Elem]) -> Built {
+    let nodes: Vec<&Elem> = elems.iter().filter(|e| e.2.is_none()).collect();
+    let edges: Vec<&Elem> = elems.iter().filter(|e| e.2.is_some()).collect();
+    let all: Vec<&Elem> = nodes.iter().chain(&edges).copied().collect();
+    for (i, (id, ..)) in all.iter().enumerate() {
+        if all[..i].iter().any(|(other, ..)| other == id) {
+            return Err(GraphBuildError::DuplicateId((*id).into()).to_string());
+        }
+    }
+    let mut ends = vec![];
+    for (edge, _, of_edge) in &edges {
+        let find = |end: &str| {
+            let at = nodes.iter().position(|(id, ..)| *id == end);
+            at.ok_or_else(|| {
+                let (edge, node) = ((*edge).into(), end.into());
+                GraphBuildError::UnknownEndpoint { edge, node }.to_string()
+            })
+        };
+        let (from, to) = of_edge.unwrap();
+        ends.push((find(from)?, find(to)?, D));
+    }
+    let labels = |given: &[&str]| -> Vec<String> {
+        let names: BTreeSet<&str> = given.iter().copied().collect();
+        names.into_iter().map(String::from).collect()
+    };
+    let elems = all
+        .iter()
+        .map(|(id, given, _)| (String::from(*id), labels(given)));
+    Ok((elems.collect(), ends))
+}
+
+#[test]
+fn elements_in_any_order_build_the_same_graph_or_error() {
+    const IDS: [&str; 12] = ["", "a", "b", "c", "d", "é", "f", "g", "h", "i", "j", "k"];
+    const LABELS: [&str; 4] = ["Z", "B", "", "A"];
+    let mut state = 1u64;
+    let mut next = |below: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) as usize % below
+    };
+    let (mut built, mut errors) = (0, BTreeSet::new());
+    for round in 0..4000 {
+        // Mostly different ids, so that many of the graphs are valid
+        let first = next(IDS.len());
+        let elems: Vec<Elem> = (0..next(9))
+            .map(|i| {
+                let id = if next(16) == 0 {
+                    next(IDS.len())
+                } else {
+                    (first + i) % IDS.len()
+                };
+                let labels = (0..next(4)).map(|_| LABELS[next(4)]).collect();
+                let mut end = || IDS[(first + next(5)) % IDS.len()];
+                let (from, to) = (end(), end());
+                (IDS[id], labels, (next(3) == 0).then_some((from, to)))
+            })
+            .collect();
+        let mut builder = GraphBuilder::new();
+        for (at, (id, labels, ends)) in elems.iter().enumerate() {
+            let payload = Some(Value::from(at as i64));
+            builder = match ends {
+                None => builder.node(*id, labels.iter().copied(), payload),
+                Some((from, to)) => {
+                    builder.edge(*id, *from, *to, labels.iter().copied(), payload, D)
+                }
+            };
+        }
+        let got: Built = builder.build().map_err(|e| e.to_string()).map(|g| {
+            let t = g.topology();
+            let all = (0..t.node_count() as u32)
+                .map(node)
+                .chain((0..t.edge_count() as u32).map(edge));
+            let all: Vec<_> = all
+                .map(|e| {
+                    let id = t.id(e).unwrap();
+                    // The payload is the element's position in `elems`
+                    let given = elems.iter().position(|(given, ..)| *given == id).unwrap();
+                    assert_eq!(g.payload(e), Some(&Value::from(given as i64)));
+                    (id.into(), t.label_names(e).map(String::from).collect())
+                })
+                .collect();
+            (all, ends(&g))
+        });
+        assert_eq!(got, plain_build(&elems), "round {round}: {elems:?}");
+        match got {
+            Ok(_) => built += 1,
+            Err(e) => {
+                errors.insert(e.split(' ').next().map(String::from));
+            }
+        }
+    }
+    assert!(built > 1000, "{built} valid graphs");
+    assert_eq!(errors.len(), 2, "{errors:?}");
+}
+
 #[test]
 fn ids_are_u32() {
     assert_eq!(std::mem::size_of::<GNodeId>(), 4);
@@ -290,80 +404,65 @@ fn ids_are_u32() {
 
 #[test]
 fn every_count_is_checked_against_the_limit() {
+    type Case = (fn() -> GraphBuilder, &'static str, u64);
     // Each graph has `count` of `what`, and fewer of every other count, so it builds at a limit
     // of `count` and fails at `count - 1` with `what`.
-    let cases: [(GraphBuilder, &str, u64); 6] = [
+    let cases: [Case; 6] = [
         (
-            GraphBuilder::new()
-                .node("a", NO_LABELS, None)
-                .node("b", NO_LABELS, None)
-                .node("c", NO_LABELS, None),
+            || {
+                GraphBuilder::new()
+                    .node("a", NO_LABELS, None)
+                    .node("b", NO_LABELS, None)
+                    .node("c", NO_LABELS, None)
+            },
             "elements",
             3,
         ),
         (
-            GraphBuilder::new().node("abcd", NO_LABELS, None),
+            || GraphBuilder::new().node("abcd", NO_LABELS, None),
             "bytes of element ids",
             4,
         ),
         // Two directed self-loops are 4 adjacency entries.
         (
-            GraphBuilder::new()
-                .node("a", NO_LABELS, None)
-                .edge("e", "a", "a", NO_LABELS, None, D)
-                .edge("f", "a", "a", NO_LABELS, None, D),
+            || {
+                GraphBuilder::new()
+                    .node("a", NO_LABELS, None)
+                    .edge("e", "a", "a", NO_LABELS, None, D)
+                    .edge("f", "a", "a", NO_LABELS, None, D)
+            },
             "adjacency entries",
             4,
         ),
         // Three labels on each of 2 entries.
         (
-            GraphBuilder::new().node("a", NO_LABELS, None).edge(
-                "e",
-                "a",
-                "a",
-                ["X", "Y", "Z"],
-                None,
-                D,
-            ),
+            || {
+                GraphBuilder::new().node("a", NO_LABELS, None).edge(
+                    "e",
+                    "a",
+                    "a",
+                    ["X", "Y", "Z"],
+                    None,
+                    D,
+                )
+            },
             "labeled adjacency entries",
             6,
         ),
         (
-            GraphBuilder::new().node("a", ["A", "B", "C", "D"], None),
+            || GraphBuilder::new().node("a", ["A", "B", "C", "D"], None),
             "element labels",
             4,
         ),
         (
-            GraphBuilder::new().node("a", ["abcde"], None),
+            || GraphBuilder::new().node("a", ["abcde"], None),
             "bytes of label names",
             5,
         ),
     ];
     for (builder, what, count) in cases {
-        // A build consumes its builder, so each try builds from a copy of the parts.
-        let GraphBuilder { nodes, edges } = builder;
-        let copy = |nodes: &[PendingNode<Value>], edges: &[PendingEdge<Value>]| {
-            let mut b = GraphBuilder::new();
-            for n in nodes {
-                b = b.node(n.id.clone(), n.labels.clone(), None);
-            }
-            for e in edges {
-                b = b.edge(
-                    e.id.clone(),
-                    e.from.clone(),
-                    e.to.clone(),
-                    e.labels.clone(),
-                    None,
-                    e.direction,
-                );
-            }
-            b
-        };
-        assert!(copy(&nodes, &edges).build_within(count).is_ok(), "{what}");
-        let err = copy(&nodes, &edges)
-            .build_within(count - 1)
-            .unwrap_err()
-            .to_string();
+        assert!(builder().build_within(count).is_ok(), "{what}");
+        let err = builder().build_within(count - 1).unwrap_err().to_string();
         assert_eq!(
             err,
             format!(

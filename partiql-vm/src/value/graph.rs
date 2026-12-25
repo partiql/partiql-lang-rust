@@ -111,18 +111,16 @@ impl VmGraph {
 
     fn try_convert<V>(
         topology: Arc<GraphTopology>,
-        payloads: impl Iterator<Item = Option<V>>,
+        payloads: impl ExactSizeIterator<Item = Option<V>>,
         convert: impl Fn(V) -> std::result::Result<ValueOwned, String>,
     ) -> Result<Arc<VmGraph>> {
-        let payloads = payloads
-            .enumerate()
-            .map(|(i, payload)| match payload {
-                None => Ok(None),
-                Some(v) => convert(v)
-                    .map(Some)
-                    .map_err(|why| payload_error(&topology, i, why)),
-            })
-            .collect::<Result<Box<[_]>>>()?;
+        // A `collect` of results does not know the length, so it takes up to twice the room
+        let mut converted = Vec::with_capacity(payloads.len());
+        for (i, payload) in payloads.enumerate() {
+            let payload = payload.map(&convert).transpose();
+            converted.push(payload.map_err(|why| payload_error(&topology, i, why))?);
+        }
+        let payloads = converted.into_boxed_slice();
         Ok(Arc::new(VmGraph {
             topology,
             payloads,
@@ -825,6 +823,17 @@ mod tests {
             .node("a", ["A"], payload)
             .build()
             .expect("a valid graph")
+    }
+
+    #[test]
+    fn payloads_are_one_per_element() {
+        let topology = || Arc::clone(one_node(None).topology());
+        let made = VmGraph::try_from_payloads(topology(), vec![Some(PayloadValue::NULL)]);
+        assert_eq!(made.expect("a graph").payloads.len(), 1);
+        for wrong in [vec![], vec![None, None]] {
+            let err = VmGraph::try_from_payloads(topology(), wrong).unwrap_err();
+            assert!(matches!(err, EngineError::IllegalState(_)), "{err}");
+        }
     }
 
     fn hash_of<T: Hash>(t: &T) -> u64 {
