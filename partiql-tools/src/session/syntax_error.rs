@@ -7,6 +7,7 @@ use partiql_common::syntax::location::{BytePosition, Location};
 use partiql_parser::{LexicalError, ParseError, ParserError};
 
 use crate::common::parse_statements;
+use crate::session::suggest::statement_form;
 
 /// The most characters of a source line to show, and how many of them may come before the spot.
 /// A longer line is cut, so that it stays on a screen and many errors on it stay short.
@@ -43,7 +44,10 @@ pub(super) fn syntax_errors(error: &ParserError<'_>) -> String {
     let shown = error.errors.iter().take(MAX_ERRORS);
     let mut texts: Vec<String> = shown.map(|e| describe(error.text, e)).collect();
     // The hint parses the text again, so only the first error gets one
-    if let Some(hint) = error.errors.first().and_then(|e| quote_hint(error.text, e)) {
+    let first = error.errors.first();
+    if let Some(hint) =
+        first.and_then(|e| form_hint(error.text, e).or_else(|| quote_hint(error.text, e)))
+    {
         texts[0].push_str(&hint);
     }
     match error.errors.len().saturating_sub(MAX_ERRORS) {
@@ -110,6 +114,16 @@ fn describe(text: &str, error: &ParseError<'_>) -> String {
     format!(
         "Parse error: line {line}, column {column}: {what}\n  {before}{shown}{after}\n  {indent}{underline}"
     )
+}
+
+/// The hint for a statement of another database's form, see [`statement_form`].
+fn form_hint(text: &str, error: &ParseError<'_>) -> Option<String> {
+    let ParseError::UnexpectedToken(token) = error else {
+        return None;
+    };
+    let span = bytes(&token.location);
+    let form = statement_form(text.get(..span.start)?, text.get(span)?)?;
+    Some(format!("\n  {}", printable(&form)))
 }
 
 /// The hint to quote the unexpected token, if it is a keyword and the parser takes a quoted name
@@ -238,6 +252,7 @@ mod tests {
             ("SELECT * FROM t, full outer JOIN u ON TRUE", "full"),
             ("SELECT * FROM t, CROSS JOIN u", "CROSS"),
             ("SELECT * FROM t, join u ON TRUE", "join"),
+            ("SELECT * FROM t WHERE LEFT JOIN u ON TRUE", "LEFT"),
             ("SELECT * FROM t, GROUP BY a", "GROUP"),
             ("SELECT 1 SELECT 2", "SELECT"),
             // What follows fails in the lexer, and in a check of the grammar

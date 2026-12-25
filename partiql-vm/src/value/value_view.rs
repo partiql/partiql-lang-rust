@@ -307,6 +307,7 @@ impl<'a> ValueView<'a> {
             }),
             None => match self.current {
                 ValueRef::Tuple(tuple_ref) => Ok(tuple_ref.fields.len()),
+                ValueRef::List(items) | ValueRef::Bag(items) => Ok(items.len()),
                 _ => Err(EngineError::TypeError(
                     "container_size only valid on containers".to_string(),
                 )),
