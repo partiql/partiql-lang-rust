@@ -159,7 +159,8 @@ pub(super) fn build_exec_context(
 
     if let Some(db) = db {
         let read = GraphRead::new(graphs.max_graph_bindings())
-            .with_cache(Arc::clone(graphs.graph_cache()));
+            .with_cache(Arc::clone(graphs.graph_cache()))
+            .with_build_threads(graphs.build_threads());
         let read = Arc::new(read);
         let scans = compiled.scans_for_catalog(catalog_id);
         let entries = scans.iter().map(|(_, entry, _)| entry).collect();
