@@ -573,9 +573,9 @@ impl Rows {
 pub(crate) struct RowBatch {
     /// Where the input goes on.
     pub(crate) ip: usize,
-    /// Set once no join can need rows kept any more: `BatchNext` then jumps to the input, which jumps back
-    /// here for each row.
-    pub(crate) body: Option<usize>,
+    /// Set to where the `BatchNext` is once no join can need rows kept any more: it then jumps to the
+    /// input, which jumps back behind it for each row.
+    pub(crate) head: Option<usize>,
     /// The input has given its last row.
     pub(crate) ended: bool,
     /// The error that ended the input, raised after the rows before it.
@@ -598,7 +598,7 @@ impl Default for RowBatch {
     fn default() -> Self {
         RowBatch {
             ip: 0,
-            body: None,
+            head: None,
             ended: false,
             error: None,
             pending: false,
@@ -617,7 +617,7 @@ impl RowBatch {
     pub(crate) fn restart(&mut self, ip: usize) {
         self.drop_rows();
         self.ip = ip;
-        self.body = None;
+        self.head = None;
         self.ended = false;
         self.error = None;
         self.pending = false;
@@ -627,7 +627,7 @@ impl RowBatch {
 
     /// Where the input goes on, if it is to run in the same dispatch loop as the rest of the query.
     pub(crate) fn passing(&self) -> Option<usize> {
-        (self.body.is_some() && !self.ended).then_some(self.ip)
+        (self.head.is_some() && !self.ended).then_some(self.ip)
     }
 
     /// The next batch is a few rows, unless one was before.

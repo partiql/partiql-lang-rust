@@ -1520,7 +1520,8 @@ impl<'a> Lowerer<'a> {
         };
         let resolver = scope_of(left.clone());
         // The left side's registers were assigned before the right side's
-        let is_left = |slot: &SlotId| join.left.registers().contains(slot);
+        let left_regs = join.left.registers();
+        let is_left = |slot: &SlotId| left_regs.contains(slot);
         let is_lateral = self.slots_read.borrow()[read_before..].iter().any(is_left);
         let on = join
             .on

@@ -24,7 +24,7 @@ const LINK_COST: usize = 2 * size_of::<Link>();
 /// One join of a FROM clause.
 #[derive(Debug, Clone)]
 pub(crate) struct RowJoinSite {
-    /// The routine that reads the other side, with a `RowJoinKeep` for each row.
+    /// The loop over the other side, with a `RowJoinKeep` for each row.
     pub(crate) entry: u32,
     /// Evaluates the key of the kept side's row, and the conditions before the equality that read only it.
     pub(crate) key: Routine,

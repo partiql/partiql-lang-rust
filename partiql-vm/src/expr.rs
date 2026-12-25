@@ -856,6 +856,11 @@ pub enum Inst {
         join: u16,
         target: u32,
     },
+    /// Jump if the loop over the other side of `join` runs to keep its rows, not to join them.
+    RowJoinPass {
+        join: u16,
+        target: u32,
+    },
     /// Keep the other side's row for `join`.
     RowJoinKeep {
         join: u16,
@@ -2272,6 +2277,7 @@ impl Program {
             | Inst::JoinRow { .. }
             | Inst::RowJoinStart { .. }
             | Inst::RowJoinNext { .. }
+            | Inst::RowJoinPass { .. }
             | Inst::RowJoinKeep { .. }
             | Inst::BatchReset { .. }
             | Inst::BatchNext { .. }

@@ -144,7 +144,12 @@ impl QueryIterator<'_> {
     ) -> Ran {
         self.vm.row_joins[j].running = running;
         self.vm.row_joins[j].full = false;
+        // The pass's scans must not free what the kept side's row reads
+        let floor = self.vm.banks[1].mark();
+        self.vm.scratch_floors.push(floor);
         let ran = self.run_or_undo(regs, site.entry, |vm| vm.row_joins[j].full);
+        self.vm.scratch_floors.pop();
+        self.vm.banks[1].rewind(floor);
         self.vm.row_joins[j].running = Use::Rows;
         ran
     }

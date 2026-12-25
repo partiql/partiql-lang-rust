@@ -315,7 +315,8 @@ impl QueryIterator<'_> {
                     return Ok(true);
                 }
                 if is_last {
-                    rows.body = Some(mem::replace(&mut self.vm.ip, rows.ip));
+                    // The dispatch loop is one past the `BatchNext`
+                    rows.head = Some(mem::replace(&mut self.vm.ip, rows.ip) - 1);
                     return Ok(true);
                 }
                 return self.batch_input(regs, b);

@@ -239,6 +239,7 @@ impl Asm {
                 | Inst::JoinRow { target: t, .. }
                 | Inst::BatchNext { target: t, .. }
                 | Inst::RowJoinStart { target: t, .. }
+                | Inst::RowJoinPass { target: t, .. }
                 | Inst::RowJoinNext { target: t, .. }
                 | Inst::SorterNext { target: t, .. } => *t = addr,
                 other => unreachable!("not a jump: {other:?}"),
@@ -698,9 +699,8 @@ impl<'q> Emitter<'q> {
     // Each side of a join is reopened for every row of the side it is nested in, so a
     // lateral right side (`FROM t, t.arr x`) sees the current left row.
     //
-    // TODO: a side that does not read the other side is recomputed on every pass. Memoize
-    // it instead: build it once per entry into the join, e.g. into a B-tree keyed on the ON
-    // equality (a `CreateBTree` / probe instruction pair), then replay or probe it. That
+    // TODO: in a FULL JOIN or a join without an equality, a side that does not read the other
+    // side is recomputed on every pass. Keep its rows instead, as `emit_candidates` does. That
     // also keeps nondeterministic or remote sources (`curl()`, `exec()`, plugins) from being re-read.
     fn emit_join(&mut self, join: &'q Join, row: Row<'_, 'q>) -> Result<()> {
         match join.kind {
@@ -835,56 +835,85 @@ impl<'q> Emitter<'q> {
     /// nested: for o in OTHER:
     ///             if ON: <row>
     ///   done:
+    ///
+    ///   PASS: [for o in OTHER: <key>; RowJoinKeep
+    ///          GraphYield]
+    /// ```
+    /// If `other` has a hash join too, the two loops over it are one, or code would double with each level of
+    /// nesting:
+    /// ```text
+    ///   PASS:
+    /// nested: for o in OTHER:
+    ///             RowJoinPass→keep
+    ///             if ON: <row>
+    ///   next:
+    ///         RowJoinPass→end; Jump done
+    ///    end: GraphYield
+    ///
+    ///   keep: <key>; RowJoinKeep; Jump next
     /// ```
     fn emit_candidates(&mut self, join: &'q Join, other: &'q Op, row: Row<'_, 'q>) -> Result<()> {
-        let done = self.asm.label();
-        if let Some(plan) = &join.hash {
-            let (head, nested) = (self.asm.label(), self.asm.label());
-            let (join_id, target) = (plan.id, 0);
-            self.asm.push_to(
-                Inst::RowJoinStart {
-                    join: join_id,
-                    target,
-                },
-                nested,
-            );
-            self.asm.bind(head);
-            self.asm.push_to(
-                Inst::RowJoinNext {
-                    join: join_id,
-                    target,
-                },
-                done,
-            );
-            self.emit_if(join.on.as_ref(), row)?;
-            self.asm.jump(head);
-            self.asm.bind(nested);
-            self.emit_row_join_site(plan, other)?;
+        let on = join.on.as_ref();
+        let Some(plan) = &join.hash else {
+            return self.emit_op(other, &mut |e| e.emit_if(on, row));
+        };
+        let (join, target) = (plan.id, 0);
+        let (head, nested, done) = (self.asm.label(), self.asm.label(), self.asm.label());
+        self.asm
+            .push_to(Inst::RowJoinStart { join, target }, nested);
+        self.asm.bind(head);
+        self.asm.push_to(Inst::RowJoinNext { join, target }, done);
+        self.emit_if(on, row)?;
+        self.asm.jump(head);
+
+        self.asm.bind(nested);
+        let pass = self.asm.label();
+        if has_hash_join(other) {
+            self.asm.bind(pass);
+            self.emit_op(other, &mut |e| {
+                let (keep, next) = (e.asm.label(), e.asm.label());
+                e.asm.push_to(Inst::RowJoinPass { join, target }, keep);
+                e.emit_if(on, row)?;
+                e.asm.bind(next);
+                let caller = e.asm.begin_routine(keep);
+                e.emit_keep(plan)?;
+                e.asm.jump(next);
+                e.asm.resume(caller);
+                Ok(())
+            })?;
+            let end = self.asm.label();
+            self.asm.push_to(Inst::RowJoinPass { join, target }, end);
+            self.asm.jump(done);
+            self.asm.bind(end);
+            self.asm.push(Inst::GraphYield);
+        } else {
+            self.emit_op(other, &mut |e| e.emit_if(on, row))?;
+            let caller = self.asm.begin_routine(pass);
+            self.emit_op(other, &mut |e| e.emit_keep(plan))?;
+            self.asm.push(Inst::GraphYield);
+            self.asm.resume(caller);
         }
-        self.emit_op(other, &mut |e| e.emit_if(join.on.as_ref(), row))?;
         self.asm.bind(done);
+        self.emit_row_join_site(plan, pass)
+    }
+
+    /// Keep the current row of the other side of `plan`.
+    fn emit_keep(&mut self, plan: &'q RowJoinPlan) -> Result<()> {
+        self.emit_join_side(&plan.other)?;
+        self.asm.push(Inst::RowJoinKeep { join: plan.id });
         Ok(())
     }
 
-    /// The routines of a hash join of a FROM clause: the key of the side it keeps, and a pass over `other`.
-    fn emit_row_join_site(&mut self, plan: &'q RowJoinPlan, other: &'q Op) -> Result<()> {
+    /// The site of a hash join of a FROM clause, whose pass over the other side starts at `pass`. A FULL JOIN
+    /// around it emits it twice, for the same state. The last one counts, which is right for both: they are the
+    /// same code, and one ends before the other starts.
+    fn emit_row_join_site(&mut self, plan: &'q RowJoinPlan, pass: Label) -> Result<()> {
         let key = Routine {
             entry: self.emit_graph_routine(&mut |e| e.emit_join_side(&plan.kept))?,
             result: plan.kept.reg,
         };
-        let entry = self.emit_graph_routine(&mut |e| {
-            // Its scans must not free what the kept side's row reads
-            e.asm.push(Inst::ScratchEnter);
-            e.emit_op(other, &mut |e| {
-                e.emit_join_side(&plan.other)?;
-                e.asm.push(Inst::RowJoinKeep { join: plan.id });
-                Ok(())
-            })?;
-            e.asm.push(Inst::ScratchLeave);
-            Ok(())
-        })?;
         self.row_joins[plan.id as usize] = Some(RowJoinSite {
-            entry,
+            entry: self.asm.export(pass)?,
             key,
             other_key: plan.other.reg,
             regs: plan.other_regs.clone(),
@@ -1749,6 +1778,16 @@ fn cursors(op: &Op) -> Vec<u16> {
         Op::Distinct(distinct) => cursors(&distinct.input),
         Op::SetOperator(set_op) => set_op.inputs.iter().flat_map(cursors).collect(),
         Op::Batch(batch) => cursors(&batch.input),
+    }
+}
+
+/// Whether a join in `op`, a part of a FROM clause, is a hash join.
+fn has_hash_join(op: &Op) -> bool {
+    match op {
+        Op::Join(join) => {
+            join.hash.is_some() || has_hash_join(&join.left) || has_hash_join(&join.right)
+        }
+        _ => false,
     }
 }
 

@@ -1153,6 +1153,12 @@ impl<'vm> QueryIterator<'vm> {
                     }
                 }
 
+                Inst::RowJoinPass { join, target } => {
+                    if self.vm.row_joins[*join as usize].running != Use::Rows {
+                        self.vm.ip = *target as usize;
+                    }
+                }
+
                 Inst::RowJoinKeep { join } => {
                     let room = self.vm.join_share;
                     let site = &compiled.program.joins.row_joins[*join as usize];
@@ -1180,19 +1186,19 @@ impl<'vm> QueryIterator<'vm> {
 
                 Inst::BatchYield { batch } => {
                     let rows = &mut self.vm.batches[*batch as usize];
-                    match rows.body {
-                        Some(body) => rows.ip = std::mem::replace(&mut self.vm.ip, body),
+                    match rows.head {
+                        Some(head) => rows.ip = std::mem::replace(&mut self.vm.ip, head + 1),
                         None => return Some(Ok(Exit::Yield)),
                     }
                 }
 
                 Inst::BatchEnd { batch } => {
                     let rows = &mut self.vm.batches[*batch as usize];
-                    match rows.body {
-                        // Back to the `BatchNext`, which ends the batch
-                        Some(body) => {
+                    match rows.head {
+                        // The `BatchNext` ends the batch
+                        Some(head) => {
                             rows.ended = true;
-                            self.vm.ip = body - 1;
+                            self.vm.ip = head;
                         }
                         None => return Some(Ok(Exit::BatchEnd)),
                     }

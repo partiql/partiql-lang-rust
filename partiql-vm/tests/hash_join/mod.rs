@@ -265,6 +265,7 @@ const FROM_QUERIES: &[&str] = &[
     "SELECT VALUE [t.id, r.id, s.id] FROM t LEFT JOIN r ON <on>t.k = r.k<no> LEFT JOIN s ON <on>s.v = r.v<no>",
     "SELECT VALUE [t.id, r.id, s.id] FROM t LEFT JOIN r ON <on>t.k = r.k<no> JOIN s ON <on>s.v = t.v<no> LIMIT 40",
     "SELECT VALUE [t.id, r.id, s.id] FROM t LEFT JOIN (r JOIN s ON <on>r.v = s.v<no>) ON <on>t.k = r.k<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t RIGHT JOIN r ON <on>t.k = r.k<no> RIGHT JOIN s ON <on>s.v = r.v AND s.id > t.v<no>",
     "SELECT VALUE [t.id, r.id, s.id] FROM (t LEFT JOIN r ON <on>t.k = r.k<no>) FULL JOIN s ON s.v = r.v",
     "SELECT VALUE [t.id, r.id, a.k] FROM t LEFT JOIN r ON <on>t.k = r.k<no>, r.arr AS a",
     "SELECT VALUE [t.id, a.k, i, r.id] FROM t, t.arr AS a AT i LEFT JOIN r ON <on>r.k = a.k<no>",
