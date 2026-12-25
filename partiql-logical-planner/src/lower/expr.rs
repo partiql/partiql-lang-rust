@@ -155,7 +155,11 @@ impl Lowerer<'_> {
     }
 
     fn lower_query_expr(&mut self, query: &Query, cx: Cx<'_>) -> Result<ValueExpr> {
-        let subquery = self.lower_subquery(query, cx.scope)?;
+        let outer = self.in_aggregate_clause;
+        self.in_aggregate_clause |= cx.aggregate_scope.is_some();
+        let subquery = self.lower_subquery(query, cx.scope);
+        self.in_aggregate_clause = outer;
+        let subquery = subquery?;
         // In a single-value position a SQL `SELECT` is coerced to its single value (spec section
         // 9.1); `SELECT VALUE` builds a collection.
         Ok(if cx.coerce && is_sql_select(query) {
@@ -537,19 +541,17 @@ impl Lowerer<'_> {
     /// `SELECT a, $__agg_1 FROM t GROUP BY a` with `$__agg_1 = SUM(b)` on the GROUP BY.
     fn lower_call_agg(&mut self, call: &CallAgg, cx: Cx<'_>) -> Result<ValueExpr> {
         // The argument is evaluated per input row: it sees the names from before GROUP BY,
-        // and no SELECT aliases. Every clause that can hold an aggregate (SELECT, HAVING,
-        // ORDER BY) must set `aggregate_scope` via `Cx::aggregates_over`; otherwise the
-        // `unwrap_or(cx.scope)` below falls back onto the post-GROUP BY scope and silently
-        // rebinds an unqualified argument to its group key -- the exact bug this scope split
-        // fixes. Assert the invariant so a future clause that forgets it fails loudly in
-        // tests instead of returning a wrong value with no error.
-        debug_assert!(
-            cx.aggregate_scope.is_some(),
-            "aggregate lowered in {:?} without a pre-GROUP-BY scope; call Cx::aggregates_over",
-            cx.clause,
-        );
+        // and no SELECT aliases. A clause that can hold an aggregate (SELECT, HAVING, ORDER BY)
+        // sets `aggregate_scope` via `Cx::aggregates_over`. It is unset everywhere else.
+        let Some(scope) = cx.aggregate_scope else {
+            return Err(AstTransformError::AggregateNotAllowed {
+                aggregate: quoted(&call.func_name),
+                place: cx.aggregate_place(self.in_aggregate_clause),
+            });
+        };
         let arg_cx = Cx {
-            scope: cx.aggregate_scope.unwrap_or(cx.scope),
+            scope,
+            clause: Clause::AggregateArgument,
             aggregate_scope: None,
             select_aliases: None,
             ..cx
