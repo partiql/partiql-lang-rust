@@ -162,6 +162,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-eval: an `EvalContext` that wraps another must pass on the new `EvalContext::session_binding` ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
 
 ### Added
+- partiql-eval, partiql-vm: text casts to `DATE`, `TIME`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`, as in `CAST('2020-01-02' AS DATE)`. Text that is not one is `MISSING`, or an error in strict mode ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
 - partiql-logical: `CallName::InRows` is `IN` over a SQL `SELECT` of several columns or of `*` ([#1011](https://github.com/partiql/partiql-lang-rust/pull/1011)).
 - partiql-tools (EXPERIMENTAL): `GraphSettings::build_threads`, `default_build_threads` and `MAX_GRAPH_BUILD_THREADS`, for the threads that build a property graph ([#1013](https://github.com/partiql/partiql-lang-rust/pull/1013)).
 - partiql-vm, partiql-value (EXPERIMENTAL): `VmGraph::try_from_payloads` takes `PayloadValue`s, and `TopologyBuilder` takes many `ElementIds` at once and has `reserve` and `edge_id` ([#1013](https://github.com/partiql/partiql-lang-rust/pull/1013)).

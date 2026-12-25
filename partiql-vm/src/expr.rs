@@ -3706,7 +3706,7 @@ pub(crate) fn lit_to_value(lit: &Lit) -> Result<ValueOwned> {
 /// A datetime literal's value in the VM's microseconds, its fraction of a second rounded to
 /// as many digits as it has (at most 6); `None` for one the VM can't hold (an offset with
 /// seconds).
-fn datetime_value(value: &partiql_value::DateTime) -> Option<ValueOwned> {
+pub(crate) fn datetime_value(value: &partiql_value::DateTime) -> Option<ValueOwned> {
     use crate::value::{Date, Offset, Time, Timestamp, MAX_PRECISION};
     use partiql_value::DateTime as D;
     // The digits a fraction of `nanos` has, written without trailing zeros.

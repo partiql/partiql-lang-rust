@@ -8,11 +8,12 @@
 pub type Cases = &'static [(&'static str, &'static str)];
 
 /// Every group of cases, by name.
-pub const ALL: [(&str, Cases); 7] = [
+pub const ALL: [(&str, Cases); 8] = [
     ("numbers", NUMBERS),
     ("booleans", BOOLEANS),
     ("strings", STRINGS),
     ("datetimes", DATETIMES),
+    ("text to datetimes", TEXT_TO_DATETIMES),
     ("null and missing", NULL_AND_MISSING),
     ("collections and structs", COLLECTIONS),
     ("any", ANY),
@@ -255,19 +256,94 @@ pub const DATETIMES: Cases = &[
     ),
     ("CAST(`2020-01-02T03:04:05Z` AS INT)", "MISSING"),
     ("CAST(`2020-01-02T03:04:05Z` AS BOOL)", "MISSING"),
-    // Text and numbers do not convert to datetimes.
-    ("CAST('2020-01-02' AS DATE)", "MISSING"),
+    // Numbers do not convert to datetimes.
     ("CAST(1 AS DATE)", "MISSING"),
-    ("CAST('03:04:05' AS TIME)", "MISSING"),
     ("CAST(true AS TIMESTAMP)", "MISSING"),
+];
+
+/// Text to a datetime: SQL:2023 part 2, 6.13 GR 14, 16, 18 and 19.
+pub const TEXT_TO_DATETIMES: Cases = &[
+    ("CAST(CAST('2020-02-29' AS DATE) AS STRING)", "'2020-02-29'"),
+    (
+        "CAST(CAST('  2020-02-29 ' AS DATE) AS STRING)",
+        "'2020-02-29'",
+    ),
+    (
+        "CAST('2020-02-29' AS DATE) < CAST('2020-03-01' AS DATE)",
+        "TRUE",
+    ),
+    ("CAST(CAST('03:04:05' AS TIME) AS STRING)", "'03:04:05'"),
+    (
+        "CAST(CAST(' 03:04:05.120 ' AS TIME) AS STRING)",
+        "'03:04:05.12'",
+    ),
+    (
+        "CAST(CAST('2020-01-02 03:04:05.12' AS TIMESTAMP) AS STRING)",
+        "'2020-01-02T03:04:05.12'",
+    ),
+    (
+        "CAST(CAST('2020-01-02 03:04:05.12+01:30' AS TIMESTAMP WITH TIME ZONE) AS STRING)",
+        "'2020-01-02T03:04:05.12+01:30'",
+    ),
+    // A target without a time zone keeps the local time.
+    (
+        "CAST(CAST('03:04:05+01:00' AS TIME) AS STRING)",
+        "'03:04:05'",
+    ),
+    (
+        "CAST(CAST('2020-01-02 03:04:05-01:00' AS TIMESTAMP) AS STRING)",
+        "'2020-01-02T03:04:05'",
+    ),
+    // Text without an offset is in UTC.
+    (
+        "CAST(CAST('2020-01-02 03:04:05' AS TIMESTAMP WITH TIME ZONE) AS STRING)",
+        "'2020-01-02T03:04:05Z'",
+    ),
+    // `T` and `Z`, as a cast to text writes them.
+    (
+        "CAST(CAST('2020-01-02T03:04:05Z' AS TIMESTAMP WITH TIME ZONE) AS STRING)",
+        "'2020-01-02T03:04:05Z'",
+    ),
+    (
+        "CAST(CAST('2020-01-02T03:04:05Z' AS TIMESTAMP) AS STRING)",
+        "'2020-01-02T03:04:05'",
+    ),
+    ("CAST(CAST('03:04:05Z' AS TIME) AS STRING)", "'03:04:05'"),
+    // Text that is not a date, or not one of the calendar
+    ("CAST('' AS DATE)", "MISSING"),
+    ("CAST('abc' AS DATE)", "MISSING"),
+    ("CAST('2023-02-29' AS DATE)", "MISSING"),
+    ("CAST('2023-13-01' AS DATE)", "MISSING"),
+    ("CAST('2023-1-1' AS DATE)", "MISSING"),
+    ("CAST('02020-01-01' AS DATE)", "MISSING"),
+    ("CAST('2020-01-02\t' AS DATE)", "MISSING"),
+    ("CAST('2020-01-02 03:04:05' AS DATE)", "MISSING"),
+    ("CAST('DATE ''2020-01-02''' AS DATE)", "MISSING"),
+    ("CAST('24:00:00' AS TIME)", "MISSING"),
+    ("CAST('03:60:00' AS TIME)", "MISSING"),
+    ("CAST('03:04:60' AS TIME)", "MISSING"),
+    ("CAST('03:04' AS TIME)", "MISSING"),
+    ("CAST('03:04:05.' AS TIME)", "MISSING"),
+    ("CAST('03:04:05+18:01' AS TIME)", "MISSING"),
+    ("CAST('03:04:05z' AS TIME)", "MISSING"),
+    ("CAST('2020-01-02 03:04:05' AS TIME)", "MISSING"),
+    ("CAST('2020-01-02' AS TIMESTAMP)", "MISSING"),
+    ("CAST('2020-01-02 ' AS TIMESTAMP)", "MISSING"),
+    ("CAST('2020-01-02  03:04:05' AS TIMESTAMP)", "MISSING"),
+    ("CAST('2020-01-02t03:04:05' AS TIMESTAMP)", "MISSING"),
+    ("CAST('2020-02-30 03:04:05' AS TIMESTAMP)", "MISSING"),
+    ("CAST('2020-01-0\u{e9} 3:04:05' AS TIMESTAMP)", "MISSING"),
 ];
 
 pub const NULL_AND_MISSING: Cases = &[
     ("CAST(NULL AS INT)", "NULL"),
     ("CAST(NULL AS VARCHAR(3))", "NULL"),
     ("CAST(NULL AS ANY)", "NULL"),
+    ("CAST(NULL AS DATE)", "NULL"),
+    ("CAST(NULL AS TIMESTAMP WITH TIME ZONE)", "NULL"),
     ("CAST(MISSING AS INT)", "MISSING"),
     ("CAST(MISSING AS STRING)", "MISSING"),
+    ("CAST(MISSING AS TIME)", "MISSING"),
 ];
 
 pub const COLLECTIONS: Cases = &[

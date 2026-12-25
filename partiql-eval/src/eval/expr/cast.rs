@@ -28,7 +28,8 @@
 //!   implementation-defined choice: it is the default length of both types in the reference
 //!   typing results.
 //! - to `DATE`, `TIME`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`: a datetime that has the
-//!   parts of the target (a date as the midnight that starts it); text does not convert.
+//!   parts of the target (a date as the midnight that starts it); text that is a date, a time or
+//!   a timestamp, as described below.
 //! - to `LIST` and `BAG`: a list or a bag; to `STRUCT` and `TUPLE`: a struct.
 //!
 //! SQL leaves casts between zoned and unzoned datetimes to the implementation (using the
@@ -40,6 +41,21 @@
 //! - a zoned datetime to text keeps its offset (`2020-01-02T03:04:05+01:00`). This differs on
 //!   purpose from the reference, which writes the local date and time only: the text then
 //!   names one instant.
+//!
+//! Text casts to a datetime by SQL:2023 part 2, 6.13 GR 14, 16, 18 and 19: the spaces around it are
+//! trimmed, and it is what the quotes of a literal of the target type can hold, `YYYY-MM-DD`,
+//! `hh:mm:ss[.f]` or both with a space between, where a time may have an offset. Text that is not
+//! one, such as `'2023-02-29'`, does not convert (22007 in SQL). These are choices made here:
+//! - `T` is accepted between the date and the time, and `Z` for `+00:00`. SQL has neither, but a
+//!   datetime cast to text has both, so the text casts back.
+//! - The fraction of a second is kept to nanoseconds, and later digits are dropped. `partiql-vm`
+//!   rounds it to microseconds. SQL leaves the rounding to the implementation (IA002). By 6.1 SR
+//!   38, a `TIME` without a precision has no fraction and a `TIMESTAMP` has 6 digits, but these
+//!   types keep the fraction in every cast here.
+//! - An offset is dropped for a target without a time zone, which keeps the local time (GR 16 c
+//!   and 18 f). A `TIMESTAMP WITH TIME ZONE` from text without an offset takes it as UTC, since
+//!   there is no session time zone (GR 19 e).
+//! - A whole literal as text, `'DATE ''2020-01-02'''`, does not convert.
 //!
 //! Text reads as a number as Ion number text, with leading zeros allowed, after Ion's white space
 //! around it (as for a boolean) is trimmed: an optional sign;
@@ -57,7 +73,7 @@ use partiql_json::{feature, JsonError};
 
 use partiql_logical::Type;
 use partiql_value::datum::{DatumLower, RefTupleView};
-use partiql_value::{Bag, DateTime, List, Value};
+use partiql_value::{Bag, DateTime, List, TextForm, Value};
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::{Decimal, RoundingStrategy};
 use std::borrow::Cow;
@@ -182,6 +198,21 @@ fn cast(value: &Value, t: &Type) -> Result<Value, String> {
         _ => {}
     }
     let fail = || Err(format!("{} does not convert", kind(value)));
+    if let Value::String(s) = value {
+        let s = s.trim_matches(' ');
+        let datetime = match t {
+            Type::DateType => Some(DateTime::parse_date(s)),
+            Type::TimeType => Some(DateTime::parse_time(s, TextForm::Cast)),
+            Type::TimestampType | Type::ZonedTimestampType => {
+                Some(DateTime::parse_timestamp(s, TextForm::Cast))
+            }
+            _ => None,
+        };
+        if let Some(datetime) = datetime {
+            // The datetime casts on, to drop or add the time zone
+            return datetime.map_or_else(fail, |datetime| cast(&datetime.into(), t));
+        }
+    }
     match t {
         Type::AnyType => Ok(value.clone()),
         Type::BooleanType => match value {
@@ -836,10 +867,26 @@ mod tests {
             (date(), Type::TimeType),
             (time(), Type::TimestampType),
             (date(), Type::Integer8Type),
-            (Value::from("2020-01-02"), Type::DateType),
+            (Value::from("2020-13-02"), Type::DateType),
         ] {
             assert!(cast(&v, &t).is_err(), "{v:?} to {t:?}");
         }
+    }
+
+    #[test]
+    fn fraction_of_text() {
+        let text = |s: &str| {
+            let time = cast(&Value::from(s), &Type::TimeType).expect("casts");
+            cast(&time, &Type::StringType).expect("casts")
+        };
+        assert_eq!(
+            text("03:04:05.123456789"),
+            Value::from("03:04:05.123456789")
+        );
+        assert_eq!(
+            text("23:59:59.9999999999"),
+            Value::from("23:59:59.999999999")
+        );
     }
 
     #[test]
