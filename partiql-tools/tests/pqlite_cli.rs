@@ -2346,6 +2346,23 @@ fn errors_say_what_to_change() {
              as in 1 + 1\n",
         ),
         (
+            "SELECT * FROM persn WHERE EXISTS (SELECT 1)",
+            "Error: 'persn' is not a table, property graph or variable here. Did you mean person?\n\
+             Error: SELECT needs a FROM clause. To compute a value, write the expression alone, \
+             as in 1 + 1\n",
+        ),
+        (
+            "SELECT p.id, COUNT(*) FROM person AS p",
+            "Compile error: unsupported expression: unresolved variable p. In a query with an \
+             aggregate or GROUP BY, a column outside an aggregate must be in GROUP BY\n",
+        ),
+        ("INSERT INTO socal << 1 >>", "Error: table not found: socal\n"),
+        (
+            "help",
+            "Error: 'help' is not a table, property graph or variable here. In the REPL, the \
+             command is .help\n",
+        ),
+        (
             "SELECT * FROM read('nope.json')",
             "Execution error: read `nope.json`: cannot open: No such file or directory (os error 2)\n",
         ),
@@ -2457,6 +2474,11 @@ fn scripts_run_from_a_file_and_from_stdin() {
     let (code, out, err) = run_in(dir.path(), &open, "SELECT * FROM ghost;\n.budget\n");
     assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
     assert!(err.contains("Table 'ghost' not found"), "{err}");
+    // A setting that does not take effect stops the script too, before a query runs without it
+    for bad in [".budget abc", ".match-work 999999999999", ".match-wrk 5"] {
+        let (code, out, err) = run_in(dir.path(), &open, &format!("{bad}\nSELECT * FROM t;"));
+        assert_eq!((code, out.as_str()), (Some(1), ""), "{bad}: {err}");
+    }
     let (code, _, err) = run_in(dir.path(), &["exec", "--file", "none.sql"], "");
     assert_eq!(code, Some(1));
     assert!(err.starts_with("Error: could not read none.sql: "), "{err}");

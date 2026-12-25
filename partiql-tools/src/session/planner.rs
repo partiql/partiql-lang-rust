@@ -4,10 +4,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use partiql_ast::ast;
 use partiql_common::catalog::CatalogId;
+use partiql_common::quote::quoted_name;
 use partiql_vm::value::{RowShape, Shape};
-use partiql_vm::EvaluationMode;
 use partiql_vm::{CompilationContext, ExecutionCatalog, ExecutionContext, PlanCompiler};
+use partiql_vm::{EngineError, EvaluationMode};
 
 use crate::catalog::{HeedCompilationCatalog, HeedExecutionCatalog};
 use crate::common;
@@ -65,6 +67,7 @@ impl partiql_vm::CompilationCatalog for CombinedCatalog {
 /// CatalogId is reused by the matching ExecutionCatalog.
 pub(super) fn build_compiled(
     logical: &partiql_logical::LogicalPlan<partiql_logical::BindingsOp>,
+    statement: &ast::Statement,
     debug: &DebugFlags,
     db: Option<Arc<HeedDB>>,
     capture: &mut DebugCapture,
@@ -97,19 +100,31 @@ pub(super) fn build_compiled(
     if let Some(name) = first_unresolved {
         let hint = suggest::table_or_graph(db.as_deref(), &name);
         // Such a name fails to compile where it could be a graph or a variable too
-        let what = match &compiled {
-            Ok(_) => format!("Table '{name}' not found"),
-            Err(_) => format!("'{name}' is not a table, property graph or variable here"),
-        };
-        return Err(format!("Error: {what}{hint}").into());
+        let unknown = format!("'{name}' is not a table, property graph or variable here{hint}");
+        return Err(match &compiled {
+            Ok(_) => format!("Error: Table '{name}' not found{hint}"),
+            Err(e) if is_about(e, &name) => format!("Error: {unknown}"),
+            Err(e) => format!("Error: {unknown}\n{}", suggest::compile_error(e, statement)),
+        }
+        .into());
     }
-    let compiled = compiled.map_err(|e| format!("Compile error: {}", engine_error(&e)))?;
+    let compiled = compiled.map_err(|e| suggest::compile_error(&e, statement))?;
 
     if debug.program {
         capture.program = Some(format!("[Program]\n{}", compiled));
     }
 
     Ok((compiled, catalog_id))
+}
+
+/// Whether `error` only says that the compiler does not know `name`.
+fn is_about(error: &EngineError, name: &str) -> bool {
+    match error {
+        EngineError::UnsupportedExpr(e) => e
+            .strip_prefix("unresolved variable ")
+            .is_some_and(|unknown| unknown == name || unknown == quoted_name(name)),
+        _ => false,
+    }
 }
 
 /// The Heed catalog is `prepare()`-d from `compiled` before being boxed so
@@ -180,6 +195,7 @@ pub(super) enum BagSource {
 /// start instant so the caller can finish timing after its own write + commit.
 pub(super) fn drain_source_rows(
     query: &partiql_logical::LogicalPlan<partiql_logical::BindingsOp>,
+    statement: &ast::Statement,
     bag: BagSource,
     debug: &DebugFlags,
     graphs: &GraphSettings,
@@ -187,7 +203,8 @@ pub(super) fn drain_source_rows(
     capture: &mut DebugCapture,
 ) -> Result<DrainedSource, Box<dyn std::error::Error>> {
     let compile_start = Instant::now();
-    let (compiled, catalog_id) = build_compiled(query, debug, Some(Arc::clone(db)), capture)?;
+    let (compiled, catalog_id) =
+        build_compiled(query, statement, debug, Some(Arc::clone(db)), capture)?;
     let compile_time = compile_start.elapsed();
 
     let exec_start = Instant::now();
@@ -214,7 +231,7 @@ pub(super) fn drain_source_rows(
     match vm.execute() {
         Ok(partiql_vm::ExecutionResult::Query(mut source)) => {
             while let Some(r) = source.next() {
-                interrupt::check()?;
+                interrupt::check().map_err(|e| engine_error(&e))?;
                 let row =
                     r.map_err(|e| format!("Error: {}", StorageError::Execution(engine_error(&e))))?;
                 let codec_error = |e| format!("Error: {}", StorageError::Codec(format!("{e}")));

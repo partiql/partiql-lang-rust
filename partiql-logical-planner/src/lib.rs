@@ -24,8 +24,6 @@ pub struct LogicalPlanner<'c> {
     var_resolution: VarRefResolution,
 }
 
-/// The uniform "DDL not yet lowerable" error, shared by every DDL-rejection site.
-#[inline]
 /// The query in `query`, if `query` is only a query in parentheses: an INSERT stores the same rows
 /// for both. In an expression, a query in parentheses is one value instead.
 fn without_parentheses(mut query: &ast::AstNode<ast::Query>) -> &ast::AstNode<ast::Query> {
@@ -42,6 +40,8 @@ fn without_parentheses(mut query: &ast::AstNode<ast::Query>) -> &ast::AstNode<as
     query
 }
 
+/// The uniform "DDL not yet lowerable" error, shared by every DDL-rejection site.
+#[inline]
 fn ddl_not_yet_implemented() -> AstTransformationError {
     AstTransformationError {
         errors: vec![AstTransformError::NotYetImplemented(

@@ -153,7 +153,8 @@ A single statement prints only the `Total Timing:` line.
 .quit             (alias .exit)
 ```
 
-`help`, `exit` and `quit` work without the dot too. Ctrl-C stops the statement that runs. What it
+`help`, `exit` and `quit` on a line of their own work without the dot too. With a `;`, as in `help;`,
+the word is a query that reads the table of that name. Ctrl-C stops the statement that runs. What it
 wrote is undone, and the session goes on. It takes effect at the next row the statement reads, so a
 statement that works on one row for long goes on until a second Ctrl-C, which ends pqlite. LMDB
 undoes an unfinished write then too.

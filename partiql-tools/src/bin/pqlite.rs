@@ -380,9 +380,10 @@ impl Prompt for PqlitePrompt {
     }
 }
 
-/// The meta-command that `entry` is without its dot, as a new user types `help` or `exit;`.
+/// The meta-command that `entry` is without its dot, as a new user types `help`. With a `;` the word
+/// is a query, which reads the table of that name.
 fn undotted_command(entry: &str) -> Option<&'static str> {
-    let word = normalize_query(entry);
+    let word = entry.trim();
     [".help", ".exit", ".quit"]
         .into_iter()
         .find(|command| command[1..].eq_ignore_ascii_case(word))
@@ -469,6 +470,8 @@ fn print_help() {
 
 enum MetaOutcome {
     Handled,
+    /// The command did nothing, and its error is written.
+    Failed,
     Quit,
 }
 
@@ -521,6 +524,7 @@ fn handle_meta_command(
                 }
                 Err(e) => {
                     let _ = writeln!(stderr, "{e}");
+                    return MetaOutcome::Failed;
                 }
             }
             MetaOutcome::Handled
@@ -538,13 +542,17 @@ fn handle_meta_command(
                 }
                 Err(e) => {
                     let _ = writeln!(stderr, "{e}");
+                    return MetaOutcome::Failed;
                 }
             }
             MetaOutcome::Handled
         }
         _ => {
-            println!("Unrecognized command. Type .help for a list of commands.");
-            MetaOutcome::Handled
+            let _ = writeln!(
+                stderr,
+                "Unrecognized command {first}. Type .help for a list of commands."
+            );
+            MetaOutcome::Failed
         }
     }
 }
@@ -578,6 +586,7 @@ fn handle_entry(
     if trimmed.starts_with('.') {
         return match handle_meta_command(session, trimmed, stdout, stderr) {
             MetaOutcome::Handled => EntryOutcome::Continue,
+            MetaOutcome::Failed => EntryOutcome::Failed,
             MetaOutcome::Quit => EntryOutcome::Quit,
         };
     }
@@ -593,10 +602,7 @@ fn handle_entry(
     let Err(e) = result else {
         return EntryOutcome::Continue;
     };
-    let _ = match interrupt::requested() {
-        true => writeln!(stderr, "Interrupted. The statement changed nothing"),
-        false => writeln!(stderr, "{e}"),
-    };
+    let _ = writeln!(stderr, "{e}");
     EntryOutcome::Failed
 }
 
@@ -709,7 +715,8 @@ mod tests {
         for entry in [".quit now", ".exit 1", ".help foo"] {
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let outcome = handle_entry(&mut session, entry, &mut out, &mut err);
-            assert!(matches!(outcome, EntryOutcome::Continue), "{entry}");
+            assert!(matches!(outcome, EntryOutcome::Failed), "{entry}");
+            assert!(err.starts_with(b"Unrecognized command"), "{entry}");
         }
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let outcome = handle_entry(&mut session, ".quit", &mut out, &mut err);
@@ -800,12 +807,18 @@ mod tests {
     #[test]
     fn help_and_exit_work_without_a_dot() {
         let mut session = PqliteSession::open_without_db(DebugFlags::default());
-        for word in ["exit", "QUIT;", " quit ;"] {
+        for word in ["exit", "QUIT", " quit "] {
             assert!(complete(word), "{word}");
             let outcome = handle_entry(&mut session, word, &mut Vec::new(), &mut Vec::new());
             assert!(matches!(outcome, EntryOutcome::Quit), "{word}");
         }
         assert!(complete("help") && !complete("SELECT help") && !complete("SELECT 1 AS\nexit"));
+        // A query that reads a table named exit
+        let mut err = Vec::new();
+        let outcome = handle_entry(&mut session, "exit;", &mut Vec::new(), &mut err);
+        assert!(matches!(outcome, EntryOutcome::Failed));
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("the command is .exit"), "{err}");
     }
 
     #[test]

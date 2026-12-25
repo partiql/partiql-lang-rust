@@ -25,6 +25,8 @@ fn ctrl_c_undoes_the_running_write_and_keeps_the_session() {
     let dir = tempfile::tempdir().unwrap();
     let session = PqliteSession::open(&dir.path().join("t.pqlite"), DebugFlags::default()).unwrap();
     run(&session, "CREATE TABLE t AS (SELECT * FROM mem(3, 1))").unwrap();
+    // The second call must not make the first Ctrl-C end the process
+    interrupt::listen().unwrap();
     interrupt::listen().unwrap();
 
     // Each of these reads more rows than it could in a day

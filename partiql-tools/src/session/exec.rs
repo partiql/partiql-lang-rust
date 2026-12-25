@@ -13,6 +13,7 @@ use partiql_ast_passes::error::{AstTransformError, AstTransformationError};
 use partiql_common::quote::quoted_name;
 use partiql_logical::{BindingsOp, LogicalPlan, LogicalStatement, PropertyGraphDef};
 use partiql_vm::value::{RegisterReader, Shape};
+use partiql_vm::EngineError;
 
 use crate::common;
 use crate::interrupt;
@@ -25,7 +26,7 @@ use crate::session::property_graph;
 use crate::session::suggest;
 use crate::session::syntax_error::syntax_errors;
 use crate::session::GraphSettings;
-use crate::storage::{self, HeedDB, StorageError};
+use crate::storage::{self, HeedDB, StorageError, TableWriter};
 
 /// Result of dispatching a statement. Queries hand back a `QueryHandle` so the
 /// caller can drain rows on its own terms; non-query statements are already
@@ -300,9 +301,13 @@ fn compile_query(
     ctx: &mut StatementCtx<'_>,
 ) -> Result<QueryHandle, Box<dyn std::error::Error>> {
     let compile_start = Instant::now();
-    let (compiled, catalog_id) =
-        planner::build_compiled(&plan, ctx.debug, ctx.db.cloned(), ctx.capture)
-            .map_err(|e| compile_error(e, ctx.stmt))?;
+    let (compiled, catalog_id) = planner::build_compiled(
+        &plan,
+        &ctx.stmt.node,
+        ctx.debug,
+        ctx.db.cloned(),
+        ctx.capture,
+    )?;
     let exec_context =
         planner::build_exec_context(ctx.db.cloned(), catalog_id, &compiled, ctx.graphs)?;
     let vm = partiql_vm::PartiQLVM::new(compiled, &exec_context)
@@ -342,13 +347,13 @@ fn exec_ctas(
 
     let (rows, compile_time, exec_start, schema) = planner::drain_source_rows(
         &query,
+        &ctx.stmt.node,
         BagSource::Value,
         ctx.debug,
         ctx.graphs,
         db,
         ctx.capture,
-    )
-    .map_err(|e| compile_error(e, ctx.stmt))?;
+    )?;
     if schema > 0 {
         crate::session::bootstrap::require_schema(db, schema)?;
     }
@@ -357,12 +362,7 @@ fn exec_ctas(
         let mut writer = db
             .create_table(&key, &tables_value)
             .map_err(|e| format!("Error: {}", e))?;
-        for encoded in &rows {
-            interrupt::check()?;
-            writer
-                .push_row(encoded)
-                .map_err(|e| format!("Error: {}", e))?;
-        }
+        push_rows(&mut writer, &rows, interrupt::check)?;
         writer.commit().map_err(|e| format!("Error: {}", e))?
     };
     // The write is counted, so the table's decoded stored graphs are already unreachable; clearing
@@ -391,16 +391,20 @@ fn lower_error(e: &AstTransformationError) -> String {
     format!("Lower error: {}", errors.join("; "))
 }
 
-/// `error` from compiling `stmt`. The planner takes a SELECT without FROM, and the compiler then
-/// finds an operator with no input.
-fn compile_error(
-    error: Box<dyn std::error::Error>,
-    stmt: &ast::AstNode<ast::Statement>,
-) -> Box<dyn std::error::Error> {
-    match suggest::select_without_from(&stmt.node) {
-        true => suggest::SELECT_WITHOUT_FROM.into(),
-        false => error,
+/// Writes `rows`, unless `check` fails before one of them. The caller then drops the writer, which
+/// undoes the rows before it.
+fn push_rows(
+    writer: &mut TableWriter<'_>,
+    rows: &[Vec<u8>],
+    mut check: impl FnMut() -> Result<(), EngineError>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for encoded in rows {
+        check().map_err(|e| engine_error(&e))?;
+        writer
+            .push_row(encoded)
+            .map_err(|e| format!("Error: {e}"))?;
     }
+    Ok(())
 }
 
 fn exec_insert(
@@ -426,13 +430,13 @@ fn exec_insert(
 
     let (rows, compile_time, exec_start, schema) = planner::drain_source_rows(
         &query,
+        &ctx.stmt.node,
         BagSource::Rows,
         ctx.debug,
         ctx.graphs,
         db,
         ctx.capture,
-    )
-    .map_err(|e| compile_error(e, ctx.stmt))?;
+    )?;
     if schema > 0 {
         crate::session::bootstrap::require_schema(db, schema)?;
     }
@@ -444,17 +448,12 @@ fn exec_insert(
     {
         let mut writer = db.open_table_for_append(&key).map_err(|e| {
             let hint = match &e {
-                StorageError::TableMissing(name) => suggest::table_or_graph(Some(db), name),
+                StorageError::TableMissing(name) => suggest::table(db, name),
                 _ => String::new(),
             };
             format!("Error: {e}{hint}")
         })?;
-        for encoded in &rows {
-            interrupt::check()?;
-            writer
-                .push_row(encoded)
-                .map_err(|e| format!("Error: {}", e))?;
-        }
+        push_rows(&mut writer, &rows, interrupt::check)?;
         writer.commit().map_err(|e| format!("Error: {}", e))?;
     }
     // The write is counted, so the table's decoded stored graphs are already unreachable; clearing
@@ -538,4 +537,35 @@ fn exec_drop_property_graph(
         timing: ctx.timing(Duration::ZERO, exec_time),
         debug: std::mem::take(ctx.capture),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ctrl-C while a statement writes undoes the rows it wrote, and the next write can start.
+    #[test]
+    fn a_stop_between_two_rows_undoes_the_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.pqlite");
+        let db = crate::session::bootstrap::open_and_bootstrap(&path, 1 << 30).unwrap();
+        db.inject_table_for_tests("t");
+        let rows = vec![vec![0; 8]; 3];
+        for stop_before in [0, 2] {
+            let mut writer = db.open_table_for_append("t").unwrap();
+            let mut left = stop_before;
+            let stopped = push_rows(&mut writer, &rows, || {
+                if left == 0 {
+                    return Err(EngineError::ReaderError("interrupted".to_string()));
+                }
+                left -= 1;
+                Ok(())
+            });
+            assert_eq!(stopped.unwrap_err().to_string(), "interrupted");
+            drop(writer);
+            let txn = db.read_txn().unwrap();
+            let rows = db.open_table(&txn, "t").unwrap().len(&txn).unwrap();
+            assert_eq!(rows, 0, "after {stop_before} rows");
+        }
+    }
 }

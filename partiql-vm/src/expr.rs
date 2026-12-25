@@ -7,6 +7,7 @@ use crate::json;
 use crate::overlaps;
 use crate::source::api::matches_any_case;
 use crate::value::{variant, ValueOwned, ValueRef};
+use partiql_common::quote::quoted_name;
 use partiql_json::{feature, JsonError};
 use partiql_logical::{
     BinaryOp, CallExpr, CallName, DBRef, JsonExpr, Lit, PathComponent, Type, ValueExpr, VarRefType,
@@ -3251,18 +3252,11 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
             .or_else(|| self.global(&global_ref(expr)?))
             .ok_or_else(|| {
                 let name = match name {
-                    BindingsName::CaseSensitive(name) => format!("\"{name}\""),
+                    BindingsName::CaseSensitive(name) => quoted_name(name),
                     BindingsName::CaseInsensitive(name) => name.to_string(),
                     other => format!("{other:?}"),
                 };
-                EngineError::UnsupportedExpr(match scope {
-                    // The planner found the variable, so a GROUP BY or an aggregate has hidden it
-                    VarRefType::Local => format!(
-                        "unresolved variable {name}: in a query with an aggregate or GROUP BY, a \
-                         column outside an aggregate must be in GROUP BY"
-                    ),
-                    _ => format!("unresolved variable {name}"),
-                })
+                EngineError::UnsupportedExpr(format!("unresolved variable {name}"))
             })
     }
 
