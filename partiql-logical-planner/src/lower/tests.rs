@@ -730,6 +730,7 @@ fn test_update_targets_may_not_overlap() {
         ("a[1] = 1, a[2] = 2", false),
         ("a.b = 1, a.c = 2, b.b = 3", false),
         ("a.b = 1, a['B'] = 2", true),
+        ("\"Stra\u{df}e\" = 1, STRASSE = 2", true),
     ] {
         let lowered = lower_dml(&format!("UPDATE t SET {targets}"));
         match overlap {
@@ -737,6 +738,35 @@ fn test_update_targets_may_not_overlap() {
             false => assert!(lowered.is_ok(), "{targets}: {lowered:?}"),
         }
     }
+}
+
+#[test]
+fn test_update_has_a_limit_of_assignments() {
+    let update = |n: usize| {
+        let assignments: Vec<String> = (0..n).map(|i| format!("a{i} = 1")).collect();
+        lower_dml(&format!("UPDATE t SET {}", assignments.join(", ")))
+    };
+    assert!(update(1023).is_ok());
+    let error = update(1024).expect_err("too many");
+    assert!(
+        error.contains("SET has 1024 assignments, more than 1023"),
+        "{error}"
+    );
+}
+
+#[test]
+fn test_drop_table_is_restrict() {
+    for sql in ["DROP TABLE t", "DROP TABLE t RESTRICT"] {
+        let expected = logical::LogicalStatement::DropTable {
+            table_name: BindingsName::CaseInsensitive("t".into()),
+        };
+        assert_eq!(lower_dml(sql), Ok(expected), "{sql}");
+    }
+    let error = lower_dml("DROP TABLE t CASCADE").expect_err("CASCADE");
+    assert!(
+        error.contains("Not yet implemented: DROP TABLE ... CASCADE"),
+        "{error}"
+    );
 }
 
 #[test]

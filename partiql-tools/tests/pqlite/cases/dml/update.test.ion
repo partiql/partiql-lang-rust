@@ -218,6 +218,13 @@
   expect: { affected_rows: 1 }
 }
 
+{
+  sql: '''
+    SELECT VALUE d.n FROM deep AS d
+  ''',
+  expect: $bag::[{ k: 1, s: "text", bag: $bag::[1], 'null': null, K: 2 }]
+}
+
 // All rows or none
 {
   sql: '''

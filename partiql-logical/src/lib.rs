@@ -531,6 +531,9 @@ pub enum LogicalStatement {
     CreatePropertyGraph(Box<PropertyGraphDef>),
     /// `DROP PROPERTY GRAPH <name> RESTRICT` (SQL/PGQ §11.27).
     DropPropertyGraph { name: BindingsName<'static> },
+    /// `DROP TABLE <name> [RESTRICT]`. A consumer refuses it while something reads the table, such as
+    /// a property graph.
+    DropTable { table_name: BindingsName<'static> },
 }
 
 /// What one assignment of an `UPDATE` changes: an attribute of the row, or a value inside it.
@@ -542,13 +545,13 @@ pub struct UpdateTarget {
     pub steps: Vec<UpdateStep>,
 }
 
-/// As a statement writes it, with every name quoted: `"a"."b"[0]`.
+/// As a statement writes it, a quoted name in quotes and an unquoted one bare: `a."B"[0]`.
 impl Display for UpdateTarget {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let text = |name: &BindingsName<'_>| match name {
             BindingsName::CaseSensitive(s) => quoted_name(s),
             // An identifier has no quote in it
-            BindingsName::CaseInsensitive(s) => quoted_name(s).trim_matches('"').to_string(),
+            BindingsName::CaseInsensitive(s) => quoted_name(s).replace('"', ""),
             other => format!("{other:?}"),
         };
         write!(f, "{}", text(&self.attribute))?;

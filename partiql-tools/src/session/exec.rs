@@ -290,6 +290,7 @@ fn dispatch_write(
         LogicalStatement::CreateTable { table_name } => exec_create_table(table_name, ctx),
         LogicalStatement::CreatePropertyGraph(def) => exec_create_property_graph(&def, ctx),
         LogicalStatement::DropPropertyGraph { name } => exec_drop_property_graph(name, ctx),
+        LogicalStatement::DropTable { table_name } => exec_drop_table(table_name, ctx),
         other => Err(format!("unsupported statement: {other:?}").into()),
     }
 }
@@ -638,6 +639,38 @@ fn exec_drop_property_graph(
 
     Ok(StatementOutcome::DropPropertyGraph {
         name,
+        canonical_key: key,
+        timing: ctx.timing(Duration::ZERO, exec_time),
+        debug: std::mem::take(ctx.capture),
+    })
+}
+
+/// Drops a table that no property graph reads. The table's write count stays, so a table made again
+/// under the name is never taken for this one.
+fn exec_drop_table(
+    table_name: partiql_value::BindingsName<'static>,
+    ctx: &mut StatementCtx<'_>,
+) -> Result<StatementOutcome, Box<dyn std::error::Error>> {
+    let key = canonical_table_key(&table_name);
+    if storage::is_system_table(&key) {
+        return Err(format!("Error: cannot DROP system table {}", quoted_name(&key)).into());
+    }
+    let db = ctx
+        .db
+        .ok_or("Error: The `--db <PATH>` option is required for DROP TABLE.")?;
+    let exec_start = Instant::now();
+    // Refuses the file of a newer pqlite; the transaction stamps this one's version
+    crate::session::bootstrap::require_schema(db, 0)?;
+    db.drop_table(&key, |graph, row| {
+        property_graph::reads_table(graph, row, &key)
+    })
+    .map_err(|e| format!("Error: {e}"))?;
+    // As after an INSERT
+    ctx.graphs.graph_cache().clear_stored();
+    let exec_time = exec_start.elapsed();
+
+    Ok(StatementOutcome::DropTable {
+        table_name,
         canonical_key: key,
         timing: ctx.timing(Duration::ZERO, exec_time),
         debug: std::mem::take(ctx.capture),

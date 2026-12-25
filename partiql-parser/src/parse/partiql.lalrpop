@@ -82,6 +82,8 @@ DdlOp: ast::DdlOp = {
     <c:CreateTable> => ast::DdlOp::CreateTable(c),
     <c:CreatePropertyGraph> => ast::DdlOp::CreatePropertyGraph(c),
     <d:DropPropertyGraph> => ast::DdlOp::DropPropertyGraph(d),
+    "DROP" "TABLE" <table_name:SymbolPrimitive> <behavior:DropBehavior?>
+        => ast::DdlOp::DropTable(ast::DropTable { table_name, behavior }),
 }
 
 // ------------------------------------------------------------------------------ //

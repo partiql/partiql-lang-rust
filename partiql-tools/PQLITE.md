@@ -532,7 +532,7 @@ pqlite exec --db repos.pqlite "DELETE FROM issues WHERE state = 'closed'"
   `b + 1` when `b` is a string or the row has no `b`.
 - An unquoted name matches any case. If a row has several attributes that match, `SET a = 1` changes
   the first, and `SET a = MISSING` removes them all.
-- Two paths of one UPDATE may not overlap, as in `SET a = 1, a.b = 2`.
+- Two paths of one UPDATE may not overlap, as in `SET a = 1, a.b = 2`. One UPDATE sets at most 1023.
 - Rows keep their order. The system tables can't be changed.
 - `RETURNING`, `SET (a, b) = ...`, `DEFAULT` and a qualified table name are not supported.
 
@@ -543,7 +543,11 @@ a subquery reads does not make it run again. A file does not get smaller when ro
 grows while many rows change. Later writes use the free space, but the first write after the delete
 cannot yet.
 
-The first UPDATE or DELETE that changes a row stamps the file with schema version 6, so an older
+`DROP TABLE t [RESTRICT]` removes a table and its rows. `DROP TABLE t` means the same as with
+RESTRICT: a table that a property graph reads stays, and the error names the graph. Drop the graph
+first. `CASCADE` and `IF EXISTS` are not supported. The name is free for a new table.
+
+The first DROP TABLE, or UPDATE or DELETE that changes a row, stamps the file with schema version 6, so an older
 pqlite refuses to open it. An older pqlite that already has the file open does not count the
 writes, so it can keep using a graph from before the change. Close it first.
 
@@ -610,7 +614,7 @@ Full stack from REPL down to disk:
 
 • Frontend: Interactive terminal REPL with pqlite open / pqlite exec subcommands, file-backed history, multiline statements terminated by ;, and five streaming table functions (mem, read, stdin, exec, curl) that pull rows from files, subprocesses, and live HTTP endpoints.
 
-• Compiler: Extended the LALRPOP grammar to parse `CREATE TABLE`, `CREATE TABLE AS (query)`, `INSERT INTO … SELECT`, `UPDATE` and `DELETE`, added multi-statement parsing to run the bootstrap DDL script, and threaded each statement through the AST → logical-planner pipeline as a new LogicalStatement variant.
+• Compiler: Extended the LALRPOP grammar to parse `CREATE TABLE`, `CREATE TABLE AS (query)`, `INSERT INTO … SELECT`, `UPDATE`, `DELETE` and `DROP TABLE`, added multi-statement parsing to run the bootstrap DDL script, and threaded each statement through the AST → logical-planner pipeline as a new LogicalStatement variant.
 
 • Execution: Wired the read-only bytecode VM into pqlite's write path via a session-owned dispatcher that drains query rows into the writer.
 
@@ -622,9 +626,9 @@ Full stack from REPL down to disk:
 
 ## Overview
 
-Currently supports INSERT INTO with a SELECT or a single value (a bag is one row per element), CREATE TABLE AS (SELECT), UPDATE and DELETE
+Currently supports INSERT INTO with a SELECT or a single value (a bag is one row per element), CREATE TABLE AS (SELECT), UPDATE, DELETE and DROP TABLE
 
-The CLI orchestrates writes from the Session. `exec.rs::dispatch_write` reads a `LogicalStatement`, and routes CTAS/INSERT/UPDATE/DELETE/CREATE TABLE statements to their handler functions. After that, each handler will drain rows through the engine and open an LMDB write and commit.
+The CLI orchestrates writes from the Session. `exec.rs::dispatch_write` reads a `LogicalStatement`, and routes CTAS/INSERT/UPDATE/DELETE/CREATE TABLE/DROP TABLE statements to their handler functions. After that, each handler will drain rows through the engine and open an LMDB write and commit.
 
 LMDB (Lightning Memory-Mapped Database) was used for storage via the heed crate. It was chosen because of its ability to have multiple concurrent readers at the same time. It gives us atomic writes, and a single file memory-mapped database. A bonus is its quick compile time (relative to RocksDB).
 
@@ -694,7 +698,7 @@ Every test is a  `.test.ion`  file in  `partiql-tools/tests/pqlite/cases`  a
   expect: { affected_rows: 1 }
 }
 ```
-A bare string step is a setup script. In a struct step, `expect: $bag::[...]` is shorthand for `expect: { rows: $bag::[...] }`; the struct form of `expect:` holds either `error: "<substring>"` or one of the success keys `rows` / `affected_rows` / `created_table` / `created_property_graph` / `dropped_property_graph`. A step can be prefixed with the `skip::` annotation to load but not execute it.
+A bare string step is a setup script. In a struct step, `expect: $bag::[...]` is shorthand for `expect: { rows: $bag::[...] }`; the struct form of `expect:` holds either `error: "<substring>"` or one of the success keys `rows` / `affected_rows` / `created_table` / `dropped_table` / `created_property_graph` / `dropped_property_graph`. A step can be prefixed with the `skip::` annotation to load but not execute it.
 
 ## Common Issues
 
@@ -707,5 +711,4 @@ A bare string step is a setup script. In a struct step, `expect: $bag::[...]` is
 
 - Application-owned transactions - The write path currently buffers all source rows in RAM before opening the LMDB write transaction. Problem is `Box<dyn DataSource>` requires `'static` but `heed::RoTxn<'env>` borrows, so a live read txn can't be held inside a trait. Fix is a LazyHeedSource that owns its own RoTxn for reads, and the pqlite session owns a separate RwTxn so CTAS and row writes commit atomically as one write txn.
 - Storage trait - HeedDB is concrete so a Storage trait that would abstract Env / RwTxn / RoTxn / Database / Cursor, would allow for other non-LMDB backends. Deferred until a second backend is needed.
-- DROP TABLE - Parser grammar contains `DdlOp::DropTable` but it is rejected by the lowerer. Wiring it end-to-end would need extending LogicalStatement with a DropTable variant, executing it in `session/exec.rs`.
 

@@ -722,6 +722,22 @@ fn load(row: &[u8], name: &str, names: &Names) -> Result<(PropertyGraphDef, Stri
     Ok((def, stored.definition))
 }
 
+/// Whether the property graph `name`, defined by `row`, reads the table `table`.
+pub(super) fn reads_table(
+    name: &str,
+    row: &[u8],
+    table: &str,
+) -> std::result::Result<bool, StorageError> {
+    match StoredGraph::decode(row) {
+        Ok(graph) => Ok(graph.tables.iter().any(|t| t == table)),
+        Err(e) => Err(StorageError::CannotChange(format!(
+            "property graph {} may read {}, but its definition cannot be read: {e}",
+            quoted_name(name),
+            quoted_name(table)
+        ))),
+    }
+}
+
 /// Builds the property graph `name`. Also returns the units that had to be left at the start.
 fn build_one(
     name: &str,
@@ -1698,9 +1714,6 @@ mod tests {
     fn no_other_statement_changes_or_removes_rows() {
         let (_dir, session) = open_people();
         for statement in [
-            "DROP TABLE person",
-            "DROP TABLE person RESTRICT",
-            "DROP TABLE person CASCADE",
             "DROP TABLE IF EXISTS person",
             "UPSERT INTO person SELECT * FROM << {'id': 1} >>",
             "REPLACE INTO person SELECT * FROM << {'id': 1} >>",
@@ -1716,6 +1729,58 @@ mod tests {
         assert_eq!(
             rows(&session, "SELECT VALUE p.id FROM person AS p"),
             "<< 1, 2 >>"
+        );
+    }
+
+    /// A table that a graph reads stays, whatever else the definition reads or names.
+    #[test]
+    fn a_table_of_a_property_graph_is_not_dropped() {
+        let (_dir, session) = open_people();
+        run(
+            &session,
+            "CREATE TABLE names AS (SELECT * FROM << {'id': 1} >>)",
+        )
+        .unwrap();
+        run(
+            &session,
+            "CREATE PROPERTY GRAPH h VERTEX TABLES ((SELECT * FROM << {'id': 1} >> AS p WHERE EXISTS \
+             (SELECT 1 FROM names AS n WHERE n.id = p.id)) AS v KEY (id))",
+        )
+        .unwrap();
+        for (table, graph) in [("person", "g"), ("KNOWS", "g"), ("names", "h")] {
+            let error = run(&session, &format!("DROP TABLE {table}")).unwrap_err();
+            let name = table.to_lowercase();
+            let expected = format!("property graph \"{graph}\" reads table \"{name}\"");
+            assert!(error.contains(&expected), "{error}");
+        }
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        let error = run(&session, "DROP TABLE g").unwrap_err();
+        assert!(
+            error.contains("\"g\" is a property graph, not a table"),
+            "{error}"
+        );
+
+        run_each(
+            &session,
+            &[
+                "DROP PROPERTY GRAPH g RESTRICT",
+                "DROP TABLE person",
+                "DROP TABLE knows RESTRICT",
+            ],
+        );
+        run(&session, "SELECT * FROM person").unwrap_err();
+        run(&session, "DROP TABLE person").unwrap_err();
+        // `h` still reads its table
+        run(&session, "DROP TABLE names").unwrap_err();
+
+        // A definition that cannot be read may read any table
+        db(&session).inject_property_graph_for_tests("bad", &[0xEE]);
+        run(&session, "CREATE TABLE unread").unwrap();
+        let error = run(&session, "DROP TABLE unread").unwrap_err();
+        assert!(error.contains("\"bad\" may read \"unread\""), "{error}");
+        run_each(
+            &session,
+            &["DROP PROPERTY GRAPH bad RESTRICT", "DROP TABLE unread"],
         );
     }
 
