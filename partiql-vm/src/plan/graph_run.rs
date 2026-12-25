@@ -73,7 +73,7 @@ pub(super) fn as_static<'r>(regs: &'r mut [ValueRef<'_>]) -> &'r mut [ValueRef<'
 }
 
 /// A value of `arena` with the lifetime the VM's registers have.
-fn to_static(value: ValueRef<'_>) -> ValueRef<'static> {
+pub(super) fn to_static(value: ValueRef<'_>) -> ValueRef<'static> {
     // SAFETY: as for `as_static`; each caller writes into an arena that lives as long as the
     // registers that will read the value.
     unsafe { std::mem::transmute::<ValueRef<'_>, ValueRef<'static>>(value) }
@@ -87,7 +87,7 @@ fn no_binding(name: &str) -> EngineError {
 
 impl QueryIterator<'_> {
     /// Run `routine` in a nested run of the dispatch loop, and give its value.
-    fn call_routine(
+    pub(super) fn call_routine(
         &mut self,
         regs: &mut [ValueRef<'static>],
         routine: Routine,

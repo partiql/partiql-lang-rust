@@ -6,6 +6,8 @@ mod cast_cases;
 #[path = "../../partiql/tests/overlaps_cases/mod.rs"]
 mod overlaps_cases;
 
+mod hash_join;
+
 use partiql_catalog::catalog::{MutableCatalog, PartiqlCatalog, TypeEnvEntry};
 use partiql_common::catalog::EntryId;
 use partiql_extension_ion::decode::{IonDecoderBuilder, IonDecoderConfig};
@@ -533,6 +535,31 @@ fn try_eval_vm_mode(
     runs: &[Option<usize>],
     mode: EvaluationMode,
 ) -> Vec<Result<Value, partiql_vm::EngineError>> {
+    let (mut vm, _) = start_vm(query, tables, mode, ExecutionContext::new());
+    let shape = vm.shape().clone();
+
+    let mut values = vec![];
+    for take in runs {
+        let (results, error) = read_rows(query, &mut vm, take.unwrap_or(usize::MAX));
+        values.push(match error {
+            Some(e) => Err(e),
+            None => Ok(match &shape {
+                Shape::Bag(_) => Value::Bag(Box::new(Bag::from(results))),
+                Shape::List(_) => Value::List(Box::new(List::from(results))),
+                Shape::Single(_) => results.into_iter().next().unwrap_or(Value::Missing),
+            }),
+        });
+    }
+    values
+}
+
+/// A VM for `query` over `tables`, and the text of its plan.
+fn start_vm(
+    query: &str,
+    tables: &[(&str, &str)],
+    mode: EvaluationMode,
+    mut exec_context: ExecutionContext,
+) -> (PartiQLVM, String) {
     // PartiqlCatalog for name resolution during lowering
     let mut catalog = PartiqlCatalog::default();
     for (name, _) in tables.iter() {
@@ -582,55 +609,47 @@ fn try_eval_vm_mode(
     exec_catalog.prepare(&catalog_scans);
 
     // Execute
-    let mut exec_context = ExecutionContext::new();
     exec_context.add_catalog(catalog_id, Box::new(exec_catalog));
 
-    let mut vm = PartiQLVM::new(compiled, &exec_context).expect("VM creation failed");
+    let plan = compiled.to_string();
+    let vm = PartiQLVM::new(compiled, &exec_context).expect("VM creation failed");
+    (vm, plan)
+}
+
+/// Run `vm`, whose query is `query`, and read at most `take` rows, up to its first error.
+fn read_rows(
+    query: &str,
+    vm: &mut PartiQLVM,
+    take: usize,
+) -> (Vec<Value>, Option<partiql_vm::EngineError>) {
     let shape = vm.shape().clone();
+    let ExecutionResult::Query(mut iter) = vm.execute().expect("execute failed");
 
-    let mut values = vec![];
-    for take in runs {
-        let ExecutionResult::Query(mut iter) = vm.execute().expect("execute failed");
-
-        let mut results: Vec<Value> = Vec::new();
-        let mut error = None;
-        for _ in 0..take.unwrap_or(usize::MAX) {
-            let Some(row_result) = iter.next() else { break };
-            match row_result {
-                Ok(row) => {
-                    let value = row_to_value(&row, &shape);
-                    // A copy of the row is the same value, but an Ion variant can't be copied
-                    match row.to_value(shape.row_shape()) {
-                        Ok(copy) => {
-                            assert_eq!(copy, value, "a copy of a row of `{query}`");
-                            // Equal numbers may differ in type or scale
-                            let (copy, value) = (format!("{copy:?}"), format!("{value:?}"));
-                            assert_eq!(copy, value, "a copy of a row of `{query}`");
-                        }
-                        Err(e) => {
-                            assert!(e.to_string().contains("has an Ion value"), "{e}");
-                            assert!(has_variant(&value), "no Ion variant in {value:?}: {e}");
-                        }
+    let mut results: Vec<Value> = Vec::new();
+    for _ in 0..take {
+        let Some(row_result) = iter.next() else { break };
+        match row_result {
+            Ok(row) => {
+                let value = row_to_value(&row, &shape);
+                // A copy of the row is the same value, but an Ion variant can't be copied
+                match row.to_value(shape.row_shape()) {
+                    Ok(copy) => {
+                        assert_eq!(copy, value, "a copy of a row of `{query}`");
+                        // Equal numbers may differ in type or scale
+                        let (copy, value) = (format!("{copy:?}"), format!("{value:?}"));
+                        assert_eq!(copy, value, "a copy of a row of `{query}`");
                     }
-                    results.push(value);
+                    Err(e) => {
+                        assert!(e.to_string().contains("has an Ion value"), "{e}");
+                        assert!(has_variant(&value), "no Ion variant in {value:?}: {e}");
+                    }
                 }
-                Err(e) => {
-                    error = Some(e);
-                    break;
-                }
+                results.push(value);
             }
+            Err(e) => return (results, Some(e)),
         }
-
-        values.push(match error {
-            Some(e) => Err(e),
-            None => Ok(match &shape {
-                Shape::Bag(_) => Value::Bag(Box::new(Bag::from(results))),
-                Shape::List(_) => Value::List(Box::new(List::from(results))),
-                Shape::Single(_) => results.into_iter().next().unwrap_or(Value::Missing),
-            }),
-        });
     }
-    values
+    (results, None)
 }
 
 #[track_caller]

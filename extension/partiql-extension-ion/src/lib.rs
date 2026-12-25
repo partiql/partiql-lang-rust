@@ -153,6 +153,205 @@ mod tests {
         assert_decode_encode(ion, element, val, Encoding::PartiqlEncodedAsIon);
     }
 
+    /// The datetime structs of partiql-tests, outside `$json`.
+    #[test]
+    fn datetime_structs_in_partiql_encoded_ion() {
+        let decode = |text: &str| decode_ion_text(text, Encoding::PartiqlEncodedAsIon);
+        let month = |m| NonZeroU8::new(m).expect("a month");
+        let time = |h, m| DateTime::from_hms_nano_tz(12, 11, 10, 500_000_000, h, m);
+        let timestamp = |offset| {
+            DateTime::from_ymdhms_nano_offset_minutes(
+                2025,
+                month(1),
+                2,
+                3,
+                4,
+                5,
+                60_000_000,
+                offset,
+            )
+        };
+        for (text, expected) in [
+            (
+                "$date::{year: 2021, month: 8, day: 22}",
+                DateTime::from_ymd(2021, month(8), 22),
+            ),
+            (
+                "$time::{hour: 12, minute: 11, second: 10.5, offset: null}",
+                DateTime::from_hms_nano(12, 11, 10, 500_000_000),
+            ),
+            (
+                "$time::{hour: 12, minute: 11, second: 10.5, offset: null.int}",
+                DateTime::from_hms_nano(12, 11, 10, 500_000_000),
+            ),
+            (
+                "$time::{hour: 12, minute: 11, second: 10.5, offset: 0}",
+                time(Some(0), Some(0)),
+            ),
+            (
+                "$time::{hour: 12, minute: 11, second: 10.5, offset: -90}",
+                time(Some(-1), Some(-30)),
+            ),
+            (
+                "$time::{hour: 12, minute: 11, second: 10.5, offset: 1080}",
+                time(Some(18), Some(0)),
+            ),
+            (
+                "$time::{hour: 12, minute: 11, second: 10.5, offset: -1080}",
+                time(Some(-18), Some(0)),
+            ),
+            (
+                "$time::{hour: 12, minute: 11, second: 10.5, timezone_hour: 5, timezone_minute: 30}",
+                time(Some(5), Some(30)),
+            ),
+            (
+                "$timestamp::{year: 2025, month: 1, day: 2, hour: 3, minute: 4, second: 5.06, offset: null}",
+                timestamp(None),
+            ),
+            (
+                "$timestamp::{year: 2025, month: 1, day: 2, hour: 3, minute: 4, second: 5.06, offset: -90}",
+                timestamp(Some(-90)),
+            ),
+            (
+                "$timestamp::{year: 2025, month: 1, day: 2, hour: 3, minute: 4, second: 5.06, offset: 1080}",
+                timestamp(Some(1080)),
+            ),
+            (
+                "$timestamp::{year: 2025, month: 1, day: 2, hour: 3, minute: 4, second: 5.06, offset: -1080}",
+                timestamp(Some(-1080)),
+            ),
+        ] {
+            assert_eq!(decode(text), Ok(Value::from(expected)), "{text}");
+        }
+        for (text, reason) in [
+            (
+                "$date::{year: 2021, month: 2, day: 30}",
+                "not a valid date",
+            ),
+            (
+                "$date::{year: 2021, month: 0, day: 1}",
+                "not a valid date",
+            ),
+            (
+                "$date::{year: 10000, month: 1, day: 1}",
+                "field year",
+            ),
+            (
+                "$date::{year: 2021, month: 8}",
+                "has no field day",
+            ),
+            (
+                "$date::{year: 2021, month: 8, day: 22, hour: 1}",
+                "unexpected field",
+            ),
+            (
+                "$date::{year: 2021, month: 8, day: 22, day: 22}",
+                "repeats the field day",
+            ),
+            (
+                "$date::{year: \"2021\", month: 8, day: 22}",
+                "must be an Ion int",
+            ),
+            (
+                "$date::{}",
+                "has no field year",
+            ),
+            (
+                "$time::{hour: 24, minute: 0, second: 0., offset: 0}",
+                "hour outside of range",
+            ),
+            (
+                "$time::{hour: 280, minute: 0, second: 0.}",
+                "hour outside of range",
+            ),
+            (
+                "$time::{hour: 1, minute: 60, second: 0.}",
+                "minute outside of range",
+            ),
+            (
+                "$time::{hour: 1, minute: 0, second: 60.}",
+                "second outside of range",
+            ),
+            (
+                "$time::{hour: 1, minute: 0, second: 300.}",
+                "second outside of range",
+            ),
+            (
+                "$time::{hour: 1, minute: 0, second: -1.}",
+                "second outside of range",
+            ),
+            (
+                "$time::{hour: 1, minute: 0, second: 59.9999999999}",
+                "second outside of range",
+            ),
+            (
+                "$time::{hour: 1, minute: 0, second: nan}",
+                "second outside of range",
+            ),
+            (
+                "$time::{hour: 1, minute: 0, second: 0., timezone_hour: 26}",
+                "tz_hour outside of range",
+            ),
+            (
+                "$time::{hour: 1, minute: 0, second: 0., timezone_minute: 60}",
+                "tz_minute outside of range",
+            ),
+            (
+                "$time::{hour: 12, minute: 11, second: 10.5, offset: 1081}",
+                "offset outside of range",
+            ),
+            (
+                "$time::{hour: 12, minute: 11, second: 10.5, offset: -1081}",
+                "offset outside of range",
+            ),
+            (
+                "$time::{hour: 12, minute: 11, second: 10.5, offset: 9223372036854775808}",
+                "offset outside of range",
+            ),
+            (
+                "$time::{hour: 12, minute: 11, second: 10.5, offset: 1.5}",
+                "offset unexpected type",
+            ),
+            (
+                "$time::{hour: 12, minute: 11, second: 10.5, offset: 0, offset: 0}",
+                "repeated field",
+            ),
+            (
+                "$time::{hour: 12, minute: 11, second: 10.5, timezone_hour: 5, offset: null}",
+                "both `offset` and a time zone part",
+            ),
+            (
+                "$time::{hour: 12, minute: 11, second: 10.5, offset: -90, timezone_minute: 30}",
+                "both `offset` and a time zone part",
+            ),
+            (
+                "$timestamp::{year: 2025, month: 1, day: 2, hour: 24, minute: 4, second: 5., offset: null}",
+                "not a valid timestamp",
+            ),
+            (
+                "$timestamp::{year: 2025, month: 1, day: 2, hour: 3, minute: 4, second: 5., offset: 1081}",
+                "field offset",
+            ),
+            (
+                "$timestamp::{year: 2025, month: 1, day: 2, hour: 3, minute: 4, second: 5., offset: null, zone: 1}",
+                "unexpected field",
+            ),
+            (
+                "$timestamp::{year: 2025, month: 1, day: 2}",
+                "has no field hour",
+            ),
+            (
+                "$timestamp::{}",
+                "has no field year",
+            ),
+        ] {
+            let Err(IonDecodeError::ConversionError(error)) = decode(text) else {
+                panic!("no conversion error for {text}");
+            };
+            assert!(error.contains(reason), "{text}: {error}");
+        }
+    }
+
     #[test]
     fn intervals_in_partiql_encoded_ion() {
         use partiql_value::Interval;

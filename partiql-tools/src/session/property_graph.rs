@@ -39,6 +39,7 @@ use crate::catalog::{
 };
 use crate::common;
 use crate::graph_cache::{BuildCost, BuiltGraph, GraphSource};
+use crate::interrupt;
 use crate::lexer::{PartiqlLexer, Token};
 use crate::row_codec::{
     serialize_name_row, take_array, take_byte, take_str, DeserializeError, GraphRead,
@@ -879,6 +880,7 @@ fn build_with_engine(
                 EngineError::ReaderError(why) if why == OVER_BUDGET => {
                     return over_budget(name, graphs);
                 }
+                EngineError::ReaderError(why) if interrupt::requested() => return why.into(),
                 EngineError::ReaderError(why) => why,
                 _ => "its query failed".to_string(),
             };
