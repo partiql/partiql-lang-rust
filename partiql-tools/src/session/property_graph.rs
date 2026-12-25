@@ -24,8 +24,9 @@ use partiql_common::pretty::ToPretty;
 use partiql_common::quote::quoted_name;
 use partiql_common::syntax::line_offset_tracker::LineOffsetTracker;
 use partiql_graph::materialize::{MaterializeError, Materializer};
+use partiql_json_item::ClockDate;
 use partiql_logical::{ElementTableDef, LogicalStatement, PropertyGraphDef};
-use partiql_value::BindingsName;
+use partiql_value::{BindingsName, DateTime};
 use partiql_vm::value::VmGraph;
 use partiql_vm::{
     CompilationContext, CompiledPlan, EngineError, EvaluationMode, ExecutionCatalog,
@@ -44,6 +45,7 @@ use crate::row_codec::{
     MAX_CONTAINER_ELEMENTS, MAX_STRING_LEN, TAG_INTEGER, TAG_LIST, TAG_STRING, TAG_TUPLE,
 };
 use crate::session::value::{row_to_columns, TOO_LARGE};
+use crate::session::GraphSettings;
 use crate::storage::{is_system_table, HeedDB, StorageError, PROPERTY_GRAPHS_DB};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -190,14 +192,17 @@ impl StoredGraph {
 /// The names of a database's tables and property graphs, as one read transaction saw them. A
 /// stored definition is planned against it. It has no functions, so a definition that calls a
 /// table function has no plan.
-#[derive(Debug, Default)]
-struct Names {
+#[derive(Debug, Default, Clone)]
+pub(super) struct Names {
     tables: HashSet<String>,
     graphs: HashSet<String>,
 }
 
 impl Names {
-    fn read(db: &HeedDB, rtxn: &heed::RoTxn<'_>) -> std::result::Result<Names, StorageError> {
+    pub(super) fn read(
+        db: &HeedDB,
+        rtxn: &heed::RoTxn<'_>,
+    ) -> std::result::Result<Names, StorageError> {
         Ok(Names {
             tables: db.list_table_names(rtxn)?.into_iter().collect(),
             graphs: db.list_property_graph_names(rtxn)?.into_iter().collect(),
@@ -626,6 +631,82 @@ pub(super) fn build(
         .collect()
 }
 
+/// A property graph and what it was built from, for a caller that holds on to it. The cache does
+/// not keep every graph.
+#[derive(Clone)]
+pub struct HeldGraph {
+    pub graph: Arc<VmGraph>,
+    name: String,
+    source: GraphSource,
+    /// The date when it was built, if its definition can read it.
+    today: Option<ClockDate>,
+}
+
+/// A property graph as a page beside the shell can have it.
+pub enum GraphNow {
+    Ready(HeldGraph),
+    /// The session keeps no graph for what the tables hold now, and they have more rows than the
+    /// caller builds one for.
+    Changed,
+    /// The database has no property graph of that name.
+    Gone,
+}
+
+/// The property graph `name`: `held` or the kept one if it is still right, or else built here if
+/// its tables have at most `max_rows` rows together. The graph is built as a statement
+/// builds it, and the cache keeps it if it can. The cache never keeps one that reads the clock, but
+/// `held` stays right until the date changes, since the date is all that a definition reads.
+pub(super) fn now(
+    db: &Arc<HeedDB>,
+    name: &str,
+    graphs: &GraphSettings,
+    max_rows: u64,
+    held: Option<&HeldGraph>,
+) -> Result<GraphNow> {
+    let cache = graphs.graph_cache();
+    let (source, today) = {
+        let rtxn = db.read_txn()?;
+        let Some(row) = db.property_graph_row(&rtxn, name)? else {
+            return Ok(GraphNow::Gone);
+        };
+        let mut source = GraphSource {
+            definition: row.to_vec(),
+            tables: Vec::new(),
+        };
+        let mut rows = 0u64;
+        let stored = StoredGraph::decode(row)?;
+        let today = reads_clock(&stored.definition)
+            .then(|| ClockDate::from(&DateTime::from_system_now_utc()));
+        for table in stored.tables {
+            let version = db.table_version(&rtxn, &table)?;
+            // LMDB counts the rows that are there, so a DELETE lowers it
+            rows = rows.saturating_add(db.open_table(&rtxn, &table)?.len(&rtxn)?);
+            source.tables.push((table, version));
+        }
+        let right =
+            |held: &&HeldGraph| held.name == name && held.source == source && held.today == today;
+        if let Some(held) = held.filter(right) {
+            return Ok(GraphNow::Ready(held.clone()));
+        }
+        if rows > max_rows && !cache.has_built(db.id(), name, &source) {
+            return Ok(GraphNow::Changed);
+        }
+        (source, today)
+    };
+    let id = hash_to_entry_id(name);
+    let read = GraphRead::new(graphs.max_graph_bindings()).with_cache(Arc::clone(cache));
+    let mut built = build(db, &HashSet::from([id]), &Arc::new(read))?;
+    // A write since then makes `source` too old, so the next call builds the graph again
+    Ok(built.remove(&id).map_or(GraphNow::Gone, |graph| {
+        GraphNow::Ready(HeldGraph {
+            graph,
+            name: name.to_string(),
+            source,
+            today,
+        })
+    }))
+}
+
 /// Every row of `table` as `rtxn` sees it. `charge` gets one unit for each started 64 bytes of the
 /// rows, before they are copied.
 fn copy_table(
@@ -803,13 +884,9 @@ fn build_one(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{
-        render_query_text, Commands, DebugFlags, GraphSettings, PqliteSession, RunOutcome,
-    };
+    use crate::session::{render_query_text, Commands, DebugFlags, PqliteSession, RunOutcome};
     use crate::storage::PROPERTY_GRAPH_SCHEMA_VERSION;
-    use partiql_json_item::ClockDate;
     use partiql_parser::Parser;
-    use partiql_value::DateTime;
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1667,6 +1744,42 @@ mod tests {
         assert!(ran >= 20, "{ran}");
     }
 
+    /// A caller can hold a graph that reads the date until the date changes, though the cache does
+    /// not keep it.
+    #[test]
+    fn a_held_graph_that_reads_the_clock_is_right_for_a_day() {
+        let (_dir, session) = open();
+        let property = "JSON_VALUE(j, 'lax $.t.time()' RETURNING TIMESTAMP) AS p";
+        run_each(
+            &session,
+            &[
+                r#"CREATE TABLE t AS (SELECT * FROM << {'id': 1, 'j': '{"t": "10:00:00"}'} >>)"#,
+                &format!(
+                    "CREATE PROPERTY GRAPH g VERTEX TABLES (t KEY (id) PROPERTIES ({property}))"
+                ),
+            ],
+        );
+        let now = |held: Option<&HeldGraph>| match session.property_graph("g", 1, held).unwrap() {
+            GraphNow::Ready(held) => held,
+            _ => panic!("no graph"),
+        };
+        // midnight can pass between two of these, but not twice
+        let same = |a: &HeldGraph, b: &HeldGraph| Arc::ptr_eq(&a.graph, &b.graph);
+        let first = now(None);
+        assert_eq!(session.graphs.graph_cache().len(), 0);
+        let second = now(Some(&first));
+        assert!(same(&second, &first) || same(&now(Some(&second)), &second));
+        let old = HeldGraph {
+            today: Some(ClockDate::Date {
+                year: 2024,
+                month: 1,
+                day: 31,
+            }),
+            ..second
+        };
+        assert!(!same(&now(Some(&old)), &old));
+    }
+
     /// What a build with stored graphs charges depends on the statement, so it is not kept.
     #[test]
     fn a_graph_with_stored_graphs_in_its_rows_is_not_kept() {
@@ -1977,11 +2090,13 @@ mod tests {
             }
         }
         // `partiql-json` and `partiql-vm/src/json.rs` turn the clock's time into a date. Lowering
-        // reads it for a DEFAULT, and the plan's run for a path's TIME.
+        // reads it for a DEFAULT, and the plan's run for a path's TIME. This file reads it to
+        // know when a graph that the graph page holds is of another day.
         let known = [
             ("partiql-json/src/ops/run.rs", 1),
             ("partiql-logical-planner/src/lower/json.rs", 1),
             ("partiql-logical/src/json.rs", 2),
+            ("partiql-tools/src/session/property_graph.rs", 1),
             ("partiql-value/src/datetime.rs", 2),
             ("partiql-vm/src/json.rs", 1),
             ("partiql-vm/src/plan.rs", 5),

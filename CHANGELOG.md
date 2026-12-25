@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-eval, partiql-vm (EXPERIMENTAL): `(g MATCH ...)` finds the start of a path in an index and tests an element's `WHERE` in place, as `GRAPH_TABLE` does. `used()` is unchanged ([#1009](https://github.com/partiql/partiql-lang-rust/pull/1009)).
 - pqlite, partiql-graph (EXPERIMENTAL): building a property graph copies each id and property once, and takes less memory ([#1008](https://github.com/partiql/partiql-lang-rust/pull/1008)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): `SUM`, `AVG`, `MIN`, `MAX` and `COUNT` of a node's property over a graph match read it once per node, not once per match, when the graph's values allow it. Results are unchanged, and `used()` usually drops ([#1001](https://github.com/partiql/partiql-lang-rust/pull/1001)).
 - partiql-value (EXPERIMENTAL): building a graph takes less time and memory. Its index is built without a sort of all its edges, and its elements are sorted by id only when it is first compared or hashed ([#1005](https://github.com/partiql/partiql-lang-rust/pull/1005)).
@@ -157,6 +158,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-eval: an `EvalContext` that wraps another must pass on the new `EvalContext::session_binding` ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
 
 ### Added
+- pqlite (EXPERIMENTAL): `pqlite graph DB`, or `.graph` in the REPL, shows a property graph in the browser and lights up the nodes and edges that each query matched. The page is on 127.0.0.1 only and never writes ([#1006](https://github.com/partiql/partiql-lang-rust/pull/1006)).
+- partiql-vm (EXPERIMENTAL): `ExecutionContext::with_match_elements` and `MATCH_ELEMENTS` give each row of a graph match the elements of its paths, and `VmGraph::with_payload` reads an element's properties ([#1006](https://github.com/partiql/partiql-lang-rust/pull/1006)).
 - pqlite (EXPERIMENTAL): `UPDATE t [AS a] SET path = expr, ... [WHERE cond]` and `DELETE FROM t [AS a] [WHERE cond]` change and remove rows. The first one that changes a row stamps the file with schema version 6 ([#1007](https://github.com/partiql/partiql-lang-rust/pull/1007)).
 - partiql-parser, partiql-logical-planner: `UPDATE` and `DELETE` parse, and `lower_statement` lowers them to `LogicalStatement::Update` and `Delete`. `DELETE`, `UPDATE` and `SET` stay usable as names. One `UPDATE` has at most 1023 assignments, and its targets may not overlap in any case ([#1007](https://github.com/partiql/partiql-lang-rust/pull/1007), [#1014](https://github.com/partiql/partiql-lang-rust/pull/1014)).
 - partiql-logical: `UpdateTarget`, `UpdateStep` and `ROW_POSITION`. partiql-ast-passes: `AstTransformError::InvalidDml` ([#1007](https://github.com/partiql/partiql-lang-rust/pull/1007)).
@@ -188,7 +191,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - pqlite: decoded stored graphs are kept between statements, within `--graph-cache-bytes` (default 1 GiB), and a commit drops them ([#946](https://github.com/partiql/partiql-lang-rust/pull/946)).
 - partiql-vm: `EngineError::Graph` for a graph match that stops ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
 - partiql-vm, pqlite: run `GRAPH_TABLE` and `(g MATCH ...)` with partiql-eval's matcher, so results, errors and graph work match. `ExecutionContext::with_max_graph_bindings` sets the budget and `PartiQLVM::graph_work_used` reads the work ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
-- partiql-graph (EXPERIMENTAL): `reach`, `GraphEvaluator::visit_rows`, and `lower::counted_graph_match`, `node_only_reads` and their helpers, so the VM plans graph matches as partiql-eval does ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
+- partiql-graph (EXPERIMENTAL): `reach`, `GraphEvaluator::visit_rows`, which also passes each row's paths, and `lower::counted_graph_match`, `node_only_reads` and their helpers, so the VM plans graph matches as partiql-eval does ([#940](https://github.com/partiql/partiql-lang-rust/pull/940)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): `FROM` and set-operation operands iterate an SQL/JSON array, one row of type JSON per element, with `AT` from 0 ([#948](https://github.com/partiql/partiql-lang-rust/pull/948)).
 - partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): a path step, `UNPIVOT` and `SELECT x.*` on a value of type JSON are FEATURE_NOT_SUPPORTED, as in partiql-lang-kotlin 1.9.0, and `||`, and `IN` with JSON on the right, are FUNCTION_TYPE_MISMATCH ([#948](https://github.com/partiql/partiql-lang-rust/pull/948)).
 - partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): `CAST` into and out of JSON follows RFC 0107. `CAST(j AS JSON)` gives `j` and `CAST(NULL AS JSON)` gives NULL, and other such casts are refused, at compile time when lowering knows the types ([#953](https://github.com/partiql/partiql-lang-rust/pull/953)).
@@ -297,6 +300,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - pqlite: a write checks in its own transaction that no newer pqlite stamped the file meanwhile. ([#1014](https://github.com/partiql/partiql-lang-rust/pull/1014)).
+- partiql-eval: in the `(g MATCH ...)` form, `a.id` in the `WHERE` of a node or edge `a` with no payload reads the element, as in `GRAPH_TABLE`. It read a global table named `a` if there was one ([#1009](https://github.com/partiql/partiql-lang-rust/pull/1009)).
 - partiql-vm (EXPERIMENTAL), partiql-eval: an alias hides the table's name. In `SELECT (SELECT o.id FROM t AS o WHERE o.id <> t.id) FROM t`, the inner `t` read the wrong row or no row ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
 - pqlite: `INSERT INTO t` stores one row per element when its source is a bag, such as `<< 1, 2 >>` or a table's name. It stored the bag as one row ([#1000](https://github.com/partiql/partiql-lang-rust/pull/1000)).
 - partiql-vm (EXPERIMENTAL): an aggregation without `GROUP BY` whose sorter is not bound is an error, where it skipped the aggregate's error ([#985](https://github.com/partiql/partiql-lang-rust/pull/985)).
