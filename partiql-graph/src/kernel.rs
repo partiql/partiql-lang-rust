@@ -612,6 +612,60 @@ impl ShapeFacts {
     }
 }
 
+/// What the value of a property at every node must be for matches to be grouped by node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Needs {
+    /// An integer at every node.
+    Int,
+    /// An integer at every node, or a string at every node.
+    OneKind,
+    /// Any value but MISSING. It is only known where the values are as [`Self::OneKind`] needs.
+    Present,
+}
+
+/// What must hold of a graph value for a graph match to give a row per node of one variable
+/// ([`MatchGroup`](crate::lower::MatchGroup)): every node that `label` admits, and so every node
+/// the variable binds, has each property, of the kind it needs.
+#[derive(Debug, Clone)]
+pub struct GroupProof {
+    label: LabelFilter<StringGraphTypes>,
+    properties: Vec<BindingsName<'static>>,
+    needs: Vec<Needs>,
+}
+
+impl GroupProof {
+    pub(crate) fn new(
+        label: LabelFilter<StringGraphTypes>,
+        properties: Vec<(BindingsName<'static>, Needs)>,
+    ) -> Self {
+        let (properties, needs) = properties.into_iter().unzip();
+        GroupProof {
+            label,
+            properties,
+            needs,
+        }
+    }
+
+    /// Whether it holds of `graph`, from the facts kept with it ([`ShapeFacts`]).
+    pub fn holds<G: NodePayloads + ?Sized>(&self, graph: &G) -> bool {
+        let Some(label) = resolve(&self.label, graph) else {
+            return false;
+        };
+        let written = LabelKey::of(&self.label);
+        let read: Vec<_> = self.properties.iter().collect();
+        let facts = ShapeFacts::of(graph, written.as_ref(), &label, &read);
+        facts
+            .iter()
+            .zip(&self.needs)
+            .all(|(fact, needs)| match fact.kind {
+                // With no node admitted, there is no match.
+                None | Some(PropertyKind::Int) => true,
+                Some(PropertyKind::Str) => *needs != Needs::Int,
+                Some(PropertyKind::Other) => false,
+            })
+    }
+}
+
 /// Checks each kernel's proof over `graph`. The hints are grouped by their node pattern's
 /// label. Each group reads its facts from [`ShapeFacts`], which makes one pass over the nodes
 /// for the facts not yet kept, reading each such property once per admitted node.
