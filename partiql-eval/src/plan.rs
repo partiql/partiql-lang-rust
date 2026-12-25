@@ -1032,10 +1032,10 @@ impl<'c> EvaluatorPlanner<'c> {
     fn plan_lookup(&mut self, candidates: &[ValueExpr]) -> Box<dyn EvalExpr> {
         // Each candidate is a probe: one that finds no value is skipped for the next,
         // so its path steps must not raise STRICT errors. The candidates are variable
-        // references and paths of one key on them, which the planner builds. When none
-        // has a value the lookup is MISSING, with no error: it cannot tell a name that
-        // nothing binds from a variable bound to MISSING, as `v` in
-        // `SELECT VALUE v FROM << MISSING >> AS v`.
+        // references, paths of one key on them, and the table that a subquery's FROM reads
+        // first, which the planner builds. When none has a value the lookup is MISSING,
+        // with no error: it cannot tell a name that nothing binds from a variable bound to
+        // MISSING, as `v` in `SELECT VALUE v FROM << MISSING >> AS v`.
         let lookups = candidates
             .iter()
             .map(|candidate| match candidate {

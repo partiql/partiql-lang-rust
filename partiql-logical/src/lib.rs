@@ -21,6 +21,7 @@ mod property_graph;
 
 use ordered_float::OrderedFloat;
 use partiql_common::catalog::ObjectId;
+use partiql_common::quote::quoted_name;
 use partiql_value::{BindingsName, DateTime, Interval};
 
 pub use json::{
@@ -511,11 +512,68 @@ pub enum LogicalStatement {
         table_name: BindingsName<'static>,
         query: LogicalPlan<BindingsOp>,
     },
+    /// `DELETE FROM <name> [[AS] <alias>] [WHERE <condition>]`. Each row of `query` is one value, the
+    /// position of a row to delete: 0 for the first row of a scan of the table.
+    Delete {
+        table_name: BindingsName<'static>,
+        query: LogicalPlan<BindingsOp>,
+    },
+    /// `UPDATE <name> [[AS] <alias>] SET <target> = <expr>, ... [WHERE <condition>]`. No target is
+    /// a prefix of another. Each row of `query` is a tuple: `"0"` is the position of a row to change,
+    /// as in [`LogicalStatement::Delete`], and `"1"`, `"2"`, ... are the new values of `targets`, in
+    /// order. The value of a target that is assigned MISSING is absent.
+    Update {
+        table_name: BindingsName<'static>,
+        targets: Vec<UpdateTarget>,
+        query: LogicalPlan<BindingsOp>,
+    },
     /// `CREATE PROPERTY GRAPH ...` (SQL/PGQ §11.19), a property graph over tables.
     CreatePropertyGraph(Box<PropertyGraphDef>),
     /// `DROP PROPERTY GRAPH <name> RESTRICT` (SQL/PGQ §11.27).
     DropPropertyGraph { name: BindingsName<'static> },
 }
+
+/// What one assignment of an `UPDATE` changes: an attribute of the row, or a value inside it.
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct UpdateTarget {
+    pub attribute: BindingsName<'static>,
+    /// The steps from the attribute's value to the value to change.
+    pub steps: Vec<UpdateStep>,
+}
+
+/// As a statement writes it, with every name quoted: `"a"."b"[0]`.
+impl Display for UpdateTarget {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let text = |name: &BindingsName<'_>| match name {
+            BindingsName::CaseSensitive(s) | BindingsName::CaseInsensitive(s) => quoted_name(s),
+            other => format!("{other:?}"),
+        };
+        write!(f, "{}", text(&self.attribute))?;
+        for step in &self.steps {
+            match step {
+                UpdateStep::Key(name) => write!(f, ".{}", text(name))?,
+                UpdateStep::Index(index) => write!(f, "[{index}]")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A step of an [`UpdateTarget`].
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum UpdateStep {
+    /// `.a` or `['a']`: an attribute of a tuple.
+    Key(BindingsName<'static>),
+    /// `[0]`: an element of a list, counted from 0.
+    Index(u64),
+}
+
+/// The `AT` name of the scan of a `DELETE`'s or an `UPDATE`'s table in its query. A scan with this
+/// name counts its rows from 0, also when the table's rows have no order.
+pub const ROW_POSITION: &str = "$__row";
 
 /// Represents a `PartiQL` value expression. Evaluation of a [`ValueExpr`] leads to a `PartiQL` value as
 /// specified by [PartiQL Specification 2019](https://partiql.org/assets/PartiQL-Specification.pdf).
