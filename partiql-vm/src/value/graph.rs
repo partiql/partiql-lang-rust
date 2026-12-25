@@ -15,6 +15,7 @@
 
 use super::datetime::{Date, Offset, Time, Timestamp, MAX_PRECISION};
 use super::internal::ValueRef;
+use super::payload::PayloadValue;
 use super::value_owned::{TupleFieldOwned, TupleOwned, ValueOwned};
 use super::value_view::ValueView;
 use crate::arena::Arena;
@@ -84,6 +85,30 @@ impl VmGraph {
         Self::try_convert(topology, Vec::from(payloads).into_iter(), from_owned_value)
     }
 
+    /// The graph of `topology` with `payloads`, one per element in element order: the nodes, then
+    /// the edges (EXPERIMENTAL).
+    ///
+    /// # Errors
+    /// [`EngineError::IllegalState`] if there is not one payload per element.
+    pub fn try_from_payloads(
+        topology: Arc<GraphTopology>,
+        payloads: Vec<Option<PayloadValue>>,
+    ) -> Result<Arc<VmGraph>> {
+        let elements = topology.node_count() + topology.edge_count();
+        if payloads.len() != elements {
+            let payloads = payloads.len();
+            return Err(EngineError::IllegalState(format!(
+                "a graph of {elements} elements got {payloads} payloads"
+            )));
+        }
+        let payloads = payloads.into_iter().map(|p| p.map(|PayloadValue(v)| v));
+        Ok(Arc::new(VmGraph {
+            topology,
+            payloads: payloads.collect(),
+            derived: Derived::default(),
+        }))
+    }
+
     fn try_convert<V>(
         topology: Arc<GraphTopology>,
         payloads: impl Iterator<Item = Option<V>>,
@@ -141,7 +166,8 @@ impl VmGraph {
     }
 
     /// About how much heap memory the graph holds, in bytes, without its
-    /// [`Self::index_bytes`]. This reads every payload.
+    /// [`Self::index_bytes`]. This reads every payload. An attribute name that values outside the
+    /// graph share too counts only in part, so the result is lower while there are such values.
     pub fn heap_bytes(&self) -> usize {
         let payloads = self.payloads.iter().flatten().map(ValueOwned::heap_bytes);
         let topology = self.topology.heap_bytes();
@@ -155,6 +181,18 @@ impl VmGraph {
     /// bytes. They are kept with the graph, so this can grow with each query of it.
     pub fn index_bytes(&self) -> usize {
         SeedIndexes::heap_bytes(self)
+    }
+
+    /// Calls `f` with a view of the payload of `elem`, `None` for an element with none, and gives
+    /// what it returns (EXPERIMENTAL).
+    pub fn with_payload<T>(
+        &self,
+        elem: GElemRef,
+        f: impl FnOnce(Option<&mut ValueView<'_>>) -> T,
+    ) -> T {
+        let arena = Arena::default();
+        let payload = self.payload(elem).map(|v| ValueRef::from_owned(v, &arena));
+        f(payload.map(ValueView::from_ref).as_mut())
     }
 
     /// Calls `f` with each element's position (the nodes, then the edges) and a view of its
@@ -230,10 +268,10 @@ impl VmGraph {
 /// The position of the first field that `key` matches, as [`VmGraph::node_field`] says.
 fn field_position(fields: &[TupleFieldOwned], key: &BindingsName<'_>) -> Option<usize> {
     match key {
-        BindingsName::CaseSensitive(n) => fields.iter().position(|f| f.name == n.as_ref()),
+        BindingsName::CaseSensitive(n) => fields.iter().position(|f| *f.name == **n),
         BindingsName::CaseInsensitive(n) => fields
             .iter()
-            .position(|f| UniCase::new(f.name.as_str()) == UniCase::new(n.as_ref())),
+            .position(|f| UniCase::new(&*f.name) == UniCase::new(&**n)),
         // A kind of name this code does not know: a step that finds nothing
         _ => None,
     }
@@ -338,10 +376,8 @@ impl GraphPayload for ValueOwned {
     fn has_field(&self, name: &BindingsName<'_>) -> bool {
         match self {
             ValueOwned::Tuple(t) => t.fields.iter().any(|f| match name {
-                BindingsName::CaseSensitive(n) => f.name == n.as_ref(),
-                BindingsName::CaseInsensitive(n) => {
-                    unicase::UniCase::new(f.name.as_str()) == unicase::UniCase::new(n.as_ref())
-                }
+                BindingsName::CaseSensitive(n) => *f.name == **n,
+                BindingsName::CaseInsensitive(n) => UniCase::new(&*f.name) == UniCase::new(&**n),
                 // A kind of name this code does not know: match as `partiql_value` does
                 _ => to_value(self).is_ok_and(|v| v.has_field(name)),
             }),
@@ -378,7 +414,7 @@ pub(crate) fn from_value(value: &Value) -> std::result::Result<ValueOwned, Strin
                 .pairs()
                 .map(|(name, v)| {
                     Ok(TupleFieldOwned {
-                        name: name.clone(),
+                        name: name.as_str().into(),
                         value: from_value(v)?,
                     })
                 })
@@ -404,7 +440,7 @@ pub(crate) fn from_value(value: &Value) -> std::result::Result<ValueOwned, Strin
 }
 
 /// As [`from_value`], moving text, binary data and lists where it can.
-fn from_owned_value(value: Value) -> std::result::Result<ValueOwned, String> {
+pub(super) fn from_owned_value(value: Value) -> std::result::Result<ValueOwned, String> {
     Ok(match value {
         Value::String(s) => ValueOwned::String(*s),
         Value::Blob(b) => ValueOwned::Bytes(*b),
@@ -423,7 +459,7 @@ fn from_owned_value(value: Value) -> std::result::Result<ValueOwned, String> {
                 .into_pairs()
                 .map(|(name, v)| {
                     Ok(TupleFieldOwned {
-                        name,
+                        name: name.into(),
                         value: from_owned_value(v)?,
                     })
                 })
@@ -775,9 +811,11 @@ mod tests {
     use super::*;
     use crate::arena::Arena;
     use crate::value::{value_ref_to_owned, ValueRef};
+    use partiql_extension_ion::boxed_ion::BoxedIonType;
     use partiql_graph_store::testkit::ShardedTestStore;
     use partiql_graph_store::GraphStore;
-    use partiql_value::{bag, list, tuple, DateTime, EdgeDirection, GraphBuilder};
+    use partiql_value::boxed_variant::DynBoxedVariantTypeFactory;
+    use partiql_value::{bag, list, tuple, DateTime, EdgeDirection, GraphBuilder, Variant};
     use rust_decimal::Decimal;
     use std::collections::hash_map::DefaultHasher;
     use std::str::FromStr;
@@ -909,6 +947,39 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// Moving a graph's payloads gives the payloads, and the errors, that copying them gives.
+    #[test]
+    fn owned_graphs_convert_as_borrowed_ones() {
+        let ion = |bytes: &[u8]| {
+            let ion = BoxedIonType::default().to_dyn_type_tag();
+            Value::from(Variant::new(bytes.to_vec(), ion).expect("Ion"))
+        };
+        let nested = tuple![
+            ("a", "text"),
+            ("a", Value::Blob(Box::new(vec![0, 1]))),
+            (
+                "b",
+                list![bag!["x", tuple![("c", list!["y"])]], Value::Null]
+            ),
+        ];
+        let mut cases = payloads();
+        cases.push(Some(Value::from(nested)));
+        cases.push(Some(Value::from(list!["x", time_tz(123_456_789, 0)])));
+        cases.push(Some(Value::from(tuple![("i", bag![ion(b"1")])])));
+        let mut errors = 0;
+        for payload in cases {
+            let g = one_node(payload);
+            let borrowed = VmGraph::try_from_simple(&g).map(|g| format!("{:?}", g.payloads));
+            errors += usize::from(borrowed.is_err());
+            let owned = VmGraph::try_from_owned(g).map(|g| format!("{:?}", g.payloads));
+            assert_eq!(
+                owned.map_err(|e| e.to_string()),
+                borrowed.map_err(|e| e.to_string())
+            );
+        }
+        assert_eq!(errors, 2);
     }
 
     /// A payload of type JSON converts into the VM and back to an equal item.

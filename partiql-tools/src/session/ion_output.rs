@@ -18,7 +18,7 @@ fn checked_u64_to_i64(v: u64) -> io::Result<i64> {
     i64::try_from(v).map_err(|_| io::Error::other("row count exceeds i64::MAX"))
 }
 
-/// Envelope for a non-query outcome (CTAS / INSERT / CREATE TABLE).
+/// Envelope for a non-query outcome (DDL or DML).
 pub(super) fn write_outcome_ion(outcome: &StatementOutcome, out: &mut dyn Write) -> io::Result<()> {
     let element = outcome_to_element(outcome)?;
     let text = element
@@ -31,7 +31,9 @@ pub(super) fn write_outcome_ion(outcome: &StatementOutcome, out: &mut dyn Write)
 
 fn outcome_to_element(outcome: &StatementOutcome) -> io::Result<Element> {
     match outcome {
-        StatementOutcome::InsertInto { rows, .. } => Ok(Element::from(
+        StatementOutcome::InsertInto { rows, .. }
+        | StatementOutcome::Delete { rows, .. }
+        | StatementOutcome::Update { rows, .. } => Ok(Element::from(
             Struct::builder()
                 .with_field(
                     "affected_rows",
@@ -52,6 +54,9 @@ fn outcome_to_element(outcome: &StatementOutcome) -> io::Result<Element> {
         }
         StatementOutcome::DropPropertyGraph { canonical_key, .. } => {
             Ok(name_element("dropped_property_graph", canonical_key))
+        }
+        StatementOutcome::DropTable { canonical_key, .. } => {
+            Ok(name_element("dropped_table", canonical_key))
         }
     }
 }

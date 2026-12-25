@@ -902,6 +902,20 @@ fn pretty_insert() {
 }
 
 #[test]
+fn pretty_delete_and_update() {
+    pretty_print_test(
+        "pretty_delete",
+        "DELETE FROM t AS x WHERE x.a > 1 AND b = 'c'",
+    );
+    pretty_print_test("pretty_delete_all", "DELETE FROM c.s.\"T\"");
+    pretty_print_test(
+        "pretty_update",
+        "UPDATE t AS x SET a = x.b + 1, b.\"c\"[0]['d'] = (SELECT VALUE y FROM u AS y), \
+           a_long_attribute_name = MISSING, another_long_attribute_name = NULL WHERE x.a > 1",
+    );
+}
+
+#[test]
 fn pretty_property_graph_ddl() {
     pretty_print_test(
         "pretty_create_property_graph",
@@ -926,6 +940,8 @@ fn pretty_property_graph_ddl() {
         "pretty_drop_property_graph",
         "DROP PROPERTY GRAPH g RESTRICT",
     );
+    pretty_print_test("pretty_drop_table", "DROP TABLE t");
+    pretty_print_test("pretty_drop_table_cascade", r#"drop table "T" cascade"#);
 }
 
 // A string value with a quote in it prints as a PartiQL string literal, with the quote

@@ -646,23 +646,153 @@ fn test_insert_inner_source_resolves_through_existing_path() {
 }
 
 #[test]
-fn test_legacy_lower_rejects_insert() {
+fn test_legacy_lower_rejects_dml() {
     // Same back-compat contract as the DDL arms: the legacy `lower` shim must
     // reject DML with the uniform error, not silently change its return type.
-    // INSERT is surfaced via `lower_statement`.
+    // DML is surfaced via `lower_statement`.
     let catalog = PartiqlCatalog::default().to_shared_catalog();
-    let parsed = partiql_parser::Parser::default()
-        .parse("INSERT INTO t SELECT a FROM foo")
-        .expect("Expect successful parse");
-    let planner = LogicalPlanner::new(&catalog);
-    let errs = planner
-        .lower(&parsed)
-        .expect_err("legacy lower() must reject INSERT")
-        .errors;
-    assert_matches!(
-        errs.as_slice(),
-        [AstTransformError::NotYetImplemented(msg)] if msg == "DML statement lowering"
+    for statement in [
+        "INSERT INTO t SELECT a FROM foo",
+        "DELETE FROM t",
+        "UPDATE t SET a = 1",
+    ] {
+        let parsed = partiql_parser::Parser::default()
+            .parse(statement)
+            .expect("Expect successful parse");
+        let planner = LogicalPlanner::new(&catalog);
+        let errs = planner
+            .lower(&parsed)
+            .expect_err("legacy lower() must reject DML")
+            .errors;
+        assert_matches!(
+            errs.as_slice(),
+            [AstTransformError::NotYetImplemented(msg)] if msg == "DML statement lowering"
+        );
+    }
+}
+
+/// The statement `sql` as the VM's planner lowers it, with a catalog that has the table `t`.
+fn lower_dml(sql: &str) -> std::result::Result<logical::LogicalStatement, String> {
+    let mut catalog = PartiqlCatalog::default();
+    let _ = catalog.add_type_entry(TypeEnvEntry::new("t", &[], PartiqlShape::Dynamic));
+    let catalog = catalog.to_shared_catalog();
+    let parsed = partiql_parser::Parser::default().parse(sql).expect("parse");
+    LogicalPlanner::with_var_resolution(&catalog, VarRefResolution::Static)
+        .lower_statement(&parsed.statements[0])
+        .map_err(|e| e.errors[0].to_string())
+}
+
+#[test]
+fn test_delete_reads_the_positions_of_its_rows() {
+    let statement = lower_dml("DELETE FROM T AS x WHERE x.a > 1").expect("lower");
+    let logical::LogicalStatement::Delete { table_name, query } = statement else {
+        panic!("{statement:?}");
+    };
+    assert_eq!(table_name, BindingsName::CaseInsensitive("T".into()));
+    let [BindingsOp::Scan(scan), BindingsOp::Filter(_), BindingsOp::ProjectValue(value), BindingsOp::Sink] =
+        query.operators().as_slice()
+    else {
+        panic!("{query:?}");
+    };
+    assert_eq!(scan.as_key, "x");
+    assert_eq!(scan.at_key.as_deref(), Some(logical::ROW_POSITION));
+    assert_matches!(&value.expr, ValueExpr::VarRef(BindingsName::CaseSensitive(name), VarRefType::Local)
+        if name == logical::ROW_POSITION);
+}
+
+#[test]
+fn test_update_reads_the_positions_and_the_values() {
+    let sql = "UPDATE t SET a = b, \"C\".d['E'][2].f = MISSING";
+    let statement = lower_dml(sql).expect("lower");
+    let logical::LogicalStatement::Update { targets, query, .. } = statement else {
+        panic!("{statement:?}");
+    };
+    let targets: Vec<String> = targets.iter().map(|t| t.to_string()).collect();
+    assert_eq!(targets, ["a", r#""C".d."E"[2].f"#]);
+    let columns: Vec<&str> = project_exprs(&query)
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert_eq!(columns, ["0", "1", "2"]);
+    // An unqualified name is an attribute of the row
+    assert_eq!(project_exprs(&query)[1].1, attr("t", "b"));
+}
+
+#[test]
+fn test_update_targets_may_not_overlap() {
+    for (targets, overlap) in [
+        ("a = 1, a = 2", true),
+        ("a = 1, A = 2", true),
+        ("a = 1, \"A\" = 2", true),
+        ("\"a\" = 1, \"A\" = 2", false),
+        ("a = 1, a.b = 2", true),
+        ("a[1].b = 1, a[1] = 2", true),
+        ("a[1] = 1, a[2] = 2", false),
+        ("a.b = 1, a.c = 2, b.b = 3", false),
+        ("a.b = 1, a['B'] = 2", true),
+        ("\"Stra\u{df}e\" = 1, STRASSE = 2", true),
+    ] {
+        let lowered = lower_dml(&format!("UPDATE t SET {targets}"));
+        match overlap {
+            true => assert!(lowered.unwrap_err().contains("overlap"), "{targets}"),
+            false => assert!(lowered.is_ok(), "{targets}: {lowered:?}"),
+        }
+    }
+}
+
+#[test]
+fn test_update_has_a_limit_of_assignments() {
+    let update = |n: usize| {
+        let assignments: Vec<String> = (0..n).map(|i| format!("a{i} = 1")).collect();
+        lower_dml(&format!("UPDATE t SET {}", assignments.join(", ")))
+    };
+    assert!(update(1023).is_ok());
+    let error = update(1024).expect_err("too many");
+    assert!(
+        error.contains("SET has 1024 assignments, more than 1023"),
+        "{error}"
     );
+}
+
+#[test]
+fn test_drop_table_is_restrict() {
+    for sql in ["DROP TABLE t", "DROP TABLE t RESTRICT"] {
+        let expected = logical::LogicalStatement::DropTable {
+            table_name: BindingsName::CaseInsensitive("t".into()),
+        };
+        assert_eq!(lower_dml(sql), Ok(expected), "{sql}");
+    }
+    let error = lower_dml("DROP TABLE t CASCADE").expect_err("CASCADE");
+    assert!(
+        error.contains("Not yet implemented: DROP TABLE ... CASCADE"),
+        "{error}"
+    );
+}
+
+#[test]
+fn test_dml_forms_that_are_refused() {
+    for (sql, error) in [
+        (
+            "DELETE FROM s.t",
+            "DELETE target other than a bare table name",
+        ),
+        (
+            "UPDATE s.t SET a = 1",
+            "UPDATE target other than a bare table name",
+        ),
+        (
+            "DELETE FROM t WHERE COUNT(*) > 1",
+            "cannot have an aggregate function",
+        ),
+        (
+            "UPDATE t SET a = MAX(b)",
+            "cannot have an aggregate function",
+        ),
+    ] {
+        let message = lower_dml(sql).expect_err(sql);
+        assert!(message.contains(error), "{sql}: {message}");
+    }
+    lower_dml("UPDATE t SET a = (SELECT MAX(x.b) AS m FROM t AS x)").expect("in a subquery");
 }
 
 #[test]
@@ -854,9 +984,59 @@ fn test_static_graph_pattern_predicate_sees_pattern_binding() {
     let plan = lower_static("SELECT x.n FROM (g MATCH (n WHERE n.a = 1)) AS x").expect("lower");
     let plan = format!("{plan:?}");
     assert!(
-        plan.contains(r#"Path(VarRef(CaseInsensitive("n"), Local), [Key(CaseInsensitive("a"))])"#),
+        plan.contains(
+            r#"Path(VarRef(CaseInsensitive("n"), GraphElement), [Key(CaseInsensitive("a"))])"#
+        ),
         "{plan}"
     );
+}
+
+// In the (g MATCH ...) form, the WHERE of an element pattern marks the property reads of its own
+// variable. The other references stay names, since an engine may test a WHERE in place that reads
+// only its own element.
+#[test]
+fn match_form_marks_the_reads_of_its_own_element() {
+    for resolution in [VarRefResolution::Static, VarRefResolution::Dynamic] {
+        let catalog = PartiqlCatalog::default().to_shared_catalog();
+        let elements = |pattern: &str| {
+            let query = format!("SELECT * FROM (g MATCH {pattern})");
+            let parsed = partiql_parser::Parser::default()
+                .parse(&query)
+                .expect("parse");
+            let plan = LogicalPlanner::with_var_resolution(&catalog, resolution)
+                .lower(&parsed)
+                .expect("lower");
+            format!("{plan:?}").matches("GraphElement)").count()
+        };
+        for (pattern, marked) in [
+            ("(a WHERE a.x = 1)", 1),
+            ("(a WHERE A.x = 1 AND a['y'] > 2)", 2),
+            ("(a) -[e WHERE e.x = 1]-> (b)", 1),
+            ("(a) (-[e WHERE e.x = 1]-> ()){1,3} (b)", 1),
+            ("(a) -> (b WHERE a.x = 1)", 0),
+            ("(a) -> (b WHERE a.x = b.x)", 1),
+            ("(a) -> (WHERE a.x = 1)", 0),
+            // The whole payload, and a read inside a subquery
+            ("(a WHERE a = 1)", 0),
+            (
+                "(a WHERE EXISTS (SELECT 1 FROM <<1>> AS t WHERE a.x = t))",
+                0,
+            ),
+            // A read inside another graph match, which has names of its own
+            ("(a WHERE EXISTS((g MATCH (b WHERE a.x = 1))))", 0),
+            (
+                "(a WHERE EXISTS((g MATCH (b WHERE b.x = 1))) AND a.x = 1)",
+                2,
+            ),
+            // A variable declared twice
+            ("(a WHERE a.x = 1) -> (a)", 1),
+            // A name that two variables have
+            (r#"("A") -> ("a" WHERE a.x = 1)"#, 0),
+            ("(a) -> (b) WHERE a.x = 1", 0),
+        ] {
+            assert_eq!(elements(pattern), marked, "{pattern}");
+        }
+    }
 }
 
 #[test]
@@ -1955,4 +2135,160 @@ fn other_json_shapes_are_calls() {
             errs => panic!("{expr}: {errs:?}"),
         }
     }
+}
+
+// --- The limit on the SELECT expressions that ORDER BY keys copy ---
+
+/// Checks in both ways to resolve names that `query` lowers, or that its one error is the limit.
+#[track_caller]
+fn check_copy_limit(query: &str, within: bool) {
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let parsed = partiql_parser::Parser::default()
+        .parse(query)
+        .expect("parses");
+    for resolution in [VarRefResolution::Dynamic, VarRefResolution::Static] {
+        let plan = LogicalPlanner::with_var_resolution(&catalog, resolution).lower(&parsed);
+        match plan {
+            Ok(_) => assert!(within, "expected the limit"),
+            Err(e) => {
+                assert!(!within, "{e:?}");
+                assert_matches!(e.errors.as_slice(), [AstTransformError::LimitExceeded(_)]);
+            }
+        }
+    }
+}
+
+/// A `SELECT` of a list of `nodes` nodes as `x`, with `keys` as its sort keys.
+fn order_by_list(nodes: usize, keys: &[&str]) -> String {
+    let list = vec!["0"; nodes - 1].join(", ");
+    let keys = keys.join(", ");
+    format!("SELECT [{list}] AS x FROM << 1 >> AS t ORDER BY {keys}")
+}
+
+#[test]
+fn order_by_copies_stop_at_the_limit() {
+    let nodes = 2_000;
+    let most = MAX_COPIED_NODES / nodes;
+    // The whole key is the alias, or the alias is inside a larger key.
+    for key in ["x", "CARDINALITY(x)"] {
+        check_copy_limit(&order_by_list(nodes, &vec![key; most]), true);
+        check_copy_limit(&order_by_list(nodes, &vec![key; most + 1]), false);
+    }
+}
+
+/// A long chain in one sort key copies a long chain at each of its operands.
+#[test]
+fn order_by_copies_in_an_operator_chain_count() {
+    let chain = |operand: &str, terms| vec![operand; terms].join(" + ");
+    let query = |terms| {
+        let (item, key) = (chain("t.a", terms), chain("x", terms));
+        format!("SELECT ({item}) AS x FROM << {{'a': 1}} >> AS t ORDER BY {key}")
+    };
+    check_copy_limit(&query(100), true);
+    check_copy_limit(&query(6_000), false);
+}
+
+#[test]
+fn order_by_copies_of_one_statement_share_the_limit() {
+    let nodes = 2_000;
+    let half = order_by_list(nodes, &vec!["x"; MAX_COPIED_NODES / nodes / 2]);
+    check_copy_limit(&format!("({half}) UNION ALL ({half})"), true);
+    check_copy_limit(
+        &format!("({half}) UNION ALL ({half}) UNION ALL ({half})"),
+        false,
+    );
+}
+
+/// Each level copies the copies of the level inside it.
+#[test]
+fn order_by_copies_of_nested_queries_count() {
+    let nest = |levels| {
+        (0..levels).fold("1".to_string(), |inner, _| {
+            format!("(SELECT {inner} AS x FROM << 1 >> AS t ORDER BY x, x, x, x)")
+        })
+    };
+    check_copy_limit(&nest(3), true);
+    check_copy_limit(&nest(20), false);
+}
+
+/// Every kind of expression counts what it holds.
+#[test]
+fn node_count_grows_with_the_expression() {
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let count = |item: &str| {
+        let query = format!("SELECT {item} AS x FROM << 1 >> AS t");
+        let parsed = partiql_parser::Parser::default()
+            .parse(&query)
+            .map_err(|e| format!("{:?}", e.errors))?;
+        let plan = LogicalPlanner::new(&catalog)
+            .lower(&parsed)
+            .map_err(|e| format!("{:?}", e.errors))?;
+        let counts = plan.operators().iter().filter_map(|op| match op {
+            Project(p) => Some(p.exprs[0].1.node_count()),
+            _ => None,
+        });
+        Ok::<_, String>(counts.max().expect("a SELECT list"))
+    };
+    let mut wrong = vec![];
+    let n = 300;
+    let many = |part: &str, separator: &str| vec![part; n].join(separator);
+    let list = many("t", ", ");
+    let text = "a".repeat(n * 32);
+    let chain = many("t", " + ");
+    for item in [
+        format!("[{list}]"),
+        format!("<<{list}>>"),
+        format!("{{ 'a': [{list}] }}"),
+        chain.clone(),
+        format!("-({chain})"),
+        format!("t[{chain}]"),
+        format!("t.\"{text}\""),
+        format!("t{}", ".a".repeat(n)),
+        format!("'{text}'"),
+        format!("`[{}]`", many("1", ", ")),
+        format!("t LIKE '{text}'"),
+        format!("t LIKE t ESCAPE ({})", many("t", " || ")),
+        format!("t BETWEEN 0 AND {chain}"),
+        format!("(t, t) OVERLAPS (t, {chain})"),
+        format!("({chain}) IS NULL"),
+        format!("CAST({chain} AS INT)"),
+        format!("NULLIF(t, {chain})"),
+        format!("COALESCE(t, {chain})"),
+        format!("ABS({chain})"),
+        format!("CASE t {} END", many("WHEN 1 THEN 2", " ")),
+        format!("CASE {} END", many("WHEN t THEN 2", " ")),
+        format!("CASE WHEN t THEN 1 ELSE {chain} END"),
+        format!("(SELECT {list} FROM << 1 >> AS u)"),
+        format!("(SELECT VALUE {chain} FROM << 1 >> AS u)"),
+        format!("(SELECT u FROM << {list} >> AS u)"),
+        format!("(SELECT u FROM << 1 >> AS u WHERE {chain} = 1)"),
+        format!("(SELECT u FROM << 1 >> AS u ORDER BY {list})"),
+        format!("(SELECT u FROM << 1 >> AS u LIMIT {chain})"),
+        format!("(SELECT u FROM << 1 >> AS u JOIN << 2 >> AS v ON {chain} = 1)"),
+        format!("(SELECT k FROM << 1 >> AS u GROUP BY {chain} AS k)"),
+        format!("(SELECT SUM({chain}) FROM << 1 >> AS u)"),
+        format!("(SELECT k FROM << 1 >> AS u GROUP BY u AS k HAVING {chain} = 1)"),
+        format!("(PIVOT u AT {chain} FROM << 1 >> AS u)"),
+        format!("(SELECT u FROM UNPIVOT {{ 'a': [{list}] }} AS u AT v)"),
+        format!("(SELECT VALUE 1 FROM << 1 >> AS u) UNION ALL <<{list}>>").replacen('(', "((", 1)
+            + ")",
+        format!("(g MATCH (a:{}))", many("L", "|")),
+        format!("(g MATCH (a WHERE {chain} = 1))"),
+        format!("(g MATCH (a) -[e:{}]-> (b))", many("L", "|")),
+        format!("(g MATCH (a) -[e WHERE {chain} = 1]-> (b) -> (c))"),
+        format!("(g MATCH (a) {})", many("-> (b)", " ")),
+        format!("(g MATCH (a) -[e WHERE {chain} = 1]->{{1,2}} (b))"),
+        format!("JSON({})", many("t", " || ")),
+        format!("JSON_EXISTS({}, 'lax $')", many("t", " || ")),
+        format!("JSON_VALUE(t, 'lax $.{}')", "a".repeat(n)),
+        format!("JSON_QUERY(t, 'lax $' PASSING {chain} AS \"v\")"),
+        format!("JSON_VALUE(t, 'lax $' DEFAULT '{text}' ON EMPTY)"),
+    ] {
+        let start: String = item.chars().take(60).collect();
+        match count(&item) {
+            Ok(nodes) if (n..20 * n).contains(&nodes) => {}
+            other => wrong.push(format!("`{start}...`: {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

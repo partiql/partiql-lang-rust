@@ -346,7 +346,8 @@ fn run(query: &str, graph: Value) -> Value {
 have. They say so, and give their rows in `Permissive` mode only.
 
 The bytecode engine, `partiql-vm`, runs the same queries with the same matcher, so it gives
-the same rows and spends the same graph work. Register the graph as a catalog object that is
+the same rows and spends the same graph work, except in an `EXISTS` or `NOT EXISTS` that it runs
+as a hash join (see [the budget](#the-work-budget)). Register the graph as a catalog object that is
 a single value, and set the budget with `ExecutionContext::with_max_graph_bindings`. pqlite
 runs graph queries this way. Three gaps of the VM that are not about graphs remain:
 
@@ -569,7 +570,8 @@ of an earlier `FROM` item gains from it. The results, the errors and the work bu
 either way. The first node may have a label expression, as in `(a:Person WHERE a.id = 4)`: the path
 tests it on the nodes the index gives. A graph value keeps the indexes of at most 16 reads per
 mode, and frees them when the value is dropped. A read past that, or of a property name longer than
-1,024 bytes, scans.
+1,024 bytes, scans. All of this holds for the `(g MATCH ...)` form too. There a first node whose
+`WHERE` reads another variable or a whole payload also scans.
 
 Here the `GRAPH_TABLE` runs once per row of `t`, and from the second row on, its start comes from
 the index of `name`:
@@ -1238,6 +1240,10 @@ SELECT COUNT(*) AS n FROM << 1, 2, 3 >> AS t, GRAPH_TABLE (g MATCH (a:Person), (
 ```text
 the query's graph matching passed its limit of 40 units of work (max_graph_bindings) at path pattern 2 of 2
 ```
+
+`partiql-vm` spends less for an `EXISTS` or `NOT EXISTS` whose `WHERE` has an equality with the
+outer row: it runs the subquery a few times and keeps the keys. Such a query can finish on the VM
+where it reaches the limit on `partiql-eval`.
 
 A query whose only aggregates are `COUNT(*)` or `COUNT` of a literal that is not `NULL` or
 `MISSING`, over a single `GRAPH_TABLE` `FROM` item with no `AT`, no outer `WHERE`, no `GROUP BY`

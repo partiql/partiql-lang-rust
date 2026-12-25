@@ -19,7 +19,7 @@ use partiql_ast::ast::{
     self, BagOpExpr, BagOperator, CaseSensitivity, Expr, FromLet, FromLetKind, FromSource,
     GroupByExpr, GroupingStrategy, Join, JoinKind, JoinSpec, LimitOffsetClause, NullOrderingSpec,
     OrderByExpr, OrderingSpec, PathStep, ProjectItem, Projection, ProjectionKind, Query, QuerySet,
-    Select, SetQuantifier, SymbolPrimitive,
+    ScopeQualifier, Select, SetQuantifier, SymbolPrimitive,
 };
 use partiql_ast_passes::error::{AstTransformError, AstTransformationError};
 use partiql_ast_passes::graph::GraphForm;
@@ -34,10 +34,10 @@ use partiql_logical::{
 use partiql_value::BindingsName;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use crate::builtins::{FnSymTab, FN_SYM_TAB};
-use scope::{BindingKind, Clause, Cx, Scope, SelectAlias};
+use scope::{BindingKind, Clause, Cx, Scope};
 
 pub(crate) use property_graph::lower_property_graph;
 
@@ -69,6 +69,12 @@ enum Position {
     ElementProperty,
 }
 
+/// How many expression nodes the ORDER BY keys of one statement may copy from its SELECT lists
+/// ([`Lowerer::copy_select_item`]): each key that names a SELECT alias is a copy of the aliased
+/// expression. The typed planner's `partiql_irgen::MAX_PLAN_SIZE` allows as many copied nodes,
+/// each of which it counts twice.
+pub(crate) const MAX_COPIED_NODES: usize = 1_000_000;
+
 /// Lowers one query into a [`LogicalPlan`].
 pub(crate) struct Lowerer<'a> {
     catalog: &'a dyn SharedCatalog,
@@ -96,6 +102,8 @@ pub(crate) struct Lowerer<'a> {
     position: Position,
     /// The catalog tables that names resolved to.
     tables: RefCell<Vec<BindingsName<'static>>>,
+    /// The expression nodes that ORDER BY keys have copied so far ([`MAX_COPIED_NODES`]).
+    copied: Cell<usize>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -114,6 +122,7 @@ impl<'a> Lowerer<'a> {
             graph_aggregates: FxHashMap::default(),
             position: Position::Query,
             tables: RefCell::default(),
+            copied: Cell::default(),
         }
     }
 
@@ -153,6 +162,89 @@ impl<'a> Lowerer<'a> {
         let out = self.lower_query(&query.query.node, None)?;
         let sink = self.plan.add_operator(BindingsOp::Sink);
         self.plan.add_flow(out, sink);
+        Ok(())
+    }
+
+    /// The query of a DELETE from `target`, or of an UPDATE of it with `assignments`: for each row
+    /// for which `condition` is true, its position and the values of the assignments. See
+    /// [`logical::LogicalStatement::Delete`] and [`logical::LogicalStatement::Update`].
+    pub fn lower_row_changes(
+        mut self,
+        target: &FromLet,
+        assignments: Option<&[ast::Assignment]>,
+        condition: Option<&Expr>,
+    ) -> std::result::Result<LogicalPlan<BindingsOp>, AstTransformationError> {
+        if let Err(err) = self.add_row_changes(target, assignments, condition) {
+            self.errors.push(err);
+        }
+        if self.errors.is_empty() {
+            Ok(self.plan)
+        } else {
+            Err(AstTransformationError {
+                errors: self.errors,
+            })
+        }
+    }
+
+    fn add_row_changes(
+        &mut self,
+        target: &FromLet,
+        assignments: Option<&[ast::Assignment]>,
+        condition: Option<&Expr>,
+    ) -> Result<()> {
+        let source = self.lower_from_expr(target, &Scope::new(None))?;
+        let as_key = match target.as_alias.clone().or_else(|| infer_id(&source)) {
+            Some(name) => name,
+            None => self.fresh_name(),
+        };
+        let mut ops = vec![self.plan.add_operator(BindingsOp::Scan(logical::Scan {
+            expr: source,
+            as_key: as_key.value.clone(),
+            at_key: Some(logical::ROW_POSITION.to_string()),
+        }))];
+        // The position is not bound: it is not a name of the statement
+        let mut scope = Scope::new(None);
+        scope.bind(as_key, false, BindingKind::FromAs);
+
+        // An aggregate resolves its argument in a scope, and is refused below
+        if let Some(condition) = condition {
+            let cx = Cx::new(&scope, Clause::Where)
+                .coerce(true)
+                .aggregates_over(&scope);
+            ops.push(self.lower_filter(condition, cx)?);
+        }
+        let position = ValueExpr::VarRef(
+            BindingsName::CaseSensitive(logical::ROW_POSITION.into()),
+            VarRefType::Local,
+        );
+        let projection = match assignments {
+            None => BindingsOp::ProjectValue(logical::ProjectValue { expr: position }),
+            Some(assignments) => {
+                let mut exprs = vec![("0".to_string(), position)];
+                let cx = Cx::new(&scope, Clause::Select)
+                    .coerce(true)
+                    .aggregates_over(&scope);
+                for (i, assignment) in assignments.iter().enumerate() {
+                    let value = self.lower_expr(&assignment.value, cx)?;
+                    exprs.push(((i + 1).to_string(), value));
+                }
+                BindingsOp::Project(logical::Project { exprs })
+            }
+        };
+        if !self.aggs.is_empty() {
+            let clauses = match assignments {
+                None => "the WHERE of a DELETE",
+                Some(_) => "the WHERE and SET of an UPDATE",
+            };
+            return Err(AstTransformError::InvalidDml(format!(
+                "{clauses} cannot have an aggregate function outside a subquery"
+            )));
+        }
+        ops.push(self.plan.add_operator(projection));
+        ops.push(self.plan.add_operator(BindingsOp::Sink));
+        for pair in ops.windows(2) {
+            self.plan.add_flow(pair[0], pair[1]);
+        }
         Ok(())
     }
 
@@ -362,9 +454,12 @@ impl<'a> Lowerer<'a> {
         }
 
         if let Some(order_by) = order_by {
-            let select_aliases = select_aliases(projection);
+            let select_aliases = match &*projection {
+                BindingsOp::Project(project) => project.exprs.as_slice(),
+                _ => &[],
+            };
             let cx = Cx {
-                select_aliases: Some(&select_aliases),
+                select_aliases: Some(select_aliases),
                 ..Cx::new(scope, Clause::OrderBy).aggregates_over(&pre_group)
             };
             clauses.order_by = Some(self.lower_order_by(order_by, cx)?);
@@ -704,12 +799,26 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Lowers a sort key, a single-value context (spec section 9.1). A key that is one name and a
+    /// SELECT alias stands for the projected expression, even where a variable or a GROUP BY key
+    /// has that name: `SELECT e AS a ... ORDER BY a` is `ORDER BY e` (spec, "Use of `SELECT`
+    /// variables in `ORDER BY`"). `@a` names the variable or key `a`, if there is one.
+    fn lower_sort_key(&mut self, key: &Expr, cx: Cx<'_>) -> Result<ValueExpr> {
+        if let Expr::VarRef(var) = key {
+            if var.node.qualifier == ScopeQualifier::Unqualified {
+                if let Some(expr) = cx.select_alias(&var.node.name) {
+                    return self.copy_select_item(expr);
+                }
+            }
+        }
+        self.lower_expr(key, cx.coerce(true))
+    }
+
     fn lower_order_by(&mut self, order_by: &OrderByExpr, cx: Cx<'_>) -> Result<BindingsOp> {
         let mut specs = Vec::with_capacity(order_by.sort_specs.len());
         for spec in &order_by.sort_specs {
             let spec = &spec.node;
-            // A sort key is a single-value context (spec section 9.1).
-            let expr = self.lower_expr(&spec.expr, cx.coerce(true))?;
+            let expr = self.lower_sort_key(&spec.expr, cx)?;
             let order = match spec.ordering_spec.as_ref().unwrap_or(&OrderingSpec::Asc) {
                 OrderingSpec::Asc => SortSpecOrder::Asc,
                 OrderingSpec::Desc => SortSpecOrder::Desc,
@@ -825,21 +934,6 @@ impl GroupKeys {
             aggregate_exprs,
             group_as_alias: self.group_as_alias,
         })
-    }
-}
-
-/// The aliases of a SELECT list, for ORDER BY.
-fn select_aliases(projection: &BindingsOp) -> Vec<SelectAlias> {
-    match projection {
-        BindingsOp::Project(project) => project
-            .exprs
-            .iter()
-            .map(|(alias, expr)| SelectAlias {
-                alias: alias.clone(),
-                expr: expr.clone(),
-            })
-            .collect(),
-        _ => vec![],
     }
 }
 

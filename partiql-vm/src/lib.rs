@@ -13,6 +13,7 @@ mod expr;
 mod field_resolver;
 mod graph_match;
 mod groups;
+mod hash_join;
 mod hash_table;
 mod json;
 mod lower_ir;
@@ -29,7 +30,10 @@ pub mod source;
 pub mod value;
 
 // Catalog Support
-pub use catalog::{CompilationCatalog, CompilationContext, ExecutionCatalog, ExecutionContext};
+pub use catalog::{
+    CompilationCatalog, CompilationContext, ExecutionCatalog, ExecutionContext,
+    DEFAULT_MAX_JOIN_MEMORY, MATCH_ELEMENTS,
+};
 
 // Compilation & Execution
 pub use compile::PlanCompiler;

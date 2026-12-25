@@ -149,6 +149,22 @@ pub fn render_outcome_text(outcome: &StatementOutcome, err: &mut dyn Write) -> i
             rows,
             format_table_name(table_name)
         )?,
+        StatementOutcome::Delete {
+            table_name, rows, ..
+        } => writeln!(
+            err,
+            "Deleted {} rows from {}",
+            rows,
+            format_table_name(table_name)
+        )?,
+        StatementOutcome::Update {
+            table_name, rows, ..
+        } => writeln!(
+            err,
+            "Updated {} rows in {}",
+            rows,
+            format_table_name(table_name)
+        )?,
         StatementOutcome::CreateTable { table_name, .. } => {
             writeln!(err, "Created table {}", format_table_name(table_name))?
         }
@@ -157,6 +173,9 @@ pub fn render_outcome_text(outcome: &StatementOutcome, err: &mut dyn Write) -> i
         }
         StatementOutcome::DropPropertyGraph { name, .. } => {
             writeln!(err, "Dropped property graph {}", format_table_name(name))?
+        }
+        StatementOutcome::DropTable { table_name, .. } => {
+            writeln!(err, "Dropped table {}", format_table_name(table_name))?
         }
     }
     err.flush()

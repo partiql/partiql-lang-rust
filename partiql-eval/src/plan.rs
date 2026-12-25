@@ -8,12 +8,12 @@ use crate::eval::evaluable::{
 use crate::eval::expr::{
     is_cast_target, BindError, BindEvalExpr, ChainOperand, EvalBagExpr, EvalBetweenExpr,
     EvalCastExpr, EvalChain, EvalCollFn, EvalDynamicLookup, EvalExpr, EvalExtractFn, EvalFnAbs,
-    EvalFnBaseTableExpr, EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnOverlay,
-    EvalFnPosition, EvalFnSubstring, EvalGraphElementCall, EvalGraphGroup, EvalGraphMatch,
-    EvalIsTypeExpr, EvalJsonOp, EvalJsonParse, EvalLikeMatch, EvalLikeNonStringNonLiteralMatch,
-    EvalListExpr, EvalLitExpr, EvalOpBinary, EvalOpUnary, EvalOverlapsExpr, EvalPath,
-    EvalPathLength, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn, EvalTupleExpr, EvalVarRef,
-    JsonOpKind,
+    EvalFnBaseTableExpr, EvalFnCardinality, EvalFnCollToScalar, EvalFnExists, EvalFnInRows,
+    EvalFnOverlay, EvalFnPosition, EvalFnSubstring, EvalGraphElementCall, EvalGraphGroup,
+    EvalGraphMatch, EvalIsTypeExpr, EvalJsonOp, EvalJsonParse, EvalLikeMatch,
+    EvalLikeNonStringNonLiteralMatch, EvalListExpr, EvalLitExpr, EvalOpBinary, EvalOpUnary,
+    EvalOverlapsExpr, EvalPath, EvalPathLength, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn,
+    EvalTupleExpr, EvalVarRef, JsonOpKind,
 };
 use crate::eval::graph::kernel::KernelHint;
 use crate::eval::graph::plan::FilterId;
@@ -1042,10 +1042,10 @@ impl<'c> EvaluatorPlanner<'c> {
     fn plan_lookup(&mut self, candidates: &[ValueExpr]) -> Box<dyn EvalExpr> {
         // Each candidate is a probe: one that finds no value is skipped for the next,
         // so its path steps must not raise STRICT errors. The candidates are variable
-        // references and paths of one key on them, which the planner builds. When none
-        // has a value the lookup is MISSING, with no error: it cannot tell a name that
-        // nothing binds from a variable bound to MISSING, as `v` in
-        // `SELECT VALUE v FROM << MISSING >> AS v`.
+        // references, paths of one key on them, and the table that a subquery's FROM reads
+        // first, which the planner builds. When none has a value the lookup is MISSING,
+        // with no error: it cannot tell a name that nothing binds from a variable bound to
+        // MISSING, as `v` in `SELECT VALUE v FROM << MISSING >> AS v`.
         let lookups = candidates
             .iter()
             .map(|candidate| match candidate {
@@ -1122,6 +1122,7 @@ impl<'c> EvaluatorPlanner<'c> {
                 "coll_to_scalar",
                 EvalFnCollToScalar {}.bind::<{ STRICT }>(args),
             ),
+            CallName::InRows => ("in rows", EvalFnInRows {}.bind::<{ STRICT }>(args)),
             CallName::ExtractYear => ("extract year", EvalExtractFn::Year.bind::<{ STRICT }>(args)),
             CallName::ExtractMonth => (
                 "extract month",

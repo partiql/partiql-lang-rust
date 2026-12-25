@@ -111,18 +111,32 @@ impl PrettyDoc for DropPropertyGraph {
         D::Doc: Clone,
         A: Clone,
     {
-        let DropPropertyGraph { name, behavior } = self;
-        let drop = arena
-            .text("DROP PROPERTY GRAPH")
-            .append(arena.space())
-            .append(name.pretty_doc(arena));
-        match behavior {
-            Some(DropBehavior::Restrict) => drop.append(arena.space()).append("RESTRICT"),
-            Some(DropBehavior::Cascade) => drop.append(arena.space()).append("CASCADE"),
-            None => drop,
-        }
-        .group()
+        pretty_drop("DROP PROPERTY GRAPH", &self.name, self.behavior, arena)
     }
+}
+
+/// `<drop> <name> [RESTRICT | CASCADE]`.
+pub(super) fn pretty_drop<'b, D, A>(
+    drop: &'static str,
+    name: &'b SymbolPrimitive,
+    behavior: Option<DropBehavior>,
+    arena: &'b D,
+) -> DocBuilder<'b, D, A>
+where
+    D: DocAllocator<'b, A>,
+    D::Doc: Clone,
+    A: Clone,
+{
+    let drop = arena
+        .text(drop)
+        .append(arena.space())
+        .append(name.pretty_doc(arena));
+    match behavior {
+        Some(DropBehavior::Restrict) => drop.append(arena.space()).append("RESTRICT"),
+        Some(DropBehavior::Cascade) => drop.append(arena.space()).append("CASCADE"),
+        None => drop,
+    }
+    .group()
 }
 
 impl PrettyDoc for ElementTable {

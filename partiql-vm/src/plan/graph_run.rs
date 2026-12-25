@@ -13,6 +13,7 @@
 
 use super::{Exit, QueryIterator};
 use crate::arena::{Arena, SlotId};
+use crate::catalog::MATCH_ELEMENTS;
 use crate::compare::type_name;
 use crate::error::{EngineError, Result};
 use crate::graph_match::{GraphFunc, GraphSiteCode, Routine, SeedHint, SiteOutput};
@@ -24,7 +25,7 @@ use partiql_graph::element::{self, ElementError, ElementValue};
 use partiql_graph::evaluator::GraphEvaluator;
 use partiql_graph::kernel::{self, ProvenKernels};
 use partiql_graph::plan::FilterId;
-use partiql_graph::result::GraphElement;
+use partiql_graph::result::{GraphElement, PathPatternNodes};
 use partiql_graph::seed::{SeedIndexes, SeedKey, SeedRead, SeedValue};
 use partiql_graph::store_engine::StoreEngine;
 use partiql_graph::store_read::StoreReader;
@@ -72,7 +73,7 @@ pub(super) fn as_static<'r>(regs: &'r mut [ValueRef<'_>]) -> &'r mut [ValueRef<'
 }
 
 /// A value of `arena` with the lifetime the VM's registers have.
-fn to_static(value: ValueRef<'_>) -> ValueRef<'static> {
+pub(super) fn to_static(value: ValueRef<'_>) -> ValueRef<'static> {
     // SAFETY: as for `as_static`; each caller writes into an arena that lives as long as the
     // registers that will read the value.
     unsafe { std::mem::transmute::<ValueRef<'_>, ValueRef<'static>>(value) }
@@ -86,7 +87,7 @@ fn no_binding(name: &str) -> EngineError {
 
 impl QueryIterator<'_> {
     /// Run `routine` in a nested run of the dispatch loop, and give its value.
-    fn call_routine(
+    pub(super) fn call_routine(
         &mut self,
         regs: &mut [ValueRef<'static>],
         routine: Routine,
@@ -240,13 +241,14 @@ impl QueryIterator<'_> {
                 let mut add = |named: &[(&str, GraphElement<'_, StoreTypes<S>>)],
                                groups: &[(&str, Vec<GraphElement<'_, StoreTypes<S>>>)],
                                lengths: &[Option<usize>],
+                               paths: &[Option<&PathPatternNodes<StoreTypes<S>>>],
                                matches: Option<(&str, i64)>| {
                     if host.failed.get() {
                         return;
                     }
                     let made = cx
                         .borrow_mut()
-                        .row(code, bank, named, groups, lengths, matches);
+                        .row(code, bank, named, groups, lengths, paths, matches);
                     match made {
                         Ok(row) => rows.push(row),
                         Err(e) => host.fail(e),
@@ -268,11 +270,17 @@ impl QueryIterator<'_> {
                     Some(group) => {
                         evaluator.visit_groups(&code.plan, &group.variable, |element, matches| {
                             let named = [(group.variable.as_str(), element)];
-                            add(&named, &[], &[], Some((group.matches.as_str(), matches)));
+                            add(
+                                &named,
+                                &[],
+                                &[],
+                                &[],
+                                Some((group.matches.as_str(), matches)),
+                            );
                         })
                     }
-                    None => evaluator.visit_rows(&code.plan, |named, groups, lengths| {
-                        add(named, groups, lengths, one);
+                    None => evaluator.visit_rows(&code.plan, |named, groups, lengths, paths| {
+                        add(named, groups, lengths, paths, one);
                     }),
                 }
             }
@@ -477,6 +485,12 @@ impl QueryIterator<'_> {
     }
 }
 
+/// The number of `element` among the graph's nodes or edges, or NULL past an INT8.
+fn element_number<S: GraphStore>(element: GraphElement<'_, StoreTypes<S>>) -> ValueRef<'static> {
+    let (ElemKey::Node(n) | ElemKey::Edge(n)) = ElemKey::from(&element);
+    i64::try_from(n).map_or(ValueRef::Null, ValueRef::I64)
+}
+
 /// The payload the variable `var` reads at `element`, as a value of `scratch`: MISSING when it
 /// has none.
 fn payload_ref<'a>(
@@ -649,7 +663,9 @@ impl Cx<'_, '_> {
     }
 
     /// One match's row, made in `bank`. With `matches`, it is the row of that many matches, whose
-    /// number it holds under that name.
+    /// number it holds under that name. `paths` are the match's paths, for
+    /// [`crate::ExecutionContext::with_match_elements`].
+    #[allow(clippy::too_many_arguments)]
     fn row<S: GraphStore>(
         &mut self,
         code: &GraphSiteCode,
@@ -657,6 +673,7 @@ impl Cx<'_, '_> {
         named: &[(&str, GraphElement<'_, StoreTypes<S>>)],
         groups: &[(&str, Vec<GraphElement<'_, StoreTypes<S>>>)],
         lengths: &[Option<usize>],
+        paths: &[Option<&PathPatternNodes<StoreTypes<S>>>],
         matches: Option<(&str, i64)>,
     ) -> Result<ValueRef<'static>> {
         let groups: Vec<(&str, Vec<ElemKey>)> = groups
@@ -709,6 +726,21 @@ impl Cx<'_, '_> {
         }
         if let Some((name, matches)) = matches {
             fields.push((name, ValueRef::I64(matches)));
+        }
+        if self.it.vm.match_elements {
+            let scratch = &self.it.vm.banks[1];
+            let paths: Vec<ValueRef<'_>> = paths
+                .iter()
+                .map(|path| {
+                    let elements = path.iter().flat_map(|path| path.iter());
+                    let elements: Vec<ValueRef<'_>> = elements.map(element_number).collect();
+                    ValueRef::List(scratch.alloc_slice(&elements))
+                })
+                .collect();
+            fields.push((
+                MATCH_ELEMENTS,
+                to_static(ValueRef::List(scratch.alloc_slice(&paths))),
+            ));
         }
         let bank = &self.it.vm.banks[bank];
         let fields: Vec<TupleField<'_>> = fields
@@ -1015,10 +1047,10 @@ mod tests {
         BufferStability, DataSource, DataSourceHandle, DataSourceMetadata, PhysicalType,
         RegisterWriter, ScanId, ScanSource,
     };
-    use crate::value::{FieldShape, RowShape, ValueType, VmGraph};
+    use crate::value::{FieldShape, RowShape, ValueType, ValueView, VmGraph};
     use crate::{
         CompilationContext, EvaluationMode, ExecutionContext, ExecutionResult, PartiQLVM,
-        PlanCompiler,
+        PlanCompiler, MATCH_ELEMENTS,
     };
     use partiql_catalog::catalog::{MutableCatalog, PartiqlCatalog, TypeEnvEntry};
     use partiql_common::catalog::EntryId;
@@ -1092,12 +1124,30 @@ mod tests {
 
     /// The strings of `query`'s rows of one string column `c`, over a three-node path.
     fn run(query: &str) -> Vec<String> {
-        run_on(query, false)
+        run_on(query, false, ExecutionContext::new())
     }
 
-    /// As [`run`], on a clone of the compiled plan when `cloned`, with the original dropped
-    /// before the clone runs.
-    fn run_on(query: &str, cloned: bool) -> Vec<String> {
+    /// The text of a string, an integer, or a list of them.
+    fn shown(view: &mut ValueView<'_>) -> String {
+        match view.get_type() {
+            ValueType::String => view.get_str().expect("a string").to_string(),
+            ValueType::Integer => view.get_i64().expect("an integer").to_string(),
+            ValueType::List => {
+                view.step_in().expect("a value in the list");
+                let mut items = vec![shown(view)];
+                while view.advance().expect("the next value") {
+                    items.push(shown(view));
+                }
+                view.step_out().expect("the list");
+                format!("[{}]", items.join(" "))
+            }
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// As [`run`] in the context `exec`, on a clone of the compiled plan when `cloned`, with the
+    /// original dropped before the clone runs.
+    fn run_on(query: &str, cloned: bool, mut exec: ExecutionContext) -> Vec<String> {
         let w = |n: i64| Some(Value::from(tuple![("w", n)]));
         let graph = GraphBuilder::new()
             .node("a", ["P"], Some(Value::from(tuple![("name", "Ann")])))
@@ -1132,7 +1182,6 @@ mod tests {
             compiled = original.clone();
             drop(original);
         }
-        let mut exec = ExecutionContext::new();
         exec.add_catalog(id, Box::new(Sources(graph)));
         let mut vm = PartiQLVM::new(compiled, &exec).expect("VM");
         let RowShape::Struct(fields) = vm.shape().row_shape().clone() else {
@@ -1150,11 +1199,7 @@ mod tests {
         let mut out = vec![];
         while let Some(row) = rows.next() {
             let row = row.expect("a row");
-            let view = row.get_value_view(c).expect("column c");
-            out.push(match view.get_type() {
-                ValueType::String => view.get_str().expect("a string").to_string(),
-                other => format!("{other:?}"),
-            });
+            out.push(shown(&mut row.get_value_view(c).expect("column c")));
         }
         out.sort();
         out
@@ -1186,7 +1231,7 @@ mod tests {
     fn a_cloned_plan_owns_its_constants() {
         let query = "SELECT r.c FROM GRAPH_TABLE (g MATCH (x WHERE ELEMENT_ID(x) = 'a') -> (y) \
                      COLUMNS (ELEMENT_ID(y) AS c)) AS r";
-        assert_eq!(run_on(query, true), ["b"]);
+        assert_eq!(run_on(query, true, ExecutionContext::new()), ["b"]);
     }
 
     /// Two borrowed cursors over graph sites, one re-opened for each row of the other, and a
@@ -1198,5 +1243,37 @@ mod tests {
                      FULL JOIN GRAPH_TABLE (g MATCH (x) -> (y) COLUMNS (ELEMENT_ID(y) AS d)) AS s \
                      ON r.c = s.d";
         assert_eq!(run(query), ["a", "b", "c"]);
+    }
+
+    /// With `with_match_elements`, a row has every element of its paths, by number and in path
+    /// order: unnamed ones, the inside of a quantifier, and one list for each path pattern.
+    #[test]
+    fn a_match_gives_the_elements_of_its_paths() {
+        let elements = |from: &str| {
+            let query = format!("SELECT r['{MATCH_ELEMENTS}'] AS c FROM {from} AS r");
+            let on = ExecutionContext::new().with_match_elements();
+            run_on(&query, false, on)
+        };
+        for (from, expected) in [
+            ("(g MATCH (x) -> (y))", vec!["[[0 0 1]]", "[[1 1 2]]"]),
+            ("(g MATCH () <- ())", vec!["[[1 0 0]]", "[[2 1 1]]"]),
+            ("(g MATCH ANY (x) -[e]->{2} (y))", vec!["[[0 0 1 1 2]]"]),
+            ("(g MATCH (x) (-> (n)){2,3})", vec!["[[0 0 1 1 2]]"]),
+            (
+                "(g MATCH (x WHERE x.name = 'Ann'), (y WHERE y.name = 'Cy'))",
+                vec!["[[0] [2]]"],
+            ),
+            (
+                "GRAPH_TABLE (g MATCH (x) -> (y) -> (z) COLUMNS (ELEMENT_ID(z) AS d))",
+                vec!["[[0 0 1 1 2]]"],
+            ),
+        ] {
+            assert_eq!(elements(from), expected, "{from}");
+        }
+        // Without it a row has only its variables, and with it they are the same
+        let query = "SELECT r.c FROM GRAPH_TABLE (g MATCH (x) -> (y) \
+                     COLUMNS (ELEMENT_ID(y) AS c)) AS r";
+        let on = ExecutionContext::new().with_match_elements();
+        assert_eq!(run(query), run_on(query, false, on));
     }
 }

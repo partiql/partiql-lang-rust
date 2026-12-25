@@ -7,12 +7,12 @@ use std::fmt::{Debug, Formatter};
 
 /// A graph's ids, labels, edge ends, adjacency index and canonical order, without its payloads.
 ///
-/// [`super::GraphBuilder`] or [`super::TopologyBuilder`] builds it once per graph value, and it never changes, so the index
-/// and the order are never built again. The index is built with the value by design, not on
-/// first use: every size check then fails when the graph is built, and a read of the index is a
-/// plain field. The order has no size of its own to check, and only comparisons and hashes of
-/// graphs read it, so the first of them sorts it. It holds no payloads, so it is `Send + Sync`
-/// whatever payloads a graph has.
+/// [`super::GraphBuilder`] or [`super::TopologyBuilder`] builds it once per graph value, and it
+/// never changes, so the index and the order are never built again. The index is built with the
+/// value by design, not on first use: every size check then fails when the graph is built, and a
+/// read of the index is a plain field. The order has no size of its own to check, and only
+/// comparisons and hashes of graphs read it, so the first of them sorts it. It holds no payloads,
+/// so it is `Send + Sync` whatever payloads a graph has.
 ///
 /// Elements are numbered from 0, nodes and edges apart, in the order they were added.
 /// Element ids are kept in one buffer, and labels in one table sorted by name.

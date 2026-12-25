@@ -182,6 +182,66 @@ pub(crate) fn eq<'a>(a: ValueRef<'a>, b: ValueRef<'a>, scratch: &'a Arena) -> Re
     EqOperand::new(a, scratch)?.eq(b, scratch)
 }
 
+/// `row IN rows`, where `rows` is a SQL `SELECT` of several columns or of `*`: true if the values
+/// of one of its rows `=` those of `row` one by one, else NULL if that is unknown for some row,
+/// else false (SQL:2023 part 2, 8.4 SR 5 and 8.9 GR 2).
+///
+/// SQL refuses a left side with another number of values from their static types, which PartiQL
+/// may not know. Such a row is not equal, as in PartiQL Kotlin.
+pub(crate) fn in_rows<'a>(
+    row: ValueRef<'a>,
+    rows: ValueRef<'a>,
+    scratch: &'a Arena,
+) -> Result<ValueRef<'a>> {
+    let (ValueRef::Bag(rows) | ValueRef::List(rows)) = rows else {
+        return Ok(ValueRef::Null);
+    };
+    // Each value of the left side is prepared once, for all the rows
+    let one = [EqOperand::new(row, scratch)?];
+    let elements = match one[0].value {
+        ValueRef::List(elements) => elements
+            .iter()
+            .map(|&element| EqOperand::new(element, scratch))
+            .collect::<Result<Vec<_>>>()?,
+        _ => vec![],
+    };
+    let mut found = ValueRef::Bool(false);
+    for &other in rows {
+        let other = variant::lower(other, scratch)?;
+        let columns = match other {
+            ValueRef::Tuple(tuple) => tuple.fields.len(),
+            ValueRef::List(values) => values.len(),
+            _ => continue,
+        };
+        let expected = if columns == 1 { &one[..] } else { &elements };
+        if columns == 0 || columns != expected.len() {
+            continue;
+        }
+        let mut equal = ValueRef::Bool(true);
+        for (i, a) in expected.iter().enumerate() {
+            let b = match other {
+                ValueRef::Tuple(tuple) => tuple.fields[i].value,
+                ValueRef::List(values) => values[i],
+                _ => continue,
+            };
+            match a.eq(b, scratch)? {
+                ValueRef::Bool(true) => {}
+                ValueRef::Bool(false) => {
+                    equal = ValueRef::Bool(false);
+                    break;
+                }
+                _ => equal = ValueRef::Null,
+            }
+        }
+        match equal {
+            ValueRef::Bool(true) => return Ok(equal),
+            ValueRef::Null => found = ValueRef::Null,
+            _ => {}
+        }
+    }
+    Ok(found)
+}
+
 /// The left side of `=`, decoded and (for a collection or tuple) keyed once, to compare with
 /// many values (`IN`).
 pub(crate) struct EqOperand<'a> {
@@ -443,15 +503,14 @@ pub(crate) fn distinct<'a>(items: &[ValueRef<'a>], arena: &'a Arena) -> Result<V
 
 /// A hash of keys (`eqg_key`) consistent with `eqg`: `eqg` values hash alike. It is keyed
 /// afresh for each hasher, so a query's data can't be chosen to make its values collide.
+#[derive(Debug, Default)]
 pub(crate) struct EqgHasher {
     keys: RandomState,
 }
 
 impl EqgHasher {
     pub(crate) fn new() -> Self {
-        EqgHasher {
-            keys: RandomState::new(),
-        }
+        EqgHasher::default()
     }
 
     pub(crate) fn hash(&self, key: &ValueRef<'_>) -> u64 {
@@ -1114,6 +1173,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A hash join looks a value up by its key's hash, so it must not miss a value
+    /// that `=` finds, nor find another.
+    #[test]
+    fn equal_values_share_a_key() {
+        let arena = Arena::default();
+        let mut v = values(&arena);
+        let offsets = [None, Some(0), Some(60), Some(-90)]
+            .map(|minutes| minutes.map_or(Offset::NONE, |m| Offset::minutes(m).unwrap()));
+        const HOUR: i64 = 3_600_000_000;
+        for offset in offsets {
+            for precision in [0, 6] {
+                for micros in [0, HOUR, 3 * HOUR / 2, 23 * HOUR] {
+                    v.extend(Time::from_parts(micros, offset, precision).map(ValueRef::Time));
+                    let at = Timestamp::from_parts(micros, offset, precision);
+                    v.extend(at.map(ValueRef::Timestamp));
+                }
+            }
+        }
+        v.extend([0, 1].map(|days| ValueRef::Date(Date::from_days(days).unwrap())));
+        let hasher = EqgHasher::new();
+        let mut equal = 0;
+        for a in &v {
+            for b in &v {
+                if let Ok(ValueRef::Bool(true)) = eq(*a, *b, &arena) {
+                    let (x, y) = (eqg_key(*a, &arena).unwrap(), eqg_key(*b, &arena).unwrap());
+                    assert_eq!(hasher.hash(&x), hasher.hash(&y), "{a:?} = {b:?}");
+                    assert!(
+                        matches!(eq(x, y, &arena), Ok(ValueRef::Bool(true))),
+                        "{a:?} = {b:?}"
+                    );
+                    equal += 1;
+                }
+                // And a key it finds is of an equal value
+                if let (Ok(x), Ok(y)) = (eqg_key(*a, &arena), eqg_key(*b, &arena)) {
+                    if let Ok(ValueRef::Bool(true)) = eq(x, y, &arena) {
+                        let values = eq(*a, *b, &arena);
+                        assert!(
+                            matches!(values, Ok(ValueRef::Bool(true))),
+                            "{a:?} and {b:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(equal > v.len(), "few values are equal to another");
     }
 
     #[test]

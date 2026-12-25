@@ -24,8 +24,9 @@ use partiql_common::pretty::ToPretty;
 use partiql_common::quote::quoted_name;
 use partiql_common::syntax::line_offset_tracker::LineOffsetTracker;
 use partiql_graph::materialize::{MaterializeError, Materializer};
+use partiql_json_item::ClockDate;
 use partiql_logical::{ElementTableDef, LogicalStatement, PropertyGraphDef};
-use partiql_value::BindingsName;
+use partiql_value::{BindingsName, DateTime};
 use partiql_vm::value::VmGraph;
 use partiql_vm::{
     CompilationContext, CompiledPlan, EngineError, EvaluationMode, ExecutionCatalog,
@@ -43,7 +44,9 @@ use crate::row_codec::{
     serialize_name_row, take_array, take_byte, take_str, DeserializeError, GraphRead,
     MAX_CONTAINER_ELEMENTS, MAX_STRING_LEN, TAG_INTEGER, TAG_LIST, TAG_STRING, TAG_TUPLE,
 };
+use crate::session::graph_rows::{self, Panicked};
 use crate::session::value::{row_to_columns, TOO_LARGE};
+use crate::session::GraphSettings;
 use crate::storage::{is_system_table, HeedDB, StorageError, PROPERTY_GRAPHS_DB};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -61,6 +64,11 @@ const MAX_CHAR_BYTES: usize = 1 << 20;
 /// The bytes a row may take for each unit the statement has left, before it is copied out of the
 /// engine. A unit covers one value and up to this much text.
 const ROW_BYTES_PER_UNIT: usize = 64;
+
+/// The units that must be left to copy `bytes` of a row.
+pub(super) fn row_units(bytes: usize) -> usize {
+    bytes.div_ceil(ROW_BYTES_PER_UNIT)
+}
 
 /// The word that a definition needs for its graph to depend on the clock, see [`reads_clock`].
 const CLOCK_WORD: &str = "timestamp";
@@ -190,14 +198,17 @@ impl StoredGraph {
 /// The names of a database's tables and property graphs, as one read transaction saw them. A
 /// stored definition is planned against it. It has no functions, so a definition that calls a
 /// table function has no plan.
-#[derive(Debug, Default)]
-struct Names {
+#[derive(Debug, Default, Clone)]
+pub(super) struct Names {
     tables: HashSet<String>,
     graphs: HashSet<String>,
 }
 
 impl Names {
-    fn read(db: &HeedDB, rtxn: &heed::RoTxn<'_>) -> std::result::Result<Names, StorageError> {
+    pub(super) fn read(
+        db: &HeedDB,
+        rtxn: &heed::RoTxn<'_>,
+    ) -> std::result::Result<Names, StorageError> {
         Ok(Names {
             tables: db.list_table_names(rtxn)?.into_iter().collect(),
             graphs: db.list_property_graph_names(rtxn)?.into_iter().collect(),
@@ -582,7 +593,7 @@ pub(super) fn build(
                             Arc::clone(blocks.entry(table).or_insert(Arc::new(block)))
                         }
                     };
-                    copies.push(usize::div_ceil(block.bytes(), ROW_BYTES_PER_UNIT));
+                    copies.push(row_units(block.bytes()));
                     largest_row = largest_row.max(block.largest_row().unwrap_or(0));
                 }
                 State::ToBuild {
@@ -626,6 +637,82 @@ pub(super) fn build(
         .collect()
 }
 
+/// A property graph and what it was built from, for a caller that holds on to it. The cache does
+/// not keep every graph.
+#[derive(Clone)]
+pub struct HeldGraph {
+    pub graph: Arc<VmGraph>,
+    name: String,
+    source: GraphSource,
+    /// The date when it was built, if its definition can read it.
+    today: Option<ClockDate>,
+}
+
+/// A property graph as a page beside the shell can have it.
+pub enum GraphNow {
+    Ready(HeldGraph),
+    /// The session keeps no graph for what the tables hold now, and they have more rows than the
+    /// caller builds one for.
+    Changed,
+    /// The database has no property graph of that name.
+    Gone,
+}
+
+/// The property graph `name`: `held` or the kept one if it is still right, or else built here if
+/// its tables have at most `max_rows` rows together. The graph is built as a statement
+/// builds it, and the cache keeps it if it can. The cache never keeps one that reads the clock, but
+/// `held` stays right until the date changes, since the date is all that a definition reads.
+pub(super) fn now(
+    db: &Arc<HeedDB>,
+    name: &str,
+    graphs: &GraphSettings,
+    max_rows: u64,
+    held: Option<&HeldGraph>,
+) -> Result<GraphNow> {
+    let cache = graphs.graph_cache();
+    let (source, today) = {
+        let rtxn = db.read_txn()?;
+        let Some(row) = db.property_graph_row(&rtxn, name)? else {
+            return Ok(GraphNow::Gone);
+        };
+        let mut source = GraphSource {
+            definition: row.to_vec(),
+            tables: Vec::new(),
+        };
+        let mut rows = 0u64;
+        let stored = StoredGraph::decode(row)?;
+        let today = reads_clock(&stored.definition)
+            .then(|| ClockDate::from(&DateTime::from_system_now_utc()));
+        for table in stored.tables {
+            let version = db.table_version(&rtxn, &table)?;
+            // LMDB counts the rows that are there, so a DELETE lowers it
+            rows = rows.saturating_add(db.open_table(&rtxn, &table)?.len(&rtxn)?);
+            source.tables.push((table, version));
+        }
+        let right =
+            |held: &&HeldGraph| held.name == name && held.source == source && held.today == today;
+        if let Some(held) = held.filter(right) {
+            return Ok(GraphNow::Ready(held.clone()));
+        }
+        if rows > max_rows && !cache.has_built(db.id(), name, &source) {
+            return Ok(GraphNow::Changed);
+        }
+        (source, today)
+    };
+    let id = hash_to_entry_id(name);
+    let read = GraphRead::new(graphs.max_graph_bindings()).with_cache(Arc::clone(cache));
+    let mut built = build(db, &HashSet::from([id]), &Arc::new(read))?;
+    // A write since then makes `source` too old, so the next call builds the graph again
+    Ok(built.remove(&id).map_or(GraphNow::Gone, |graph| {
+        GraphNow::Ready(HeldGraph {
+            graph,
+            name: name.to_string(),
+            source,
+            today,
+        })
+    }))
+}
+
 /// Every row of `table` as `rtxn` sees it. `charge` gets one unit for each started 64 bytes of the
 /// rows, before they are copied.
 fn copy_table(
@@ -636,9 +723,9 @@ fn copy_table(
 ) -> Result<RowBlock> {
     let mut bytes = 0;
     RowBlock::copy_table(db, rtxn, table, |row| {
-        let before = usize::div_ceil(bytes, ROW_BYTES_PER_UNIT);
+        let before = row_units(bytes);
         bytes += row;
-        charge(usize::div_ceil(bytes, ROW_BYTES_PER_UNIT) - before)
+        charge(row_units(bytes) - before)
     })
 }
 
@@ -722,8 +809,45 @@ fn load(row: &[u8], name: &str, names: &Names) -> Result<(PropertyGraphDef, Stri
     Ok((def, stored.definition))
 }
 
+/// Whether the property graph `name`, defined by `row`, reads the table `table`.
+pub(super) fn reads_table(
+    name: &str,
+    row: &[u8],
+    table: &str,
+) -> std::result::Result<bool, StorageError> {
+    match StoredGraph::decode(row) {
+        Ok(graph) => Ok(graph.tables.iter().any(|t| t == table)),
+        Err(e) => Err(StorageError::CannotChange(format!(
+            "property graph {} may read {}, but its definition cannot be read: {e}",
+            quoted_name(name),
+            quoted_name(table)
+        ))),
+    }
+}
+
 /// Builds the property graph `name`. Also returns the units that had to be left at the start.
 fn build_one(
+    name: &str,
+    def: &PropertyGraphDef,
+    catalog: &SnapshotCatalog,
+    graphs: &GraphRead,
+) -> Result<(Arc<VmGraph>, usize)> {
+    // What this gives up on, the engine does from the start with the whole budget, so a build that
+    // fails can do up to twice the work of the budget. Which error a statement gets depends on
+    // what comes first in the order of the rows, the end of the budget or a bad row, and threads
+    // that stop early do not know that.
+    let built = graph_rows::build(def, catalog, graphs.left(), graphs.build_threads());
+    let bug = |Panicked| in_graph(name, "building it failed: this is a bug in pqlite");
+    if let Some(built) = built.map_err(bug)? {
+        if graphs.charge_hit(built.units) {
+            return Ok((built.graph, built.needed));
+        }
+    }
+    build_with_engine(name, def, catalog, graphs)
+}
+
+/// As [`build_one`], with the engine running the query of each element table.
+fn build_with_engine(
     name: &str,
     def: &PropertyGraphDef,
     catalog: &SnapshotCatalog,
@@ -773,7 +897,7 @@ fn build_one(
                 false => cannot_read("one of its values has no PartiQL value"),
             })?;
             let units = graphs.used() - before;
-            needed = needed.max(units + usize::div_ceil(bytes, ROW_BYTES_PER_UNIT));
+            needed = needed.max(units + row_units(bytes));
             materializer.row(row).map_err(failed)?;
         }
         materializer.end_table().map_err(failed)?;
@@ -787,13 +911,10 @@ fn build_one(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{
-        render_query_text, Commands, DebugFlags, GraphSettings, PqliteSession, RunOutcome,
-    };
+    use crate::session::{render_query_text, Commands, DebugFlags, PqliteSession, RunOutcome};
     use crate::storage::PROPERTY_GRAPH_SCHEMA_VERSION;
-    use partiql_json_item::ClockDate;
     use partiql_parser::Parser;
-    use partiql_value::DateTime;
+    use partiql_value::{DateTime, GElemRef};
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1270,7 +1391,7 @@ mod tests {
         };
         let mut out = Vec::new();
         handle
-            .drain(|rows, shape| Ok(render_query_text(rows, shape, &mut out)?))
+            .drain(|rows, shape| render_query_text(rows, shape, &mut out))
             .unwrap();
         let text = String::from_utf8(out).unwrap();
         text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -1651,6 +1772,42 @@ mod tests {
         assert!(ran >= 20, "{ran}");
     }
 
+    /// A caller can hold a graph that reads the date until the date changes, though the cache does
+    /// not keep it.
+    #[test]
+    fn a_held_graph_that_reads_the_clock_is_right_for_a_day() {
+        let (_dir, session) = open();
+        let property = "JSON_VALUE(j, 'lax $.t.time()' RETURNING TIMESTAMP) AS p";
+        run_each(
+            &session,
+            &[
+                r#"CREATE TABLE t AS (SELECT * FROM << {'id': 1, 'j': '{"t": "10:00:00"}'} >>)"#,
+                &format!(
+                    "CREATE PROPERTY GRAPH g VERTEX TABLES (t KEY (id) PROPERTIES ({property}))"
+                ),
+            ],
+        );
+        let now = |held: Option<&HeldGraph>| match session.property_graph("g", 1, held).unwrap() {
+            GraphNow::Ready(held) => held,
+            _ => panic!("no graph"),
+        };
+        // midnight can pass between two of these, but not twice
+        let same = |a: &HeldGraph, b: &HeldGraph| Arc::ptr_eq(&a.graph, &b.graph);
+        let first = now(None);
+        assert_eq!(session.graphs.graph_cache().len(), 0);
+        let second = now(Some(&first));
+        assert!(same(&second, &first) || same(&now(Some(&second)), &second));
+        let old = HeldGraph {
+            today: Some(ClockDate::Date {
+                year: 2024,
+                month: 1,
+                day: 31,
+            }),
+            ..second
+        };
+        assert!(!same(&now(Some(&old)), &old));
+    }
+
     /// What a build with stored graphs charges depends on the statement, so it is not kept.
     #[test]
     fn a_graph_with_stored_graphs_in_its_rows_is_not_kept() {
@@ -1692,20 +1849,13 @@ mod tests {
         assert_eq!(lookups(&session).0, 0);
     }
 
-    /// None of these parse. One that does must count its write
-    /// ([`HeedDB::table_writes`]) before it runs, or a kept graph stays after its rows change.
+    /// None of these parse. One that does must count its write (`HeedDB::count_write`) before it
+    /// runs, or a kept graph stays after its rows change.
     #[test]
-    fn no_statement_changes_or_removes_rows() {
+    fn no_other_statement_changes_or_removes_rows() {
         let (_dir, session) = open_people();
         for statement in [
-            "DROP TABLE person",
-            "DROP TABLE person RESTRICT",
-            "DROP TABLE person CASCADE",
             "DROP TABLE IF EXISTS person",
-            "DELETE FROM person",
-            "DELETE FROM person AS p WHERE p.id = 1",
-            "UPDATE person AS p SET p.id = 3 WHERE p.id = 1",
-            "UPDATE person SET id = 3",
             "UPSERT INTO person SELECT * FROM << {'id': 1} >>",
             "REPLACE INTO person SELECT * FROM << {'id': 1} >>",
             "TRUNCATE TABLE person",
@@ -1721,6 +1871,194 @@ mod tests {
             rows(&session, "SELECT VALUE p.id FROM person AS p"),
             "<< 1, 2 >>"
         );
+    }
+
+    /// A table that a graph reads stays, whatever else the definition reads or names.
+    #[test]
+    fn a_table_of_a_property_graph_is_not_dropped() {
+        let (_dir, session) = open_people();
+        run(
+            &session,
+            "CREATE TABLE names AS (SELECT * FROM << {'id': 1} >>)",
+        )
+        .unwrap();
+        run(
+            &session,
+            "CREATE PROPERTY GRAPH h VERTEX TABLES ((SELECT * FROM << {'id': 1} >> AS p WHERE EXISTS \
+             (SELECT 1 FROM names AS n WHERE n.id = p.id)) AS v KEY (id))",
+        )
+        .unwrap();
+        for (table, graph) in [("person", "g"), ("KNOWS", "g"), ("names", "h")] {
+            let error = run(&session, &format!("DROP TABLE {table}")).unwrap_err();
+            let name = table.to_lowercase();
+            let expected = format!("property graph \"{graph}\" reads table \"{name}\"");
+            assert!(error.contains(&expected), "{error}");
+        }
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        let error = run(&session, "DROP TABLE g").unwrap_err();
+        assert!(
+            error.contains("\"g\" is a property graph, not a table"),
+            "{error}"
+        );
+        run(
+            &session,
+            "CREATE PROPERTY GRAPH \"G\" VERTEX TABLES (names KEY (id))",
+        )
+        .unwrap();
+        let error = run(&session, "DROP TABLE \"G\"").unwrap_err();
+        assert!(error.contains("\"G\" is a property graph"), "{error}");
+        run(&session, "DROP PROPERTY GRAPH \"G\" RESTRICT").unwrap();
+
+        run_each(
+            &session,
+            &[
+                "DROP PROPERTY GRAPH g RESTRICT",
+                "DROP TABLE person",
+                "DROP TABLE knows RESTRICT",
+            ],
+        );
+        run(&session, "SELECT * FROM person").unwrap_err();
+        run(&session, "DROP TABLE person").unwrap_err();
+        // `h` still reads its table
+        run(&session, "DROP TABLE names").unwrap_err();
+
+        // A definition that cannot be read may read any table
+        db(&session).inject_property_graph_for_tests("bad", &[0xEE]);
+        run(&session, "CREATE TABLE unread").unwrap();
+        let error = run(&session, "DROP TABLE unread").unwrap_err();
+        assert!(error.contains("\"bad\" may read \"unread\""), "{error}");
+        run_each(
+            &session,
+            &["DROP PROPERTY GRAPH bad RESTRICT", "DROP TABLE unread"],
+        );
+    }
+
+    /// Each statement leaves as many rows as before it, or the same last row, so only the count of
+    /// writes tells the versions of the table apart.
+    #[test]
+    fn a_changed_or_deleted_row_builds_the_graph_again() {
+        let (dir, session) = open_people();
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        run(&session, "DELETE FROM knows").unwrap();
+        assert_eq!(rows(&session, IDS), "[ 1, 2 ]");
+        run(&session, "UPDATE person SET id = 7 WHERE id = 1").unwrap();
+        assert_eq!(rows(&session, IDS), "[ 2, 7 ]");
+        run(&session, "DELETE FROM person WHERE id = 7").unwrap();
+        assert_eq!(rows(&session, IDS), "[ 2 ]");
+        // The new row takes the id of the deleted one
+        run(&session, "DELETE FROM person WHERE id = 2").unwrap();
+        run(&session, "INSERT INTO person << {'id': 8} >>").unwrap();
+        assert_eq!(rows(&session, IDS), "[ 8 ]");
+        assert_eq!(lookups(&session).0, 0);
+
+        // A statement that changes no row, or fails, keeps the graph
+        run(&session, "UPDATE person SET id = 9 WHERE id = 1").unwrap();
+        run(&session, "DELETE FROM person WHERE id = 1").unwrap();
+        run(&session, "UPDATE person SET id.x = 9").unwrap_err();
+        assert_eq!(rows(&session, IDS), "[ 8 ]");
+        assert_eq!(lookups(&session).0, 1);
+
+        drop(session);
+        let path = dir.path().join("g.pqlite");
+        let session = PqliteSession::open(&path, DebugFlags::default()).unwrap();
+        assert_eq!(rows(&session, IDS), "[ 8 ]");
+    }
+
+    /// A graph whose rows break a rule fails until DELETE or UPDATE repairs them.
+    #[test]
+    fn deletes_and_updates_break_and_repair_a_graph() {
+        let (_dir, session) = open_people();
+        let edges = "SELECT * FROM (g MATCH -[e]->) AS m";
+        assert_eq!(run(&session, edges), Ok(1));
+        // An edge without its vertex
+        run(&session, "DELETE FROM person WHERE id = 2").unwrap();
+        assert!(run(&session, edges).unwrap_err().contains("22G0L"));
+        run(&session, "DELETE FROM knows WHERE dst = 2").unwrap();
+        assert_eq!(run(&session, edges), Ok(0));
+        // Two vertices with one key
+        run(&session, "INSERT INTO person << {'id': 1}, {'id': 3} >>").unwrap();
+        assert!(run(&session, edges)
+            .unwrap_err()
+            .contains("have the same KEY"));
+        let repair = "DELETE FROM person WHERE id = 1";
+        run(&session, repair).unwrap();
+        assert_eq!(rows(&session, IDS), "[ 3 ]");
+        // A key that is NULL
+        run(&session, "INSERT INTO person << {'id': NULL} >>").unwrap();
+        run(&session, IDS).unwrap_err();
+        run(&session, "UPDATE person SET id = 4 WHERE id IS NULL").unwrap();
+        assert_eq!(rows(&session, IDS), "[ 3, 4 ]");
+    }
+
+    /// A statement can read the graph whose tables it changes.
+    #[test]
+    fn a_delete_reads_the_graph_of_its_table() {
+        let (_dir, session) = open_people();
+        let isolated = "DELETE FROM knows WHERE dst IN \
+                        (SELECT VALUE v.id FROM GRAPH_TABLE (g MATCH ()->(b) COLUMNS (b.id AS id)) AS v)";
+        run(&session, isolated).unwrap();
+        assert_eq!(run(&session, "SELECT * FROM (g MATCH -[e]->) AS m"), Ok(0));
+        let swap = "UPDATE person SET id = (SELECT v.id FROM \
+                    GRAPH_TABLE (g MATCH (a) COLUMNS (a.id AS id)) AS v WHERE v.id <> person.id)";
+        run(&session, swap).unwrap();
+        assert_eq!(
+            rows(&session, "SELECT VALUE p.id FROM person AS p"),
+            "<< 2, 1 >>"
+        );
+    }
+
+    /// Stored graphs move inside their rows and tables, so their places name other graphs.
+    #[test]
+    fn a_stored_graph_is_read_again_after_its_row_changes() {
+        let (dir, session) = open();
+        let input = dir.path().join("g.ion");
+        let rows_of_graphs = "{id: 1, g: $graph::{nodes: [{id: a}], edges: []}} \
+             {id: 2, g: $graph::{nodes: [{id: a}, {id: b}], edges: [{id: e, ends: (a -> b)}]}}";
+        std::fs::write(&input, rows_of_graphs).unwrap();
+        let read = format!("SELECT * FROM read('{}') AS r", input.display());
+        run_each(&session, &[&format!("CREATE TABLE s AS ({read})")]);
+        let nodes = "SELECT r.id, COUNT(*) AS n FROM s AS r, (r.g MATCH (a)) AS m GROUP BY r.id";
+        let count = |id: &str| rows(&session, &format!("{nodes} HAVING r.id = {id}"));
+        assert_eq!(count("1"), "<< { 'id': 1, 'n': 1 } >>");
+        assert_eq!(count("2"), "<< { 'id': 2, 'n': 2 } >>");
+        // Each graph takes the place of the other
+        let other = "(SELECT o.g FROM s AS o WHERE o.id <> s.id)";
+        run(&session, &format!("UPDATE s SET g = {other}")).unwrap();
+        assert_eq!(count("1"), "<< { 'id': 1, 'n': 2 } >>");
+        assert_eq!(count("2"), "<< { 'id': 2, 'n': 1 } >>");
+        // Its bytes stay as they are when a change comes after it, or before it
+        run(&session, "UPDATE s SET id = 'longer', x = 1 WHERE id = 1").unwrap();
+        assert_eq!(count("'longer'"), "<< { 'id': 'longer', 'n': 2 } >>");
+        run(&session, "UPDATE s SET x = [g], g = MISSING WHERE id = 2").unwrap();
+        run(&session, "UPDATE s SET x[1] = 0, id = 3 WHERE id = 2").unwrap();
+        run(&session, "UPDATE s SET g = x[0] WHERE id = 3").unwrap();
+        run(&session, "DELETE FROM s WHERE id = 'longer'").unwrap();
+        assert_eq!(count("3"), "<< { 'id': 3, 'n': 1 } >>");
+    }
+
+    /// A write that this session does not make drops the stored graphs of its own table only.
+    #[test]
+    fn a_write_of_another_connection_keeps_the_stored_graphs_of_other_tables() {
+        let (dir, session) = open();
+        let input = dir.path().join("g.ion");
+        std::fs::write(&input, "{g: $graph::{nodes: [{id: a}], edges: []}}").unwrap();
+        for table in ["t", "u"] {
+            let read = format!("SELECT * FROM read('{}') AS r", input.display());
+            run_each(&session, &[&format!("CREATE TABLE {table} AS ({read})")]);
+        }
+        let read = |table: &str| {
+            let before = lookups(&session);
+            let nodes = format!("SELECT * FROM {table} AS r, (r.g MATCH (a)) AS m");
+            assert_eq!(run(&session, &nodes), Ok(1));
+            let after = lookups(&session);
+            (after.0 - before.0, after.1 - before.1)
+        };
+        assert_eq!([read("t"), read("u")], [(0, 1), (0, 1)]);
+        assert_eq!([read("t"), read("u")], [(1, 0), (1, 0)]);
+        // Past the session, as another process writes
+        let writer = db(&session).open_table_for_append("t").unwrap();
+        writer.commit().unwrap();
+        assert_eq!([read("t"), read("u")], [(0, 1), (1, 0)]);
     }
 
     /// The places that can read a clock, by file: a statement that reaches a new one may give
@@ -1780,11 +2118,13 @@ mod tests {
             }
         }
         // `partiql-json` and `partiql-vm/src/json.rs` turn the clock's time into a date. Lowering
-        // reads it for a DEFAULT, and the plan's run for a path's TIME.
+        // reads it for a DEFAULT, and the plan's run for a path's TIME. This file reads it to
+        // know when a graph that the graph page holds is of another day.
         let known = [
             ("partiql-json/src/ops/run.rs", 1),
             ("partiql-logical-planner/src/lower/json.rs", 1),
             ("partiql-logical/src/json.rs", 2),
+            ("partiql-tools/src/session/property_graph.rs", 1),
             ("partiql-value/src/datetime.rs", 2),
             ("partiql-vm/src/json.rs", 1),
             ("partiql-vm/src/plan.rs", 5),
@@ -1831,6 +2171,365 @@ mod tests {
             assert_eq!(session.graphs.graph_cache().len(), kept, "{limit}");
             assert_eq!(rows(&session, by_name), "<< 7 >>");
             assert!(session.graphs.graph_cache().bytes() <= limit);
+        }
+    }
+
+    /// What builds a graph gives: the graph with its order and every payload, the units it
+    /// charges, and those that had to be left.
+    type Shown = (String, usize, usize);
+
+    fn shown(graph: &VmGraph, units: usize, needed: usize) -> Shown {
+        let graph = graph.to_simple().unwrap();
+        let topology = graph.topology();
+        let mut text = format!("{:?}", graph.payloads());
+        let nodes = topology.nodes().map(|node| (GElemRef::Node(node), None));
+        let edges = topology.edges();
+        let edges = edges.map(|edge| (GElemRef::Edge(edge), topology.ends(edge)));
+        for (element, ends) in nodes.chain(edges) {
+            let labels: Vec<&str> = topology.label_names(element).collect();
+            text += &format!("{:?} {labels:?} {ends:?}", topology.id(element));
+        }
+        (text, units, needed)
+    }
+
+    /// The graph `g` as [`graph_rows`] builds it with `left` units on 1, 2 and 8 threads, which
+    /// must give the same, and as the engine does with no limit.
+    fn both_ways(session: &PqliteSession, left: usize) -> (Option<Shown>, Result<Shown>) {
+        both_ways_after(session, left, || {})
+    }
+
+    /// As [`both_ways`], calling `between` once the tables are read.
+    fn both_ways_after(
+        session: &PqliteSession,
+        left: usize,
+        between: impl FnOnce(),
+    ) -> (Option<Shown>, Result<Shown>) {
+        let db = db(session);
+        let rtxn = db.read_txn().unwrap();
+        let row = db.property_graph_row(&rtxn, "g").unwrap().unwrap();
+        let (def, _) = load(row, "g", &Names::read(db, &rtxn).unwrap()).unwrap();
+        let copy = |table: String| {
+            let block = copy_table(db, &rtxn, &table, |_| Ok(())).unwrap();
+            (table, Arc::new(block))
+        };
+        let blocks: Vec<_> = tables_of(&def).unwrap().into_iter().map(copy).collect();
+        let graphs = Arc::new(GraphRead::new(usize::MAX));
+        let catalog = SnapshotCatalog::new(db, &graphs, blocks).unwrap();
+        drop(rtxn);
+        between();
+        let on = |threads| {
+            let built = graph_rows::build(&def, &catalog, left, threads).unwrap();
+            built.map(|b| shown(&b.graph, b.units, b.needed))
+        };
+        let by_rows = on(1);
+        // not `assert_eq`, whose message would be the graph
+        assert!(by_rows == on(2) && by_rows == on(8));
+        let by_engine = build_with_engine("g", &def, &catalog, &graphs)
+            .map(|(graph, needed)| shown(&graph, graphs.used(), needed));
+        (by_rows, by_engine)
+    }
+
+    /// A thread that panics ends the statement, which does not try the engine instead.
+    #[test]
+    fn a_panic_of_a_build_thread_is_an_error() {
+        let (_dir, session) = open_people();
+        graph_rows::PANIC_IN_BUILDS.set(true);
+        let failed = run(&session, MATCH_G);
+        graph_rows::PANIC_IN_BUILDS.set(false);
+        let error = "property graph \"g\": building it failed: this is a bug in pqlite";
+        assert_eq!(failed, Err(error.to_string()));
+        assert_eq!(run(&session, MATCH_G), Ok(1));
+    }
+
+    /// The planner refuses such a definition, so no statement gets here.
+    #[test]
+    fn tables_with_one_alias_are_left_to_the_engine() {
+        let (_dir, session) = open_people();
+        let db = db(&session);
+        let rtxn = db.read_txn().unwrap();
+        let row = db.property_graph_row(&rtxn, "g").unwrap().unwrap();
+        let (mut def, _) = load(row, "g", &Names::read(db, &rtxn).unwrap()).unwrap();
+        let graphs = Arc::new(GraphRead::new(usize::MAX));
+        let empty = |table| (table, Arc::new(RowBlock::default()));
+        let blocks: Vec<_> = tables_of(&def).unwrap().into_iter().map(empty).collect();
+        let catalog = SnapshotCatalog::new(db, &graphs, blocks).unwrap();
+        let build = |def: &_| graph_rows::build(def, &catalog, usize::MAX, 1).unwrap();
+        assert!(build(&def).is_some());
+        let twice = def.vertex_tables[0].clone();
+        def.vertex_tables.push(twice);
+        assert!(build(&def).is_none());
+        let error = build_with_engine("g", &def, &catalog, &graphs).unwrap_err();
+        assert!(error.to_string().contains("two tables with one alias"));
+    }
+
+    /// The columns that a definition's vertices and edges read, in values of every type.
+    const MIXED_ROWS: &[&str] = &[
+        "CREATE TABLE v",
+        "CREATE TABLE e",
+        "INSERT INTO v << {'id': 1, 'k': 'a', 'x': 1.50, 'long': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}, \
+         {'K': 'b\"\\\u{e9}', 'Id': -2, 'x': NULL, 'd': DATE '2026-01-02', 'n': {'a': [1, NULL, {'b': 2e0}], 'c': <<true, 'x'>>}}, \
+         {'id': 3, 'k': '', 'X': MISSING, 'id': 4, 't': TIMESTAMP '2026-01-02 03:04:05.5', 'u': TIME '01:02:03'} >>",
+        "INSERT INTO e << {'id': 1, 's': 1, 'sk': 'a', 'd': -2, 'dk': 'b\"\\\u{e9}', 'w': 1}, \
+         {'id': '1', 's': 3, 'sk': '', 'd': 3, 'dk': ''} >>",
+    ];
+
+    #[test]
+    fn plain_tables_build_the_graph_that_the_engine_builds() {
+        let vertices = "VERTEX TABLES (v KEY (id, k)";
+        let edges = "EDGE TABLES (e KEY (id) SOURCE KEY (dk, d) REFERENCES v (k, id) \
+                     DESTINATION KEY (s, sk) REFERENCES v (id, k)";
+        for definition in [
+            format!("{vertices})"),
+            format!("{vertices}) {edges})"),
+            format!("{vertices} NO PROPERTIES) {edges} NO PROPERTIES)"),
+            format!("{vertices} PROPERTIES (x, n AS m, nope)) {edges} LABEL l PROPERTIES (w, id))"),
+            format!("{vertices} PROPERTIES ALL COLUMNS EXCEPT (K, x)) {edges} LABEL a LABEL b)"),
+            format!(
+                "{vertices} LABEL a PROPERTIES ALL COLUMNS EXCEPT (id, k, i) LABEL b PROPERTIES \
+                 (id AS i, x)) {edges})"
+            ),
+            "VERTEX TABLES (v AS \"V \"\"1\" KEY (id), v AS w KEY (k)) EDGE TABLES (v AS e \
+                 KEY (id) SOURCE KEY (k) REFERENCES w (k) DESTINATION KEY (id) REFERENCES \
+                 \"V \"\"1\" (id))"
+                .to_string(),
+        ] {
+            let (_dir, session) = open();
+            run_each(&session, MIXED_ROWS);
+            run_each(
+                &session,
+                &[&format!("CREATE PROPERTY GRAPH g {definition}")],
+            );
+            let (by_rows, by_engine) = both_ways(&session, usize::MAX);
+            let by_engine = by_engine.unwrap();
+            let (_, units, needed) = by_engine;
+            assert_eq!(by_rows.as_ref(), Some(&by_engine), "{definition}");
+            // It needs the budget that the engine needs
+            let least = units.max(needed);
+            assert_eq!(both_ways(&session, least).0, Some(by_engine));
+            assert_eq!(both_ways(&session, least - 1).0, None, "{definition}");
+        }
+    }
+
+    /// The bytes of a row with these attributes.
+    fn row_of(attributes: Vec<(&str, i64)>) -> Vec<u8> {
+        let mut row = vec![TAG_TUPLE];
+        row.extend((attributes.len() as u32).to_le_bytes());
+        for (name, value) in attributes {
+            put_text(&mut row, name).unwrap();
+            row.push(TAG_INTEGER);
+            row.extend(value.to_le_bytes());
+        }
+        row
+    }
+
+    /// A table of several parts keeps the order of its rows, whatever thread reads each.
+    #[test]
+    fn tables_of_many_parts_build_the_graph_that_the_engine_builds() {
+        let (_dir, session) = open();
+        run_each(&session, &["CREATE TABLE v", "CREATE TABLE e"]);
+        let append = |table: &str, rows: &mut dyn Iterator<Item = Vec<(&str, i64)>>| {
+            let mut writer = db(&session).open_table_for_append(table).unwrap();
+            for row in rows {
+                writer.push_row(&row_of(row)).unwrap();
+            }
+            writer.commit().unwrap();
+        };
+        let n = 20_000i64;
+        let vertex = |i: i64| vec![("id", i * 7), ("n", i)];
+        append("v", &mut (0..n).map(vertex));
+        let edge = |i: i64| vec![("s", i % n * 7), ("d", i * i % n * 7), ("id", i)];
+        append("e", &mut (0..3 * n).map(edge));
+        let create = "CREATE PROPERTY GRAPH g VERTEX TABLES (v KEY (id)) EDGE TABLES (e KEY (id) \
+                      SOURCE KEY (s) REFERENCES v (id) DESTINATION KEY (d) REFERENCES v (id))";
+        run_each(&session, &[create]);
+        let (by_rows, by_engine) = both_ways(&session, usize::MAX);
+        let by_engine = by_engine.unwrap();
+        assert!(by_rows.as_ref() == Some(&by_engine));
+        // The budget is one for all threads
+        let least = by_engine.1.max(by_engine.2);
+        assert!(both_ways(&session, least).0 == by_rows);
+        assert!(both_ways(&session, least - 1).0.is_none());
+
+        // The threads read the rows that one transaction saw, not what is written meanwhile
+        let more = || append("e", &mut [vec![("s", 0), ("d", 0), ("id", -1)]].into_iter());
+        assert!(both_ways_after(&session, usize::MAX, more).0 == by_rows);
+
+        // Two bad rows in different parts: the error is of the first, whoever finds which first
+        for (at, table, bad, error) in [
+            (
+                30_000,
+                "e",
+                vec![("s", 1), ("d", 0), ("id", -2)],
+                "source key that matches no row",
+            ),
+            (
+                20_000,
+                "e",
+                vec![("s", 0), ("d", 1), ("id", -3)],
+                "destination key that matches",
+            ),
+            (
+                10_000,
+                "e",
+                vec![("s", 0), ("id", -4)],
+                "NULL or MISSING destination key",
+            ),
+            (
+                15_000,
+                "v",
+                vec![("id", 7)],
+                "rows 2 and 15001 of vertex table",
+            ),
+            (9_000, "v", vec![("n", 7)], "NULL or MISSING KEY column"),
+        ] {
+            db(&session).inject_row_for_tests(table, at, &row_of(bad));
+            let (by_rows, by_engine) = both_ways(&session, usize::MAX);
+            assert!(by_rows.is_none());
+            let engine_error = by_engine.unwrap_err().to_string();
+            assert!(engine_error.contains(error), "{engine_error}");
+            assert!(
+                engine_error.contains(&(at + 1).to_string()),
+                "{engine_error}"
+            );
+            assert_eq!(run(&session, MATCH_G), Err(engine_error));
+        }
+    }
+
+    /// Each session, on 1 and on 8 threads, gives the graph of the tables as they are after each
+    /// statement, over tables of several parts.
+    #[test]
+    fn updates_and_deletes_change_the_graph_on_any_number_of_threads() {
+        let (_dir, session) = open();
+        let on = |threads| PqliteSession {
+            db: session.db.clone(),
+            debug: DebugFlags::default(),
+            graphs: GraphSettings::default().with_build_threads(threads),
+        };
+        let sessions = [on(1), on(8)];
+        run_each(&session, &["CREATE TABLE v", "CREATE TABLE e"]);
+        let n = 10_000i64;
+        let append = |table: &str, row: &dyn Fn(i64) -> Vec<(&'static str, i64)>| {
+            let mut writer = db(&session).open_table_for_append(table).unwrap();
+            for i in 0..n {
+                writer.push_row(&row_of(row(i))).unwrap();
+            }
+            writer.commit().unwrap();
+        };
+        append("v", &|i| vec![("id", i), ("n", 1)]);
+        append("e", &|i| vec![("id", i), ("s", i), ("d", (i + 1) % n)]);
+        let create = "CREATE PROPERTY GRAPH g VERTEX TABLES (v KEY (id)) EDGE TABLES (e KEY (id) \
+                      SOURCE KEY (s) REFERENCES v (id) DESTINATION KEY (d) REFERENCES v (id))";
+        run_each(&session, &[create]);
+        let sums = "SELECT COUNT(*) AS c, SUM(r.n) AS n, SUM(r.d) AS d FROM GRAPH_TABLE (g \
+                    MATCH (a)-[e]->(b) COLUMNS (a.n AS n, e.d AS d)) AS r";
+        let all = n * (n - 1) / 2;
+        // Every tenth edge goes: 500 that start at an `n` of 2, and 500 at an `n` of 1
+        let kept = n - n / 10;
+        let tenths: i64 = (0..n).step_by(10).map(|i| i + 1).sum();
+        for (statement, count, n_sum, d_sum) in [
+            ("UPDATE v SET n = 2 WHERE id < 5000", n, n + 5_000, all),
+            (
+                "DELETE FROM e WHERE id % 10 = 0",
+                kept,
+                n + 3_500,
+                all - tenths,
+            ),
+            ("UPDATE e SET d = 0 WHERE id >= 5000", kept, n + 3_500, {
+                (0..5_000).filter(|i| i % 10 != 0).map(|i| i + 1).sum()
+            }),
+        ] {
+            run(&session, statement).unwrap();
+            let expected = format!("<< {{ 'c': {count}, 'n': {n_sum}, 'd': {d_sum} }} >>");
+            for session in &sessions {
+                assert_eq!(rows(session, sums), expected, "{statement}");
+            }
+            let (by_rows, by_engine) = both_ways(&session, usize::MAX);
+            assert!(by_rows == Some(by_engine.unwrap()), "{statement}");
+        }
+        // A vertex that an edge needs is gone
+        run(&session, "DELETE FROM v WHERE id = 7501").unwrap();
+        let [one, eight] = sessions.each_ref().map(|s| run(s, sums).unwrap_err());
+        assert_eq!(one, eight);
+        assert!(one.contains("22G0L"), "{one}");
+        run(&session, "DELETE FROM e WHERE s = 7501").unwrap();
+        for session in &sessions {
+            assert!(rows(session, sums).contains(&format!("'c': {}", kept - 1)));
+        }
+    }
+
+    /// UPDATE and DELETE leave gaps in the row ids.
+    #[test]
+    fn gaps_in_the_row_ids_change_nothing() {
+        let (_dir, session) = open_people();
+        for id in [5, 9, 1 << 40] {
+            let row = id_row(&session, id);
+            db(&session).inject_row_for_tests("person", id as u64, &row);
+        }
+        let (by_rows, by_engine) = both_ways(&session, usize::MAX);
+        assert_eq!(by_rows, Some(by_engine.unwrap()));
+        assert_eq!(rows(&session, IDS), "[ 1, 2, 5, 9, 1099511627776 ]");
+    }
+
+    /// The engine builds these, or finds what is wrong with them.
+    #[test]
+    fn other_graphs_are_left_to_the_engine() {
+        let keys = "INSERT INTO v << {'id': 1} >>";
+        let edges = "VERTEX TABLES (v KEY (id)) EDGE TABLES (e KEY (id) SOURCE KEY (s) REFERENCES \
+                     v (id) DESTINATION KEY (d) REFERENCES v (id))";
+        for (rows, definition, works) in [
+            (
+                keys,
+                "VERTEX TABLES (v KEY (id) PROPERTIES (id + 1 AS n))",
+                true,
+            ),
+            (
+                keys,
+                "VERTEX TABLES ((SELECT * FROM v AS v) AS v KEY (id))",
+                true,
+            ),
+            (
+                "INSERT INTO v << {'id': 1.0} >>",
+                "VERTEX TABLES (v KEY (id))",
+                true,
+            ),
+            (
+                "INSERT INTO v << {'id': 1}, {'id': 1} >>",
+                "VERTEX TABLES (v KEY (id))",
+                false,
+            ),
+            (
+                "INSERT INTO v << {'id': NULL} >>",
+                "VERTEX TABLES (v KEY (id))",
+                false,
+            ),
+            (
+                "INSERT INTO v << {'k': 1} >>",
+                "VERTEX TABLES (v KEY (id))",
+                false,
+            ),
+            ("INSERT INTO v << 1 >>", "VERTEX TABLES (v KEY (id))", false),
+            (
+                "INSERT INTO e << {'id': 1, 's': 1, 'd': 1} >>",
+                edges,
+                false,
+            ),
+            (
+                "INSERT INTO e << {'id': 1, 's': NULL, 'd': 1} >>",
+                edges,
+                false,
+            ),
+        ] {
+            let (_dir, session) = open();
+            let create = format!("CREATE PROPERTY GRAPH g {definition}");
+            run_each(
+                &session,
+                &["CREATE TABLE v", "CREATE TABLE e", rows, &create],
+            );
+            let (by_rows, by_engine) = both_ways(&session, usize::MAX);
+            assert_eq!(by_rows, None, "{rows} {definition}");
+            assert_eq!(by_engine.is_ok(), works, "{rows} {definition}");
+            let error = by_engine.err().map(|e| e.to_string());
+            assert_eq!(run(&session, MATCH_G).err(), error, "{rows} {definition}");
         }
     }
 }

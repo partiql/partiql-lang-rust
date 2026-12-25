@@ -1,0 +1,54 @@
+---
+source: partiql/tests/pretty.rs
+expression: doc
+---
+========================================================================================================================================================================================================
+UPDATE t AS x SET a = x.b + 1, b."c"[0]['d'] = (SELECT VALUE y FROM u AS y), a_long_attribute_name = MISSING, another_long_attribute_name = NULL WHERE x.a > 1
+========================================================================================================================================================================================================
+
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+UPDATE t AS x SET a = (x.b + 1), b."c"[0]['d'] = (SELECT VALUE y FROM u AS y), a_long_attribute_name = MISSING, another_long_attribute_name = NULL WHERE (x.a > 1)
+
+------------------------------------------------------------------------------------------------------------------------
+UPDATE t AS x SET a = (x.b + 1), b."c"[0]['d'] = (SELECT VALUE y FROM u AS y), a_long_attribute_name = MISSING,
+  another_long_attribute_name = NULL WHERE (x.a > 1)
+
+--------------------------------------------------------------------------------
+UPDATE t AS x SET a = (x.b + 1), b."c"[0]['d'] = (SELECT VALUE y FROM u AS y),
+  a_long_attribute_name = MISSING, another_long_attribute_name = NULL
+WHERE (x.a > 1)
+
+----------------------------------------
+UPDATE t AS x SET a = (x.b + 1),
+  b."c"[0]['d'] = (SELECT VALUE y
+        FROM u AS y),
+  a_long_attribute_name = MISSING,
+  another_long_attribute_name = NULL
+WHERE (x.a > 1)
+
+------------------------------
+UPDATE t AS x
+SET a = (x.b + 1),
+  b."c"[0]['d'] = (SELECT VALUE y
+        FROM u AS y),
+  a_long_attribute_name = MISSING,
+  another_long_attribute_name = NULL
+WHERE (x.a > 1)
+
+--------------------
+UPDATE t AS x
+SET a = (x.b + 1),
+  b."c"[0]['d'] = (SELECT VALUE y
+        FROM u AS y),
+  a_long_attribute_name = MISSING,
+  another_long_attribute_name = NULL
+WHERE (x.a > 1)
+
+----------
+UPDATE t AS x
+SET a = (x.b + 1),
+  b."c"[0]['d'] = (SELECT VALUE y
+        FROM u AS y),
+  a_long_attribute_name = MISSING,
+  another_long_attribute_name = NULL
+WHERE (x.a > 1)
