@@ -2443,8 +2443,14 @@ fn group_by_alias_of_another_key_when_the_table_has_no_such_column() {
 /// stays the column `b`.
 #[test]
 fn group_by_column_when_a_subquery_has_its_own_t() {
-    let catalog = PartiqlCatalog::default().to_shared_catalog();
-    for (from, is_alias) in [
+    let without_table = PartiqlCatalog::default().to_shared_catalog();
+    let mut catalog = PartiqlCatalog::default();
+    let mut shapes = PartiqlShapeBuilder::default();
+    let int = shapes.new_static(Static::Int);
+    let table = shapes.new_bag_of(int);
+    let _oid = catalog.add_type_entry(TypeEnvEntry::new("t", &[], table));
+    let with_table = catalog.to_shared_catalog();
+    let of_table = [
         ("t AS u", false),
         (
             "GRAPH_TABLE (g MATCH (t WHERE t.x = 1) COLUMNS (t.x AS y)) AS u",
@@ -2465,13 +2471,21 @@ fn group_by_column_when_a_subquery_has_its_own_t() {
             "GRAPH_TABLE (g MATCH (n WHERE n.x = t.x) COLUMNS (n.x AS y)) AS u",
             true,
         ),
-    ] {
-        let query = format!("SELECT (SELECT COUNT(*) FROM {from}) AS b FROM t GROUP BY b");
+    ]
+    .map(|(from, is_alias)| (&without_table, "t", from, is_alias));
+    // The outer `t` is not the table `t`, which only the second catalog has
+    let bag = "<< {'x': 1} >> AS t";
+    let of_bag = [
+        (&without_table, bag, "t AS u", true),
+        (&with_table, bag, "t AS u", false),
+    ];
+    for (catalog, outer, from, is_alias) in of_table.into_iter().chain(of_bag) {
+        let query = format!("SELECT (SELECT COUNT(*) FROM {from}) AS b FROM {outer} GROUP BY b");
         let parsed = partiql_parser::Parser::default()
             .parse(&query)
             .expect("parses");
         // Graphs need the static resolution
-        let planner = LogicalPlanner::with_var_resolution(&catalog, VarRefResolution::Static);
+        let planner = LogicalPlanner::with_var_resolution(catalog, VarRefResolution::Static);
         let plan = planner.lower(&parsed).expect("lowers");
         let key = plan.operators().iter().find_map(|op| match op {
             BindingsOp::GroupBy(group_by) => group_by.exprs.get("b"),

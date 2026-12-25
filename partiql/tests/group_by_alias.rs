@@ -102,6 +102,12 @@ fn alias_of_an_expression() {
          FROM << {'vs': [1], 'b': 5}, {'vs': [1], 'b': 6}, {'vs': [2], 'b': 5} >> AS t GROUP BY b",
         counts,
     );
+    // No table is named `t`, so the subquery reads the row.
+    check(
+        "SELECT (SELECT COUNT(*) FROM t AS u) AS b, COUNT(*) AS n
+         FROM << [1, 2], [3, 4], [5] >> AS t GROUP BY b",
+        "<< {'b': 2, 'n': 2}, {'b': 1, 'n': 1} >>",
+    );
     // Rows where the expression is NULL or MISSING are one group.
     check_permissive(
         "SELECT t.a AS b, COUNT(*) AS n FROM << {'a': 1}, {'c': 1}, {'a': NULL} >> AS t GROUP BY b",
@@ -175,10 +181,11 @@ fn column_of_the_same_name() {
         &format!("SELECT (SELECT u.v FROM << {{'v': 5}} >> AS u) AS b, COUNT(*) AS n FROM {R} GROUP BY b"),
         "<< {'b': 5, 'n': 2}, {'b': 5, 'n': 1} >>",
     );
-    // The `t` that the subquery reads is its own: a key or a group.
+    // The `t` that the subquery reads is its own: a key, a group or the item that it sorts by.
     for subquery in [
         "SELECT t FROM << {'v': 5} >> AS u GROUP BY u.v AS t",
         "SELECT t FROM << {'t': 5} >> AS u GROUP BY u.t",
+        "SELECT u.v AS t FROM << {'v': 5} >> AS u ORDER BY t",
         "SELECT COLL_COUNT(t) + 4 FROM << {'v': 5} >> AS u GROUP BY u.v GROUP AS t",
     ] {
         check(

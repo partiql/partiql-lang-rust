@@ -14,8 +14,8 @@
 use partiql_ast::ast::{
     CallAgg, Expr, FromLet, FromLetKind, FromSource, GraphMatch, GraphMatchEdge, GraphMatchNode,
     GraphPathPattern, GraphPathSubPattern, GroupByExpr, GroupKey, JoinSpec, Path, PathStep,
-    ProjectItem, ProjectionKind, Query, ScopeQualifier, Select, SymbolPrimitive, VarRef,
-    WhereClause,
+    ProjectExpr, ProjectItem, ProjectionKind, Query, ScopeQualifier, Select, SortSpec,
+    SymbolPrimitive, VarRef, WhereClause,
 };
 use partiql_ast::visit::{Traverse, Visit, Visitor};
 use partiql_catalog::catalog::SharedCatalog;
@@ -82,7 +82,7 @@ pub(super) fn named_items<'q>(
         })?;
 
         let (aggregate, reads_other_columns) = *visited.entry(index).or_insert_with(|| {
-            let mut reads = Reads::new(&readable, scope, catalog);
+            let mut reads = Reads::new(select, &readable, scope, catalog);
             expr.visit(&mut reads);
             (reads.aggregate, reads.other_columns)
         });
@@ -181,6 +181,20 @@ fn lacks_column(select: &Select, name: &SymbolPrimitive, catalog: &dyn SharedCat
     })
 }
 
+/// Whether an item of the FROM is only `name`. That is a table, also if the catalog does not know it.
+fn has_table(source: &FromSource, name: &SymbolPrimitive) -> bool {
+    match source {
+        FromSource::FromLet(from) => match &*from.node.expr {
+            Expr::VarRef(table) => names_match(name, &table.node.name.value),
+            _ => false,
+        },
+        FromSource::Join(join) => {
+            has_table(&join.node.left, name) || has_table(&join.node.right, name)
+        }
+        _ => false,
+    }
+}
+
 /// What an expression reads of the rows that GROUP BY groups, other than the columns in
 /// `readable`.
 ///
@@ -188,6 +202,8 @@ fn lacks_column(select: &Select, name: &SymbolPrimitive, catalog: &dyn SharedCat
 /// its name: another bare name there is taken as the subquery's own. A variable of an enclosing
 /// query is the same for every row, so it is not one.
 struct Reads<'q, 'a> {
+    /// The SELECT of the expression.
+    select: &'a Select,
     readable: &'a FxHashSet<Column>,
     scope: &'a Scope<'a>,
     catalog: &'a dyn SharedCatalog,
@@ -213,15 +229,19 @@ struct Nested {
     before_clause: usize,
     /// The reads of the closed clauses that `names` did not have.
     outer: Vec<Column>,
+    /// The names of the SELECT items. Only a sort key reads them.
+    items: Vec<SymbolPrimitive>,
 }
 
 impl<'q, 'a> Reads<'q, 'a> {
     fn new(
+        select: &'a Select,
         readable: &'a FxHashSet<Column>,
         scope: &'a Scope<'a>,
         catalog: &'a dyn SharedCatalog,
     ) -> Self {
         Reads {
+            select,
             readable,
             scope,
             catalog,
@@ -306,8 +326,13 @@ impl<'q> Visitor<'q> for Reads<'q, '_> {
 
     fn enter_from_let(&mut self, from: &'q FromLet) -> Traverse {
         if let Expr::VarRef(table) = &*from.expr {
-            // `FROM t` is the table `t` before it is the variable
-            if table.node.qualifier == ScopeQualifier::Unqualified {
+            // `FROM t` is the table `t`, if there is one, before it is the variable
+            let from = self.select.from.as_ref();
+            let name = &table.node.name;
+            if table.node.qualifier == ScopeQualifier::Unqualified
+                && (self.is_table(name)
+                    || from.is_some_and(|from| has_table(&from.node.source, name)))
+            {
                 self.skip = Some(&table.node);
             }
         }
@@ -347,6 +372,27 @@ impl<'q> Visitor<'q> for Reads<'q, '_> {
             self.bind(&name.or_else(|| infer_alias(&key.node.expr)));
         }
         self.bind(&group_by.group_as_alias)
+    }
+
+    fn enter_project_expr(&mut self, item: &'q ProjectExpr) -> Traverse {
+        let name = item.as_alias.clone().or_else(|| infer_alias(&item.expr));
+        if let Some(query) = self.nested.last_mut() {
+            query.items.extend(name);
+        }
+        Traverse::Continue
+    }
+
+    /// A sort key that is only the name of a SELECT item is that item, as in `lower_sort_key`.
+    fn enter_sort_spec(&mut self, spec: &'q SortSpec) -> Traverse {
+        if let (Expr::VarRef(key), Some(query)) = (&*spec.expr, self.nested.last()) {
+            let mut items = query.items.iter();
+            if key.node.qualifier == ScopeQualifier::Unqualified
+                && items.any(|item| names_match(&key.node.name, &item.value))
+            {
+                self.skip = Some(&key.node);
+            }
+        }
+        Traverse::Continue
     }
 
     fn enter_graph_match_node(&mut self, node: &'q GraphMatchNode) -> Traverse {
