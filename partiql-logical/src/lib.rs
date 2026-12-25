@@ -1279,9 +1279,11 @@ pub enum CallName {
     /// `row IN rows`, where `rows` is a SQL `SELECT` of several columns or of `*`. Each of its
     /// rows is a list or a tuple of the columns' values, which are compared one by one with those
     /// of `row`. A list has one value per column, which is MISSING if the row lacks it. A tuple, of
-    /// `*`, has the attributes that the row has: `*` names no columns.
+    /// `*`, has the attributes that the row has, in the order that the row stores them: `*` names no
+    /// columns, and a tuple has no order of its own.
     ///
-    /// A `row` with another number of values than the columns equals none of them. SQL refuses such a
+    /// A `row` is a list. A bag has no order, so it equals no row of several columns, and neither does
+    /// a `row` with another number of values than the columns. SQL refuses such a
     /// query from its static types, which PartiQL does not have.
     InRows,
     ExtractYear,

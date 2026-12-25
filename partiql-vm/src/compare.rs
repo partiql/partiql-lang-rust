@@ -185,28 +185,35 @@ pub(crate) fn in_rows<'a>(
     let (ValueRef::Bag(rows) | ValueRef::List(rows)) = rows else {
         return Ok(ValueRef::Null);
     };
-    let one = [row];
-    let elements = match &row {
-        ValueRef::List(elements) | ValueRef::Bag(elements) => *elements,
-        _ => &[],
+    // Each value of the left side is prepared once, for all the rows
+    let one = [EqOperand::new(row, scratch)?];
+    let elements = match one[0].value {
+        ValueRef::List(elements) => elements
+            .iter()
+            .map(|&element| EqOperand::new(element, scratch))
+            .collect::<Result<Vec<_>>>()?,
+        _ => vec![],
     };
     let mut found = ValueRef::Bool(false);
     for &other in rows {
-        let values = match variant::lower(other, scratch)? {
-            ValueRef::Tuple(tuple) => tuple.fields.iter().map(|f| f.value).collect(),
-            ValueRef::List(values) => values.to_vec(),
+        let other = variant::lower(other, scratch)?;
+        let columns = match other {
+            ValueRef::Tuple(tuple) => tuple.fields.len(),
+            ValueRef::List(values) => values.len(),
             _ => continue,
         };
-        let expected = match values.len() {
-            1 => &one[..],
-            _ => elements,
-        };
-        if values.is_empty() || values.len() != expected.len() {
+        let expected = if columns == 1 { &one[..] } else { &elements };
+        if columns == 0 || columns != expected.len() {
             continue;
         }
         let mut equal = ValueRef::Bool(true);
-        for (&a, b) in expected.iter().zip(values) {
-            match eq(a, b, scratch)? {
+        for (i, a) in expected.iter().enumerate() {
+            let b = match other {
+                ValueRef::Tuple(tuple) => tuple.fields[i].value,
+                ValueRef::List(values) => values[i],
+                _ => continue,
+            };
+            match a.eq(b, scratch)? {
                 ValueRef::Bool(true) => {}
                 ValueRef::Bool(false) => {
                     equal = ValueRef::Bool(false);

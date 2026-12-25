@@ -129,7 +129,8 @@ impl Lowerer<'_> {
         let lhs = self.lower_expr(&in_expr.lhs, cx.coerce(true))?;
         let mut rhs = self.lower_expr(&in_expr.rhs, cx.coerce(false))?;
         if let (Expr::Query(query), ValueExpr::SubQueryExpr(subquery)) = (&*in_expr.rhs, &mut rhs) {
-            if is_sql_select(&query.node) && !select_values(&mut subquery.plan) {
+            // `OUTER UNION` and the like combine whole rows, so `IN` compares those
+            if is_sql_select(&query.node) && !project_values(&mut subquery.plan) {
                 return Ok(ValueExpr::Call(logical::CallExpr {
                     name: logical::CallName::InRows,
                     arguments: vec![lhs, rhs],
@@ -901,31 +902,33 @@ fn is_sql_select(query: &Query) -> bool {
     )
 }
 
-/// Makes `plan`, a SQL `SELECT` on the right of an `IN`, give the values that `IN` compares and
+/// Rewrites `plan`, a SQL `SELECT` on the right of an `IN`, to give the values that `IN` compares and
 /// not structs of them: `SELECT a` becomes `SELECT VALUE a`, and `SELECT a, b` becomes
-/// `SELECT VALUE [a, b]`. Whether each row is then one value, which a plain `IN` compares. The
+/// `SELECT VALUE [a, b]`. Returns whether each row is then a single value, for a plain `IN`. The
 /// columns of `SELECT *` are not known here, so its rows stay structs.
 ///
 /// A row without the column gives MISSING, which makes the comparison unknown, as NULL does.
-fn select_values(plan: &mut logical::LogicalPlan<logical::BindingsOp>) -> bool {
-    let project = plan
+fn project_values(plan: &mut logical::LogicalPlan<logical::BindingsOp>) -> bool {
+    // A nested query has its own plan, so the `SELECT` is the only projection in this one.
+    let mut projects = plan
         .operators_by_id()
-        .find(|(_, op)| matches!(op, logical::BindingsOp::Project(_)))
+        .filter(|(_, op)| matches!(op, logical::BindingsOp::Project(_)))
         .map(|(id, _)| id);
+    let project = projects.next();
+    debug_assert!(projects.next().is_none(), "one SELECT has one projection");
+    drop(projects);
     let Some(op) = project.and_then(|id| plan.operator_as_mut(id)) else {
         return false;
     };
     let logical::BindingsOp::Project(project) = op else {
         return false;
     };
-    let mut values: Vec<ValueExpr> = project.exprs.drain(..).map(|(_, expr)| expr).collect();
-    let is_single = values.len() == 1;
-    let expr = match values.pop() {
-        Some(value) if is_single => value,
-        last => {
-            values.extend(last);
-            ValueExpr::ListExpr(ListExpr { elements: values })
-        }
+    let mut elements: Vec<ValueExpr> = project.exprs.drain(..).map(|(_, expr)| expr).collect();
+    let is_single = elements.len() == 1;
+    let expr = if is_single {
+        elements.remove(0)
+    } else {
+        ValueExpr::ListExpr(ListExpr { elements })
     };
     *op = logical::BindingsOp::ProjectValue(logical::ProjectValue { expr });
     is_single

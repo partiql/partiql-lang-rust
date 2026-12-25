@@ -25,7 +25,7 @@ use std::fmt::{Debug, Formatter};
 use std::marker::PhantomData;
 
 use partiql_value::datum::{
-    Datum, DatumCategory, DatumCategoryRef, RefTupleView, SequenceDatum, TupleDatum,
+    Datum, DatumCategory, DatumCategoryRef, DatumLower, RefTupleView, SequenceDatum, TupleDatum,
 };
 use std::ops::ControlFlow;
 
@@ -633,36 +633,32 @@ impl BindEvalExpr for EvalFnInRows {
             [PartiqlShape::Dynamic, PartiqlShape::Dynamic],
             args,
             |lhs, rows, ctx| {
-                let wrap = EqualityValue::<false, false, Value>;
+                let Some(rows) = rows.sequence_iter() else {
+                    return Null;
+                };
+                let one = [Cow::Borrowed(lhs)];
+                let elements: Vec<_> = match lhs {
+                    Value::List(elements) => elements.iter().map(lowered).collect(),
+                    _ => vec![],
+                };
                 let mut found = Boolean(false);
-                for row in rows.sequence_iter().into_iter().flatten() {
-                    let values: Vec<&Value> = match row {
-                        Value::Tuple(tuple) => tuple.values().collect(),
-                        Value::List(list) => list.iter().collect(),
+                for row in rows {
+                    let row = &*lowered(row);
+                    let columns = match row {
+                        Value::Tuple(tuple) => tuple.len(),
+                        Value::List(list) => list.len(),
                         _ => continue,
                     };
-                    let expected: Vec<&Value> = match (values.len(), lhs.sequence_iter()) {
-                        (1, _) => vec![lhs],
-                        (_, Some(elements)) => elements.collect(),
-                        (_, None) => continue,
-                    };
-                    if values.is_empty() || values.len() != expected.len() {
+                    let expected = if columns == 1 { &one[..] } else { &elements };
+                    if columns == 0 || columns != expected.len() {
                         continue;
                     }
-                    let mut equal = Boolean(true);
-                    for (a, b) in expected.into_iter().zip(values) {
-                        if a.is_absent() || b.is_absent() {
-                            equal = Null;
-                        } else if a.contains_json() || b.contains_json() {
-                            refuse_json(ctx, feature::COMPARISON);
-                            return Missing;
-                        } else if NullableEq::eq(&wrap(a), &wrap(b)) != Boolean(true) {
-                            equal = Boolean(false);
-                            break;
-                        }
-                    }
+                    let equal = match row {
+                        Value::Tuple(tuple) => row_equal(expected, tuple.values(), ctx),
+                        _ => row_equal(expected, row.iter(), ctx),
+                    };
                     match equal {
-                        Boolean(true) => return equal,
+                        Boolean(true) | Missing => return equal,
                         Null => found = Null,
                         _ => {}
                     }
@@ -671,6 +667,39 @@ impl BindEvalExpr for EvalFnInRows {
             },
         )
     }
+}
+
+/// `value`, with a variant decoded as the value it holds.
+fn lowered(value: &Value) -> Cow<'_, Value> {
+    match value {
+        Value::Variant(_) => value
+            .clone()
+            .into_lower()
+            .map_or(Cow::Borrowed(value), Cow::Owned),
+        _ => Cow::Borrowed(value),
+    }
+}
+
+/// Whether the values of a row equal `expected` one by one: true, false, or NULL if that is
+/// unknown. MISSING if a pair holds a value of type JSON, which no `=` compares.
+fn row_equal<'a>(
+    expected: &[Cow<'_, Value>],
+    row: impl Iterator<Item = &'a Value>,
+    ctx: &dyn EvalContext,
+) -> Value {
+    let mut equal = Boolean(true);
+    for (a, b) in expected.iter().zip(row.map(lowered)) {
+        let wrap = EqualityValue::<false, false, Value>;
+        if a.is_absent() || b.is_absent() {
+            equal = Null;
+        } else if a.contains_json() || b.contains_json() {
+            refuse_json(ctx, feature::COMPARISON);
+            return Missing;
+        } else if NullableEq::eq(&wrap(a), &wrap(&b)) != Boolean(true) {
+            return Boolean(false);
+        }
+    }
+    equal
 }
 
 /// Represents PartiQL's `COLL_TO_SCALAR` coercion (spec §9.1): a collection consisting of a

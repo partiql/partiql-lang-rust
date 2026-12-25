@@ -340,6 +340,48 @@ fn a_row_without_the_column_is_unknown() {
     );
     let q = "SELECT VALUE x FROM <<1>> AS x WHERE x NOT IN (SELECT t.a FROM <<{'b': 1}, {'a': 2}>> AS t)";
     assert_eq!(rows(q), bag![].into());
+    // In strict mode the path `t.a` fails on such a row, as it does outside `IN`
+    for rows in [a, ab] {
+        let q = format!("(1, 2) IN {rows}");
+        assert!(eval_query(&q, EvaluationMode::Strict).is_err(), "{q}");
+        let vm = vm_runner::run_vm(&Value::Null, true, DEFAULT_MAX_GRAPH_BINDINGS, &q);
+        assert!(vm.result.is_err(), "partiql-vm: {q}");
+    }
+}
+
+/// A row of several columns is compared by position, so a bag, which has no order, equals none. The
+/// values of `SELECT *` are in the order that the row stores them.
+#[test]
+fn rows_compare_by_position() {
+    let ab = "(SELECT t.a, t.b FROM <<{'a': 1, 'b': 2}>> AS t)";
+    let star = "(SELECT * FROM <<{'b': 2, 'a': 1}>> AS t)";
+    check(
+        &[
+            ("(1, 2)", ab, Some(true)),
+            ("[1, 2]", ab, Some(true)),
+            ("`[1, 2]`", ab, Some(true)),
+            ("<<1, 2>>", ab, Some(false)),
+            ("<<1, 2>>", star, Some(false)),
+            ("(2, 1)", star, Some(true)),
+            (
+                "(1, 2)",
+                "(SELECT * FROM `[{a: 1, b: 2}]` AS t)",
+                Some(true),
+            ),
+            ("(1, 2)", star, Some(false)),
+        ],
+        of_row,
+    );
+}
+
+/// `OUTER UNION` and the like combine whole rows, so their rows stay structs, as in PartiQL Kotlin.
+#[test]
+fn an_outer_set_operation_gives_whole_rows() {
+    let union = "(SELECT t.a FROM <<{'a': 1}>> AS t OUTER UNION SELECT u.a FROM <<{'a': 2}>> AS u)";
+    check(
+        &[("{'a': 1}", union, Some(true)), ("1", union, Some(false))],
+        of_row,
+    );
 }
 
 /// `SELECT VALUE` gives whole rows, as before.
