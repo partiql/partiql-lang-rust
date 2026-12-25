@@ -139,12 +139,6 @@ pub(super) fn compile_error(error: &EngineError, statement: &ast::Statement) -> 
              in 1 + 1"
                 .to_string()
         }
-        // The name the planner gives to the value of an aggregate
-        EngineError::UnsupportedExpr(e) if e.contains("$__agg_") => {
-            "Error: an aggregate can be in SELECT, HAVING and ORDER BY only. To filter by one, use \
-             GROUP BY with HAVING"
-                .to_string()
-        }
         EngineError::UnsupportedExpr(e)
             if e.starts_with("unresolved variable") && has.aggregate_or_group_by =>
         {
@@ -238,11 +232,6 @@ mod tests {
                 "SELECT t.b FROM t GROUP BY t.a",
                 &unresolved("t"),
                 "must be in GROUP BY",
-            ),
-            (
-                "SELECT * FROM t WHERE SUM(t.a) = 1",
-                &unresolved("\"$__agg_1\""),
-                "GROUP BY with HAVING",
             ),
             ("SELECT * FROM t", &no_input, ""),
             (

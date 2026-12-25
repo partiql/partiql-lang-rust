@@ -34,10 +34,10 @@ use partiql_graph::reach as graph_reach;
 use partiql_graph::store_read::StoreReads;
 use partiql_graph::string_graph::StringGraphTypes;
 use partiql_logical::{
-    BagOp, BagOperator, BindingsOp, CallName, DBRef, ExprQuery, GroupBy, Join as LogicalJoin,
-    JoinKind, LogicalPlan, OpId, OrderBy, PathComponent, Pattern, Project as LogicalProject, Scan,
-    SetQuantifier, SortSpecNullOrder, SortSpecOrder, SubQueryExpr, ValueExpr, VarRefType,
-    ROW_POSITION,
+    BagOp, BagOperator, BinaryOp, BindingsOp, CallName, DBRef, ExprQuery, GroupBy,
+    Join as LogicalJoin, JoinKind, LogicalPlan, OpId, OrderBy, PathComponent, Pattern,
+    Project as LogicalProject, Scan, SetQuantifier, SortSpecNullOrder, SortSpecOrder, SubQueryExpr,
+    ValueExpr, VarRefType, ROW_POSITION,
 };
 use partiql_logical::{GraphGroupExpr, GraphMatchExpr, GraphMatchOutput};
 use partiql_value::BindingsName;
@@ -70,6 +70,9 @@ pub(crate) struct Query {
     pub(crate) subqueries: Vec<Subquery>,
     /// How many hash tables the operators use.
     pub(crate) hash_tables: usize,
+    /// How many subqueries are hash joins, and how many [`Batch`]es give their outer rows.
+    pub(crate) joins: usize,
+    pub(crate) batches: usize,
 }
 
 pub(crate) enum Root {
@@ -102,6 +105,18 @@ pub(crate) enum Op {
     Distinct(Box<Distinct>),
     /// OUTER UNION, INTERSECT or EXCEPT of the inputs' rows, each one value.
     SetOperator(Box<SetOp>),
+    /// The rows of `input`, as they are, for the hash joins of the operator above. It may read
+    /// rows ahead.
+    Batch(Box<Batch>),
+}
+
+/// The outer rows of the hash joins `joins`.
+pub(crate) struct Batch {
+    pub(crate) input: Op,
+    pub(crate) id: u16,
+    /// The registers of a row that the operators above read.
+    pub(crate) regs: Vec<SlotId>,
+    pub(crate) joins: Vec<u16>,
 }
 
 /// SELECT DISTINCT. Each row of `input` is told apart from the earlier ones by its `key`
@@ -141,6 +156,26 @@ pub(crate) enum SetOpKind {
 pub(crate) struct Filter {
     pub(crate) input: Op,
     pub(crate) cond: Cond,
+    /// In a subquery, an equality of `cond` that a hash join can use.
+    pub(crate) key: Option<JoinKey>,
+}
+
+/// An equality of a subquery's WHERE between a value of the row outside it and one of its own row.
+pub(crate) struct JoinKey {
+    /// The value of the outer row, evaluated into `outer_reg`.
+    pub(crate) outer: Expr,
+    pub(crate) outer_reg: SlotId,
+    /// The value of the inner row, evaluated into `inner_reg`.
+    pub(crate) inner: Expr,
+    pub(crate) inner_reg: SlotId,
+    /// The rest of the WHERE.
+    pub(crate) rest: Option<Cond>,
+    /// The WHERE has the equality first, so the rest of it only matters for a row whose key matches.
+    pub(crate) first: bool,
+    /// How many times `outer` reads a name of the outer row.
+    reads: usize,
+    /// How many subqueries were lowered before those of the WHERE.
+    subqueries: usize,
 }
 
 pub(crate) struct Project {
@@ -288,6 +323,11 @@ pub(crate) struct Subquery {
     /// An uncorrelated subquery (one that reads nothing of the queries around it) runs at most
     /// once: this register is set once it has.
     pub(crate) once: Option<SlotId>,
+    /// The subquery is the inner side of this hash join: a [`Project`] of a [`Filter`] with a key.
+    pub(crate) join: Option<u16>,
+    /// The subquery reads nothing further out than the row around it, so its hash join stays valid when
+    /// the query around it starts again.
+    pub(crate) lasting: bool,
     /// The subquery is a subroutine, called wherever it is read, returning through this.
     pub(crate) ret: SlotId,
 }
@@ -413,6 +453,10 @@ pub(crate) fn lower(
         scopes: Vec::new(),
         globals: FxHashMap::default(),
         graph_scopes: Vec::new(),
+        inner_read: Cell::new(false),
+        joins: 0,
+        batches: 0,
+        batch_joins: None,
         reach_scans: vec![graph_reach::reach_scans(plan, false)],
         reach_next: false,
         group_next: None,
@@ -453,6 +497,8 @@ pub(crate) fn lower(
         sorters: lowerer.sorters,
         subqueries: lowerer.subqueries,
         hash_tables: lowerer.hash_tables as usize,
+        joins: lowerer.joins as usize,
+        batches: lowerer.batches as usize,
     })
 }
 
@@ -571,6 +617,13 @@ struct Lowerer<'a> {
     globals: FxHashMap<ObjectId, Expr>,
     /// The graph matches whose WHERE clauses and columns are being lowered, innermost last.
     graph_scopes: Vec<GraphScope>,
+    /// Set when an expression reads a name of the query it is in.
+    inner_read: Cell<bool>,
+    joins: u16,
+    batches: u16,
+    /// While an expression that runs once per row of an operator is lowered: the hash joins it
+    /// has so far. The operator's input then becomes a [`Batch`].
+    batch_joins: Option<Vec<u16>>,
     /// For the plan being lowered, and each plan around it, the scans whose graph match may
     /// run as reachability ([`graph_reach::reach_scans`]), as `partiql-eval` runs them.
     reach_scans: Vec<FxHashSet<OpId>>,
@@ -598,6 +651,8 @@ struct OuterScope {
     /// Set when the subquery lowered with this scope pushed (or one inside it) reads a name of
     /// this scope or one further out.
     correlated: Cell<bool>,
+    /// How many times a name of this scope was read.
+    reads: Cell<usize>,
 }
 
 /// A lowered operator, with what the operators above it see of its rows.
@@ -778,7 +833,7 @@ impl<'a> Lowerer<'a> {
                 "a grouped graph match that no scan ran".to_string(),
             ));
         }
-        self.lower_op_over(op, input, read_above, weight.as_deref())
+        self.lower_op_over(op, input, read_above, ctx, weight.as_deref())
     }
 
     fn lower_scan(
@@ -793,14 +848,15 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Lower `op`, whose input is lowered. `read_above` is what the operators above an
-    /// `ORDER BY` read, and `weight` how many rows each row that a `GROUP BY` reads stands for.
-    /// This is apart from [`Self::lower_op`], which recurses once per operator, so that what one
-    /// operator needs is on the stack once.
+    /// `ORDER BY` read, `read` what `op` and they read, and `weight` how many rows each row that
+    /// a `GROUP BY` reads stands for. This is apart from [`Self::lower_op`], which recurses once
+    /// per operator, so that what one operator needs is on the stack once.
     fn lower_op_over(
         &mut self,
         op: &BindingsOp,
         input: Lowered,
         read_above: Option<CompileContext>,
+        read: &CompileContext,
         weight: Option<&ValueExpr>,
     ) -> Result<Lowered> {
         let Lowered {
@@ -811,31 +867,42 @@ impl<'a> Lowerer<'a> {
         } = input;
         let mut lowered = match op {
             BindingsOp::Filter(filter) => {
+                self.batch_joins = Some(vec![]);
+                let subqueries = self.subqueries.len();
                 let cond = self.lower_cond(&filter.expr, &resolver)?;
+                let input = self.batch(input, &resolver, read)?;
+                let key = self.join_key(&filter.expr, &cond, &resolver, subqueries)?;
                 Lowered::new(
-                    Op::Filter(Box::new(Filter { input, cond })),
+                    Op::Filter(Box::new(Filter { input, cond, key })),
                     resolver,
                     shape,
                 )
             }
             BindingsOp::Having(having) => {
+                self.batch_joins = Some(vec![]);
                 let cond = self.lower_cond(&having.expr, &resolver)?;
+                let input = self.batch(input, &resolver, read)?;
+                let key = None;
                 Lowered::new(
-                    Op::Filter(Box::new(Filter { input, cond })),
+                    Op::Filter(Box::new(Filter { input, cond, key })),
                     resolver,
                     shape,
                 )
             }
             BindingsOp::Project(project) => {
+                self.batch_joins = Some(vec![]);
                 let (outputs, shape) = self.lower_project(project, &resolver)?;
+                let input = self.batch(input, &resolver, read)?;
                 Lowered::projected(input, outputs, shape)
             }
             BindingsOp::ProjectValue(pv) => {
+                self.batch_joins = Some(vec![]);
                 let dst = self.alloc_reg()?;
                 let outputs = vec![Output::Eval {
                     dst,
                     expr: self.lower_expr(&pv.expr, &resolver)?,
                 }];
+                let input = self.batch(input, &resolver, read)?;
                 let shape = Shape::Bag(RowShape::Register(dst as usize, PhysicalType::Dynamic));
                 Lowered::projected(input, outputs, shape)
             }
@@ -910,6 +977,161 @@ impl<'a> Lowerer<'a> {
             });
         }
         Ok(lowered)
+    }
+
+    /// `input`, or a [`Batch`] of its rows if the expressions just lowered over it have hash joins.
+    fn batch(&mut self, input: Op, names: &ResolverKind, read: &CompileContext) -> Result<Op> {
+        let joins = self.batch_joins.take().unwrap_or_default();
+        if joins.is_empty() {
+            return Ok(input);
+        }
+        let id = self.batches;
+        self.batches = id
+            .checked_add(1)
+            .ok_or(EngineError::TooLarge("hash joins"))?;
+        Ok(Op::Batch(Box::new(Batch {
+            input,
+            id,
+            // The others may hold a row whose memory was freed
+            regs: names.registers_read(read),
+            joins,
+        })))
+    }
+
+    /// The first equality of a WHERE that a hash join can use: `expr`, lowered as `cond` with
+    /// `names`, is it or an `AND` with it. One side reads names of the query around this one, and
+    /// the other the query's own.
+    fn join_key(
+        &mut self,
+        expr: &ValueExpr,
+        cond: &Cond,
+        names: &ResolverKind,
+        subqueries: usize,
+    ) -> Result<Option<JoinKey>> {
+        let mut conditions = vec![];
+        let (mut expr, mut lowered) = (expr, &cond.expr);
+        while let (
+            ValueExpr::BinaryExpr(BinaryOp::And, left, right),
+            Expr::Logical {
+                dominant: false,
+                left: lowered_left,
+                right: lowered_right,
+                ..
+            },
+        ) = (expr, lowered)
+        {
+            conditions.push((&**right, &**lowered_right));
+            (expr, lowered) = (&**left, &**lowered_left);
+        }
+        conditions.push((expr, lowered));
+        conditions.reverse();
+
+        let mut found = None;
+        for (i, (condition, _)) in conditions.iter().enumerate() {
+            if let ValueExpr::BinaryExpr(BinaryOp::Eq, left, right) = condition {
+                if let Some(sides) = self.join_sides(left, right, names)? {
+                    found = Some((i, sides));
+                    break;
+                }
+            }
+        }
+        let Some((i, (outer, inner, reads))) = found else {
+            return Ok(None);
+        };
+        conditions.remove(i);
+        // `AND` refuses a value that is no boolean in strict mode, and a lone condition does not
+        let boolean = conditions
+            .iter()
+            .all(|(condition, _)| condition.is_boolean_or_unknown());
+        if self.mode == EvaluationMode::Strict && !boolean {
+            return Ok(None);
+        }
+        let rest = conditions
+            .into_iter()
+            .map(|(condition, lowered)| (condition.is_boolean_or_unknown(), lowered.clone()))
+            .reduce(|(_, left), (skip, right)| {
+                let and = Expr::Logical {
+                    dominant: false,
+                    left: left.into(),
+                    right: right.into(),
+                    skip,
+                };
+                (true, and)
+            });
+        let rest = match rest {
+            Some((_, expr)) => Some(Cond {
+                pred: self.alloc_reg()?,
+                expr,
+            }),
+            None => None,
+        };
+        Ok(Some(JoinKey {
+            outer,
+            outer_reg: self.alloc_reg()?,
+            inner,
+            inner_reg: self.alloc_reg()?,
+            rest,
+            first: i == 0 && boolean,
+            reads,
+            subqueries,
+        }))
+    }
+
+    /// The sides of an equality that a hash join can use, the outer row's first, and how many times it
+    /// reads a name of that row.
+    fn join_sides(
+        &mut self,
+        left: &ValueExpr,
+        right: &ValueExpr,
+        names: &ResolverKind,
+    ) -> Result<Option<(Expr, Expr, usize)>> {
+        let mut refs = ExprRefs::default();
+        expr_refs(left, &mut refs);
+        expr_refs(right, &mut refs);
+        if self.scopes.is_empty() || !refs.is_empty() {
+            return Ok(None);
+        }
+        let (left, left_outer, left_inner) = self.join_side(left, names)?;
+        let (right, right_outer, right_inner) = self.join_side(right, names)?;
+        Ok(match (left_outer, left_inner, right_outer, right_inner) {
+            (reads @ 1.., false, 0, true) => Some((left, right, reads)),
+            (0, true, reads @ 1.., false) => Some((right, left, reads)),
+            _ => None,
+        })
+    }
+
+    /// `expr`, which was lowered before as a part of the WHERE, lowered by itself: with how many times it
+    /// reads a name of the query around this one, and whether it reads one of this query.
+    fn join_side(&mut self, expr: &ValueExpr, names: &ResolverKind) -> Result<(Expr, usize, bool)> {
+        let reads = |lowerer: &Self| lowerer.scopes.last().map_or(0, |scope| scope.reads.get());
+        let before = reads(self);
+        self.inner_read.set(false);
+        let lowered = self.lower_expr(expr, names)?;
+        let after = reads(self);
+        // They count the reads of the subquery as it runs without the join
+        if let Some(scope) = self.scopes.last() {
+            scope.reads.set(before);
+        }
+        Ok((lowered, after - before, self.inner_read.get()))
+    }
+
+    /// Whether the subquery `lowered` can be the inner side of a hash join: it filters its rows by a key,
+    /// and reads the row outside it, in `scope`, nowhere else.
+    fn is_joinable(&self, lowered: &Lowered, scope: &OuterScope) -> bool {
+        let Op::Project(project) = &lowered.op else {
+            return false;
+        };
+        let Op::Filter(filter) = &project.input else {
+            return false;
+        };
+        let Some(key) = &filter.key else {
+            return false;
+        };
+        // The WHERE without the key passes more rows. A subquery that runs for each of them could
+        // take longer than the join saves
+        let mut inside = self.subqueries[key.subqueries..].iter();
+        scope.reads.get() == key.reads
+            && inside.all(|subquery| subquery.once.is_some() || subquery.join.is_some())
     }
 
     /// Lower a bag operator. Its rows are values (a projection's row made into one), and it
@@ -1268,6 +1490,7 @@ impl<'a> Lowerer<'a> {
         let scoped = ScopedResolver {
             inner: resolver,
             outer: &self.scopes,
+            inner_read: &self.inner_read,
         };
         let graph = self.graph_scopes.last().map(|scope| GraphCallScope {
             depth: (self.graph_scopes.len() - 1) as u16,
@@ -1297,6 +1520,8 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Expr> {
         let patterns = graph_lower::path_patterns(&gm.pattern);
         graph_lower::check_paths(&gm.variables, &gm.paths, patterns).map_err(lower_error)?;
+        // What the match evaluates does not run once per row of the operator around it
+        let batch_joins = self.batch_joins.take();
         let reach = std::mem::take(&mut self.reach_next);
         let (table, group) = self.group_next.take().unzip();
         let gm = table.as_ref().unwrap_or(gm);
@@ -1335,6 +1560,7 @@ impl<'a> Lowerer<'a> {
         self.scopes.push(OuterScope {
             resolver: resolver.clone(),
             correlated: Cell::new(false),
+            reads: Cell::new(0),
         });
         self.graph_scopes.push(GraphScope {
             elements,
@@ -1345,6 +1571,7 @@ impl<'a> Lowerer<'a> {
         let lowered = self.lower_graph_exprs(gm, &wheres.exprs, &names, count);
         self.graph_scopes.pop();
         self.scopes.pop();
+        self.batch_joins = batch_joins;
         let (filters, columns) = lowered?;
         let site = GraphSite {
             graph,
@@ -1531,6 +1758,8 @@ impl<'a> Lowerer<'a> {
             body,
             dst,
             once: None,
+            join: None,
+            lasting: false,
             ret,
         });
         Ok(Expr::Subquery { id, dst })
@@ -1587,6 +1816,8 @@ impl<'a> Lowerer<'a> {
             body,
             dst,
             once: Some(once),
+            join: None,
+            lasting: false,
             ret,
         });
         let global = Expr::Subquery { id, dst };
@@ -1620,13 +1851,28 @@ impl<'a> Lowerer<'a> {
         self.scopes.push(OuterScope {
             resolver: resolver.clone(),
             correlated: Cell::new(false),
+            reads: Cell::new(0),
         });
         self.reach_scans
             .push(graph_reach::reach_scans(&subquery.plan, exists));
+        let batch_joins = self.batch_joins.take();
+        let further = self.scopes.len().checked_sub(2);
+        // Whether this subquery reads further out, apart from what was read before it
+        let read_before = further.map(|at| self.scopes[at].correlated.replace(false));
         let lowered = self.lower_op(&graph, top, &mut CompileContext::new());
+        self.batch_joins = batch_joins;
         self.reach_scans.pop();
         let scope = self.scopes.pop().expect("pushed above");
+        let mut lasting = true;
+        if let (Some(scope), Some(before)) = (self.scopes.last(), read_before) {
+            lasting = !scope.correlated.get();
+            scope.correlated.set(before || !lasting);
+        }
         let lowered = lowered?;
+        let join = match exists && self.is_joinable(&lowered, &scope) {
+            true => self.add_join()?,
+            false => None,
+        };
 
         let (row, fields) = match lowered.shape {
             Some(
@@ -1681,9 +1927,24 @@ impl<'a> Lowerer<'a> {
             }),
             dst,
             once,
+            join,
+            lasting,
             ret,
         });
         Ok(Expr::Subquery { id, dst })
+    }
+
+    /// A hash join of the expression being lowered, if it runs once per row of an operator.
+    fn add_join(&mut self) -> Result<Option<u16>> {
+        let Some(joins) = &mut self.batch_joins else {
+            return Ok(None);
+        };
+        let id = self.joins;
+        self.joins = id
+            .checked_add(1)
+            .ok_or(EngineError::TooLarge("hash joins"))?;
+        joins.push(id);
+        Ok(Some(id))
     }
 
     /// Lower a SELECT list: its outputs and the shape of its rows.
@@ -2301,6 +2562,15 @@ struct ExprRefs<'e> {
     exists: Vec<*const SubQueryExpr>,
 }
 
+impl ExprRefs<'_> {
+    fn is_empty(&self) -> bool {
+        self.subqueries.is_empty()
+            && self.globals.is_empty()
+            && self.graphs.is_empty()
+            && self.groups.is_empty()
+    }
+}
+
 /// Add what `expr` reads that is lowered before it to `out`.
 fn expr_refs<'e>(expr: &'e ValueExpr, out: &mut ExprRefs<'e>) {
     let mut walk_all = |exprs: &mut dyn Iterator<Item = &'e ValueExpr>| {
@@ -2606,9 +2876,19 @@ fn binding_for<'r>(
 struct ScopedResolver<'r> {
     inner: &'r ResolverKind,
     outer: &'r [OuterScope],
+    /// Set when a name of `inner` is read.
+    inner_read: &'r Cell<bool>,
 }
 
 impl ScopedResolver<'_> {
+    /// `slot`, which a name of the query's own resolved to.
+    fn inward(&self, slot: Option<SlotId>) -> Option<SlotId> {
+        if slot.is_some() {
+            self.inner_read.set(true);
+        }
+        slot
+    }
+
     fn outward(&self, resolve: impl Fn(&ResolverKind) -> Option<SlotId>) -> Option<SlotId> {
         self.outer
             .iter()
@@ -2626,22 +2906,22 @@ impl ScopedResolver<'_> {
         for scope in &self.outer[depth..] {
             scope.correlated.set(true);
         }
+        let reads = &self.outer[depth].reads;
+        reads.set(reads.get() + 1);
     }
 }
 
 impl SlotResolver for ScopedResolver<'_> {
     fn resolve_var(&self, name: &BindingsName<'_>, scope: VarRefType) -> Option<SlotId> {
-        self.inner
-            .resolve_var(name, scope.clone())
+        self.inward(self.inner.resolve_var(name, scope.clone()))
             .or_else(|| self.outward(|r| r.resolve_var(name, scope.clone())))
     }
     fn resolve_alias(&self, name: &BindingsName<'_>) -> Option<SlotId> {
-        self.inner
-            .resolve_alias(name)
+        self.inward(self.inner.resolve_alias(name))
             .or_else(|| self.outward(|r| r.resolve_alias(name)))
     }
     fn resolve_field(&self, name: &BindingsName<'_>) -> Option<SlotId> {
-        self.inner.resolve_field(name)
+        self.inward(self.inner.resolve_field(name))
     }
     fn is_alias(&self, name: &BindingsName<'_>) -> bool {
         self.inner.is_alias(name)
@@ -2654,7 +2934,7 @@ impl SlotResolver for ScopedResolver<'_> {
         // The innermost query binding `alias` answers, whether or not it pushed `field` down:
         // an inner whole-row `t` hides an outer `t`'s pushed-down `a` from `t.a`
         if self.inner.is_alias(alias) {
-            return self.inner.resolve_qualified(alias, field);
+            return self.inward(self.inner.resolve_qualified(alias, field));
         }
         let depth = self
             .outer
@@ -3070,11 +3350,14 @@ mod tests {
         let outer = [OuterScope {
             resolver: binding("t", None, &[("a", 7)]),
             correlated: Cell::new(false),
+            reads: Cell::new(0),
         }];
         let inner = binding("t", Some(3), &[]);
+        let inner_read = Cell::new(false);
         let scoped = ScopedResolver {
             inner: &inner,
             outer: &outer,
+            inner_read: &inner_read,
         };
         assert_eq!(scoped.resolve_qualified(&name("t"), &name("a")), None);
         assert!(!outer[0].correlated.get());
@@ -3084,6 +3367,7 @@ mod tests {
         let scoped = ScopedResolver {
             inner: &inner,
             outer: &outer,
+            inner_read: &inner_read,
         };
         assert_eq!(scoped.resolve_qualified(&name("t"), &name("a")), Some(7));
         assert!(outer[0].correlated.get());
