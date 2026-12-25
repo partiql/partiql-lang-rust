@@ -174,6 +174,9 @@ pub fn render_outcome_text(outcome: &StatementOutcome, err: &mut dyn Write) -> i
         StatementOutcome::DropPropertyGraph { name, .. } => {
             writeln!(err, "Dropped property graph {}", format_table_name(name))?
         }
+        StatementOutcome::DropTable { table_name, .. } => {
+            writeln!(err, "Dropped table {}", format_table_name(table_name))?
+        }
     }
     err.flush()
 }

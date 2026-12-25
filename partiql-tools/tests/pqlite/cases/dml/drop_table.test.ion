@@ -1,0 +1,66 @@
+// DROP TABLE removes a table and its rows.
+'''
+  CREATE TABLE t AS (SELECT * FROM << {'id': 1}, {'id': 2} >>);
+  CREATE TABLE "Orders" AS (SELECT * FROM << {'id': 1} >>)
+'''
+
+{
+  sql: '''
+    DROP TABLE Orders
+  ''',
+  expect: { error: "table not found: orders" }
+}
+
+{
+  sql: '''
+    DROP TABLE "Orders" RESTRICT
+  ''',
+  expect: { dropped_table: "Orders" }
+}
+
+{
+  sql: '''
+    DROP TABLE T
+  ''',
+  expect: { dropped_table: "t" }
+}
+
+{
+  sql: '''
+    SELECT VALUE x.name FROM _tables AS x
+  ''',
+  expect: $bag::[["_tables"]]
+}
+
+{
+  sql: '''
+    DELETE FROM t
+  ''',
+  expect: { error: "table not found: t" }
+}
+
+// The name is free, and the new table has none of the old rows.
+'''
+  CREATE TABLE t
+'''
+
+{
+  sql: '''
+    SELECT * FROM t
+  ''',
+  expect: $bag::[]
+}
+
+{
+  sql: '''
+    DROP TABLE t CASCADE
+  ''',
+  expect: { error: "Not yet implemented: DROP TABLE ... CASCADE" }
+}
+
+{
+  sql: '''
+    DROP TABLE _tables
+  ''',
+  expect: { error: "cannot DROP system table \"_tables\"" }
+}

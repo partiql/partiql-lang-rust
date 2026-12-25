@@ -4424,6 +4424,52 @@ mod tests {
             }
         }
 
+        #[test]
+        fn drop_table() {
+            for (q, name, behavior) in [
+                ("DROP TABLE t", "t", None),
+                (
+                    "drop table t restrict",
+                    "t",
+                    Some(ast::DropBehavior::Restrict),
+                ),
+                (
+                    "DROP TABLE t CASCADE",
+                    "t",
+                    Some(ast::DropBehavior::Cascade),
+                ),
+                ("DROP TABLE restrict", "restrict", None),
+                (
+                    "DROP TABLE drop RESTRICT",
+                    "drop",
+                    Some(ast::DropBehavior::Restrict),
+                ),
+                (r#"DROP TABLE "My t""#, "My t", None),
+            ] {
+                let ast::Statement::Ddl(ast::DdlOp::DropTable(drop)) = parse!(q).node else {
+                    panic!("{q}");
+                };
+                assert_eq!(
+                    (drop.table_name.value.as_str(), drop.behavior),
+                    (name, behavior)
+                );
+                round_trip(q);
+            }
+            for q in [
+                "DROP TABLE",
+                "DROP TABLE IF EXISTS t",
+                "DROP TABLE t, u",
+                "DROP TABLE s.t",
+                "DROP TABLE t RESTRICT CASCADE",
+                "DROP t",
+            ] {
+                assert!(parse_partiql(q).is_err(), "{q}");
+            }
+            let script = "DROP TABLE t; SELECT drop, restrict FROM drop; DROP TABLE u RESTRICT";
+            let parsed = super::super::parse_partiql_statements(script);
+            assert_eq!(parsed.expect("a script").statements.len(), 3);
+        }
+
         // The eight words are not reserved: outside the two statements they are names.
         #[test]
         fn words_stay_names_outside_the_ddl() {
@@ -4443,7 +4489,7 @@ mod tests {
                 round_trip(q);
             }
             // `DROP` is not a statement on its own
-            assert!(parse_partiql("DROP TABLE t").is_err());
+            assert!(parse_partiql("DROP t").is_err());
         }
 
         // Inside the DDL, the words are names in name positions and in expressions.
