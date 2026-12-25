@@ -218,7 +218,7 @@ impl Sorter {
             // If few of a sample of records tie on all keys but the last, there are too many keys to note
             let one_in = (self.len / SAMPLE).max(1) as u64;
             let mut sample: Vec<_> = (0..self.len).filter(|&i| sampled(i, one_in)).collect();
-            sample.sort_by(|&a, &b| compare_keys(earlier, record(a), record(b)));
+            self.order_records(earlier, &mut sample);
             let tie =
                 |pair: &[usize]| compare_keys(earlier, record(pair[0]), record(pair[1])).is_eq();
             let ties = sample.windows(2).filter(|pair| tie(pair)).count();

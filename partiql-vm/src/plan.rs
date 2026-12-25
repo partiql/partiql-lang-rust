@@ -9,7 +9,7 @@ use crate::builtins::BuiltinFunctions;
 use crate::catalog::ExecutionContext;
 use crate::compare::{self, eqg_key};
 use crate::error::{EngineError, Result};
-use crate::expr::{Coercion, Inst, Program};
+use crate::expr::{Coercion, Inst, Program, TopRows};
 use crate::groups::Stepping;
 use crate::hash_join::{HashJoin, RowBatch, Use};
 use crate::hash_table::HashTable;
@@ -1363,15 +1363,11 @@ impl<'vm> QueryIterator<'vm> {
                     let steps = group.as_ref().filter(|_| sorter.aggregates_next());
                     let has_keys = steps.is_some();
                     if sorter.drops_rows() {
-                        let keys = start..start + order_keys;
-                        for reg in &mut regs[keys.clone()] {
-                            *reg = match variant::lower_deep(*reg, &banks[1]) {
-                                Ok(value) => value,
-                                Err(e) => return Some(Err(e)),
-                            };
-                        }
-                        if sorter.drop_row(&regs[keys], copy) {
-                            continue;
+                        let keys = &mut regs[start..start + order_keys];
+                        match drop_row(sorter, keys, &banks[1], copy) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(e) => return Some(Err(e)),
                         }
                     }
                     if let Some(steps) = steps {
@@ -1443,14 +1439,8 @@ impl<'vm> QueryIterator<'vm> {
                     match self.vm.sorters.get_mut(*sorter_id as usize) {
                         Some(Some(s)) => {
                             s.reset();
-                            let count = |reg: u16| match regs[reg as usize] {
-                                ValueRef::I64(n) => usize::try_from(n).unwrap_or(usize::MAX),
-                                _ => usize::MAX,
-                            };
                             if let Some(top) = top {
-                                let skipped = top.skip_reg.map_or(0, count);
-                                let rows = count(top.counter_reg).saturating_add(1);
-                                s.keep_top(rows.saturating_add(skipped));
+                                s.keep_top(rows_read(top, regs));
                             }
                             banks[s.bank_id].reset();
                         }
@@ -1890,6 +1880,34 @@ pub(crate) fn copy_static(value: ValueRef<'_>, bank: &Arena) -> ValueRef<'static
     // Safety: the bank outlives the values its owner keeps, which are dropped when it is
     // reset; the same contract as the sorter's records.
     unsafe { std::mem::transmute::<ValueRef<'_>, ValueRef<'static>>(copied) }
+}
+
+/// ORDER BY with a LIMIT: decode the sort keys of the row to insert, and drop the row if enough records sort before it.
+/// Gives whether it did.
+// Out of line for the reason at `aggregate_row`
+#[inline(never)]
+fn drop_row<'a>(
+    sorter: &mut Sorter,
+    keys: &mut [ValueRef<'a>],
+    scratch: &'a Arena,
+    copy: impl Fn(ValueRef<'_>) -> ValueRef<'static>,
+) -> Result<bool> {
+    for key in &mut *keys {
+        *key = variant::lower_deep(*key, scratch)?;
+    }
+    Ok(sorter.drop_row(keys, copy))
+}
+
+/// How many rows are read out of a sorter at the most, from the registers of LIMIT and OFFSET.
+// Out of line for the reason at `aggregate_row`
+#[inline(never)]
+fn rows_read(top: &TopRows, regs: &[ValueRef<'_>]) -> usize {
+    let count = |reg: u16| match regs[usize::from(reg)] {
+        ValueRef::I64(n) => usize::try_from(n).unwrap_or(usize::MAX),
+        _ => usize::MAX,
+    };
+    let rows = count(top.counter_reg).saturating_add(1);
+    rows.saturating_add(top.skip_reg.map_or(0, count))
 }
 
 /// GROUP BY: make the `eqg` keys of the row in registers `row` in those from `key_reg`, and aggregate the row into its
