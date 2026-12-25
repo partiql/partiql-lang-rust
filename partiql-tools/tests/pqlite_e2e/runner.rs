@@ -337,6 +337,15 @@ fn match_statement_outcome(outcome: &StatementOutcome, expect: &Element) -> Resu
         StatementOutcome::DropPropertyGraph { canonical_key, .. } => {
             match_name(expect_struct, "dropped_property_graph", canonical_key)
         }
+        StatementOutcome::DropTable { dropped: false, .. } => {
+            expect_struct_has_only(expect_struct, &["dropped_table"])?;
+            match expect_struct.get("dropped_table") {
+                Some(name) if name.is_null() => Ok(()),
+                _ => Err(format!(
+                    "expected `dropped_table: null`, got {expect_struct:?}"
+                )),
+            }
+        }
         StatementOutcome::DropTable { canonical_key, .. } => {
             match_name(expect_struct, "dropped_table", canonical_key)
         }
