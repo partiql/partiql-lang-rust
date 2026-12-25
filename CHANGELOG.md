@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-graph, partiql-vm (EXPERIMENTAL): `EXISTS`, `NOT EXISTS` and `IN` over a graph match run the match once. An `EXISTS` that reads only one of its elements reads each element once. Results are unchanged, and the work charged can drop ([#1038](https://github.com/partiql/partiql-lang-rust/pull/1038)).
 - partiql-graph (EXPERIMENTAL): a query that reads only the two ends of its paths, such as `COUNT(DISTINCT b.id)`, no longer rebuilds each path. `used()` drops ([#1039](https://github.com/partiql/partiql-lang-rust/pull/1039)).
 - *BREAKING* partiql-vm (EXPERIMENTAL): a NULL and a MISSING are one value for `DISTINCT`, `GROUP BY` and set operations, and inside a list or bag for `=`, `<=` and the like: `[NULL] = [MISSING]` is true ([#1031](https://github.com/partiql/partiql-lang-rust/pull/1031)).
 - partiql-vm (EXPERIMENTAL): `COLUMNS (a.name)`, and a `WHERE` that is not tested in place, read one property of an element where they built its whole payload. Results and the work a query is charged are unchanged ([#1034](https://github.com/partiql/partiql-lang-rust/pull/1034)).
@@ -30,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value (EXPERIMENTAL): building a graph takes less time and memory. Its index is built without a sort of all its edges, and its elements are sorted by id only when it is first compared or hashed ([#1005](https://github.com/partiql/partiql-lang-rust/pull/1005)).
 - *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm: `x IN (SELECT a ...)` compares `x` with the values of `a`, not with structs, and a `SELECT a` on the left is its value. For whole rows, use `SELECT VALUE` ([#1011](https://github.com/partiql/partiql-lang-rust/pull/1011)).
 - *BREAKING* partiql-ast: `ast::Set` holds a list of `assignments`, not one `assignment` ([#1007](https://github.com/partiql/partiql-lang-rust/pull/1007)).
+- *BREAKING* partiql-tools: a database file is used from one thread, and pqlite now checks it. `PqliteSession` is not `Send`, `StorageError` has more variants and is `#[non_exhaustive]`, and the `HeedDB` methods for read transactions are private ([#1035](https://github.com/partiql/partiql-lang-rust/pull/1035)).
 - *BREAKING* partiql-tools: `OutputFormat` has the variants `Json` and `Csv` and is `#[non_exhaustive]` ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022)).
 - *BREAKING* partiql-tools: `StatementOutcome` has the variants `Delete` and `Update`, and `StorageError` has `CannotChange`. The fields of `storage::TableVersion` are private ([#1007](https://github.com/partiql/partiql-lang-rust/pull/1007)).
 - *BREAKING* partiql-ast: `ast::DropTable` has a `behavior` and `if_exists`. partiql-tools: `StatementOutcome` has the variant `DropTable` ([#1014](https://github.com/partiql/partiql-lang-rust/pull/1014), [#1018](https://github.com/partiql/partiql-lang-rust/pull/1018)).
@@ -178,10 +180,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - partiql-eval, partiql-vm: text casts to `DATE`, `TIME`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`, as in `CAST('2020-01-02' AS DATE)`. Text that is not one is `MISSING`, or an error in strict mode ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
+- partiql-graph (EXPERIMENTAL): `lower::distinct_graph_match`, so that an engine gives one row per element for an `EXISTS` over a graph match ([#1038](https://github.com/partiql/partiql-lang-rust/pull/1038)).
 - partiql-graph (EXPERIMENTAL): `GraphEvaluator::with_ends_only` is for a caller that reads no whole path, so fewer paths are built ([#1039](https://github.com/partiql/partiql-lang-rust/pull/1039)).
 - partiql-graph (EXPERIMENTAL): `GraphHost::property` gives a host's property to the new `ValueFilter::Compare`, a comparison in a path `WHERE`. By default it gives none ([#1030](https://github.com/partiql/partiql-lang-rust/pull/1030)).
 - pqlite (EXPERIMENTAL): `read()` reads CSV and TSV files. Each column gets one type from all of its values, and a second argument has the options ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022)).
-- pqlite (EXPERIMENTAL): `exec --format json` writes JSON Lines and `--format csv` writes CSV. A closed output pipe ends pqlite quietly ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022)).
+- pqlite (EXPERIMENTAL): `exec --format json` writes JSON Lines and `--format csv` writes CSV. A closed output pipe ends pqlite quietly, also after `.help` ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022), [#1033](https://github.com/partiql/partiql-lang-rust/pull/1033)).
 - pqlite (EXPERIMENTAL): `.tables`, `.schema` and `.graphs` show what is in a database. A script stops at a REPL command that fails. A terminal shows a control character as `�` ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022)).
 - partiql-tools (EXPERIMENTAL): `render_query_json`, `render_query_csv`, `closest`, and `PqliteSession::show_tables`, `show_schema` and `show_graphs` ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022)).
 - pqlite (EXPERIMENTAL): `exec --file script.sql` runs the statements in a file, and `pqlite open db < script.sql` runs a script and exits, where it ran nothing. `help`, `exit` and `quit` work without a dot ([#1010](https://github.com/partiql/partiql-lang-rust/pull/1010)).
