@@ -426,7 +426,9 @@ fn print_help() {
     );
     println!("  .graph        Show a property graph in the browser and light up what each query");
     println!("                matches; `.graph NAME` picks one, `.graph off` stops the page,");
-    println!("                and `--no-open` only prints its address");
+    println!(
+        "                and `--no-open` only prints its address. A graph named off is \"off\""
+    );
     println!("  .quit         Exit the REPL (alias: .exit)");
     println!("  .exit         Exit the REPL (alias: .quit)");
     println!();
@@ -479,7 +481,10 @@ struct GraphPage {
 fn graph_name(text: &str) -> Result<String, String> {
     let quoted = text.strip_prefix('"').and_then(|t| t.strip_suffix('"'));
     match quoted {
-        Some(name) => Ok(name.replace("\"\"", "\"")),
+        Some(name) if !name.replace("\"\"", "").contains('"') => Ok(name.replace("\"\"", "\"")),
+        Some(_) => Err(format!(
+            "{text} is not one name. Write a double quote in a name twice"
+        )),
         None if text.contains([' ', '\t', '\n', '"']) => Err(format!(
             "'{text}' is not one name. Put a name with spaces in double quotes"
         )),
@@ -518,7 +523,8 @@ fn show_graph(
     }
 }
 
-/// `.graph [NAME] [--no-open]` and `.graph off`. `rest` is what follows `.graph`.
+/// `.graph [NAME] [--no-open]` and `.graph off`. `rest` is what follows `.graph`, where the option
+/// can come first or last.
 fn graph_command(
     session: &PqliteSession,
     viewer: &mut Option<Viewer>,
@@ -528,7 +534,12 @@ fn graph_command(
 ) {
     const NO_OPEN: &str = "--no-open";
     let rest = rest.trim();
-    let name = rest.strip_suffix(NO_OPEN).unwrap_or(rest).trim();
+    let first = rest.strip_prefix(NO_OPEN);
+    let first = first.filter(|name| name.is_empty() || name.starts_with(char::is_whitespace));
+    let last = rest.strip_suffix(NO_OPEN);
+    let last = last.filter(|name| name.ends_with(char::is_whitespace));
+    let without = first.or(last);
+    let name = without.unwrap_or(rest).trim();
     if name == "off" {
         let was = match viewer.take() {
             Some(_) => "The graph page is off.",
@@ -539,7 +550,7 @@ fn graph_command(
     }
     let page = GraphPage {
         name: (!name.is_empty()).then(|| name.to_string()),
-        open: !rest.ends_with(NO_OPEN),
+        open: without.is_none(),
     };
     show_graph(session, viewer, &page, stdout, stderr);
 }
@@ -887,7 +898,7 @@ mod tests {
         );
         assert_eq!(err, "");
         run("CREATE TABLE t; CREATE PROPERTY GRAPH \"My G\" VERTEX TABLES (t KEY (id));");
-        let ([out, _], same) = run(".graph \"My G\" --no-open");
+        let ([out, _], same) = run(".graph --no-open \"My G\"");
         assert_eq!(
             (out, same),
             (format!("graph page: {url}\n"), Some(url.clone()))
@@ -898,6 +909,10 @@ mod tests {
                 "there is no property graph \"g\". There is \"My G\"",
             ),
             (".graph a b --no-open", "'a b' is not one name"),
+            (
+                ".graph a--no-open",
+                "there is no property graph \"a--no-open\"",
+            ),
         ] {
             let ([out, err], same) = run(entry);
             assert_eq!((out.as_str(), same), ("", Some(url.clone())));
@@ -912,6 +927,7 @@ mod tests {
         );
         assert_eq!(graph_name("Lineage").unwrap(), "lineage");
         assert_eq!(graph_name("\"a\"\"b\"").unwrap(), "a\"b");
+        assert!(graph_name("\"a\"b\"").is_err());
     }
 
     fn complete(line: &str) -> bool {

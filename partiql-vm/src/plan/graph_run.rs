@@ -715,21 +715,22 @@ impl Cx<'_, '_> {
         if let Some((name, matches)) = matches {
             fields.push((name, ValueRef::I64(matches)));
         }
-        let bank = &self.it.vm.banks[bank];
         if self.it.vm.match_elements {
+            let scratch = &self.it.vm.banks[1];
             let paths: Vec<ValueRef<'_>> = paths
                 .iter()
-                .flatten()
                 .map(|path| {
-                    let elements: Vec<ValueRef<'_>> = path.iter().map(element_number).collect();
-                    ValueRef::List(bank.alloc_slice(&elements))
+                    let elements = path.iter().flat_map(|path| path.iter());
+                    let elements: Vec<ValueRef<'_>> = elements.map(element_number).collect();
+                    ValueRef::List(scratch.alloc_slice(&elements))
                 })
                 .collect();
             fields.push((
                 MATCH_ELEMENTS,
-                to_static(ValueRef::List(bank.alloc_slice(&paths))),
+                to_static(ValueRef::List(scratch.alloc_slice(&paths))),
             ));
         }
+        let bank = &self.it.vm.banks[bank];
         let fields: Vec<TupleField<'_>> = fields
             .into_iter()
             .map(|(name, value)| {

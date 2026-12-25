@@ -166,18 +166,22 @@ pqlite> SELECT r.name FROM GRAPH_TABLE (lineage
 ```
 
 - Name the graph when the database has several. A name in lowercase needs no quotes. If there is no
-  property graph yet, the page waits for the first `CREATE PROPERTY GRAPH`.
+  property graph yet, the page waits for the first `CREATE PROPERTY GRAPH`. A graph named `off` is
+  written `"off"`.
+- If the browser finds no file, open the printed address by hand. On Linux, a browser from snap or
+  flatpak may not read the file in `/tmp` that leads it to the page.
 - The page lights up every node and edge on the paths that the query matched, one step at a time.
   pqlite runs the query a second time in the background to find them, so they are exact: a match that
   the outer `WHERE` or `LIMIT` drops stays dark. With `GROUP BY`, an aggregate or `DISTINCT`, every
-  match behind the groups lights up, and the page says so.
-- The page says why when it lights nothing. A query must have one graph pattern on that graph in its
-  main `FROM`, and read nothing else. One that took over 5 seconds is not run again.
+  match before grouping, `HAVING` and `LIMIT` lights up, and the page says so.
+- The page says why when it lights nothing. A query must have at least one graph pattern on that
+  graph in its main `FROM`, and read nothing else. One that took over 5 seconds is not run again, and
+  the second run stops after 5 seconds.
 - A picture has at most 200 nodes and 400 edges, and says how many the graph has. It starts from the
   nodes that the last query matched, or from a sample. Click a node to see its properties and add up
   to 100 of its neighbors, until the page has 400 nodes.
 - After a write the page draws the graph again if its tables have at most 20,000 rows. Otherwise
-  the next query on the graph, or `.graph`, does.
+  `.graph` does, and so does the next query on the graph if its graph is kept.
 - The terminal never waits for the page. The page keeps the graph in memory until it shows another.
 
 The page only reads, and it is only for this computer. pqlite listens on 127.0.0.1, on a port that

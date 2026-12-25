@@ -18,7 +18,7 @@ use std::fmt::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::Builder;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use partiql_ast::ast::{AstNode, Statement};
 use partiql_common::quote::quoted_name;
@@ -27,12 +27,15 @@ use partiql_vm::value::VmGraph;
 use self::browser::Opener;
 use self::picture::{graph_json, text, Drawn, Picture};
 use self::server::{Elements, Publisher, Server};
-use crate::session::{GraphNow, Matches, NoMatches, PqliteSession, QueryAgain, StatementTiming};
+use crate::session::{
+    GraphNow, HeldGraph, Matches, NoMatches, PqliteSession, QueryAgain, StatementTiming,
+};
 
 /// The rows that the tables of the graph may have together for the shell to build it again after a
 /// write. Building one of that many small rows took about 30 ms on a laptop.
 const REBUILD_ROWS: u64 = 20_000;
-/// A query that ran for longer is not run again to find its matches, since it cannot be stopped.
+/// A query that ran for longer is not run again to find its matches, and the second run ends at
+/// the first row after this long.
 const MAX_AGAIN: Duration = Duration::from_secs(5);
 /// The stack of the thread that runs a query again, as large as a main thread's.
 const VIEW_STACK: usize = 8 << 20;
@@ -40,6 +43,8 @@ const VIEW_STACK: usize = 8 << 20;
 const MAX_SHOWN_TEXT: usize = 4096;
 
 const READS_MORE: &str = "This query also reads something else, so its matches are not shown.";
+const BEHIND_TABLES: &str = "Enter .graph to draw the graph as its tables are now.";
+const TOO_MUCH: &str = "This query does too much to run again for its matches.";
 const NOT_SHOWN: &str = "The matches could not be shown.";
 
 /// How a statement ended.
@@ -71,8 +76,9 @@ struct Report {
 
 enum Seen {
     Graph(Arc<VmGraph>),
-    /// The page keeps the graph it has, and says why.
-    Kept(String),
+    /// The page keeps the graph it has, or the older one here that it did not get yet, and says
+    /// why.
+    Kept(String, Option<Arc<VmGraph>>),
     /// There is none.
     Nothing,
 }
@@ -97,10 +103,14 @@ impl Mailbox {
 
     fn put(&self, mut report: Report) {
         let mut slot = self.slot();
-        if let (Seen::Kept(_), Some(old)) = (&report.graph, slot.report.take()) {
+        if let (Seen::Kept(_, newer), Some(old)) = (&mut report.graph, slot.report.take()) {
             // The graph in the report that this one replaces is newer than the one on the page
-            if old.name == report.name && matches!(old.graph, Seen::Graph(_)) {
-                report.graph = old.graph;
+            if old.name == report.name {
+                *newer = match old.graph {
+                    Seen::Graph(graph) => Some(graph),
+                    Seen::Kept(_, graph) => graph,
+                    Seen::Nothing => None,
+                };
             }
         }
         slot.report = Some(report);
@@ -116,11 +126,19 @@ impl Mailbox {
             false => slot.report.take(),
         }
     }
+
+    /// Whether the report being worked on is out of date.
+    fn has_news(&self) -> bool {
+        let slot = self.slot();
+        slot.stop || slot.report.is_some()
+    }
 }
 
 /// A running page. It stops when it is dropped.
 pub struct Viewer {
     name: Option<String>,
+    /// The last graph that the page got. The session's cache may not keep it.
+    held: Option<HeldGraph>,
     mailbox: Arc<Mailbox>,
     server: Server,
     opener: Option<Opener>,
@@ -141,6 +159,7 @@ impl Viewer {
             .map_err(|e| format!("the page could not start: {e}"))?;
         let mut viewer = Viewer {
             name: None,
+            held: None,
             mailbox,
             server,
             opener: None,
@@ -172,7 +191,8 @@ impl Viewer {
     }
 
     /// Shows the property graph `name` from now on, or draws the same one again. The graph is
-    /// built here if the session does not keep it, however large it is.
+    /// built here if the session does not keep it, however large it is. That holds for the graph
+    /// that the page has too, since one that reads the clock can change without a write.
     pub fn switch(&mut self, session: &PqliteSession, name: Option<String>) -> Result<(), String> {
         let name = match name {
             None => self.name.clone(),
@@ -184,8 +204,8 @@ impl Viewer {
     fn show(&mut self, session: &PqliteSession, name: Option<String>) -> Result<(), String> {
         let graph = match &name {
             None => Seen::Nothing,
-            Some(name) => match session.property_graph(name, u64::MAX) {
-                Ok(GraphNow::Ready(graph)) => Seen::Graph(graph),
+            Some(name) => match session.property_graph(name, u64::MAX, None) {
+                Ok(GraphNow::Ready(held)) => self.hold(held),
                 Ok(_) => Seen::Nothing,
                 Err(e) => return Err(e.to_string()),
             },
@@ -200,6 +220,12 @@ impl Viewer {
         Ok(())
     }
 
+    fn hold(&mut self, held: HeldGraph) -> Seen {
+        let graph = Arc::clone(&held.graph);
+        self.held = Some(held);
+        Seen::Graph(graph)
+    }
+
     /// Tells the page about the last statement of an entry.
     pub fn after(&mut self, session: &PqliteSession, ran: Ran<'_>) {
         if self.is_open() {
@@ -212,22 +238,17 @@ impl Viewer {
         }
         let graph = match &self.name {
             None => Seen::Nothing,
-            Some(name) => match session.property_graph(name, REBUILD_ROWS) {
-                Ok(GraphNow::Ready(graph)) => Seen::Graph(graph),
-                Ok(GraphNow::Changed) => Seen::Kept(
-                    "The tables changed. The next query on the graph, or .graph, draws it again."
-                        .to_string(),
-                ),
+            Some(name) => match session.property_graph(name, REBUILD_ROWS, self.held.as_ref()) {
+                Ok(GraphNow::Ready(held)) => self.hold(held),
+                Ok(GraphNow::Changed) => Seen::Kept(BEHIND_TABLES.to_string(), None),
                 Ok(GraphNow::Gone) => Seen::Nothing,
-                Err(e) => Seen::Kept(cut(&e.to_string())),
+                Err(e) => Seen::Kept(cut(&e.to_string()), None),
             },
         };
         let again = match (&ran.result, &self.name, &graph) {
             (Ok((_, timing)), Some(name), Seen::Graph(_)) => {
                 match session.query_again(ran.statement, name) {
-                    Ok(_) if timing.exec > MAX_AGAIN => {
-                        Err(Some("Too slow to run again for its matches."))
-                    }
+                    Ok(_) if timing.exec > MAX_AGAIN => Err(Some(TOO_MUCH)),
                     Ok(again) => Ok(again),
                     Err(why) => Err(no_matches(why, ran.statement)),
                 }
@@ -254,7 +275,7 @@ impl Viewer {
 }
 
 impl Drop for Viewer {
-    /// The view thread ends once it is done with its query, which nothing waits for.
+    /// The view thread ends at the next row of its query, and nothing waits for it.
     fn drop(&mut self) {
         self.mailbox.slot().stop = true;
         self.mailbox.filled.notify_one();
@@ -287,6 +308,7 @@ fn pick(session: &PqliteSession, name: Option<String>) -> Result<Option<String>,
 fn no_matches(why: NoMatches, statement: &AstNode<Statement>) -> Option<&'static str> {
     match why {
         NoMatches::ReadsMore => Some(READS_MORE),
+        NoMatches::TooMuch => Some(TOO_MUCH),
         NoMatches::Failed => Some(NOT_SHOWN),
         NoMatches::NoGraphPattern => matches!(statement.node, Statement::Query(_))
             .then_some("No pattern on this graph in the main FROM."),
@@ -317,7 +339,7 @@ struct Board {
 fn view(mailbox: &Mailbox, publisher: &Publisher) {
     let mut board = Board::default();
     while let Some(report) = mailbox.take() {
-        let event = board.event(report);
+        let event = board.event(report, &|| mailbox.has_news());
         let elements = board.drawn.clone().map(|drawn| drawn as Arc<dyn Elements>);
         publisher.publish(event, elements);
     }
@@ -328,8 +350,8 @@ fn waiting_json() -> String {
 }
 
 impl Board {
-    /// Takes in `report` and gives the page's next state.
-    fn event(&mut self, report: Report) -> String {
+    /// Takes in `report` and gives the page's next state. `stale` says when a newer one waits.
+    fn event(&mut self, report: Report, stale: &dyn Fn() -> bool) -> String {
         if self.name != report.name {
             *self = Board {
                 name: report.name,
@@ -340,18 +362,25 @@ impl Board {
         }
         let mut note = None;
         let mut new_graph = false;
-        match report.graph {
-            Seen::Graph(graph) => {
-                let same = |drawn: &Arc<Drawn>| Arc::ptr_eq(&drawn.graph, &graph);
-                if !self.drawn.as_ref().is_some_and(same) {
-                    new_graph = true;
-                    self.version += 1;
-                    let version = self.version;
-                    self.drawn = Some(Arc::new(Drawn { graph, version }));
-                }
+        let graph = match report.graph {
+            Seen::Graph(graph) => Some(graph),
+            Seen::Kept(why, graph) => {
+                note = Some(why);
+                graph
             }
-            Seen::Kept(why) => note = Some(why),
-            Seen::Nothing => self.drawn = None,
+            Seen::Nothing => {
+                self.drawn = None;
+                None
+            }
+        };
+        if let Some(graph) = graph {
+            let same = |drawn: &Arc<Drawn>| Arc::ptr_eq(&drawn.graph, &graph);
+            if !self.drawn.as_ref().is_some_and(same) {
+                new_graph = true;
+                self.version += 1;
+                let version = self.version;
+                self.drawn = Some(Arc::new(Drawn { graph, version }));
+            }
         }
 
         let mut out = "{\"graph\":".to_string();
@@ -359,11 +388,12 @@ impl Board {
         match (&self.drawn, &self.name) {
             (Some(drawn), Some(name)) => {
                 match report.again {
-                    Ok(again) => match run_again(&again, &drawn.graph) {
+                    Ok(again) => match run_again(&again, &drawn.graph, stale) {
                         Ok(found) => matches = Some(found),
                         Err(why) => {
                             let why = match why {
                                 NoMatches::ReadsMore => READS_MORE,
+                                NoMatches::TooMuch => TOO_MUCH,
                                 _ => NOT_SHOWN,
                             };
                             note.get_or_insert(why.to_string());
@@ -418,8 +448,14 @@ impl Board {
 }
 
 /// Runs a query again. A panic in the engine costs the page this query's matches, not the page.
-fn run_again(again: &QueryAgain, graph: &Arc<VmGraph>) -> Result<Matches, NoMatches> {
-    catch_unwind(AssertUnwindSafe(|| again.run(graph))).unwrap_or(Err(NoMatches::Failed))
+fn run_again(
+    again: &QueryAgain,
+    graph: &Arc<VmGraph>,
+    stale: &dyn Fn() -> bool,
+) -> Result<Matches, NoMatches> {
+    let started = Instant::now();
+    let stop = || started.elapsed() > MAX_AGAIN || stale();
+    catch_unwind(AssertUnwindSafe(|| again.run(graph, &stop))).unwrap_or(Err(NoMatches::Failed))
 }
 
 fn statement_json(out: &mut String, said: &Said) {
@@ -507,7 +543,7 @@ mod tests {
 
     fn event(viewer: &Viewer, board: &mut Board) -> Element {
         let report = viewer.mailbox.slot().report.take().expect("a report");
-        let event = board.event(report);
+        let event = board.event(report, &|| viewer.mailbox.has_news());
         assert!(!event.contains(char::is_control), "one line: {event}");
         Element::read_one(event.as_bytes()).unwrap_or_else(|e| panic!("{e}: {event}"))
     }
@@ -516,6 +552,7 @@ mod tests {
     fn quiet(session: &PqliteSession, name: Option<&str>) -> Result<Viewer, String> {
         let mut viewer = Viewer {
             name: None,
+            held: None,
             mailbox: Arc::default(),
             server: Server::start(waiting_json())?,
             opener: None,
@@ -742,35 +779,53 @@ mod tests {
         }
     }
 
-    /// After a write to large tables the page keeps the graph it has and says so. A report that
-    /// the view thread never saw does not lose its graph.
+    /// A session whose cache keeps no graph.
+    fn open_uncached(dir: &Path) -> PqliteSession {
+        open(dir).with_graph_settings(GraphSettings::default().with_graph_cache_bytes(0))
+    }
+
+    /// A small graph that the cache does not keep is built again only after a write.
+    #[test]
+    fn an_entry_that_writes_nothing_builds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = open_uncached(dir.path());
+        let mut viewer = quiet(&session, None).unwrap();
+        let mut board = Board::default();
+        after(&session, &mut viewer, &mut board, PATH);
+        let version = |event: &Element| int(event, &["graph", "version"]);
+        let query = "SELECT 1 AS x FROM (g MATCH (a)) AS r";
+        let lit = after(&session, &mut viewer, &mut board, query);
+        assert_eq!((version(&lit), int(&lit, &["matched", "nodes"])), (1, 3));
+        let write = "INSERT INTO n SELECT * FROM << {'id': 4} >> AS x";
+        let grown = after(&session, &mut viewer, &mut board, write);
+        assert_eq!(version(&grown), 2);
+    }
+
+    /// Only `.graph` builds a large graph that the cache does not keep. Until the next write, a
+    /// query on it lights up.
     #[test]
     fn a_large_graph_stays_as_it_was_after_a_write() {
         let dir = tempfile::tempdir().unwrap();
-        // A cache that keeps nothing makes every graph too old
-        let session = open(dir.path())
-            .with_graph_settings(GraphSettings::default().with_graph_cache_bytes(0));
+        let session = open_uncached(dir.path());
         let mut viewer = quiet(&session, None).unwrap();
         let mut board = Board::default();
-        event(&viewer, &mut board);
         let rows = REBUILD_ROWS as usize;
         let none = after(&session, &mut viewer, &mut board, &ring(rows));
         assert!(at(&none, &["graph"]).is_null());
+        assert_eq!(string(&none, &["note"]), BEHIND_TABLES);
         viewer.switch(&session, None).unwrap();
-        let kept = after(
-            &session,
-            &mut viewer,
-            &mut board,
-            "SELECT 1 AS x FROM (g MATCH (a)) AS r",
-        );
+        let query = "SELECT 1 AS x FROM (g MATCH (a WHERE a.id < 2)) AS r";
+        let lit = after(&session, &mut viewer, &mut board, query);
+        assert_eq!(int(&lit, &["matched", "nodes"]), 2);
+        assert!(!has(&lit, "note"), "{lit}");
+
+        viewer.switch(&session, None).unwrap();
+        let write = format!("INSERT INTO n SELECT * FROM << {{'id': {rows}}} >> AS x");
+        let kept = after(&session, &mut viewer, &mut board, &write);
+        assert_eq!(string(&kept, &["note"]), BEHIND_TABLES);
+        // It came with the report that the write's one replaced
+        assert_eq!(int(&kept, &["graph", "version"]), 2);
         assert_eq!(int(&kept, &["graph", "nodeCount"]), rows as i64);
-        assert!(
-            !has(&kept, "note"),
-            "the graph came with the report before: {kept}"
-        );
-        let kept = after(&session, &mut viewer, &mut board, "CREATE TABLE other");
-        assert_eq!(int(&kept, &["graph", "nodeCount"]), rows as i64);
-        assert!(string(&kept, &["note"]).starts_with("The tables changed."));
     }
 
     #[test]

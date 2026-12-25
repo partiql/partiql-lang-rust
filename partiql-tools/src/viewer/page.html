@@ -662,7 +662,7 @@ function tell(next, added) {
   document.querySelector('footer').hidden = !s && !next.note;
   $('query').hidden = $('result').hidden = $('times').hidden = !s;
   $('error').hidden = !s?.error;
-  $('note').textContent = [m?.behind ? 'Every match behind the groups is lit.' : '', next.note || ''].filter(Boolean).join(' ');
+  $('note').textContent = [m?.behind ? 'Every match before grouping, HAVING and LIMIT is lit.' : '', next.note || ''].filter(Boolean).join(' ');
   $('note').hidden = !$('note').textContent;
   if (!s) return;
   $('query').textContent = s.text;

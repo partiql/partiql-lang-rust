@@ -418,8 +418,8 @@ impl ExecutionContext {
 
     /// The same context, where each row that a graph match gives has one more attribute,
     /// [`MATCH_ELEMENTS`] (EXPERIMENTAL): the elements its paths are made of. It is a list with
-    /// one list for each path pattern, in the order the statement writes them. Each holds the
-    /// path's elements in path order: a node, then an edge and a node for each step, with the
+    /// one list for each path pattern, in the order the statement writes them, which is empty when
+    /// the row has no path for that pattern. Each holds the path's elements in path order: a node, then an edge and a node for each step, with the
     /// ones that no variable names. A node is its number among the graph's nodes, and an edge its
     /// number among the edges.
     ///

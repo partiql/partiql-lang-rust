@@ -31,7 +31,7 @@ pub use crate::session::exec::{QueryFooter, QueryHandle, RunOutcome};
 pub use crate::session::matches::{Matches, NoMatches, QueryAgain};
 pub use crate::session::naming::normalize_query;
 pub use crate::session::outcome::{DebugCapture, OutputFormat, StatementOutcome, StatementTiming};
-pub use crate::session::property_graph::GraphNow;
+pub use crate::session::property_graph::{GraphNow, HeldGraph};
 pub use crate::session::render::{
     flush_debug, render_outcome_ion, render_outcome_text, render_query_ion, render_query_text,
     render_statement_timing, render_total_timing,
@@ -251,14 +251,15 @@ impl PqliteSession {
     }
 
     /// The property graph `name`, built here only if its tables have at most `max_rows` rows
-    /// together and the session does not keep it.
+    /// together and neither the session nor the caller, as `held`, has it.
     pub fn property_graph(
         &self,
         name: &str,
         max_rows: u64,
+        held: Option<&HeldGraph>,
     ) -> Result<GraphNow, Box<dyn std::error::Error>> {
         match &self.db {
-            Some(db) => property_graph::now(db, name, &self.graphs, max_rows),
+            Some(db) => property_graph::now(db, name, &self.graphs, max_rows, held),
             None => Ok(GraphNow::Gone),
         }
     }

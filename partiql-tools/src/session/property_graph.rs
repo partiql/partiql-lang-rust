@@ -630,9 +630,18 @@ pub(super) fn build(
         .collect()
 }
 
+/// A property graph and what it was built from, for a caller that holds on to it. The cache does
+/// not keep every graph.
+#[derive(Clone)]
+pub struct HeldGraph {
+    pub graph: Arc<VmGraph>,
+    name: String,
+    source: GraphSource,
+}
+
 /// A property graph as a page beside the shell can have it.
 pub enum GraphNow {
-    Ready(Arc<VmGraph>),
+    Ready(HeldGraph),
     /// The session keeps no graph for what the tables hold now, and they have more rows than the
     /// caller builds one for.
     Changed,
@@ -640,16 +649,18 @@ pub enum GraphNow {
     Gone,
 }
 
-/// The property graph `name`: the kept one if it is still right, or else built here if its tables
-/// have at most `max_rows` rows together. The graph is built as a statement builds it, and kept.
+/// The property graph `name`: `held` or the kept one if it is still right, or else built here if
+/// its tables have at most `max_rows` rows together. The graph is built as a
+/// statement builds it, and kept.
 pub(super) fn now(
     db: &Arc<HeedDB>,
     name: &str,
     graphs: &GraphSettings,
     max_rows: u64,
+    held: Option<&HeldGraph>,
 ) -> Result<GraphNow> {
     let cache = graphs.graph_cache();
-    {
+    let source = {
         let rtxn = db.read_txn()?;
         let Some(row) = db.property_graph_row(&rtxn, name)? else {
             return Ok(GraphNow::Gone);
@@ -664,14 +675,25 @@ pub(super) fn now(
             rows = rows.saturating_add(version.rows);
             source.tables.push((table, version));
         }
+        if let Some(held) = held.filter(|held| held.name == name && held.source == source) {
+            return Ok(GraphNow::Ready(held.clone()));
+        }
         if rows > max_rows && !cache.has_built(db.id(), name, &source) {
             return Ok(GraphNow::Changed);
         }
-    }
+        source
+    };
     let id = hash_to_entry_id(name);
     let read = GraphRead::new(graphs.max_graph_bindings()).with_cache(Arc::clone(cache));
     let mut built = build(db, &HashSet::from([id]), &Arc::new(read))?;
-    Ok(built.remove(&id).map_or(GraphNow::Gone, GraphNow::Ready))
+    // A write since then makes `source` too old, so the next call builds the graph again
+    Ok(built.remove(&id).map_or(GraphNow::Gone, |graph| {
+        GraphNow::Ready(HeldGraph {
+            graph,
+            name: name.to_string(),
+            source,
+        })
+    }))
 }
 
 /// Every row of `table` as `rtxn` sees it. `charge` gets one unit for each started 64 bytes of the

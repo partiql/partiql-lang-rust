@@ -16,8 +16,10 @@ use std::sync::Arc;
 
 use partiql_ast::ast;
 use partiql_ast::visit::{Traverse, Visit, Visitor};
+use partiql_ast_passes::error::AstTransformError;
 use partiql_common::catalog::EntryId;
 use partiql_common::node::NodeId;
+use partiql_graph::{GraphError, DEFAULT_MAX_GRAPH_BINDINGS};
 use partiql_logical::LogicalStatement;
 use partiql_value::{BindingsName, GEdgeId, GNodeId, Value};
 use partiql_vm::source::{CatalogScans, DataSource, DataSourceHandle, ScanId, TableFunctionHandle};
@@ -48,6 +50,8 @@ pub enum NoMatches {
     NoGraphPattern,
     /// It reads a table, another graph or a table function too.
     ReadsMore,
+    /// The second run did too much work, or was stopped.
+    TooMuch,
     /// The second run failed.
     Failed,
 }
@@ -163,7 +167,7 @@ impl QueryAgain {
         statement: &ast::AstNode<ast::Statement>,
         graph: &str,
         names: Names,
-        max_match_work: usize,
+        mut max_match_work: usize,
     ) -> Result<QueryAgain, NoMatches> {
         if !matches!(&statement.node, ast::Statement::Query(_)) {
             return Err(NoMatches::NoGraphPattern);
@@ -199,6 +203,8 @@ impl QueryAgain {
             select.having = None;
             query.order_by = None;
             query.limit_offset = None;
+            // Without its LIMIT or its counting the query can do far more than the user's run did
+            max_match_work = max_match_work.min(DEFAULT_MAX_GRAPH_BINDINGS);
         }
 
         let mut ids = NewIds(u32::MAX);
@@ -245,12 +251,20 @@ impl QueryAgain {
         })
     }
 
-    /// Runs it over `graph`.
-    pub fn run(&self, graph: &Arc<VmGraph>) -> Result<Matches, NoMatches> {
-        let lowered = lower_statement(&self.names, &self.statement);
-        // The planner knows no table function, so a call of one ends here
-        let Ok(LogicalStatement::Query(plan)) = lowered else {
-            return Err(NoMatches::ReadsMore);
+    /// Runs it over `graph`. `stop` is asked at each row whether to give up.
+    pub fn run(&self, graph: &Arc<VmGraph>, stop: &dyn Fn() -> bool) -> Result<Matches, NoMatches> {
+        let plan = match lower_statement(&self.names, &self.statement) {
+            Ok(LogicalStatement::Query(plan)) => plan,
+            Ok(_) => return Err(NoMatches::Failed),
+            // The planner knows no table function, so a call of one ends here
+            Err(e) => {
+                let unknown =
+                    |e: &AstTransformError| matches!(e, AstTransformError::UnsupportedFunction(_));
+                return Err(match e.errors.iter().any(unknown) {
+                    true => NoMatches::ReadsMore,
+                    false => NoMatches::Failed,
+                });
+            }
         };
         let one = Arc::new(OneGraph {
             name: self.graph.clone(),
@@ -264,7 +278,10 @@ impl QueryAgain {
         if one.reads_more.load(Ordering::Relaxed) {
             return Err(NoMatches::ReadsMore);
         }
-        let failed = |_: EngineError| NoMatches::Failed;
+        let failed = |e: EngineError| match e {
+            EngineError::Graph(GraphError::LimitExceeded { .. }) => NoMatches::TooMuch,
+            _ => NoMatches::Failed,
+        };
         let compiled = compiled.map_err(failed)?;
         let mut context = ExecutionContext::new()
             .with_max_graph_bindings(self.max_match_work)
@@ -289,6 +306,9 @@ impl QueryAgain {
             },
         };
         while let Some(row) = rows.next() {
+            if stop() {
+                return Err(NoMatches::TooMuch);
+            }
             let row = row.map_err(failed)?;
             let row = row_to_value(&row, &shape).map_err(|_| NoMatches::Failed)?;
             seen.matches.rows += 1;
@@ -405,8 +425,11 @@ impl ExecutionCatalog for OneGraphScans {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{parse_script, DebugFlags, GraphNow, PqliteSession, RunOutcome};
+    use crate::session::{
+        parse_script, DebugFlags, GraphNow, HeldGraph, PqliteSession, RunOutcome,
+    };
     use partiql_value::GElemRef;
+    use std::cell::Cell;
     use std::path::Path;
 
     /// `a -> b -> c -> d`, and `a -> d`, with a weight on each edge.
@@ -442,16 +465,20 @@ mod tests {
     fn matches(session: &PqliteSession, query: &str) -> Result<Matches, NoMatches> {
         let script = parse_script(query, &DebugFlags::default()).unwrap();
         let again = session.query_again(&script.statements()[0], "g")?;
-        let GraphNow::Ready(graph) = session.property_graph("g", u64::MAX).unwrap() else {
+        let GraphNow::Ready(HeldGraph { graph, .. }) =
+            session.property_graph("g", u64::MAX, None).unwrap()
+        else {
             panic!("no graph");
         };
-        again.run(&graph)
+        again.run(&graph, &|| false)
     }
 
     /// The ids of the nodes, then of the edges, that `query` matched, each with its step.
     fn shown(session: &PqliteSession, query: &str) -> String {
         let found = matches(session, query).unwrap_or_else(|e| panic!("{query}: {e:?}"));
-        let GraphNow::Ready(graph) = session.property_graph("g", u64::MAX).unwrap() else {
+        let GraphNow::Ready(HeldGraph { graph, .. }) =
+            session.property_graph("g", u64::MAX, None).unwrap()
+        else {
             panic!("no graph");
         };
         let topology = graph.topology();
@@ -502,6 +529,11 @@ mod tests {
             (
                 "SELECT r.x AS y FROM GRAPH_TABLE (g MATCH (a)-[e]->(b) \
                  COLUMNS (e.id AS x)) AS r ORDER BY y DESC LIMIT 1",
+                "41 a0 d1",
+            ),
+            (
+                "SELECT * FROM GRAPH_TABLE (g MATCH (a)-[e]->(b) \
+                 COLUMNS (e.id AS x)) AS r ORDER BY x DESC LIMIT 1",
                 "41 a0 d1",
             ),
             (
@@ -596,7 +628,35 @@ mod tests {
         let limited = "SELECT r.a.id FROM (g MATCH (a)) AS r";
         let mut session = session;
         session.set_max_match_work(1).unwrap();
-        assert_eq!(matches(&session, limited), Err(NoMatches::Failed));
+        assert_eq!(matches(&session, limited), Err(NoMatches::TooMuch));
+    }
+
+    /// Only a table function the planner does not know means that the query reads more.
+    #[test]
+    fn a_second_run_that_does_not_lower_has_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = open(dir.path());
+        let query = "SELECT CHAR_LENGTH(r.a.id, 1) FROM (g MATCH (a)) AS r";
+        assert_eq!(matches(&session, query), Err(NoMatches::Failed));
+    }
+
+    /// The second run ends at the row where it is told to stop.
+    #[test]
+    fn a_second_run_can_be_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = open(dir.path());
+        let query = "SELECT DISTINCT r.a.id FROM (g MATCH (a)-[]->(b)) AS r LIMIT 1";
+        let script = parse_script(query, &DebugFlags::default()).unwrap();
+        let again = session.query_again(&script.statements()[0], "g").unwrap();
+        let GraphNow::Ready(HeldGraph { graph, .. }) =
+            session.property_graph("g", u64::MAX, None).unwrap()
+        else {
+            panic!("no graph");
+        };
+        let asked = Cell::new(0);
+        let stop = || asked.replace(asked.get() + 1) == 2;
+        assert_eq!(again.run(&graph, &stop), Err(NoMatches::TooMuch));
+        assert_eq!(asked.get(), 3);
     }
 
     /// Whether the graph is built here depends on how many rows its tables have, and one that is
@@ -605,7 +665,7 @@ mod tests {
     fn a_large_graph_is_not_built_after_a_write() {
         let dir = tempfile::tempdir().unwrap();
         let session = open(dir.path());
-        let now = |rows| session.property_graph("g", rows).unwrap();
+        let now = |rows| session.property_graph("g", rows, None).unwrap();
         assert!(matches!(now(7), GraphNow::Changed));
         assert!(matches!(now(8), GraphNow::Ready(_)));
         assert!(matches!(now(0), GraphNow::Ready(_)), "kept");
@@ -615,7 +675,7 @@ mod tests {
         );
         assert!(matches!(now(8), GraphNow::Changed));
         run(&session, "SELECT r.a FROM (g MATCH (a)) AS r");
-        let GraphNow::Ready(graph) = now(0) else {
+        let GraphNow::Ready(HeldGraph { graph, .. }) = now(0) else {
             panic!("the query kept its graph");
         };
         assert_eq!(graph.topology().node_count(), 5);
