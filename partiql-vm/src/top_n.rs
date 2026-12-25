@@ -11,7 +11,7 @@ const MAX_DROPPED: usize = 1 << 14;
 const MAX_UNSORTED: usize = 1 << 12;
 /// The fewest records to hold before the worst are dropped, and how many times those that are kept. Each time sorts all
 /// of them, so with fewer an ORDER BY of not many more rows than LIMIT takes would be slower than one whole sort.
-const FEWEST_HELD: usize = 2048;
+const FEWEST_HELD: usize = 8192;
 const TIMES_KEPT: usize = 16;
 
 /// ORDER BY with a LIMIT: the sorter drops a record when at least as many as LIMIT and OFFSET take come before it.

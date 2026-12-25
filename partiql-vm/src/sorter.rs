@@ -1,6 +1,6 @@
 use crate::compare::{comparison_refused, contains_json, eqg_rows, eqg_rows_cmp};
 use crate::error::{EngineError, Result};
-use crate::groups::{Groups, Inputs, Stepping, FIRST_ROWS};
+use crate::groups::{sampled, Groups, Inputs, Stepping, FIRST_ROWS};
 use crate::plan::{SortKeys, SortOrder};
 use crate::top_n::{present, TopN};
 use crate::value::ValueRef;
@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 /// How many records a sorter keeps in one allocation.
 const BLOCK: usize = 1024;
 /// How many records to look at for sort keys that repeat.
-const SAMPLE: usize = 128;
+const SAMPLE: usize = 256;
 
 /// The records of a GROUP BY's sorter by insertion, while its groups change.
 pub(crate) struct Records<'s> {
@@ -31,6 +31,12 @@ impl Records<'_> {
         let fields = &record(self.blocks, self.width, index)[2 * self.keys..];
         (fields, self.weights.get(index).copied().unwrap_or(1))
     }
+}
+
+/// Whether two dropped records with these sort keys have the same keys noted (see [`TopN::note`]).
+fn same_note(earlier: &[SortOrder], a: &[ValueRef<'_>], b: &[ValueRef<'_>]) -> bool {
+    let last = earlier.len();
+    present(&a[last]) == present(&b[last]) && compare_keys(earlier, a, b).is_eq()
 }
 
 /// The values of the record inserted at `index`, each with `width` values.
@@ -209,12 +215,14 @@ impl Sorter {
         let record = |index: usize| self.record(index);
         let earlier = &orders[..orders.len() - 1];
         if !earlier.is_empty() {
-            // If no two of a sample of records tie on all keys but the last, there are too many keys to note
-            let mut sample: Vec<_> = (0..self.len).step_by(self.len.div_ceil(SAMPLE)).collect();
+            // If few of a sample of records tie on all keys but the last, there are too many keys to note
+            let one_in = (self.len / SAMPLE).max(1) as u64;
+            let mut sample: Vec<_> = (0..self.len).filter(|&i| sampled(i, one_in)).collect();
             sample.sort_by(|&a, &b| compare_keys(earlier, record(a), record(b)));
             let tie =
                 |pair: &[usize]| compare_keys(earlier, record(pair[0]), record(pair[1])).is_eq();
-            if top.has_noted_most() || !sample.windows(2).any(tie) {
+            let ties = sample.windows(2).filter(|pair| tie(pair)).count();
+            if top.has_noted_most() || ties < SAMPLE / 16 {
                 top.stop();
                 self.top = Some(top);
                 return;
@@ -228,8 +236,14 @@ impl Sorter {
             0 => (dropped.len() - 1).max(1),
             _ => 1,
         };
+        let mut before = None;
         for &index in dropped.iter().step_by(step) {
-            top.note(orders, &record(index)[..orders.len()], |value| value);
+            let keys = &record(index)[..orders.len()];
+            // The records are in order, so most that would be noted again are next to each other
+            if !before.is_some_and(|before| same_note(earlier, before, keys)) {
+                top.note(orders, keys, |value| value);
+            }
+            before = Some(keys);
         }
         // When the best records are all among the newest, the rows may come in the reverse order. Comparing each with
         // the worst record would drop none, and in insertion order the records and those after them are one run to

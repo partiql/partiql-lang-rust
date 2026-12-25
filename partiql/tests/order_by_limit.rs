@@ -68,7 +68,7 @@ fn table(rng: &mut StdRng, rows: i64, json: bool) -> Value {
 fn a_limit_gives_the_first_rows_of_the_whole_sort() {
     let mut rng = StdRng::seed_from_u64(0x70B);
     for i in 0..4 {
-        let rows = [0, 40, 2_300, 3_500][i % 4];
+        let rows = [0, 40, 8_300, 9_500][i % 4];
         let table = table(&mut rng, rows, false);
         for order_by in [
             "t.a",
@@ -88,7 +88,7 @@ fn a_limit_gives_the_first_rows_of_the_whole_sort() {
 fn rows_in_order_and_ties() {
     let table = |key: &dyn Fn(i64) -> i64| {
         let row = |n: i64| Value::from(Tuple::from([("n", n), ("a", key(n))]));
-        Value::from(Bag::from((0..5_000).map(row).collect::<Vec<_>>()))
+        Value::from(Bag::from((0..10_000).map(row).collect::<Vec<_>>()))
     };
     for key in [&(|n| n) as &dyn Fn(i64) -> i64, &|n| -n, &|_| 1, &|n| n % 7] {
         for order_by in ["t.a", "t.a DESC", "t.a, t.n DESC", "t.n % 3, t.a"] {
@@ -103,8 +103,8 @@ fn rows_in_order_and_ties() {
 fn a_comparison_that_the_whole_sort_refuses_is_refused() {
     let mut rng = StdRng::seed_from_u64(0x750);
     let (mut refused, mut taken) = ([0; 3], [0; 3]);
-    for i in 0..24 {
-        let table = table(&mut rng, [2_200, 2_600][i % 2], true);
+    for i in 0..10 {
+        let table = table(&mut rng, [8_300, 9_000][i % 2], true);
         let json = |key: &str| format!("COALESCE(JSON(t.j), t.{key})");
         for (keys, order_by) in [
             json("a"),
@@ -151,8 +151,8 @@ fn a_json_key_is_compared_with_dropped_rows() {
     let order_by = [format!("t.a, {key}"), format!("{key} NULLS FIRST")];
     for order_by in &order_by {
         for strict in [false, true] {
-            // The sorter first drops rows when it holds 2,048
-            for count in [2_048, 3_000] {
+            // The sorter first drops rows when it holds 8,192
+            for count in [8_192, 9_000] {
                 let values = table(count, &|n| Value::from(n));
                 assert!(assert_same(&values, strict, order_by));
                 let nulls = table(count, &|_| Value::Null);
@@ -161,7 +161,7 @@ fn a_json_key_is_compared_with_dropped_rows() {
         }
     }
     // The rows that tie with the last on `a` have NULL, and others have a value
-    let others = table(3_000, &|n| {
+    let others = table(9_000, &|n| {
         if n % 5 == 4 {
             Value::Null
         } else {
@@ -176,8 +176,8 @@ fn a_json_key_is_compared_with_dropped_rows() {
 #[test]
 fn a_json_key_beside_absent_ones_is_no_error() {
     let row = |n: i64, j: Value| Value::from(Tuple::from([("n", Value::from(n)), ("j", j)]));
-    let nulls = (0..3_000).map(|n| row(n, Value::Null));
-    let rows: Vec<_> = nulls.chain([row(3_000, Value::from("[1]"))]).collect();
+    let nulls = (0..9_000).map(|n| row(n, Value::Null));
+    let rows: Vec<_> = nulls.chain([row(9_000, Value::from("[1]"))]).collect();
     let table = Value::from(Bag::from(rows));
     for order_by in ["JSON(t.j)", "JSON(t.j) DESC", "1, JSON(t.j) NULLS LAST"] {
         assert!(!assert_same(&table, false, order_by), "{order_by}");
