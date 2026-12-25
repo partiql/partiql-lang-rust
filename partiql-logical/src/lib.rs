@@ -546,7 +546,9 @@ pub struct UpdateTarget {
 impl Display for UpdateTarget {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let text = |name: &BindingsName<'_>| match name {
-            BindingsName::CaseSensitive(s) | BindingsName::CaseInsensitive(s) => quoted_name(s),
+            BindingsName::CaseSensitive(s) => quoted_name(s),
+            // An identifier has no quote in it
+            BindingsName::CaseInsensitive(s) => quoted_name(s).trim_matches('"').to_string(),
             other => format!("{other:?}"),
         };
         write!(f, "{}", text(&self.attribute))?;

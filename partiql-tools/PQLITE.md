@@ -539,8 +539,9 @@ pqlite exec --db repos.pqlite "DELETE FROM issues WHERE state = 'closed'"
 The statement keeps its changes in memory until it has read the whole table: about 16 bytes per
 deleted row, and about 32 bytes plus the new values per updated row. If another connection writes to
 the table meanwhile, the statement runs again. After 3 runs it fails. A write to another table that
-a subquery reads does not make it run again. A file does not get smaller when rows are deleted. New rows use the
-free space.
+a subquery reads does not make it run again. A file does not get smaller when rows are deleted, and
+grows while many rows change. Later writes use the free space, but the first write after the delete
+cannot yet.
 
 The first UPDATE or DELETE that changes a row stamps the file with schema version 6, so an older
 pqlite refuses to open it. An older pqlite that already has the file open does not count the

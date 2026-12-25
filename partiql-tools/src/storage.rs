@@ -74,7 +74,9 @@ pub struct TableVersion {
 }
 
 /// What [`HeedDB::change_rows`] does with a row.
+#[non_exhaustive]
 pub enum RowChange {
+    /// Removes the row.
     Delete,
     /// Stores the bytes the caller wrote.
     Replace,
@@ -533,7 +535,15 @@ impl HeedDB {
         let mut keys = table.iter(&wtxn)?;
         let mut next = 0;
         for position in &mut positions {
-            let row = keys.nth((*position - next) as usize).transpose()?;
+            let skipped = position
+                .checked_sub(next)
+                .and_then(|skipped| usize::try_from(skipped).ok())
+                .ok_or_else(|| {
+                    StorageError::Codec(format!(
+                        "table {name}: position {position} is not in order"
+                    ))
+                })?;
+            let row = keys.nth(skipped).transpose()?;
             let key = row.and_then(|(key, _)| <[u8; 8]>::try_from(key).ok());
             let key = key.ok_or_else(|| {
                 StorageError::Codec(format!("table {name}: no row with a u64 key at {position}"))
@@ -546,7 +556,9 @@ impl HeedDB {
         let mut changed = Vec::new();
         for (i, key) in positions.iter().map(|id| id.to_be_bytes()).enumerate() {
             changed.clear();
-            let row = table.get(&wtxn, &key)?.unwrap_or_default();
+            let row = table.get(&wtxn, &key)?.ok_or_else(|| {
+                StorageError::Codec(format!("table {name}: the row at a key just read is gone"))
+            })?;
             match change(i, row, &mut changed)? {
                 RowChange::Delete => {
                     table.delete(&mut wtxn, &key)?;
@@ -1505,9 +1517,11 @@ mod tests {
         };
         db.change_rows("t", &version, vec![0, 1], 0, second_fails)
             .unwrap_err();
-        // A position past the last row
-        db.change_rows("t", &version, vec![0, 2], 0, delete)
-            .unwrap_err();
+        // A position past the last row, and positions out of order or twice
+        for positions in [vec![0, 2], vec![1, 0], vec![0, 0]] {
+            db.change_rows("t", &version, positions, 0, delete)
+                .unwrap_err();
+        }
         // A system table, and none
         for name in [TABLES_DB, "none"] {
             db.change_rows(name, &version, vec![0], 0, delete)

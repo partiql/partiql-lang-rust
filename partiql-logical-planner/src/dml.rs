@@ -36,9 +36,9 @@ pub(crate) fn lower_targets(assignments: &[ast::Assignment]) -> Result<Vec<Updat
     let mut targets: Vec<UpdateTarget> = Vec::with_capacity(assignments.len());
     for assignment in assignments {
         let target = lower_target(&assignment.target)?;
-        if targets.iter().any(|other| overlap(other, &target)) {
+        if let Some(other) = targets.iter().find(|other| overlap(other, &target)) {
             return Err(AstTransformError::InvalidDml(format!(
-                "SET changes {target} more than once"
+                "the SET targets {other} and {target} overlap"
             )));
         }
         targets.push(target);

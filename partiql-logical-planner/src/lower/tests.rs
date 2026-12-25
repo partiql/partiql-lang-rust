@@ -708,7 +708,7 @@ fn test_update_reads_the_positions_and_the_values() {
         panic!("{statement:?}");
     };
     let targets: Vec<String> = targets.iter().map(|t| t.to_string()).collect();
-    assert_eq!(targets, [r#""a""#, r#""C"."d"."E"[2]."f""#]);
+    assert_eq!(targets, ["a", r#""C".d."E"[2].f"#]);
     let columns: Vec<&str> = project_exprs(&query)
         .iter()
         .map(|(n, _)| n.as_str())
@@ -733,7 +733,7 @@ fn test_update_targets_may_not_overlap() {
     ] {
         let lowered = lower_dml(&format!("UPDATE t SET {targets}"));
         match overlap {
-            true => assert!(lowered.unwrap_err().contains("more than once"), "{targets}"),
+            true => assert!(lowered.unwrap_err().contains("overlap"), "{targets}"),
             false => assert!(lowered.is_ok(), "{targets}: {lowered:?}"),
         }
     }

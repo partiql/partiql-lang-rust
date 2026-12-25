@@ -10,9 +10,9 @@ use partiql_value::BindingsName;
 
 use crate::row_codec::{
     take_array, take_byte, take_str, DeserializeError, MAX_CONTAINER_ELEMENTS, MAX_FIELDS_PER_ROW,
-    MAX_RECURSION_DEPTH, TAG_BAG, TAG_BOOL, TAG_BYTES, TAG_DATE, TAG_DECIMAL, TAG_FLOAT, TAG_GRAPH,
-    TAG_INTEGER, TAG_JSON, TAG_LIST, TAG_MISSING, TAG_NULL, TAG_STRING, TAG_TIME, TAG_TIMESTAMP,
-    TAG_TUPLE,
+    MAX_NAME_LEN_BYTES, MAX_RECURSION_DEPTH, TAG_BAG, TAG_BOOL, TAG_BYTES, TAG_DATE, TAG_DECIMAL,
+    TAG_FLOAT, TAG_GRAPH, TAG_INTEGER, TAG_JSON, TAG_LIST, TAG_MISSING, TAG_NULL, TAG_STRING,
+    TAG_TIME, TAG_TIMESTAMP, TAG_TUPLE,
 };
 
 /// The bytes of a container's tag and count.
@@ -44,6 +44,9 @@ impl From<DeserializeError> for EditError {
 /// Sets the value at `target` in `row` to the encoded `value`, or to MISSING if it is `None`. MISSING
 /// removes an attribute, since a tuple has no attribute whose value is MISSING, and stays as an
 /// element of a list.
+///
+/// If several attributes match a name, the first is changed, or stepped into. MISSING removes them
+/// all, so that the name is MISSING when it is read again.
 ///
 /// An attribute that the last step names and the tuple does not have goes to its end, and so does
 /// an element whose index is the list's length. Every other step must name a value of the row.
@@ -96,6 +99,13 @@ pub(crate) fn set_value(
             let mut added = vec![];
             if let UpdateStep::Key(name) = step {
                 let name = name_text(name);
+                if name.len() > MAX_NAME_LEN_BYTES as usize {
+                    return Err(EditError::Target(format!(
+                        "a name of {} bytes is longer than an attribute's name can be, \
+                         {MAX_NAME_LEN_BYTES} bytes",
+                        name.len()
+                    )));
+                }
                 added.extend_from_slice(&(name.len() as u32).to_le_bytes());
                 added.extend_from_slice(name.as_bytes());
             }
@@ -482,6 +492,33 @@ mod tests {
     }
 
     /// A value within the depth limit can pass it in its place.
+    #[test]
+    fn an_added_name_keeps_the_limit_of_a_name() {
+        let row = tuple(&[]);
+        let named = |len: usize| {
+            let steps = vec![];
+            let attribute = BindingsName::CaseSensitive("x".repeat(len).into());
+            UpdateTarget { attribute, steps }
+        };
+        let longest = MAX_NAME_LEN_BYTES as usize;
+        let changed = set(&row, &named(longest), Some(&int(1))).expect("the longest name");
+        assert_eq!(changed, tuple(&[(&"x".repeat(longest), int(1))]));
+        let error = set(&row, &named(longest + 1), Some(&int(1))).expect_err("a longer name");
+        assert!(error.contains("1048577 bytes is longer"), "{error}");
+    }
+
+    #[test]
+    fn several_attributes_can_match_a_name() {
+        let row = tuple(&[("a", int(1)), ("b", int(2)), ("A", int(3))]);
+        let unquoted = UpdateTarget {
+            attribute: BindingsName::CaseInsensitive("a".into()),
+            steps: vec![],
+        };
+        let changed = tuple(&[("a", int(9)), ("b", int(2)), ("A", int(3))]);
+        assert_eq!(set(&row, &unquoted, Some(&int(9))), Ok(changed));
+        assert_eq!(set(&row, &unquoted, None), Ok(tuple(&[("b", int(2))])));
+    }
+
     #[test]
     fn a_value_too_deep_in_its_place_is_an_error() {
         let row = tuple(&[("l", nested(100))]);

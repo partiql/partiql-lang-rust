@@ -152,7 +152,7 @@
   sql: '''
     DELETE FROM t WHERE COUNT(id) > 1
   ''',
-  expect: { error: "WHERE and SET cannot have an aggregate function" }
+  expect: { error: "the WHERE of a DELETE cannot have an aggregate function" }
 }
 
 {

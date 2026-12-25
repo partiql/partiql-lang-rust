@@ -223,9 +223,13 @@ impl<'a> Lowerer<'a> {
             }
         };
         if !self.aggs.is_empty() {
-            return Err(AstTransformError::InvalidDml(
-                "WHERE and SET cannot have an aggregate function outside a subquery".to_string(),
-            ));
+            let clauses = match assignments {
+                None => "the WHERE of a DELETE",
+                Some(_) => "the WHERE and SET of an UPDATE",
+            };
+            return Err(AstTransformError::InvalidDml(format!(
+                "{clauses} cannot have an aggregate function outside a subquery"
+            )));
         }
         ops.push(self.plan.add_operator(projection));
         ops.push(self.plan.add_operator(BindingsOp::Sink));
