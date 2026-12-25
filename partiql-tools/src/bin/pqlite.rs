@@ -720,6 +720,20 @@ mod tests {
         assert!(!err.contains("Statement 3"), "stderr: {err}");
     }
 
+    /// A syntax error shows its line and column in the entry, and the spot underlined.
+    #[test]
+    fn syntax_error_shows_where_it_is() {
+        let (out, err) = entry("SELECT 1;\nCREATE TABLE tables;");
+        assert_eq!(out, "");
+        assert_eq!(
+            err,
+            "Parse error: line 2, column 14: unexpected `tables`\n  \
+             CREATE TABLE tables;\n               \
+             ^^^^^^\n  \
+             `tables` is a keyword. To use it as a name, put it in double quotes: \"tables\"\n"
+        );
+    }
+
     #[test]
     fn highlighter_covers_a_multi_statement_entry() {
         let buffer = "SELECT VALUE 'a;b' FROM << 1 >>;\nSELECT VALUE 2\n  FROM << 1 >>;";

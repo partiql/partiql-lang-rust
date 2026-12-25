@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::common::parse_statements;
 use crate::session::debug::DebugFlags;
 use crate::session::exec;
+use crate::session::syntax_error::syntax_errors;
 use crate::storage::{HeedDB, StorageError, PROPERTY_GRAPH_SCHEMA_VERSION};
 
 /// The schema version this binary bootstraps to and requires.
@@ -146,7 +147,7 @@ fn bootstrap_v1(db: &Arc<HeedDB>) -> Result<(), Box<dyn std::error::Error>> {
     // which is the same depth as the old bin (src/bin/); the path is unchanged.
     let script = include_str!("../bootstrap/v1.pql");
     let debug = DebugFlags::from_args(&[]);
-    let parsed = parse_statements(script).map_err(|e| format!("Parse error: {:?}", e))?;
+    let parsed = parse_statements(script).map_err(|e| syntax_errors(&e))?;
     for stmt in &parsed.statements {
         // Bootstrap statements run muted: no timing footer, no captured debug.
         match exec::execute_statement_silent(stmt, &debug, Arc::clone(db)) {
