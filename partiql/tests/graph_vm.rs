@@ -28,8 +28,12 @@ const GRAPH: &str = r#"$graph::{
              { id: e4, labels: ["Has"], ends: (a -> d) } ] }"#;
 
 fn graph() -> Value {
+    decode(GRAPH)
+}
+
+fn decode(graph: &str) -> Value {
     let reader = ion_rs_old::ReaderBuilder::new()
-        .build(GRAPH)
+        .build(graph)
         .expect("an Ion reader");
     IonDecoderBuilder::new(IonDecoderConfig::default().with_mode(Encoding::PartiqlEncodedAsIon))
         .build(reader)
@@ -67,8 +71,12 @@ fn vm(graph: &Value, strict: bool, limit: usize, query: &str) -> Outcome {
 /// Runs `query` on both engines and checks they agree; gives `partiql-eval`'s outcome.
 #[track_caller]
 fn both(strict: bool, limit: usize, query: &str) -> Outcome {
-    let g = graph();
-    let (e, v) = (eval(&g, strict, limit, query), vm(&g, strict, limit, query));
+    both_over(&graph(), strict, limit, query)
+}
+
+#[track_caller]
+fn both_over(g: &Value, strict: bool, limit: usize, query: &str) -> Outcome {
+    let (e, v) = (eval(g, strict, limit, query), vm(g, strict, limit, query));
     match (&e.0, &v.0) {
         (Ok(rows), Ok(vm_rows)) => {
             assert_eq!(
@@ -311,4 +319,118 @@ fn a_match_reads_the_table_that_an_outer_variable_is_named_as() {
             rows(strict, &query, "<<{'m': 1}, {'m': 3}>>");
         }
     }
+}
+
+/// Payloads that a path step reads in different ways. Each node points to the next one.
+const PAYLOADS: &str = r#"$graph::{
+    nodes: [ { id: a, labels: ["P", "Q"], payload: { n: 1, s: "x", sub: { n: 7 } } },
+             { id: b, labels: ["P"], payload: { N: 2, n: 3 } },
+             { id: c, labels: ["P"], payload: { n: null, s: "y" } },
+             { id: d, labels: ["P", "Q"], payload: { s: "z", sub: 4 } },
+             { id: e, labels: ["P"], payload: { n: [1, 2], n: 5 } },
+             { id: f, labels: ["R"], payload: "text" },
+             { id: g, labels: ["R"], payload: null },
+             { id: h, labels: ["R"] } ],
+    edges: [ { id: e1, labels: ["T"], payload: { n: 1 }, ends: (a -> b) },
+             { id: e2, labels: ["T"], payload: { n: 2 }, ends: (b -> c) },
+             { id: e3, labels: ["T"], payload: { s: "w" }, ends: (c -> d) },
+             { id: e4, labels: ["T"], ends: (d -> e) },
+             { id: e5, labels: ["T"], payload: { n: 9 }, ends: (e -> g) },
+             { id: e6, labels: ["T"], payload: { n: 0 }, ends: (g -> h) } ] }"#;
+
+/// The VM reads a property in place, and `partiql-eval` steps into the payload.
+#[test]
+fn a_property_is_what_a_path_step_reads() {
+    let graph = decode(PAYLOADS);
+    let nodes = |label: &str, columns: &str| {
+        format!("SELECT * FROM GRAPH_TABLE (g MATCH (a:{label}) COLUMNS ({columns})) AS r")
+    };
+    let path = |pattern: &str, columns: &str| {
+        format!("SELECT * FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS ({columns})) AS r")
+    };
+    let mut queries = vec![];
+    for label in ["P", "Q", "R", "P|R"] {
+        for columns in [
+            "a.n AS x",
+            "a.N AS x",
+            "a.\"n\" AS x",
+            "a.\"N\" AS x",
+            "A.n AS x",
+            "a.none AS x",
+            "a.n AS x, a.n AS y, a.s AS z",
+            "a.sub.n AS x",
+            "a.sub AS x",
+            "a.n IS MISSING AS x, a.s IS NULL AS y",
+            "COALESCE(a.n, a.s, 0) AS x",
+            "CASE WHEN a.s = 'x' THEN a.n ELSE a.s END AS x",
+        ] {
+            queries.push(nodes(label, columns));
+        }
+        for test in [
+            "a.n + 0 > 1",
+            "a.n + 0 > 1 AND a <> 1",
+            "a IS NOT NULL AND COALESCE(a.s, 'x') = 'x'",
+            "EXISTS (SELECT 1 AS x FROM [1, 3] AS v WHERE v = a.n)",
+        ] {
+            queries.push(format!(
+                "SELECT r.a.n AS x FROM (g MATCH (a:{label} WHERE {test})) AS r"
+            ));
+        }
+    }
+    let steps = "(a) -[t:T]->{1,2} (b)";
+    queries.extend([
+        path("(a) -[t]-> (b)", "a.n AS x, t.n AS y, b.n AS z, a.s AS s"),
+        path("(a) -[t]-> (b) WHERE COALESCE(a.s, b.s) = 'y'", "t.n AS y"),
+        path("(a) -[t]-> (b) WHERE a.n + 0 < 9 OR t.n = 2", "t.n AS y"),
+        path(steps, "SUM(t.n) AS s, COUNT(t.s) AS c, a.n AS x"),
+        path(steps, "SUM(t.n + a.n) AS s"),
+        path(steps, "COUNT(t.none) AS c, SUM(t.n) AS s"),
+        path("p = (a) -[t]-> (b)", "PATH_LENGTH(p) + a.n AS x"),
+        path("(a) -[t]-> (b) WHERE a.n < b.n", "t.n AS y"),
+        path("(a) -[t]-> (b) WHERE t.n > a.n AND b.n <> 1", "t.n AS y"),
+    ]);
+    let mut read = 0;
+    for strict in [false, true] {
+        for query in &queries {
+            let (rows, _) = both_over(&graph, strict, DEFAULT_MAX_GRAPH_BINDINGS, query);
+            read += usize::from(rows.is_ok());
+        }
+    }
+    // The VM matches the graph in a NOT EXISTS once, so it does less work
+    let query =
+        "SELECT * FROM GRAPH_TABLE (g MATCH (a:Q) COLUMNS (a.n AS i)) AS r WHERE NOT EXISTS \
+         (SELECT 1 AS x FROM GRAPH_TABLE (g MATCH (a)-[t]->(b) COLUMNS (b.n AS i)) AS q \
+          WHERE q.i = r.i)";
+    let run = |run: fn(&Value, bool, usize, &str) -> Outcome| {
+        run(&graph, false, DEFAULT_MAX_GRAPH_BINDINGS, query)
+    };
+    let (eval, vm) = (run(eval), run(vm));
+    assert_eq!(vm.0, eval.0);
+    assert!(vm.1 < eval.1, "{} {}", vm.1, eval.1);
+    // The first field that a name matches is the one read
+    for (columns, expected) in [
+        (
+            "a.n AS x",
+            "<<{'x': 1}, {'x': 2}, {'x': NULL}, {}, {'x': [1, 2]}>>",
+        ),
+        ("a.\"N\" AS x", "<<{}, {'x': 2}, {}, {}, {}>>"),
+        (
+            "a.\"n\" AS x",
+            "<<{'x': 1}, {'x': 3}, {'x': NULL}, {}, {'x': [1, 2]}>>",
+        ),
+        ("a['N'] AS x", "<<{}, {'x': 2}, {}, {}, {}>>"),
+        (
+            "a['n'] AS x",
+            "<<{'x': 1}, {'x': 3}, {'x': NULL}, {}, {'x': [1, 2]}>>",
+        ),
+    ] {
+        let query = nodes("P", columns);
+        let (rows, _) = both_over(&graph, false, DEFAULT_MAX_GRAPH_BINDINGS, &query);
+        assert_eq!(rows, Ok(value(expected)), "{query}");
+    }
+    assert!(
+        read > queries.len(),
+        "{read} of {} queries gave rows",
+        2 * queries.len()
+    );
 }

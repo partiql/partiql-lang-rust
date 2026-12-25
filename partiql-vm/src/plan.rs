@@ -301,6 +301,11 @@ impl fmt::Display for CompiledPlan {
         for (i, k) in self.program.keys.iter().enumerate() {
             writeln!(f, "    {:4}: \"{}\"", i, k)?;
         }
+        for (i, site) in self.program.graph.sites.iter().enumerate() {
+            if site.group.is_some() {
+                writeln!(f, "  graph match {i}: a row per element")?;
+            }
+        }
         writeln!(f, "  instructions: {}", self.program.insts.len())?;
         for (i, inst) in self.program.insts.iter().enumerate() {
             writeln!(f, "    {:4}: {:?}", i, inst)?;
@@ -847,7 +852,7 @@ impl<'vm> QueryIterator<'vm> {
             group,
         } = inst
         else {
-            return Ok(());
+            return Err(EngineError::IllegalState("not a SorterInsert".to_string()));
         };
         let sorter = match self.vm.sorters.get_mut(*sorter_id as usize) {
             Some(Some(s)) => s,

@@ -20,6 +20,7 @@ use super::value_owned::{TupleFieldOwned, TupleOwned, ValueOwned};
 use super::value_view::ValueView;
 use crate::arena::Arena;
 use crate::error::{EngineError, Result};
+use crate::source::field_matches;
 use ordered_float::OrderedFloat;
 use partiql_graph::kernel::{NodePayloads, NodeProperty};
 use partiql_graph::seed::SeedIndexes;
@@ -227,7 +228,7 @@ fn payload_error(topology: &GraphTopology, i: usize, why: String) -> EngineError
 }
 
 /// A payload's field as a path step on the payload finds it.
-pub(crate) enum NodeField<'a> {
+pub(crate) enum ElemField<'a> {
     /// The element has no payload: the step reads MISSING.
     NoPayload,
     /// The payload is NULL.
@@ -240,18 +241,18 @@ pub(crate) enum NodeField<'a> {
 }
 
 impl VmGraph {
-    /// Field `key` of `node`'s payload, matched as `PropertyStep` matches it: a case-sensitive
+    /// Field `key` of `elem`'s payload, matched as `PropertyStep` matches it: a case-sensitive
     /// name exactly, any other by Unicode case folding, the first field that matches.
-    pub(crate) fn node_field(&self, node: GNodeId, key: &BindingsName<'_>) -> NodeField<'_> {
-        let fields = match self.payload(GElemRef::Node(node)) {
-            None => return NodeField::NoPayload,
-            Some(ValueOwned::Null) => return NodeField::Null,
+    pub(crate) fn field(&self, elem: GElemRef, key: &BindingsName<'_>) -> ElemField<'_> {
+        let fields = match self.payload(elem) {
+            None => return ElemField::NoPayload,
+            Some(ValueOwned::Null) => return ElemField::Null,
             Some(ValueOwned::Tuple(t)) => &t.fields,
-            Some(_) => return NodeField::NotStruct,
+            Some(_) => return ElemField::NotStruct,
         };
         field_position(fields, key)
             .and_then(|at| fields.get(at))
-            .map_or(NodeField::Absent, |f| NodeField::Value(&f.value))
+            .map_or(ElemField::Absent, |f| ElemField::Value(&f.value))
     }
 
     /// The fields of `node`'s payload, when it is a struct.
@@ -263,16 +264,9 @@ impl VmGraph {
     }
 }
 
-/// The position of the first field that `key` matches, as [`VmGraph::node_field`] says.
+/// The position of the first field that `key` matches, as [`VmGraph::field`] says.
 fn field_position(fields: &[TupleFieldOwned], key: &BindingsName<'_>) -> Option<usize> {
-    match key {
-        BindingsName::CaseSensitive(n) => fields.iter().position(|f| *f.name == **n),
-        BindingsName::CaseInsensitive(n) => fields
-            .iter()
-            .position(|f| UniCase::new(&*f.name) == UniCase::new(&**n)),
-        // A kind of name this code does not know: a step that finds nothing
-        _ => None,
-    }
+    fields.iter().position(|f| field_matches(key, &f.name))
 }
 
 impl NodePayloads for VmGraph {

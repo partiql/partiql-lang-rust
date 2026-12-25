@@ -148,6 +148,66 @@ impl CmpOp {
     }
 }
 
+/// One comparison of the WHERE of a path ([`ValueFilter::Compare`](crate::plan::ValueFilter)).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Comparison {
+    pub left: Operand,
+    pub op: CmpOp,
+    pub right: Operand,
+}
+
+/// A side of a [`Comparison`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum Operand {
+    /// `variable.key`, where `variable` is an element variable.
+    Property {
+        variable: BindingsName<'static>,
+        key: BindingsName<'static>,
+    },
+    /// An integer or a string. At most one side of a comparison is a literal.
+    Literal(Scalar),
+}
+
+/// What a comparison reads of a property, where the read records no error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Operable<'a> {
+    Int(i64),
+    Str(&'a str),
+    /// NULL or MISSING. A comparison with it is not true, and records no error.
+    Absent,
+}
+
+impl<'a> From<&'a Scalar> for Operable<'a> {
+    fn from(lit: &'a Scalar) -> Self {
+        match lit {
+            Scalar::Int(i) => Operable::Int(*i),
+            Scalar::Str(s) => Operable::Str(s),
+        }
+    }
+}
+
+impl CmpOp {
+    /// Whether `left op right` is true. `None` where the comparison may record an error: the
+    /// WHERE is then evaluated.
+    #[inline]
+    pub fn compare(self, left: Operable<'_>, right: Operable<'_>) -> Option<bool> {
+        Some(match (left, right) {
+            (Operable::Int(l), Operable::Int(r)) => self.holds(l.cmp(&r)),
+            (Operable::Str(l), Operable::Str(r)) => self.holds(l.cmp(r)),
+            (Operable::Absent, _) | (_, Operable::Absent) => false,
+            // Values of two types are never equal, which is no error. They have no order, which is.
+            _ => match self {
+                CmpOp::Eq => false,
+                CmpOp::Neq => true,
+                _ => return None,
+            },
+        })
+    }
+}
+
 /// A node WHERE, or one expression of it, as the planner compiled it.
 #[derive(Debug, Clone)]
 pub enum Kernel {

@@ -718,6 +718,19 @@ fn test_update_reads_the_positions_and_the_values() {
     assert_eq!(project_exprs(&query)[1].1, attr("t", "b"));
 }
 
+/// A FROM item without a name gets none that the statement has, here `_1`.
+#[test]
+fn generated_names_in_an_update_and_a_delete() {
+    for sql in [
+        "DELETE FROM t WHERE a = (SELECT _1 FROM << {'_1': 1} >>)",
+        "UPDATE t SET a = (SELECT _1 FROM << {'_1': 1} >>)",
+        "UPDATE t AS _1 SET a = (SELECT VALUE COUNT(*) FROM << 1 >>)",
+    ] {
+        let statement = format!("{:?}", lower_dml(sql).expect("lower"));
+        assert!(statement.contains(r#"as_key: "_2""#), "{sql}: {statement}");
+    }
+}
+
 #[test]
 fn test_update_targets_may_not_overlap() {
     for (targets, overlap) in [
@@ -996,11 +1009,11 @@ fn test_static_graph_pattern_predicate_sees_pattern_binding() {
     );
 }
 
-// In the (g MATCH ...) form, the WHERE of an element pattern marks the property reads of its own
-// variable. The other references stay names, since an engine may test a WHERE in place that reads
-// only its own element.
+// In the (g MATCH ...) form, a WHERE marks the property reads of the variables that its own pattern
+// declares and that bind one element there. The other references stay names, since an engine may
+// test a WHERE in place that reads only its own elements.
 #[test]
-fn match_form_marks_the_reads_of_its_own_element() {
+fn match_form_marks_the_reads_of_its_own_elements() {
     for resolution in [VarRefResolution::Static, VarRefResolution::Dynamic] {
         let catalog = PartiqlCatalog::default().to_shared_catalog();
         let elements = |pattern: &str| {
@@ -1037,7 +1050,17 @@ fn match_form_marks_the_reads_of_its_own_element() {
             ("(a WHERE a.x = 1) -> (a)", 1),
             // A name that two variables have
             (r#"("A") -> ("a" WHERE a.x = 1)"#, 0),
-            ("(a) -> (b) WHERE a.x = 1", 0),
+            // The WHERE of a path or of the graph pattern
+            ("(a) -> (b) WHERE a.x = 1", 1),
+            ("(a) -> (b), (b) -> (c) WHERE a.x = c.x AND b = 1", 2),
+            ("((a) -> (b) WHERE a.x = b.x AND c.x = 1) -> (c)", 2),
+            // `e` binds a list outside its quantifier
+            ("(a) (-[e]-> (b) WHERE e.x = b.x){1,3} (c)", 2),
+            ("(a) -[e]->{1,3} (c) WHERE e.x = a.x", 1),
+            (
+                "(a) -> (b) WHERE EXISTS((g MATCH (c) -> (a) WHERE a.x = b.x))",
+                1,
+            ),
         ] {
             assert_eq!(elements(pattern), marked, "{pattern}");
         }

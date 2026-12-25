@@ -5,7 +5,7 @@
 //! plans on its own, so each engine calls them where it plans those. An engine lowers each
 //! WHERE clause itself, through [`WhereLowering`], and the plan names them by [`FilterId`].
 
-use crate::kernel::{CmpOp, GroupProof, Kernel, Needs, Scalar};
+use crate::kernel::{CmpOp, Comparison, GroupProof, Kernel, Needs, Operand, Scalar};
 use crate::plan::{self as physical, FilterId, ValueFilter};
 use crate::reach::names as names_variable;
 use crate::seed::{SeedKey, SeedRead};
@@ -19,6 +19,7 @@ use partiql_logical::{
     PathComponent, SetQuantifier, UnaryOp, ValueExpr, VarRefType,
 };
 use partiql_value::BindingsName;
+use std::borrow::Cow;
 use thiserror::Error;
 
 /// Why a graph pattern did not lower. Each text is the one `partiql-eval` reports.
@@ -284,6 +285,20 @@ impl<W: WhereLowering> Lowering<'_, W> {
                         })
                         .collect();
                     let filter = self.value_filter(&series.filter, WhereSite::Other);
+                    // A WHERE that only compares properties also keeps its comparisons, which
+                    // the evaluator can test before the path is whole.
+                    let filter = filter.map(|filter| match (&series.filter, &filter) {
+                        (logical::graph::ValueFilter::Filter(exprs), ValueFilter::Filter(ids)) => {
+                            match (exprs.as_slice(), &**ids) {
+                                ([expr], [id]) => match comparisons(expr) {
+                                    Some(all) => ValueFilter::Compare(*id, all.into_boxed_slice()),
+                                    None => filter,
+                                },
+                                _ => filter,
+                            }
+                        }
+                        _ => filter,
+                    });
                     matches.push(physical::PathPatternMatch::Concat(
                         triples?,
                         filter?,
@@ -650,15 +665,7 @@ pub fn grouped_graph_match(
         }
         columns_read(&aggregate.expr, as_key, needs, &mut reads)?;
     }
-    let whole: Vec<GraphColumn>;
-    let columns = match &graph_match.output {
-        GraphMatchOutput::Payloads => {
-            whole = payload_columns(&graph_match.pattern);
-            &whole
-        }
-        GraphMatchOutput::Columns(columns) => columns,
-        _ => return None,
-    };
+    let columns = row_columns(graph_match)?;
     let mut kept = vec![false; columns.len()];
     let mut variable: Option<&str> = None;
     let mut properties: Vec<(BindingsName<'static>, Needs)> = vec![];
@@ -682,7 +689,7 @@ pub fn grouped_graph_match(
             continue;
         };
         let steps = match (column, read.steps) {
-            (ValueExpr::Path(_, steps), []) => steps,
+            (ValueExpr::Path(_, steps), []) => steps.as_slice(),
             (ValueExpr::VarRef(..), steps) => steps,
             (_, []) if needs == Needs::Present => continue,
             // A whole element is refused too: a row leaves out one with no payload, and strict mode
@@ -747,6 +754,89 @@ pub fn grouped_graph_match(
             proof,
         },
     })
+}
+
+/// `scan` rewritten to give one row per element of one variable, for a subquery that only asks whether
+/// it has a row that `exprs`, its WHERE and its SELECT list, pass. They must read of each row only
+/// that element, so its other rows would give the same.
+///
+/// The rows come in the order of each element's first match, so the first error stays the first. The
+/// other conditions are those of [`grouped_graph_match`], with what `exprs` read as the keys.
+pub fn distinct_graph_match<'e>(
+    scan: &BindingsOp,
+    exprs: impl IntoIterator<Item = &'e ValueExpr>,
+    strict: bool,
+) -> Option<GroupedScan> {
+    let BindingsOp::Scan(logical::Scan {
+        expr: ValueExpr::GraphMatch(graph_match),
+        as_key,
+        at_key: None,
+    }) = scan
+    else {
+        return None;
+    };
+    let columns = row_columns(graph_match)?;
+    let mut reads = vec![];
+    for expr in exprs {
+        row_reads(expr, as_key, &columns, &mut reads)?;
+    }
+    let keys = reads.into_iter().enumerate();
+    let group = BindingsOp::GroupBy(logical::GroupBy {
+        strategy: GroupingStrategy::GroupFull,
+        exprs: keys.map(|(i, e)| (i.to_string(), e.clone())).collect(),
+        aggregate_exprs: vec![],
+        group_as_alias: None,
+    });
+    grouped_graph_match(scan, &group, strict)
+}
+
+/// Adds to `reads` each name or path of `expr` that may read the variable `row` of the `FROM`, whose
+/// rows have `columns`. `None` unless `expr` has only operators over names, paths and literals.
+fn row_reads<'e>(
+    expr: &'e ValueExpr,
+    row: &str,
+    columns: &[GraphColumn],
+    reads: &mut Vec<&'e ValueExpr>,
+) -> Option<()> {
+    let (first, operands) = expr.operator_chain();
+    for (_, operand) in operands {
+        row_reads(operand, row, columns, reads)?;
+    }
+    match first {
+        ValueExpr::Lit(_) => {}
+        ValueExpr::UnExpr(_, operand) => row_reads(operand, row, columns, reads)?,
+        ValueExpr::VarRef(..) | ValueExpr::Path(..) | ValueExpr::DynamicLookup(_) => {
+            if may_read(first, row, columns) {
+                reads.push(first);
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Whether `expr`, a name or a path, may read the variable `row` of the `FROM`.
+fn may_read(expr: &ValueExpr, row: &str, columns: &[GraphColumn]) -> bool {
+    match expr {
+        ValueExpr::VarRef(_, VarRefType::Global) => false,
+        ValueExpr::VarRef(name, VarRefType::Local) => names_variable(name, row),
+        // A name of the query around this one is looked up in the row first, where no column has it
+        ValueExpr::DynamicLookup(lookups) => lookups.iter().any(|e| match e {
+            ValueExpr::Path(base, steps) if is_row(base, row) => {
+                // A name with `$` may be that of the attribute with the number of matches
+                !matches!(steps.first(), Some(PathComponent::Key(
+                    name @ (BindingsName::CaseSensitive(text) | BindingsName::CaseInsensitive(text)),
+                )) if !text.starts_with('$')
+                    && !columns.iter().any(|c| names_variable(name, &c.name)))
+            }
+            e => may_read(e, row, columns),
+        }),
+        ValueExpr::Path(base, steps) => {
+            let known = |s: &_| matches!(s, PathComponent::Key(_) | PathComponent::Index(_));
+            !steps.iter().all(known) || may_read(base, row, columns)
+        }
+        _ => true,
+    }
 }
 
 /// What a key or an aggregate of a `GROUP BY` reads of a row of a graph match.
@@ -871,6 +961,15 @@ fn column_variable<'g>(expr: &ValueExpr, graph_match: &'g GraphMatchExpr) -> Opt
             [arg] => variables.get(arg.index).map(String::as_str),
             _ => None,
         },
+        _ => None,
+    }
+}
+
+/// The attributes of a row of `graph_match`, as `GRAPH_TABLE` columns.
+fn row_columns(graph_match: &GraphMatchExpr) -> Option<Cow<'_, [GraphColumn]>> {
+    match &graph_match.output {
+        GraphMatchOutput::Payloads => Some(payload_columns(&graph_match.pattern).into()),
+        GraphMatchOutput::Columns(columns) => Some(columns.into()),
         _ => None,
     }
 }
@@ -1064,29 +1163,75 @@ pub fn node_only_reads(
     }
 }
 
+/// `expr` as a side of a comparison: a property of an element variable, or an integer or string
+/// literal.
+fn operand(expr: &ValueExpr) -> Option<Operand> {
+    match expr {
+        ValueExpr::Path(base, steps) => match (base.as_ref(), steps.as_slice()) {
+            (ValueExpr::VarRef(variable, VarRefType::GraphElement), [PathComponent::Key(key)]) => {
+                Some(Operand::Property {
+                    variable: variable.clone(),
+                    key: key.clone(),
+                })
+            }
+            _ => None,
+        },
+        ValueExpr::Lit(lit) => Some(Operand::Literal(match lit.as_ref() {
+            Lit::Int8(i) => Scalar::Int(i64::from(*i)),
+            Lit::Int16(i) => Scalar::Int(i64::from(*i)),
+            Lit::Int32(i) => Scalar::Int(i64::from(*i)),
+            Lit::Int64(i) => Scalar::Int(*i),
+            Lit::String(s) => Scalar::Str(s.clone()),
+            _ => return None,
+        })),
+        _ => None,
+    }
+}
+
+fn cmp_op(op: &BinaryOp) -> Option<CmpOp> {
+    Some(match op {
+        BinaryOp::Eq => CmpOp::Eq,
+        BinaryOp::Neq => CmpOp::Neq,
+        BinaryOp::Lt => CmpOp::Lt,
+        BinaryOp::Lteq => CmpOp::Lteq,
+        BinaryOp::Gt => CmpOp::Gt,
+        BinaryOp::Gteq => CmpOp::Gteq,
+        _ => return None,
+    })
+}
+
+/// The comparisons that `expr` is the `AND` of, in order, when it is one: each of a property of
+/// an element variable with another, or with an integer or string literal.
+fn comparisons(expr: &ValueExpr) -> Option<Vec<Comparison>> {
+    let comparison = |e: &ValueExpr| match e {
+        ValueExpr::BinaryExpr(op, l, r) => {
+            let (op, left, right) = (cmp_op(op)?, operand(l)?, operand(r)?);
+            let literals = matches!((&left, &right), (Operand::Literal(_), Operand::Literal(_)));
+            (!literals).then_some(Comparison { left, op, right })
+        }
+        _ => None,
+    };
+    let (mut first, mut all) = (expr, vec![]);
+    while let ValueExpr::BinaryExpr(BinaryOp::And, l, r) = first {
+        all.push(comparison(r)?);
+        first = l;
+    }
+    all.push(comparison(first)?);
+    all.reverse();
+    Some(all)
+}
+
 /// The kernel of `expr`, one expression of a node WHERE that reads only its own node
 /// ([`node_only_reads`]): comparisons of a property with an integer or string literal,
 /// `IS LABELED`, boolean literals, and `NOT`, `AND` and `OR` of these. `None` for any other
 /// expression, which is evaluated as written.
 pub fn plan_kernel(expr: &ValueExpr) -> Option<Kernel> {
-    let property = |e: &ValueExpr| match e {
-        ValueExpr::Path(base, steps) => match (base.as_ref(), steps.as_slice()) {
-            (ValueExpr::VarRef(_, VarRefType::GraphElement), [PathComponent::Key(key)]) => {
-                Some(key.clone())
-            }
-            _ => None,
-        },
+    let property = |e: &ValueExpr| match operand(e) {
+        Some(Operand::Property { key, .. }) => Some(key),
         _ => None,
     };
-    let literal = |e: &ValueExpr| match e {
-        ValueExpr::Lit(lit) => match lit.as_ref() {
-            Lit::Int8(i) => Some(Scalar::Int(i64::from(*i))),
-            Lit::Int16(i) => Some(Scalar::Int(i64::from(*i))),
-            Lit::Int32(i) => Some(Scalar::Int(i64::from(*i))),
-            Lit::Int64(i) => Some(Scalar::Int(*i)),
-            Lit::String(s) => Some(Scalar::Str(s.clone())),
-            _ => None,
-        },
+    let literal = |e: &ValueExpr| match operand(e) {
+        Some(Operand::Literal(lit)) => Some(lit),
         _ => None,
     };
     Some(match expr {
@@ -1112,15 +1257,7 @@ pub fn plan_kernel(expr: &ValueExpr) -> Option<Kernel> {
             }
         }
         ValueExpr::BinaryExpr(op, l, r) => {
-            let op = match op {
-                BinaryOp::Eq => CmpOp::Eq,
-                BinaryOp::Neq => CmpOp::Neq,
-                BinaryOp::Lt => CmpOp::Lt,
-                BinaryOp::Lteq => CmpOp::Lteq,
-                BinaryOp::Gt => CmpOp::Gt,
-                BinaryOp::Gteq => CmpOp::Gteq,
-                _ => return None,
-            };
+            let op = cmp_op(op)?;
             if let (Some(key), Some(lit)) = (property(l), literal(r)) {
                 Kernel::Cmp { key, op, lit }
             } else if let (Some(lit), Some(key)) = (literal(l), property(r)) {

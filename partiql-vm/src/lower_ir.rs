@@ -11,13 +11,12 @@ use crate::aggregate;
 use crate::arena::SlotId;
 use crate::catalog::CompilationContext;
 use crate::error::{count_u16, EngineError, Result};
-use crate::expr::GraphCallScope;
 use crate::expr::{
-    bindings_name_to_string, global_ref, lit_to_value, AggFunc, Coercion, Expr,
-    LogicalExprCompiler, LoweredGlobals, LoweredSubqueries, SlotResolver,
+    bindings_name_to_string, global_ref, lit_to_value, AggFunc, Coercion, Expr, GraphCallScope,
+    GraphElementVar, LogicalExprCompiler, LoweredGlobals, LoweredSubqueries, SlotResolver,
 };
 use crate::field_resolver::{CompileContext, ExprFieldExtractor};
-use crate::graph_match::SeedHint;
+use crate::graph_match::{SeedHint, VarRead};
 use crate::plan::{
     CursorInfo, EvaluationMode, ObjectId, ScanId, ScanMetadata, SortKeys, SortOrder,
     SorterMetadata, TableFnScanMetadata,
@@ -28,7 +27,9 @@ use crate::source::{
 };
 use crate::value::{variant, FieldName, FieldShape, PhysicalType, RowShape, Shape, ValueOwned};
 use partiql_graph::kernel::KernelHint;
-use partiql_graph::lower::{self as graph_lower, LowerError, MatchGroup, WhereLowering, WhereSite};
+use partiql_graph::lower::{
+    self as graph_lower, GroupedScan, LowerError, MatchGroup, WhereLowering, WhereSite,
+};
 use partiql_graph::plan::{FilterId, PathPatternMatch};
 use partiql_graph::reach as graph_reach;
 use partiql_graph::store_read::StoreReads;
@@ -115,13 +116,33 @@ pub(crate) enum Op {
 impl Op {
     /// The key of a subquery that filters its rows by one and does no more than that.
     pub(crate) fn join_key(&self) -> Option<&JoinKey> {
+        self.join_filter()?.key.as_ref()
+    }
+
+    fn join_filter(&self) -> Option<&Filter> {
         match self {
             Op::Project(project) => match &project.input {
-                Op::Filter(filter) => filter.key.as_ref(),
+                Op::Filter(filter) => Some(filter),
                 _ => None,
             },
             _ => None,
         }
+    }
+
+    /// The subquery filters the rows of a graph match, which are all built before the first is read.
+    fn filters_graph(&self, subqueries: &[Subquery]) -> bool {
+        let Some(Op::Scan(scan)) = self.join_filter().map(|filter| &filter.input) else {
+            return false;
+        };
+        let Open::Expr {
+            expr: Expr::Subquery { id, .. },
+            ..
+        } = &scan.open
+        else {
+            return false;
+        };
+        let source = subqueries.get(*id as usize);
+        source.is_some_and(|source| matches!(source.body, SubqueryBody::Graph(_)))
     }
 }
 
@@ -236,6 +257,8 @@ pub(crate) struct SubqueryJoin {
     pub(crate) keyed: bool,
     /// For an `IN`, its left side, evaluated into this register.
     pub(crate) member: Option<(Expr, SlotId)>,
+    /// The first outer row fills the table: a run for that row alone would take as long.
+    pub(crate) at_once: bool,
 }
 
 pub(crate) struct Project {
@@ -432,9 +455,9 @@ pub(crate) struct GraphSite {
     /// Set when the match gives a row per element of one variable, not per match.
     pub(crate) group: Option<MatchGroup>,
     pub(crate) declared: Vec<String>,
-    /// One register per declared variable, and whether an expression of the match reads it.
+    /// One register per declared variable, and how the expressions of the match read it.
     pub(crate) var_regs: Vec<SlotId>,
-    pub(crate) read: Rc<[Cell<bool>]>,
+    pub(crate) read: Rc<[Cell<VarRead>]>,
     pub(crate) paths: Vec<(usize, usize)>,
     pub(crate) reads: StoreReads,
     pub(crate) depth: u16,
@@ -446,7 +469,7 @@ pub(crate) struct GroupSite {
     pub(crate) var: usize,
     pub(crate) name: String,
     pub(crate) var_reg: SlotId,
-    pub(crate) read: Rc<[Cell<bool>]>,
+    pub(crate) read: Rc<[Cell<VarRead>]>,
     pub(crate) element: Expr,
     pub(crate) value: SlotId,
 }
@@ -710,9 +733,9 @@ struct GraphScope {
     /// variables.
     elements: usize,
     total: usize,
-    /// One register per declared variable, and whether an expression reads it by name.
+    /// One register per declared variable, and how the expressions read it.
     regs: Vec<SlotId>,
-    read: Rc<[Cell<bool>]>,
+    read: Rc<[Cell<VarRead>]>,
 }
 
 /// The names of a query around the subquery being lowered.
@@ -1243,8 +1266,14 @@ impl<'a> Lowerer<'a> {
             }
             _ => return Ok(None),
         };
+        let at_once = !keyed || lowered.op.filters_graph(&self.subqueries);
         let id = self.add_join()?;
-        Ok(id.map(|id| SubqueryJoin { id, keyed, member }))
+        Ok(id.map(|id| SubqueryJoin {
+            id,
+            keyed,
+            member,
+            at_once,
+        }))
     }
 
     /// Lower a bag operator. Its rows are values (a projection's row made into one), and it
@@ -1773,7 +1802,7 @@ impl<'a> Lowerer<'a> {
         let mut declared = gm.variables.clone();
         plan.declare_variables(&mut declared);
         let var_regs: Vec<SlotId> = self.alloc(declared.len())?.collect();
-        let read: Rc<[Cell<bool>]> = declared.iter().map(|_| Cell::new(false)).collect();
+        let read: Rc<[Cell<VarRead>]> = declared.iter().map(|_| Cell::default()).collect();
         let names = ResolverKind::Graph(GraphNames {
             names: declared.iter().cloned().collect(),
             regs: var_regs.iter().copied().collect(),
@@ -1868,18 +1897,45 @@ impl<'a> Lowerer<'a> {
         }
         let scan = graph.operator(graph.single_input(id)?)?;
         let strict = self.mode == EvaluationMode::Strict;
-        let Some(grouped) = graph_lower::grouped_graph_match(scan, op, strict) else {
-            return Ok(None);
-        };
+        let grouped = graph_lower::grouped_graph_match(scan, op, strict);
+        Ok(self.lower_grouped_next(grouped).map(Box::new))
+    }
+
+    /// Lower the graph match of `grouped` next, in place of the one it was rewritten from.
+    /// Returns the weight of its rows, or `None` if nothing was rewritten.
+    fn lower_grouped_next(&mut self, grouped: Option<GroupedScan>) -> Option<ValueExpr> {
+        let grouped = grouped?;
         let BindingsOp::Scan(partiql_logical::Scan {
             expr: ValueExpr::GraphMatch(table),
             ..
         }) = &grouped.scan
         else {
-            return Ok(None);
+            return None;
         };
         self.group_next = Some((table.as_ref().clone(), grouped.match_group));
-        Ok(Some(Box::new(grouped.weight)))
+        Some(grouped.weight)
+    }
+
+    /// If the plan of an `EXISTS`, with top operator `top`, reads only one element of each row of a
+    /// graph match, lower the graph match next as one that gives a row per element.
+    fn distinct_graph_match(&mut self, graph: &PlanGraph<'_>, top: OpId) -> Result<()> {
+        let mut exprs: Vec<&ValueExpr> = vec![];
+        match graph.operator(top)? {
+            BindingsOp::Project(project) => exprs.extend(project.exprs.iter().map(|(_, e)| e)),
+            BindingsOp::ProjectValue(value) => exprs.push(&value.expr),
+            _ => return Ok(()),
+        }
+        let filter = graph.single_input(top)?;
+        let BindingsOp::Filter(condition) = graph.operator(filter)? else {
+            return Ok(());
+        };
+        exprs.push(&condition.expr);
+        let scan = graph.operator(graph.single_input(filter)?)?;
+        let strict = self.mode == EvaluationMode::Strict;
+        let grouped = graph_lower::distinct_graph_match(scan, exprs, strict);
+        // An EXISTS does not count rows, so it needs no weight. `lower_op` checks that a scan took it.
+        self.lower_grouped_next(grouped);
+        Ok(())
     }
 
     /// GROUP BY `group` (operator `id`) over a scan of a `GRAPH_TABLE` whose rows it only
@@ -2082,7 +2138,11 @@ impl<'a> Lowerer<'a> {
         let further = self.scopes.len().checked_sub(2);
         // Whether this subquery reads further out, apart from what was read before it
         let read_before = further.map(|at| self.scopes[at].correlated.replace(false));
-        let lowered = self.lower_op(&graph, top, &mut CompileContext::new());
+        let grouped = match reader {
+            Reader::Exists => self.distinct_graph_match(&graph, top),
+            _ => Ok(()),
+        };
+        let lowered = grouped.and_then(|()| self.lower_op(&graph, top, &mut CompileContext::new()));
         self.batch_joins = batch_joins;
         self.reach_scans.pop();
         let scope = self.scopes.pop().expect("pushed above");
@@ -2970,17 +3030,21 @@ enum ResolverKind {
 struct GraphNames {
     names: Rc<[String]>,
     regs: Rc<[SlotId]>,
-    /// Set for each variable an expression reads by name.
-    read: Rc<[Cell<bool>]>,
+    /// How the expressions read each variable.
+    read: Rc<[Cell<VarRead>]>,
 }
 
 impl GraphNames {
     /// The register of the variable `name`, matched as `partiql-eval` matches it: the first
     /// declared variable the name matches.
     fn resolve(&self, name: &BindingsName<'_>) -> Option<SlotId> {
-        let i = self.names.iter().position(|n| field_matches(name, n))?;
-        self.read[i].set(true);
+        let i = self.position(name)?;
+        self.read[i].set(VarRead::Payload);
         Some(self.regs[i])
+    }
+
+    fn position(&self, name: &BindingsName<'_>) -> Option<usize> {
+        self.names.iter().position(|n| field_matches(name, n))
     }
 }
 
@@ -3041,9 +3105,21 @@ impl SlotResolver for ResolverKind {
     }
     fn is_graph_var(&self, name: &BindingsName<'_>) -> bool {
         match self {
-            ResolverKind::Graph(g) => g.names.iter().any(|n| field_matches(name, n)),
+            ResolverKind::Graph(g) => g.position(name).is_some(),
             _ => false,
         }
+    }
+    fn graph_element(&self, name: &BindingsName<'_>) -> Option<GraphElementVar> {
+        let ResolverKind::Graph(g) = self else {
+            return None;
+        };
+        let index = g.position(name)?;
+        g.read[index].set(g.read[index].get().max(VarRead::Properties));
+        Some(GraphElementVar {
+            name: g.names[index].clone(),
+            index,
+            reg: g.regs[index],
+        })
     }
 }
 
@@ -3197,6 +3273,13 @@ impl SlotResolver for ScopedResolver<'_> {
             .rev()
             .find(|scope| answers(&scope.resolver))
             .is_some_and(|scope| scope.resolver.is_graph_var(name))
+    }
+    fn graph_element(&self, name: &BindingsName<'_>) -> Option<GraphElementVar> {
+        // A subquery reads the variables of a match around it from their registers, which the
+        // match writes, and is run again when they change
+        let element = self.inner.graph_element(name)?;
+        self.inner_read.set(true);
+        Some(element)
     }
 }
 

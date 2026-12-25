@@ -113,7 +113,8 @@ mod tests {
         let one = [ValueRef::I64(1), ValueRef::Null];
         assert!(table.insert(&one, || row(&one)));
         assert!(!table.insert(&[ValueRef::F64(1.0), ValueRef::Null], || unreachable!()));
-        let other = [ValueRef::I64(1), ValueRef::Missing];
+        assert!(!table.insert(&[ValueRef::I64(1), ValueRef::Missing], || unreachable!()));
+        let other = [ValueRef::I64(2), ValueRef::Null];
         assert!(table.insert(&other, || row(&other)));
         assert!(table.insert(&one[..1], || row(&one[..1])));
         table.reset();
