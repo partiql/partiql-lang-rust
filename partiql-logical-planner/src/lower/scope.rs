@@ -31,9 +31,10 @@ pub(super) enum Clause {
     Graph,
     /// The argument of an aggregate.
     AggregateArgument,
-    /// An expression outside a SELECT query: an expression query (e.g. a top-level `1 + 2`), or the
-    /// value of an UPDATE's SET.
+    /// An expression query, e.g. a top-level `1 + 2`.
     Value,
+    /// The value of an UPDATE's SET.
+    Set,
 }
 
 /// What introduced a [`Binding`].
@@ -214,8 +215,9 @@ impl<'s> Cx<'s> {
         }
     }
 
-    /// Where this is, for the error about an aggregate that cannot be here.
-    pub fn aggregate_place(&self) -> String {
+    /// Where this is, for the error about an aggregate that cannot be here. `in_aggregate_clause` is
+    /// whether an enclosing query has this in a clause that can hold its aggregates.
+    pub fn aggregate_place(&self, in_aggregate_clause: bool) -> String {
         let place = match self.clause {
             Clause::From => "FROM",
             Clause::On => "ON",
@@ -228,9 +230,10 @@ impl<'s> Cx<'s> {
             Clause::Graph => "the MATCH or COLUMNS of a graph query",
             Clause::AggregateArgument => "the argument of another aggregate",
             Clause::Value => "an expression outside a SELECT query",
+            Clause::Set => "the SET of an UPDATE",
         };
         match self.clause {
-            Clause::Where | Clause::On if self.scope.parent.is_some() => {
+            Clause::Where | Clause::On if in_aggregate_clause => {
                 format!("the {place} of a subquery, and one over the outer query is not supported there")
             }
             _ => place.to_string(),

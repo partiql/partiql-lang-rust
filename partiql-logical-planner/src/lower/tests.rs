@@ -786,7 +786,7 @@ fn test_dml_forms_that_are_refused() {
         ),
         (
             "UPDATE t SET a = MAX(b)",
-            "the aggregate \"MAX\" is not allowed in an expression outside a SELECT query",
+            "the aggregate \"MAX\" is not allowed in the SET of an UPDATE",
         ),
     ] {
         let message = lower_dml(sql).expect_err(sql);
@@ -1382,6 +1382,21 @@ fn test_an_aggregate_outside_select_having_and_order_by_is_an_error() {
             "SELECT t.a FROM t UNION SELECT u.a FROM u LIMIT SUM(1)",
             "SUM",
             "LIMIT or OFFSET",
+        ),
+        (
+            "SELECT t.a FROM t WHERE t.b IN (SELECT u.b FROM u WHERE SUM(u.b) = 1)",
+            "SUM",
+            "WHERE",
+        ),
+        (
+            "SELECT t.a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = SUM(t.b))",
+            "SUM",
+            "WHERE",
+        ),
+        (
+            "SELECT t.a FROM t GROUP BY t.a HAVING MAX((SELECT u.b FROM u WHERE SUM(u.b) = 1)) = 1",
+            "SUM",
+            "WHERE",
         ),
         // SQL allows this one
         (

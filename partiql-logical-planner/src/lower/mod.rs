@@ -87,6 +87,9 @@ pub(crate) struct Lowerer<'a> {
     agg_ids: u32,
     /// The aggregate calls of the SELECT query being lowered.
     aggs: Vec<AggregateExpression>,
+    /// Whether the subquery being lowered is in a SELECT, HAVING or ORDER BY that can hold an
+    /// aggregate of an enclosing query.
+    in_aggregate_clause: bool,
     /// Errors that do not stop lowering, so several can be reported together.
     errors: Vec<AstTransformError>,
     /// For each `VarRef` that references an element variable of a `GRAPH_TABLE`, the variable's
@@ -116,6 +119,7 @@ impl<'a> Lowerer<'a> {
             fresh_ids: 0,
             agg_ids: 0,
             aggs: vec![],
+            in_aggregate_clause: false,
             errors: vec![],
             graph_element_vars: FxHashMap::default(),
             graph_path_vars: FxHashMap::default(),
@@ -218,7 +222,7 @@ impl<'a> Lowerer<'a> {
             None => BindingsOp::ProjectValue(logical::ProjectValue { expr: position }),
             Some(assignments) => {
                 let mut exprs = vec![("0".to_string(), position)];
-                let cx = Cx::new(&scope, Clause::Value).coerce(true);
+                let cx = Cx::new(&scope, Clause::Set).coerce(true);
                 for (i, assignment) in assignments.iter().enumerate() {
                     let value = self.lower_expr(&assignment.value, cx)?;
                     exprs.push(((i + 1).to_string(), value));

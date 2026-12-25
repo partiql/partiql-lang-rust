@@ -155,7 +155,11 @@ impl Lowerer<'_> {
     }
 
     fn lower_query_expr(&mut self, query: &Query, cx: Cx<'_>) -> Result<ValueExpr> {
-        let subquery = self.lower_subquery(query, cx.scope)?;
+        let outer = self.in_aggregate_clause;
+        self.in_aggregate_clause |= cx.aggregate_scope.is_some();
+        let subquery = self.lower_subquery(query, cx.scope);
+        self.in_aggregate_clause = outer;
+        let subquery = subquery?;
         // In a single-value position a SQL `SELECT` is coerced to its single value (spec section
         // 9.1); `SELECT VALUE` builds a collection.
         Ok(if cx.coerce && is_sql_select(query) {
@@ -542,7 +546,7 @@ impl Lowerer<'_> {
         let Some(scope) = cx.aggregate_scope else {
             return Err(AstTransformError::AggregateNotAllowed {
                 aggregate: quoted(&call.func_name),
-                place: cx.aggregate_place(),
+                place: cx.aggregate_place(self.in_aggregate_clause),
             });
         };
         let arg_cx = Cx {

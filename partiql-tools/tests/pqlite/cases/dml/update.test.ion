@@ -201,7 +201,7 @@
   sql: '''
     UPDATE deep SET n = COUNT(id)
   ''',
-  expect: { error: "is not allowed in an expression outside a SELECT query" }
+  expect: { error: "is not allowed in the SET of an UPDATE" }
 }
 
 {
