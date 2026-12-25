@@ -12,14 +12,14 @@
 //! database and can run on another thread, and no table functions, so `exec()` and `curl()` do
 //! not run twice. A query that reads any of them has no second run.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use partiql_ast::ast;
 use partiql_ast::visit::{Traverse, Visit, Visitor};
 use partiql_ast_passes::error::AstTransformError;
-use partiql_common::catalog::EntryId;
+use partiql_common::catalog::{CatalogId, EntryId};
 use partiql_common::node::NodeId;
 use partiql_graph::{GraphError, DEFAULT_MAX_GRAPH_BINDINGS};
 use partiql_logical::LogicalStatement;
@@ -27,8 +27,8 @@ use partiql_value::{BindingsName, GEdgeId, GNodeId, Value};
 use partiql_vm::source::{CatalogScans, DataSource, DataSourceHandle, ScanId, TableFunctionHandle};
 use partiql_vm::value::VmGraph;
 use partiql_vm::{
-    CompilationCatalog, CompilationContext, EngineError, EvaluationMode, ExecutionCatalog,
-    ExecutionContext, ExecutionResult, PartiQLVM, PlanCompiler, MATCH_ELEMENTS,
+    CompilationCatalog, CompilationContext, CompiledPlan, EngineError, EvaluationMode,
+    ExecutionCatalog, ExecutionContext, ExecutionResult, PartiQLVM, PlanCompiler, MATCH_ELEMENTS,
 };
 
 use crate::catalog::{
@@ -51,6 +51,8 @@ const CATALOG_NAME: &str = "default";
 pub enum NoMatches {
     /// Not a query with a match on this graph in its `FROM` or in a subquery there.
     NoGraphPattern,
+    /// Its patterns on this graph are only in places that the second run does not follow.
+    InSubquery,
     /// It reads a table, another graph or a table function too.
     ReadsMore,
     /// The second run did too much work, or was stopped.
@@ -67,6 +69,8 @@ pub struct Matches {
     /// Whether the query groups or drops rows after matching, so that these are all the matches
     /// behind its rows.
     pub behind: bool,
+    /// Whether the query also has a pattern on this graph that is not in here.
+    pub missed: bool,
     /// Each node once, in the order the rows gave them, with how many steps into its path it
     /// first came.
     pub nodes: Vec<(GNodeId, u32)>,
@@ -76,9 +80,12 @@ pub struct Matches {
 
 /// A query to run a second time for the elements it matched. It holds no database handle.
 pub struct QueryAgain {
+    /// As the user wrote it.
+    statement: ast::AstNode<ast::Statement>,
     /// Usually one. The arms of a UNION, and subqueries that group, run on their own.
     runs: Vec<ast::AstNode<ast::Statement>>,
     behind: bool,
+    missed: bool,
     graph: String,
     names: Names,
     max_match_work: usize,
@@ -149,12 +156,120 @@ fn groups(select: &ast::Select) -> bool {
         || aggregates.found
 }
 
+/// Finds the variables whose value is used as a whole, and not only one attribute of it. The hidden
+/// attributes can change what such a use gives, as in `ORDER BY t` or `t = {'x': 1}`.
+#[derive(Default)]
+struct FindWhole {
+    /// In lowercase.
+    names: HashSet<String>,
+    /// Whether a NATURAL join reads the attributes of every variable.
+    natural: bool,
+    /// Whether a name such as `_1`, which the planner gives an item with none, is used.
+    numbered: bool,
+    /// The parts of paths that name an attribute, or a variable of which a path takes one.
+    parts: HashSet<*const ast::VarRef>,
+}
+
+impl<'ast> Visitor<'ast> for FindWhole {
+    fn enter_path(&mut self, path: &'ast ast::Path) -> Traverse {
+        let named = |step: &ast::PathStep| {
+            matches!(
+                step,
+                ast::PathStep::PathProject(_) | ast::PathStep::PathIndex(_)
+            )
+        };
+        if let (ast::Expr::VarRef(root), Some(true)) = (&*path.root, path.steps.first().map(named))
+        {
+            self.parts.insert(&root.node);
+        }
+        for step in &path.steps {
+            if let ast::PathStep::PathProject(step) = step {
+                if let ast::Expr::VarRef(name) = &*step.index {
+                    self.parts.insert(&name.node);
+                }
+            }
+        }
+        Traverse::Continue
+    }
+
+    fn enter_var_ref(&mut self, name: &'ast ast::VarRef) -> Traverse {
+        let digits = name.name.value.strip_prefix('_');
+        self.numbered |= digits.is_some_and(|d| d.bytes().all(|b| b.is_ascii_digit()));
+        if !self.parts.contains(&std::ptr::from_ref(name)) {
+            self.names.insert(name.name.value.to_lowercase());
+        }
+        Traverse::Continue
+    }
+
+    fn enter_join_spec(&mut self, join: &'ast ast::JoinSpec) -> Traverse {
+        self.natural |= matches!(join, ast::JoinSpec::Natural);
+        Traverse::Continue
+    }
+}
+
+impl FindWhole {
+    /// Looks at what can change which rows `query` gives. `nested` says that its columns can too,
+    /// since another query reads them.
+    fn of(query: &ast::Query, nested: bool) -> FindWhole {
+        let mut whole = FindWhole::default();
+        let ast::QuerySet::Select(select) = &query.set.node else {
+            return whole;
+        };
+        let select = &select.node;
+        let _ = select.from.visit(&mut whole);
+        let _ = select.from_let.visit(&mut whole);
+        let _ = select.where_clause.visit(&mut whole);
+        // The second run has no groups and so no order of them
+        if !groups(select) {
+            let _ = query.order_by.visit(&mut whole);
+            if nested || query.order_by.is_some() {
+                let _ = select.project.visit(&mut whole);
+            }
+        }
+        whole
+    }
+
+    fn has(&self, variable: Option<&ast::SymbolPrimitive>) -> bool {
+        self.natural
+            || match variable {
+                Some(variable) => self.names.contains(&variable.value.to_lowercase()),
+                // The second run gives it another name
+                None => self.numbered,
+            }
+    }
+}
+
+/// Whether `matched` is on the property graph `graph`.
+fn is_on(matched: &ast::GraphMatch, graph: &str) -> bool {
+    match &*matched.expr {
+        ast::Expr::VarRef(name) => {
+            canonical_name(&binding(&name.node.name)).as_deref() == Some(graph)
+        }
+        _ => false,
+    }
+}
+
+/// Counts the matches on a graph, wherever they are.
+struct CountMatches<'a> {
+    graph: &'a str,
+    count: usize,
+}
+
+impl<'ast> Visitor<'ast> for CountMatches<'_> {
+    fn enter_graph_match(&mut self, matched: &'ast ast::GraphMatch) -> Traverse {
+        self.count += usize::from(is_on(matched, self.graph));
+        Traverse::Continue
+    }
+}
+
 /// Rewrites a query into the ones that give the elements of its matches on `graph`.
 struct Rewrite<'a> {
     graph: &'a str,
     ids: NewIds,
     runs: Vec<ast::Query>,
     behind: bool,
+    /// How many matches the runs give the elements of.
+    matches: usize,
 }
 
 impl Rewrite<'_> {
@@ -175,26 +290,30 @@ impl Rewrite<'_> {
 
     /// Adds to `found` what gives the elements of each match in `source`, and names the items that
     /// have no name. `first` says that no variable is in scope of `source`.
-    fn source(&mut self, source: &mut ast::FromSource, first: bool, found: &mut Vec<ast::Expr>) {
+    fn source(
+        &mut self,
+        source: &mut ast::FromSource,
+        first: bool,
+        whole: &FindWhole,
+        found: &mut Vec<ast::Expr>,
+    ) {
         match source {
             ast::FromSource::Join(join) => {
-                self.source(&mut join.node.left, first, found);
-                self.source(&mut join.node.right, false, found);
+                self.source(&mut join.node.left, first, whole, found);
+                self.source(&mut join.node.right, false, whole, found);
             }
             ast::FromSource::FromLet(from) => {
                 let from = &mut from.node;
+                let whole = whole.has(from.as_alias.as_ref());
                 let fields = match &mut *from.expr {
-                    ast::Expr::GraphMatch(matched) => match &*matched.node.expr {
-                        ast::Expr::VarRef(name)
-                            if canonical_name(&binding(&name.node.name)).as_deref()
-                                == Some(self.graph) =>
-                        {
-                            vec![MATCH_ELEMENTS.to_string()]
-                        }
-                        _ => Vec::new(),
-                    },
+                    ast::Expr::GraphMatch(matched)
+                        if !whole && is_on(&matched.node, self.graph) =>
+                    {
+                        self.matches += 1;
+                        vec![MATCH_ELEMENTS.to_string()]
+                    }
                     ast::Expr::Query(query) if from.kind == ast::FromLetKind::Scan => {
-                        let columns = self.subquery(&mut query.node, first);
+                        let columns = self.subquery(&mut query.node, first, whole);
                         (0..columns).map(|i| format!("{HIDDEN}{i}")).collect()
                     }
                     _ => Vec::new(),
@@ -214,10 +333,15 @@ impl Rewrite<'_> {
     }
 
     /// The elements of each match in the `FROM` of `select`.
-    fn elements(&mut self, select: &mut ast::Select, first: bool) -> Vec<ast::Expr> {
+    fn elements(
+        &mut self,
+        select: &mut ast::Select,
+        first: bool,
+        whole: &FindWhole,
+    ) -> Vec<ast::Expr> {
         let mut found = Vec::new();
         if let Some(from) = &mut select.from {
-            self.source(&mut from.node.source, first, &mut found);
+            self.source(&mut from.node.source, first, whole, &mut found);
         }
         found
     }
@@ -238,17 +362,19 @@ impl Rewrite<'_> {
 
     /// Gives the rows of a subquery in `FROM` the elements of its matches, in as many columns as
     /// this returns. The rows that the outer query drops then drop their elements. Rows that
-    /// cannot have them, such as groups, get none. Such a subquery runs alone instead, if it is
-    /// `first` and so reads no variable of the outer query.
-    fn subquery(&mut self, query: &mut ast::Query, first: bool) -> usize {
+    /// cannot have them, such as groups, get none, and neither do those that the outer query uses
+    /// as a `whole`. Such a subquery runs alone instead, if it is `first` and so reads no variable
+    /// of the outer query.
+    fn subquery(&mut self, query: &mut ast::Query, first: bool, whole: bool) -> usize {
+        let inner = FindWhole::of(query, true);
         if let ast::QuerySet::Select(select) = &mut query.set.node {
             let select = &mut select.node;
             let is_list = matches!(
                 select.project.node.kind,
                 ast::ProjectionKind::ProjectList(_)
             );
-            if is_list && !groups(select) {
-                let found = self.elements(select, first);
+            if is_list && !whole && !groups(select) {
+                let found = self.elements(select, first, &inner);
                 let columns = found.len();
                 if let ast::ProjectionKind::ProjectList(items) = &mut select.project.node.kind {
                     self.add_columns(items, found);
@@ -266,14 +392,13 @@ impl Rewrite<'_> {
 
     /// Adds the runs for `query`, which reads no variable from outside it.
     fn query(&mut self, mut query: ast::Query) {
+        let whole = FindWhole::of(&query, false);
         let select = match &mut query.set.node {
             ast::QuerySet::Select(select) => &mut select.node,
             ast::QuerySet::BagOp(op) => {
                 let op = &op.node;
-                let all = matches!(
-                    op.bag_op,
-                    ast::BagOperator::Union | ast::BagOperator::OuterUnion
-                ) && op.setq == Some(ast::SetQuantifier::All)
+                let all = op.bag_op == ast::BagOperator::OuterUnion
+                    && op.setq == Some(ast::SetQuantifier::All)
                     && query.limit_offset.is_none();
                 let runs = self.runs.len();
                 self.query(op.lhs.node.clone());
@@ -283,7 +408,7 @@ impl Rewrite<'_> {
             }
             _ => return,
         };
-        let found = self.elements(select, true);
+        let found = self.elements(select, true, &whole);
         if found.is_empty() {
             return;
         }
@@ -331,10 +456,16 @@ impl QueryAgain {
             ids: NewIds(u32::MAX),
             runs: Vec::new(),
             behind: false,
+            matches: 0,
         };
         rewrite.query(top.query.node.clone());
+        let mut all = CountMatches { graph, count: 0 };
+        let _ = statement.visit(&mut all);
         if rewrite.runs.is_empty() {
-            return Err(NoMatches::NoGraphPattern);
+            return Err(match all.count {
+                0 => NoMatches::NoGraphPattern,
+                _ => NoMatches::InSubquery,
+            });
         }
         let run = |query| {
             let mut top = top.clone();
@@ -345,9 +476,12 @@ impl QueryAgain {
             }
         };
         let behind = rewrite.behind;
+        let runs = rewrite.runs.into_iter().map(run).collect();
         Ok(QueryAgain {
-            runs: rewrite.runs.into_iter().map(run).collect(),
+            runs,
+            statement: statement.clone(),
             behind,
+            missed: all.count > rewrite.matches,
             graph: graph.to_string(),
             names,
             // Without its LIMIT or its counting a query can do far more than the user's run did
@@ -366,22 +500,26 @@ impl QueryAgain {
             edges: vec![false; topology.edge_count()],
             matches: Matches {
                 behind: self.behind,
+                missed: self.missed,
                 ..Matches::default()
             },
         };
+        // The runs leave out what has no pattern, and it can read more too
+        self.compile(&self.statement, graph)?;
         for statement in &self.runs {
+            if stop() {
+                return Err(NoMatches::TooMuch);
+            }
             self.run_one(statement, graph, stop, &mut seen)?;
         }
         Ok(seen.matches)
     }
 
-    fn run_one(
+    fn compile(
         &self,
         statement: &ast::AstNode<ast::Statement>,
         graph: &Arc<VmGraph>,
-        stop: &dyn Fn() -> bool,
-        seen: &mut Seen,
-    ) -> Result<(), NoMatches> {
+    ) -> Result<(CompiledPlan, OneGraphScans, CatalogId), NoMatches> {
         let plan = match lower_statement(&self.names, statement) {
             Ok(LogicalStatement::Query(plan)) => plan,
             Ok(_) => return Err(NoMatches::Failed),
@@ -407,19 +545,30 @@ impl QueryAgain {
         if one.reads_more.load(Ordering::Relaxed) {
             return Err(NoMatches::ReadsMore);
         }
-        let failed = |e: EngineError| match e {
-            EngineError::Graph(GraphError::LimitExceeded { .. }) => NoMatches::TooMuch,
-            _ => NoMatches::Failed,
-        };
-        let compiled = compiled.map_err(failed)?;
-        let mut context = ExecutionContext::new()
-            .with_max_graph_bindings(self.max_match_work)
-            .with_match_elements();
+        let compiled = compiled.map_err(|_| NoMatches::Failed)?;
         let mut scans = OneGraphScans {
             graph: one,
             scans: HashMap::new(),
         };
         scans.prepare(&compiled.scans_for_catalog(id));
+        Ok((compiled, scans, id))
+    }
+
+    fn run_one(
+        &self,
+        statement: &ast::AstNode<ast::Statement>,
+        graph: &Arc<VmGraph>,
+        stop: &dyn Fn() -> bool,
+        seen: &mut Seen,
+    ) -> Result<(), NoMatches> {
+        let (compiled, scans, id) = self.compile(statement, graph)?;
+        let failed = |e: EngineError| match e {
+            EngineError::Graph(GraphError::LimitExceeded { .. }) => NoMatches::TooMuch,
+            _ => NoMatches::Failed,
+        };
+        let mut context = ExecutionContext::new()
+            .with_max_graph_bindings(self.max_match_work)
+            .with_match_elements();
         context.add_catalog(id, Box::new(scans));
 
         let mut vm = PartiQLVM::new(compiled, &context).map_err(failed)?;
@@ -688,6 +837,12 @@ mod tests {
                  AS r) AS t, (g MATCH (b WHERE b.id = 'c')) AS s WHERE t.x = 'd'",
                 "41 a0 c0 d1",
             ),
+            // One of two subqueries has no name
+            (
+                "SELECT t.x FROM (SELECT r.b.id AS x FROM (g MATCH (a)-[]->(b)) AS r) AS t, \
+                 (SELECT r.a.id AS y FROM (g MATCH (a WHERE a.id = 'c')) AS r) WHERE t.x = 'b'",
+                "11 a0 b1 c0",
+            ),
             (
                 "SELECT r.a.id FROM (g MATCH (a WHERE a.id = 'a')) AS r OUTER UNION ALL \
                  SELECT r.a.id FROM (g MATCH (a WHERE a.id = 'c')) AS r",
@@ -749,6 +904,9 @@ mod tests {
             format!("SELECT r.a.id {from} WHERE r.a.id IN (SELECT VALUE t.id FROM other AS t)"),
             format!("SELECT r.a.id {from}, (h MATCH (b)) AS s"),
             format!("SELECT r.a.id {from}, mem(1, 1) AS t"),
+            format!("SELECT r.a.id {from} OUTER UNION SELECT t.id FROM other AS t"),
+            format!("SELECT r.a.id {from} OUTER UNION ALL SELECT t.id FROM other AS t"),
+            format!("SELECT t.n FROM (SELECT COUNT(*) AS n {from}) AS t, other AS o"),
         ] {
             assert_eq!(
                 matches(&session, &query),
@@ -768,7 +926,6 @@ mod tests {
             "SELECT r.b FROM (h MATCH (b)) AS r",
             "INSERT INTO other SELECT * FROM << {'id': 'b'} >> AS x",
             "1 + 1",
-            "SELECT t.id FROM other AS t WHERE EXISTS (SELECT 1 FROM (g MATCH (a)) AS r)",
         ] {
             assert_eq!(
                 matches(&session, query),
@@ -780,6 +937,50 @@ mod tests {
         let mut session = session;
         session.set_max_match_work(1).unwrap();
         assert_eq!(matches(&session, limited), Err(NoMatches::TooMuch));
+    }
+
+    /// A pattern that the second run does not follow is said to be missing.
+    #[test]
+    fn a_pattern_that_is_not_shown_is_said_to_be() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = open(dir.path());
+        for query in [
+            "SELECT t.id FROM other AS t WHERE EXISTS (SELECT 1 FROM (g MATCH (a)) AS r)",
+            "SELECT r.a.id FROM (g MATCH (a)) AS r ORDER BY r LIMIT 1",
+        ] {
+            assert_eq!(
+                matches(&session, query),
+                Err(NoMatches::InSubquery),
+                "{query}"
+            );
+        }
+        let beside = "SELECT r.a.id, t.n FROM (g MATCH (a WHERE a.id = 'a')) AS r, \
+                      (SELECT COUNT(*) AS n FROM (g MATCH (b)-[]->(c)) AS s) AS t";
+        assert_eq!(shown(&session, beside), "a0");
+        assert!(matches(&session, beside).unwrap().missed);
+    }
+
+    /// Hidden columns never change which rows a query gives: a subquery whose rows are used as a
+    /// whole gets none.
+    #[test]
+    fn rows_used_as_a_whole_get_no_hidden_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = open(dir.path());
+        let from = "FROM (SELECT r.b.id AS x FROM (g MATCH (a)-[]->(b)) AS r) AS t";
+        for rest in [
+            "ORDER BY t LIMIT 1",
+            "WHERE t <> {'x': 'b'} LIMIT 1",
+            "WHERE T IN << {'x': 'c'} >>",
+        ] {
+            let query = format!("SELECT t.x {from} {rest}");
+            let found = matches(&session, &query).unwrap();
+            assert_eq!((found.edges.len(), found.behind), (4, true), "{query}");
+        }
+        let numbered = "SELECT _1.x FROM (SELECT r.b.id AS x FROM (g MATCH (a)-[]->(b)) AS r), \
+                        << 1 >> AS o WHERE _1.x = 'c'";
+        assert!(matches(&session, numbered).unwrap().behind);
+        let one = format!("SELECT t.x {from} WHERE t.x = 'c' ORDER BY t.x");
+        assert!(!matches(&session, &one).unwrap().behind);
     }
 
     /// Only a table function the planner does not know means that the query reads more.

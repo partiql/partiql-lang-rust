@@ -227,7 +227,7 @@ struct Slot {
 
 impl Slot {
     /// A place for `stream`. When there is none left, the oldest connection without the token makes
-    /// room, so a client that does not know it cannot keep the page from the user.
+    /// room, so idle clients that do not know it cannot keep the page from the user.
     fn take(shared: &Arc<Shared>, stream: &TcpStream) -> Option<Slot> {
         let stream = stream.try_clone().ok()?;
         let mut connections = shared.connections();

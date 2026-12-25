@@ -662,7 +662,7 @@ function tell(next, added) {
   document.querySelector('footer').hidden = !s && !next.note;
   $('query').hidden = $('result').hidden = $('times').hidden = !s;
   $('error').hidden = !s?.error;
-  $('note').textContent = [m?.behind ? 'Every match is lit, before grouping, LIMIT or an outer query drops any.' : '', next.note || ''].filter(Boolean).join(' ');
+  $('note').textContent = [m?.behind ? 'All matches are lit, including ones that grouping, DISTINCT, LIMIT or an outer query left out.' : '', next.note || ''].filter(Boolean).join(' ');
   $('note').hidden = !$('note').textContent;
   if (!s) return;
   $('query').textContent = s.text;

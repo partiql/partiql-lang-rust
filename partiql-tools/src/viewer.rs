@@ -33,9 +33,9 @@ use crate::session::{
 };
 
 /// The rows that the tables of the graph may have together for the shell to build it again after a
-/// write, which the prompt waits for. Building one of that many small rows took about 0.15 s on a
-/// busy laptop.
-const REBUILD_ROWS: u64 = 100_000;
+/// write, which the prompt waits for. Building one of that many small rows took about 0.07 s on a
+/// busy laptop, and about 0.5 s when a property is an expression.
+const REBUILD_ROWS: u64 = 250_000;
 /// A query that ran for longer is not run again to find its matches, and the second run ends at
 /// the first row after this long.
 const MAX_AGAIN: Duration = Duration::from_secs(5);
@@ -45,6 +45,7 @@ const VIEW_STACK: usize = 8 << 20;
 const MAX_SHOWN_TEXT: usize = 4096;
 
 const BEHIND_TABLES: &str = "Enter .graph to draw the graph as its tables are now.";
+const MISSED: &str = "A pattern in a subquery here is not shown.";
 const TOO_MUCH: &str = "This query does too much to run again for its matches.";
 
 /// How a statement ended.
@@ -246,10 +247,13 @@ impl Viewer {
             },
         };
         let is_query = matches!(ran.statement.node, Statement::Query(_));
+        let mut reads_graph = false;
         let again = match (&ran.result, &self.name, &graph) {
             (Ok((_, timing)), Some(name), Seen::Graph(_)) => {
                 // Before the time, so that a slow query on other data gets the right note
-                match session.query_again(ran.statement, name) {
+                let again = session.query_again(ran.statement, name);
+                reads_graph = !matches!(again, Err(NoMatches::NoGraphPattern));
+                match again {
                     Ok(_) if timing.exec > MAX_AGAIN => Err(Some(TOO_MUCH)),
                     Ok(again) => Ok(again),
                     Err(why) => Err(is_query.then(|| note_of(why))),
@@ -257,7 +261,6 @@ impl Viewer {
             }
             _ => Err(None),
         };
-        let reads_graph = matches!(again, Ok(_) | Err(Some(TOO_MUCH)));
         let built = match ran.graphs {
             (_, 1..) => Some(true),
             (1.., _) => Some(false),
@@ -313,6 +316,7 @@ fn note_of(why: NoMatches) -> &'static str {
         NoMatches::ReadsMore => {
             "This query also reads something else, so its matches are not shown."
         }
+        NoMatches::InSubquery => "This query uses its pattern in a way that is not shown here.",
         NoMatches::TooMuch => TOO_MUCH,
         NoMatches::Failed => "The matches could not be shown.",
     }
@@ -388,11 +392,16 @@ impl Board {
             (Some(drawn), Some(name)) => {
                 match report.again {
                     Ok(again) => match run_again(&again, &drawn.graph, stale) {
-                        // A hidden column can change what a query gives, as in `t = {'x': 1}`
+                        // Not the rows that the user got
                         Ok(found) if !found.behind && rows != Some(found.rows as u64) => {
                             note.get_or_insert(note_of(NoMatches::Failed).to_string());
                         }
-                        Ok(found) => matches = Some(found),
+                        Ok(found) => {
+                            if found.missed {
+                                note.get_or_insert(MISSED.to_string());
+                            }
+                            matches = Some(found);
+                        }
                         Err(why) => {
                             note.get_or_insert(note_of(why).to_string());
                         }
@@ -644,16 +653,18 @@ mod tests {
         );
         assert!(!has(at(&none, &["statement"]), "built"));
 
-        // The second run gives other rows, since `t` has a hidden column there
-        let whole = "SELECT t.x FROM (SELECT r.b.id AS x FROM (g MATCH (a)-[]->(b)) AS r) AS t \
-                     WHERE t = {'x': 2}";
-        let unknown = after(&session, &mut viewer, &mut board, whole);
-        assert_eq!(int(&unknown, &["statement", "rows"]), 1);
-        assert_eq!(
-            string(&unknown, &["note"]),
-            "The matches could not be shown."
+        let beside = "SELECT r.a.id, t.n FROM (g MATCH (a)) AS r, \
+                      (SELECT COUNT(*) AS n FROM (g MATCH (b)) AS s) AS t";
+        let part = after(&session, &mut viewer, &mut board, beside);
+        assert_eq!(int(&part, &["matched", "nodes"]), 3);
+        assert_eq!(string(&part, &["note"]), MISSED);
+        // The text ends before a character that does not fit
+        let long = format!("SELECT '{}' AS x FROM n AS n", "é".repeat(MAX_SHOWN_TEXT));
+        let long = string(
+            &after(&session, &mut viewer, &mut board, &long),
+            &["statement", "text"],
         );
-        assert!(!has(&unknown, "matched"));
+        assert!(long.ends_with("é…") && long.len() <= MAX_SHOWN_TEXT + "…".len());
 
         let failed = after(&session, &mut viewer, &mut board, "SELECT * FROM ghost");
         assert!(string(&failed, &["statement", "error"]).contains("ghost"));
@@ -863,6 +874,10 @@ mod tests {
             !has(at(&other, &["statement"]), "built"),
             "it built h, not g"
         );
+        let within =
+            "SELECT 1 AS x FROM << 1 >> AS o WHERE EXISTS (SELECT 1 AS y FROM (g MATCH (a)) AS r)";
+        let within = after(&session, &mut viewer, &mut board, within);
+        assert!(has(at(&within, &["statement"]), "built"), "it read g");
         assert_eq!(viewer.name(), Some("g"), "it stays on its graph");
         assert_eq!(error(None), "name one of the property graphs: \"g\", \"h\"");
         assert_eq!(
