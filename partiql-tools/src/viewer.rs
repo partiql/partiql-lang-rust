@@ -30,7 +30,7 @@ use self::server::{Elements, Publisher, Server};
 use crate::session::{GraphNow, Matches, NoMatches, PqliteSession, QueryAgain, StatementTiming};
 
 /// The rows that the tables of the graph may have together for the shell to build it again after a
-/// write. Building it takes about 10 ms per 1,000 rows in the worst case seen.
+/// write. Building one of that many small rows took about 30 ms on a laptop.
 const REBUILD_ROWS: u64 = 20_000;
 /// A query that ran for longer is not run again to find its matches, since it cannot be stopped.
 const MAX_AGAIN: Duration = Duration::from_secs(5);
