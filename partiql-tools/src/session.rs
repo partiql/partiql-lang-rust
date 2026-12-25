@@ -24,6 +24,7 @@ mod suggest;
 mod syntax_error;
 pub(crate) mod value;
 
+use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
@@ -208,9 +209,12 @@ impl Default for GraphSettings {
 
 /// A stateful pqlite session: an optionally-open database plus debug and graph settings.
 ///
-/// Use all sessions of one database file from one thread at a time, and the rows of their queries
-/// too. Two threads at once can get the rows of the wrong table. Other processes are no problem.
+/// A database file is used from one thread: a session and its queries stay on the thread that opened
+/// it, and while it is open no other thread of the process can open the same file. To use a database
+/// from several threads, keep it on one and send that one the work. Another process can use it too.
 pub struct PqliteSession {
+    /// Neither `Send` nor `Sync`: see [`HeedDB`].
+    _one_thread: PhantomData<*const ()>,
     db: Option<Arc<HeedDB>>,
     debug: DebugFlags,
     graphs: GraphSettings,
@@ -241,6 +245,7 @@ impl PqliteSession {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let db = bootstrap::open_and_bootstrap(db_path, max_db_bytes)?;
         Ok(PqliteSession {
+            _one_thread: PhantomData,
             db: Some(db),
             debug,
             graphs: GraphSettings::default(),
@@ -250,6 +255,7 @@ impl PqliteSession {
     /// A session with no database (lazy-open): only db-free queries succeed.
     pub fn open_without_db(debug: DebugFlags) -> Self {
         PqliteSession {
+            _one_thread: PhantomData,
             db: None,
             debug,
             graphs: GraphSettings::default(),
@@ -349,6 +355,21 @@ impl PqliteSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing that a user gets and that holds a transaction can go to another thread. If one of these types could, the
+    /// compiler would find two `HERE`s for it.
+    #[test]
+    fn what_holds_a_transaction_stays_on_its_thread() {
+        trait OneThread<A> {
+            const HERE: () = ();
+        }
+        impl<T> OneThread<()> for T {}
+        impl<T: Send> OneThread<u8> for T {}
+        let () = <PqliteSession as OneThread<_>>::HERE;
+        let () = <QueryHandle as OneThread<_>>::HERE;
+        let () = <RunOutcome as OneThread<_>>::HERE;
+        let () = <crate::storage::TableWriter<'_> as OneThread<_>>::HERE;
+    }
 
     /// A budget may be lowered, or raised up to the cap, and one above the cap is refused.
     #[test]
