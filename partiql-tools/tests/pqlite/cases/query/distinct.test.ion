@@ -1,5 +1,5 @@
 // SELECT DISTINCT, DISTINCT aggregates, and GROUP BY: values are told apart by `eqg`, under
-// which numbers are equal by value whatever their type, and NULL and MISSING are apart.
+// which numbers are equal by value whatever their type, and NULL and MISSING are one value.
 '''
   CREATE TABLE items;
   INSERT INTO items SELECT * FROM <<
@@ -35,8 +35,8 @@
   ] }
 }
 
-// A whole row: tuples in any attribute order, bags in any element order, and MISSING (no
-// attribute) apart from NULL
+// A whole row: tuples in any attribute order, bags in any element order, and NULL and
+// MISSING as one value
 {
   sql: '''
     SELECT DISTINCT VALUE x
@@ -49,7 +49,6 @@
     [1, 2],
     [2, 1],
     null,
-    $missing::null,
     {}
   ]
 }

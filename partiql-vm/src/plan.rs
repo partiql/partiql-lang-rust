@@ -852,7 +852,7 @@ impl<'vm> QueryIterator<'vm> {
             group,
         } = inst
         else {
-            return Ok(());
+            return Err(EngineError::IllegalState("not a SorterInsert".to_string()));
         };
         let sorter = match self.vm.sorters.get_mut(*sorter_id as usize) {
             Some(Some(s)) => s,
