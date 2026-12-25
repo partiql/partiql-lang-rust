@@ -995,6 +995,9 @@ mod tests {
              GROUP BY r.b.id AS x HAVING COUNT(*) > 0 ORDER BY n LIMIT 1",
             "SELECT t.n FROM (SELECT COUNT(*) AS n FROM (g MATCH (a WHERE a.id = 'a')-[]->(b)) AS r) \
              AS t WHERE t.n > 9",
+            "SELECT t.n FROM (SELECT COUNT(*) AS n FROM (g MATCH (a WHERE a.id = 'a')-[]->(b)) AS r \
+             GROUP BY r AS k) AS t",
+            "SELECT t.b.id FROM (SELECT VALUE r FROM (g MATCH (a WHERE a.id = 'a')-[]->(b)) AS r) AS t",
             // SELECT * has no list to add the elements to
             "SELECT t.b.id FROM (SELECT * FROM (g MATCH (a WHERE a.id = 'a')-[]->(b)) AS r) AS t \
              LIMIT 1",
