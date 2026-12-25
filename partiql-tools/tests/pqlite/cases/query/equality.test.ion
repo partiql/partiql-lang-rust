@@ -18,14 +18,14 @@
   expect: { rows: [true, true, true, false, false] }
 }
 
-// Inside a collection NULL equals NULL and MISSING equals MISSING, so the result is never NULL;
+// Inside a collection NULL and MISSING equal themselves and each other, so the result is never NULL;
 // at the top they propagate; values of different types are not equal
 {
   sql: '''
     [[NULL] = [NULL], [MISSING] = [MISSING], [NULL] = [MISSING], [1] = <<1>>, NULL = [1],
      {} = {'a': MISSING}, 1 = 'a', [`a::1`] = [1]]
   ''',
-  expect: { rows: [true, true, false, false, null, true, false, true] }
+  expect: { rows: [true, true, true, false, null, true, false, true] }
 }
 
 {
@@ -63,15 +63,15 @@
   expect: { rows: [true, false, false, true, true, true, true, true, true] }
 }
 
-// Collections order by their `eqg` keys, so <= is < or = nested too: NULL and MISSING are apart
-// (MISSING first); one holding an Ion value the VM has no type for (an int past a decimal's 96
+// Collections order by their `eqg` keys, so <= is < or = nested too: NULL and MISSING are one
+// value; one holding an Ion value the VM has no type for (an int past a decimal's 96
 // bits) doesn't compare
 {
   sql: '''
     [[NULL] = [MISSING], [NULL] <= [MISSING], [MISSING] < [NULL],
      [`170141183460469231731687303715884105727`] <= [1]]
   ''',
-  expect: { rows: [false, false, true, $missing::null] }
+  expect: { rows: [true, true, false, $missing::null] }
 }
 
 // Values of types that don't compare give MISSING (an error in strict mode); BETWEEN is the AND

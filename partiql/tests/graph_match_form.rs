@@ -4,7 +4,7 @@
 
 use partiql_catalog::catalog::PartiqlCatalog;
 use partiql_eval::eval::EvalPlan;
-use partiql_eval::graph_test_support::seed_index_builds;
+use partiql_eval::graph_test_support::{kernel_proof_passes, seed_index_builds};
 use partiql_eval::plan::EvaluationMode;
 use partiql_value::{tuple, EdgeDirection, Graph, GraphBuilder, Value};
 
@@ -154,6 +154,29 @@ fn a_match_form_starts_from_an_index() {
         assert_eq!(rows(plan.execute(&ctx).expect("result").result).len(), 2);
     }
     assert_eq!(seed_index_builds() - before, 1);
+
+    let graph = self::graph(false);
+    let before = seed_index_builds();
+    for _ in 0..3 {
+        let (rows, _) = run(&graph, query, false, true, usize::MAX);
+        assert_eq!(rows.expect("result").len(), 2);
+    }
+    assert_eq!(seed_index_builds() - before, 1);
+}
+
+/// A WHERE that cannot raise an error is proven once for the graph, and tested in place after that.
+#[test]
+fn a_match_form_tests_a_where_in_place() {
+    let query = "SELECT r.a.id AS i FROM (g MATCH (a:A WHERE a.w > 1)) AS r";
+    for vm in [false, true] {
+        let graph = graph(false);
+        let before = kernel_proof_passes();
+        for _ in 0..3 {
+            let (rows, _) = run(&graph, query, false, vm, usize::MAX);
+            assert_eq!(rows.expect("result").len(), 3);
+        }
+        assert_eq!(kernel_proof_passes() - before, 1, "vm {vm}");
+    }
 }
 
 /// The WHERE of an element pattern finds only its own element. Another variable is MISSING there,
@@ -166,6 +189,9 @@ fn a_where_does_not_test_its_element_for_another() {
         "(a) -[e:E]-> (b:A WHERE a.id < 100)",
         "(a) -[e:E WHERE a.w < 100]-> (b)",
         "(\"B\") -[e:E]-> (b WHERE \"B\".id = 4)",
+        // One part of the WHERE reads the element, and the other part does not
+        "(a WHERE a.id = 4 AND b.id = 4) -[e:E]-> (b)",
+        "(a) -[e:E]-> (b WHERE b.id = 4 AND a.id = 4)",
     ] {
         let query = format!("SELECT r.b.id AS i FROM (g MATCH {pattern}) AS r");
         for vm in [false, true] {

@@ -27,6 +27,7 @@ const UNKNOWN_GROUP: &str = "an unknown group";
 /// An evaluator for [`PathPatternMatch`]s over a graph.
 pub struct GraphEvaluator<GT: GraphTypes, G: GraphEngine<GT>> {
     graph: G,
+    ends_only: bool,
     phantom: PhantomData<GT>,
 }
 
@@ -37,8 +38,18 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     pub fn new(graph: G) -> Self {
         Self {
             graph,
+            ends_only: false,
             phantom: PhantomData,
         }
+    }
+
+    /// The same evaluator for a caller that reads no whole path: [`Self::visit_rows`] gives
+    /// `None` for each. A path that the query reads only through its ends
+    /// ([`PathPatternMatch::Reach`]) is then not built, which saves work.
+    #[must_use]
+    pub fn with_ends_only(mut self) -> Self {
+        self.ends_only = true;
+        self
     }
 
     /// Matches `matcher` and returns one tuple per match, from each named variable to its
@@ -105,7 +116,8 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     /// values. It does the same work and stops at the same point. `false` when matching
     /// stopped; the engine has recorded why.
     /// `row` also gets each path pattern's whole path, in pattern order, with the elements that
-    /// no variable names, or `None` when the row has no path for it.
+    /// no variable names. It is `None` when the row has no path for it, and always for an evaluator
+    /// built with [`Self::with_ends_only`].
     pub fn visit_rows<F>(&self, matcher: &PathPatternMatch<StringGraphTypes>, row: F) -> bool
     where
         F: FnMut(
@@ -312,7 +324,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                         continue;
                     };
                     lengths[p] = Some(nodes.tail.len());
-                    whole[p] = Some(nodes);
+                    whole[p] = (!self.ends_only).then_some(nodes);
                     singles.clear();
                     groups.clear();
                     // Sorting the path's names into variables reads each one: charged first.
@@ -372,7 +384,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     debug_assert_eq!(keys[p].len(), nodes.len());
                     elements.extend(nodes.iter());
                     lengths[p] = Some(nodes.tail.len());
-                    whole[p] = Some(nodes);
+                    whole[p] = (!self.ends_only).then_some(nodes);
                 }
             }
             let named: Vec<(&str, GraphElement<'_, GT>)> = firsts
@@ -627,7 +639,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 let program = PathProgram::compile(&group, &self.graph)
                     .map_err(|what| self.graph.invalid_plan(what))?;
                 self.graph.charge(program.size())?;
-                Search::new(&program, &self.graph, different_edges).run_reach()
+                Search::new(&program, &self.graph, different_edges).run_reach(self.ends_only)
             }
             PathPatternMatch::Selective(prefix, group) => {
                 self.eval_selective(prefix, group, different_edges, None)
