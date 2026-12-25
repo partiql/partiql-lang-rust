@@ -346,7 +346,8 @@ fn run(query: &str, graph: Value) -> Value {
 have. They say so, and give their rows in `Permissive` mode only.
 
 The bytecode engine, `partiql-vm`, runs the same queries with the same matcher, so it gives
-the same rows and spends the same graph work. Register the graph as a catalog object that is
+the same rows and spends the same graph work, except in an `EXISTS` or `NOT EXISTS` that it runs
+as a hash join (see [the budget](#the-work-budget)). Register the graph as a catalog object that is
 a single value, and set the budget with `ExecutionContext::with_max_graph_bindings`. pqlite
 runs graph queries this way. Three gaps of the VM that are not about graphs remain:
 
@@ -1228,7 +1229,10 @@ returns `true` for them. To fix it, make the pattern more selective with labels 
 clauses, share variables between path patterns, or raise the budget.
 
 The budget is per query. A `GRAPH_TABLE` in a subquery, or one that reads an earlier `FROM`
-item and runs once per row of it, spends the same budget each time. With a budget of 40, two
+item and runs once per row of it, spends the same budget each time. `partiql-vm` spends less for
+an `EXISTS` or `NOT EXISTS` whose `WHERE` has an equality with the outer row: it runs the subquery
+a few times and keeps the keys, so such a query can finish there and reach the limit in
+`partiql-eval`. With a budget of 40, two
 path patterns of people fit once, giving `<< { 'n': 9 } >>`, but three rows of them do not:
 
 ```sql

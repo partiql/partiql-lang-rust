@@ -328,7 +328,7 @@ impl Default for CompilationContext {
     }
 }
 
-/// The default of [`ExecutionContext::max_join_memory`]: 1 GiB.
+/// The default of [`ExecutionContext::max_join_memory`]: 1 GiB (EXPERIMENTAL).
 pub const DEFAULT_MAX_JOIN_MEMORY: usize = 1 << 30;
 
 /// Registry that maps CatalogIds to ExecutionCatalog instances.
@@ -418,7 +418,8 @@ impl ExecutionContext {
 
     /// The same context, with `bytes` as the most memory that the hash joins of one query may use to keep rows and
     /// keys (EXPERIMENTAL). A query past it still gives the same result, but reads the inner side of a join more
-    /// than once. The limit is split evenly between the joins of the query. The default is
+    /// than once. The limit is split evenly between the joins of the query. It counts an estimate of what
+    /// each row and key takes, not what the allocator holds. The default is
     /// [`DEFAULT_MAX_JOIN_MEMORY`].
     pub fn with_max_join_memory(mut self, bytes: usize) -> Self {
         self.max_join_memory = bytes;

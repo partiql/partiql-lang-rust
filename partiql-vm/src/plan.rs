@@ -6,6 +6,7 @@ use crate::aggregate;
 use crate::arena::{Arena, ArenaMark};
 use crate::builtins::BuiltinFunctions;
 use crate::catalog::ExecutionContext;
+use crate::compare;
 use crate::error::{EngineError, Result};
 use crate::expr::{Coercion, Inst, Program};
 use crate::hash_join::{HashJoin, RowBatch, Use};
@@ -1086,9 +1087,8 @@ impl<'vm> QueryIterator<'vm> {
                     first,
                     target,
                 } => {
-                    let strict = compiled.mode == EvaluationMode::Strict;
                     let reg = &mut regs[*reg as usize];
-                    *reg = match join_run::join_key(*reg, strict, &banks[1]) {
+                    *reg = match compare::eqg_key(*reg, &banks[1]) {
                         Ok(key) => key,
                         Err(e) => return Some(Err(e)),
                     };

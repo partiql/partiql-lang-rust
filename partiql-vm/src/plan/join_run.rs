@@ -7,8 +7,7 @@
 //! outer row runs the subquery as if there were no join, which raises the error where it belongs.
 
 use super::graph_run::{as_static, to_static};
-use super::{EvaluationMode, Exit, QueryIterator};
-use crate::arena::Arena;
+use super::{Exit, QueryIterator};
 use crate::compare::eqg_key;
 use crate::error::{EngineError, Result};
 use crate::hash_join::{equals_nothing, BatchSite, JoinSite, OuterKey, State, Use};
@@ -26,21 +25,6 @@ enum Ran {
     /// It stopped at a key that did not fit.
     Full,
     Failed,
-}
-
-/// The key of `value`, made in `scratch`. In strict mode a MISSING key is an error, as the subquery may
-/// raise one for it.
-pub(super) fn join_key<'a>(
-    value: ValueRef<'a>,
-    strict: bool,
-    scratch: &'a Arena,
-) -> Result<ValueRef<'a>> {
-    match eqg_key(value, scratch)? {
-        ValueRef::Missing if strict => Err(EngineError::StrictModeViolation(
-            "a join key is MISSING".to_string(),
-        )),
-        key => Ok(key),
-    }
 }
 
 impl QueryIterator<'_> {
@@ -169,8 +153,7 @@ impl QueryIterator<'_> {
         site: &JoinSite,
     ) -> OuterKey<ValueRef<'static>> {
         let key = self.call_routine(regs, site.key);
-        let strict = self.vm.compiled.mode == EvaluationMode::Strict;
-        match key.and_then(|key| join_key(key, strict, &self.vm.banks[1])) {
+        match key.and_then(|key| eqg_key(key, &self.vm.banks[1])) {
             Ok(key) if equals_nothing(&key) => OuterKey::Never,
             Ok(key) => OuterKey::Key(to_static(key)),
             Err(_) => OuterKey::Unknown,
@@ -178,7 +161,9 @@ impl QueryIterator<'_> {
     }
 
     /// Run the subquery of `join` for its table. Unless it reads the whole inner side, what it did is
-    /// undone.
+    /// undone, also in the count of graph work, so that a query does not reach its limit earlier than
+    /// without the join. Such a run stops at the limit too, and happens at most twice each time the
+    /// outer query starts: once to fill the table, and once to mark keys.
     fn run_inner(
         &mut self,
         regs: &mut [ValueRef<'static>],

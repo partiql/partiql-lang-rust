@@ -1095,7 +1095,8 @@ mod tests {
         }
     }
 
-    /// A hash join looks a value up by its key's hash, so it must not miss a value that `=` finds.
+    /// A hash join looks a value up by its key's hash, so it must not miss a value
+    /// that `=` finds, nor find another.
     #[test]
     fn equal_values_share_a_key() {
         let arena = Arena::default();
@@ -1125,6 +1126,16 @@ mod tests {
                         "{a:?} = {b:?}"
                     );
                     equal += 1;
+                }
+                // And a key it finds is of an equal value
+                if let (Ok(x), Ok(y)) = (eqg_key(*a, &arena), eqg_key(*b, &arena)) {
+                    if let Ok(ValueRef::Bool(true)) = eq(x, y, &arena) {
+                        let values = eq(*a, *b, &arena);
+                        assert!(
+                            matches!(values, Ok(ValueRef::Bool(true))),
+                            "{a:?} and {b:?}"
+                        );
+                    }
                 }
             }
         }

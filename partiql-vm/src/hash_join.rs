@@ -173,7 +173,7 @@ impl HashJoin {
     }
 }
 
-/// Whether `=` is true of the value `key` and no other.
+/// Whether `key` is `=` to no value.
 pub(crate) fn equals_nothing(key: &ValueRef<'_>) -> bool {
     match key {
         ValueRef::Null | ValueRef::Missing => true,

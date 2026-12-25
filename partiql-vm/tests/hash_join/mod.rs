@@ -242,6 +242,11 @@ fn errors_are_the_same() {
         "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r WHERE 1 / r.v = 1 AND r.k = t.k<end>)",
         "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 / r.v FROM r WHERE r.k = t.k<end>)",
         "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r WHERE r.absent = t.id<end>)",
+        // A key that is MISSING, which is no error in strict mode
+        "SELECT VALUE t.id FROM t WHERE NOT EXISTS (SELECT 1 FROM r WHERE CASE WHEN r.k = 1 THEN MISSING \
+         ELSE r.k END = t.id<end>)",
+        "SELECT VALUE t.id FROM t WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.k = CASE WHEN t.id = 1 \
+         THEN MISSING ELSE t.id END AND r.v = 1<end>)",
         // The outer key fails on some outer row
         "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r WHERE r.k = 4 / (t.id - 3)<end>)",
         "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r WHERE r.k = t.k + 1<end>)",
@@ -382,26 +387,34 @@ fn a_graph_match_inside_gives_the_same() {
 fn the_graph_work_limit_stops_no_earlier() {
     let g = chain(20);
     let tables = [("g", &*g)];
-    let query = NO_EDGE_IN.replace("NOT EXISTS", "EXISTS");
-    let (join, plain) = (joined(&query), unjoined(&query));
-    let (mut further, mut stopped) = (0, 0);
-    for join_memory in LIMITS {
-        for graph_work in (0..2000).step_by(41) {
-            let settings = Settings {
-                graph_work,
-                ..Settings::new(EvaluationMode::Permissive, join_memory)
-            };
-            let (with, ..) = run(&join, &tables, &settings);
-            let (without, ..) = run(&plain, &tables, &settings);
-            assert!(with.rows.starts_with(&without.rows), "{settings:?}");
-            match (&with.error, &without.error) {
-                (None, Some(_)) => further += 1,
-                (with, without) => assert_eq!(with, without),
+    // The second one starts the join again for each `o`, which its inner side reads
+    let once = NO_EDGE_IN.replace("NOT EXISTS", "EXISTS");
+    let again = once.replace("<end>", " AND b.k < o<end>");
+    let again = format!("SELECT VALUE COLL_COUNT({again}) FROM [5, 10, 15] AS o");
+    for query in [once, again] {
+        let (join, plain) = (joined(&query), unjoined(&query));
+        let (mut further, mut stopped) = (0, 0);
+        for join_memory in LIMITS {
+            for graph_work in (0..6000).step_by(83) {
+                let settings = Settings {
+                    graph_work,
+                    ..Settings::new(EvaluationMode::Permissive, join_memory)
+                };
+                let (with, _, is_join) = run(&join, &tables, &settings);
+                let (without, ..) = run(&plain, &tables, &settings);
+                assert!(
+                    is_join && with.rows.starts_with(&without.rows),
+                    "{settings:?}"
+                );
+                match (&with.error, &without.error) {
+                    (None, Some(_)) => further += 1,
+                    (with, without) => assert_eq!(with, without),
+                }
+                stopped += usize::from(with.error.is_some());
             }
-            stopped += usize::from(with.error.is_some());
         }
+        assert!(further > 0 && stopped > 0, "{further} {stopped}");
     }
-    assert!(further > 0 && stopped > 0, "{further} {stopped}");
 }
 
 /// Joins nest as deep as subqueries may, on the stack of a spawned thread.

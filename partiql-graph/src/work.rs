@@ -39,9 +39,10 @@ impl GraphWork {
     }
 
     /// Sets the work spent back to `used`, an earlier [`GraphWork::used`]: for an engine that drops
-    /// the result of some matches and runs them again, so that only the kept run is charged.
+    /// the result of some matches and runs them again, so that only the kept run is charged. It only
+    /// gives work back: a `used` above the work spent changes nothing.
     pub fn restore(&self, used: usize) {
-        self.used.set(used);
+        self.used.set(used.min(self.used.get()));
     }
 
     /// Whether the work has passed the limit.
@@ -72,6 +73,8 @@ mod graph_work_tests {
         assert!(!work.charge(1));
         assert_eq!(work.used(), 11);
         work.restore(4);
+        work.restore(5);
+        assert_eq!(work.used(), 4);
         assert!(!work.exceeded());
         assert!(work.charge(6));
         // A total that does not fit never wraps; under the largest limit, in effect none, it
