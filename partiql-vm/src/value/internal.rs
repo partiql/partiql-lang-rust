@@ -68,7 +68,7 @@ impl<'a> ValueRef<'a> {
                     .fields
                     .iter()
                     .map(|f| TupleField {
-                        name: f.name.as_str(),
+                        name: &f.name,
                         value: ValueRef::from_owned(&f.value, arena),
                     })
                     .collect();
@@ -154,7 +154,7 @@ pub(crate) fn value_ref_to_owned(value: ValueRef<'_>) -> ValueOwned {
                 .fields
                 .iter()
                 .map(|f| TupleFieldOwned {
-                    name: f.name.to_string(),
+                    name: f.name.into(),
                     value: value_ref_to_owned(f.value),
                 })
                 .collect(),
