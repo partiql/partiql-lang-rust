@@ -211,6 +211,15 @@ impl<'s> Cx<'s> {
     pub fn coerce(self, coerce: bool) -> Self {
         Cx { coerce, ..self }
     }
+
+    /// The expression of the first SELECT-list item whose alias is `name`, in ORDER BY.
+    pub fn select_alias(&self, name: &SymbolPrimitive) -> Option<&'s ValueExpr> {
+        self.select_aliases
+            .into_iter()
+            .flatten()
+            .find(|a| names_match(name, &a.alias))
+            .map(|a| &a.expr)
+    }
 }
 
 /// Whether reference `name` matches `binding`: exactly if the reference is quoted, else
@@ -243,7 +252,16 @@ fn global(name: &SymbolPrimitive) -> Result<ValueExpr> {
 }
 
 impl Lowerer<'_> {
+    /// In ORDER BY, a SELECT alias that no visible binding shadows stands for its projected
+    /// expression, and for nothing else: a row where that is `MISSING` does not read an attribute
+    /// of the same name. An alias that is the whole sort key is not shadowed
+    /// ([`Self::lower_sort_key`]).
     pub(super) fn resolve_var(&self, var: &VarRef, cx: &Cx<'_>) -> Result<ValueExpr> {
+        if let Some(expr) = cx.select_alias(&var.name) {
+            if !cx.scope.binds(&var.name) {
+                return Ok(expr.clone());
+            }
+        }
         match self.resolution {
             VarRefResolution::Dynamic => self.resolve_dynamic(var, cx),
             VarRefResolution::Static => self.resolve_static(var, cx),
@@ -295,21 +313,9 @@ impl Lowerer<'_> {
     /// Order (spec section 10; partiql-lang-kotlin's `TypeEnv`): an unqualified name in a FROM
     /// source is a table first, then a visible binding; anywhere else (or with `@`) a visible
     /// binding comes first. Failing both, outside FROM it is an attribute of the single FROM
-    /// binding in scope, else a global. In ORDER BY, a SELECT alias that no binding shadows
-    /// stands for its projected expression.
+    /// binding in scope, else a global.
     fn resolve_static(&self, var: &VarRef, cx: &Cx<'_>) -> Result<ValueExpr> {
         let name = &var.name;
-        if cx.clause == Clause::OrderBy && !cx.scope.binds(name) {
-            let alias = cx
-                .select_aliases
-                .into_iter()
-                .flatten()
-                .find(|a| names_match(name, &a.alias));
-            if let Some(alias) = alias {
-                return Ok(alias.expr.clone());
-            }
-        }
-
         let globals_first = match var.qualifier {
             ScopeQualifier::Unqualified => cx.clause == Clause::From,
             ScopeQualifier::Qualified => false,
@@ -364,23 +370,9 @@ impl Lowerer<'_> {
         let binding = symprim_to_binding(name)?;
         let mut lookups: Vec<ValueExpr> = vec![];
 
-        if let (Clause::OrderBy, Some(aliases)) = (cx.clause, cx.select_aliases) {
-            // A SELECT alias of a projected variable reads that variable.
-            let target = aliases
-                .iter()
-                .find(|a| match name.case {
-                    CaseSensitivity::CaseSensitive => name.value == a.alias,
-                    _ => unicase::eq(name.value.as_str(), a.alias.as_str()),
-                })
-                .and_then(|a| match &a.expr {
-                    ValueExpr::VarRef(target, _) => Some(target.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| binding.clone());
-            lookups.push(ValueExpr::DynamicLookup(Box::new(vec![ValueExpr::VarRef(
-                target,
-                VarRefType::Local,
-            )])));
+        if cx.select_aliases.is_some() {
+            // In ORDER BY, a variable comes before an attribute of another variable.
+            lookups.push(ValueExpr::DynamicLookup(Box::new(vec![local(name)?])));
         }
 
         let locals_first = match var.qualifier {

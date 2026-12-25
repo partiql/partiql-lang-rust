@@ -19,7 +19,7 @@ use partiql_ast::ast::{
     self, BagOpExpr, BagOperator, CaseSensitivity, Expr, FromLet, FromLetKind, FromSource,
     GroupByExpr, GroupingStrategy, Join, JoinKind, JoinSpec, LimitOffsetClause, NullOrderingSpec,
     OrderByExpr, OrderingSpec, PathStep, ProjectItem, Projection, ProjectionKind, Query, QuerySet,
-    Select, SetQuantifier, SymbolPrimitive,
+    ScopeQualifier, Select, SetQuantifier, SymbolPrimitive,
 };
 use partiql_ast_passes::error::{AstTransformError, AstTransformationError};
 use partiql_ast_passes::graph::GraphForm;
@@ -704,12 +704,26 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Lowers a sort key, a single-value context (spec section 9.1). A key that is one name and a
+    /// SELECT alias stands for the projected expression, even where a variable or a GROUP BY key
+    /// has that name: `SELECT e AS a ... ORDER BY a` is `ORDER BY e` (spec, "Use of `SELECT`
+    /// variables in `ORDER BY`"). `@a` still names the variable.
+    fn lower_sort_key(&mut self, key: &Expr, cx: Cx<'_>) -> Result<ValueExpr> {
+        if let Expr::VarRef(var) = key {
+            if var.node.qualifier == ScopeQualifier::Unqualified {
+                if let Some(expr) = cx.select_alias(&var.node.name) {
+                    return Ok(expr.clone());
+                }
+            }
+        }
+        self.lower_expr(key, cx.coerce(true))
+    }
+
     fn lower_order_by(&mut self, order_by: &OrderByExpr, cx: Cx<'_>) -> Result<BindingsOp> {
         let mut specs = Vec::with_capacity(order_by.sort_specs.len());
         for spec in &order_by.sort_specs {
             let spec = &spec.node;
-            // A sort key is a single-value context (spec section 9.1).
-            let expr = self.lower_expr(&spec.expr, cx.coerce(true))?;
+            let expr = self.lower_sort_key(&spec.expr, cx)?;
             let order = match spec.ordering_spec.as_ref().unwrap_or(&OrderingSpec::Asc) {
                 OrderingSpec::Asc => SortSpecOrder::Asc,
                 OrderingSpec::Desc => SortSpecOrder::Desc,
