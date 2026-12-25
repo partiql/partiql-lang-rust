@@ -9,6 +9,7 @@ use partiql_vm::EngineError;
 use crate::common::TABLE_FUNCTIONS;
 use crate::highlight::{classify, Category, Classified};
 use crate::session::engine_error::engine_error;
+use crate::snapshot::Snapshot;
 use crate::storage::HeedDB;
 
 /// The scalar and aggregate functions a user is likely to misspell, among those of the parser and the
@@ -50,14 +51,14 @@ pub(super) fn function(name: &str) -> String {
     }
 }
 
-/// The same for a table or property graph of `db`. A database that cannot be read gives nothing.
-pub(super) fn table_or_graph(db: Option<&HeedDB>, name: &str) -> String {
+/// The same for a table or property graph of `snapshot`. A database that cannot be read gives nothing.
+pub(super) fn table_or_graph(snapshot: Option<&Snapshot>, name: &str) -> String {
     let command = name.to_lowercase();
     if ["exit", "help", "quit"].contains(&command.as_str()) {
         return format!(". The command is .{command}");
     }
-    let names = db.and_then(|db| {
-        let txn = db.read_txn().ok()?;
+    let names = snapshot.and_then(|snapshot| {
+        let (db, txn) = (snapshot.db(), snapshot.txn());
         let mut names = db.list_table_names(&txn).ok()?;
         names.extend(db.list_property_graph_names(&txn).ok()?);
         Some(names)
