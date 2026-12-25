@@ -14,20 +14,21 @@ mod common;
 mod vm_runner;
 
 /// 12 nodes labeled A or B, with two edges from each. With `mixed`, node 3 has no payload,
-/// node 5 no `id`, node 7 a NULL one and node 9 a string one.
+/// node 5 no `id`, node 7 a NULL one, node 9 a string one and node 11 a payload that is a number.
 fn graph(mixed: bool) -> Value {
     let mut g = GraphBuilder::new();
     for i in 0..12i64 {
         let w = (i * 7) % 5;
-        let payload = match i {
+        let payload: Option<Value> = match i {
             3 if mixed => None,
-            5 if mixed => Some(tuple![("w", w)]),
-            7 if mixed => Some(tuple![("id", Value::Null), ("w", w)]),
-            9 if mixed => Some(tuple![("id", "nine"), ("w", w)]),
-            _ => Some(tuple![("id", i), ("w", w)]),
+            5 if mixed => Some(tuple![("w", w)].into()),
+            7 if mixed => Some(tuple![("id", Value::Null), ("w", w)].into()),
+            9 if mixed => Some(tuple![("id", "nine"), ("w", w)].into()),
+            11 if mixed => Some(Value::from(11)),
+            _ => Some(tuple![("id", i), ("w", w)].into()),
         };
         let label = if i % 2 == 0 { "A" } else { "B" };
-        g = g.node(format!("n{i}"), [label], payload.map(Value::from));
+        g = g.node(format!("n{i}"), [label], payload);
     }
     for i in 0..12i64 {
         for (k, to) in [(0, (i * 5 + 1) % 12), (1, (i + 3) % 12)] {
@@ -79,7 +80,7 @@ fn run(graph: &Value, query: &str, strict: bool, vm: bool, limit: usize) -> Outc
 }
 
 /// Patterns that declare `a` and `b`.
-const PATTERNS: [&str; 9] = [
+const PATTERNS: [&str; 10] = [
     "(a WHERE a.id = 4) -[e:E]-> (b)",
     "(a:A WHERE a.id = 4) -[e:E]-> (b)",
     "(a WHERE a.id = 'nine' AND a.w > 0) -[e:E]-> (b)",
@@ -89,6 +90,7 @@ const PATTERNS: [&str; 9] = [
     "TRAIL (a WHERE A.id = 4) -[e:E]->{1,3} (b)",
     "(b) <-[e:E]- (a WHERE a['id'] = 4)",
     "(a WHERE a.id = 4) -[e:E]-> (m), (m) -[f:E]-> (b WHERE b.w = 0)",
+    "(a WHERE a.id = 4) -[e:E]-> (b), (a) -[f:E]-> (m)",
 ];
 
 #[test]
@@ -179,5 +181,37 @@ fn a_variable_hides_a_global_of_its_name() {
         let ctx = CountingContext::new(bindings.clone().into(), usize::MAX);
         let result = plan(query, false).execute(&ctx).expect("result").result;
         assert_eq!(rows(result).len(), 1, "{query}");
+    }
+}
+
+/// In strict mode the same read is an error, which the global does not hide.
+#[test]
+fn a_global_does_not_hide_the_error_of_an_absent_payload() {
+    let node = GraphBuilder::new().node("n", ["A"], None).build();
+    let bindings = tuple![
+        ("g", Value::from(Graph::from(node.expect("graph")))),
+        ("a", Value::from(tuple![("id", 4)])),
+    ];
+    let errors = [
+        "SELECT 1 AS c FROM (g MATCH (a WHERE a.id = 4)) AS r",
+        "SELECT 1 AS c FROM GRAPH_TABLE (g MATCH (a WHERE a.id = 4) COLUMNS (1 AS c)) AS r",
+    ]
+    .map(|query| {
+        let ctx = CountingContext::new(bindings.clone().into(), usize::MAX);
+        let error = plan(query, true).execute(&ctx).expect_err(query);
+        format!("{:?}", error.errors)
+    });
+    assert_eq!(errors[0], errors[1]);
+}
+
+/// A graph match inside the WHERE of an element pattern has names of its own, and reads the
+/// element around it by name.
+#[test]
+fn a_nested_match_reads_the_element_around_it() {
+    let graph = graph(false);
+    let query = "SELECT r.a.id AS i FROM (g MATCH (a WHERE EXISTS((g MATCH (b WHERE a.id = 4 AND b.id = 5))))) AS r";
+    for vm in [false, true] {
+        let (rows, _) = run(&graph, query, false, vm, usize::MAX);
+        assert_eq!(rows, Ok(vec!["{ 'i': 4 }".to_string()]), "vm {vm}");
     }
 }

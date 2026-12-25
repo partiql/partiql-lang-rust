@@ -892,6 +892,14 @@ fn match_form_marks_the_reads_of_its_own_element() {
                 "(a WHERE EXISTS (SELECT 1 FROM <<1>> AS t WHERE a.x = t))",
                 0,
             ),
+            // A read inside another graph match, which has names of its own
+            ("(a WHERE EXISTS((g MATCH (b WHERE a.x = 1))))", 0),
+            (
+                "(a WHERE EXISTS((g MATCH (b WHERE b.x = 1))) AND a.x = 1)",
+                2,
+            ),
+            // A variable declared twice
+            ("(a WHERE a.x = 1) -> (a)", 1),
             // A name that two variables have
             (r#"("A") -> ("a" WHERE a.x = 1)"#, 0),
             ("(a) -> (b) WHERE a.x = 1", 0),

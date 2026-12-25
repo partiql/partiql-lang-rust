@@ -298,7 +298,7 @@ pub fn analyze_graph_match(
                         references: &mut analysis.references,
                         nodes: vec![],
                         property_roots: HashSet::new(),
-                        subqueries: 0,
+                        nested: 0,
                     });
                 }
             }
@@ -1096,6 +1096,14 @@ impl<'ast> Visitor<'ast> for OutsideRefs<'_, '_> {
     }
 }
 
+/// The `VarRef` at the root of `path`, when the first step of the path names a property.
+fn property_root(path: &ast::Path) -> Option<NodeId> {
+    match (&*path.root, path.steps.first()) {
+        (Expr::VarRef(root), Some(step)) if key_name(step).is_some() => Some(root.id),
+        _ => None,
+    }
+}
+
 /// Records where the WHERE of a node or edge pattern of the `(g MATCH ...)` form reads a property
 /// of the variable that the pattern declares. In this form a WHERE may also read other variables,
 /// or a whole payload, and those references are not recorded: an engine may test a WHERE that
@@ -1109,7 +1117,9 @@ struct OwnRefs<'s> {
     nodes: Vec<NodeId>,
     /// `VarRef`s that are the root of a property reference.
     property_roots: HashSet<NodeId>,
-    subqueries: u32,
+    /// How many subqueries and other graph matches are around the current AST node. Their names have
+    /// scopes of their own.
+    nested: u32,
 }
 
 impl<'ast> Visitor<'ast> for OwnRefs<'_> {
@@ -1124,21 +1134,27 @@ impl<'ast> Visitor<'ast> for OwnRefs<'_> {
     }
 
     fn enter_query(&mut self, _query: &'ast ast::Query) -> Traverse {
-        self.subqueries += 1;
+        self.nested += 1;
         Traverse::Continue
     }
 
     fn exit_query(&mut self, _query: &'ast ast::Query) -> Traverse {
-        self.subqueries -= 1;
+        self.nested -= 1;
+        Traverse::Continue
+    }
+
+    fn enter_graph_match(&mut self, _graph_match: &'ast ast::GraphMatch) -> Traverse {
+        self.nested += 1;
+        Traverse::Continue
+    }
+
+    fn exit_graph_match(&mut self, _graph_match: &'ast ast::GraphMatch) -> Traverse {
+        self.nested -= 1;
         Traverse::Continue
     }
 
     fn enter_path(&mut self, path: &'ast ast::Path) -> Traverse {
-        if let (Expr::VarRef(root), Some(step)) = (&*path.root, path.steps.first()) {
-            if key_name(step).is_some() {
-                self.property_roots.insert(root.id);
-            }
-        }
+        self.property_roots.extend(property_root(path));
         Traverse::Continue
     }
 
@@ -1146,7 +1162,7 @@ impl<'ast> Visitor<'ast> for OwnRefs<'_> {
         let Some(&id) = self.nodes.last() else {
             return Traverse::Continue;
         };
-        if self.subqueries > 0 || !self.property_roots.contains(&id) {
+        if self.nested > 0 || !self.property_roots.contains(&id) {
             return Traverse::Continue;
         }
         let mut named = (0..self.vars.len())
@@ -1292,11 +1308,7 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
         }
         // The positions where an element variable may appear: the root of a path whose first
         // step names a property. Further kinds (such as function arguments) can be added here.
-        if let (Expr::VarRef(root), Some(step)) = (&*path.root, path.steps.first()) {
-            if key_name(step).is_some() {
-                self.property_roots.insert(root.id);
-            }
-        }
+        self.property_roots.extend(property_root(path));
         Traverse::Continue
     }
 

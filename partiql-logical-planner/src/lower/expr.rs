@@ -642,9 +642,11 @@ impl Lowerer<'_> {
             self.graph_element_vars
                 .insert(*id, (name, reference.variable));
         }
-        for (id, path) in &analysis.path_references {
-            let name = analysis.paths[*path].name.value.clone();
-            self.graph_path_vars.insert(*id, (name, elements + path));
+        if form == GraphForm::GraphTable {
+            for (id, path) in &analysis.path_references {
+                let name = analysis.paths[*path].name.value.clone();
+                self.graph_path_vars.insert(*id, (name, elements + path));
+            }
         }
         let pattern = GraphToLogical::new(&analysis, |expr: &Expr| {
             self.lower_expr(expr, Cx::new(&pattern_scope, Clause::Graph))
