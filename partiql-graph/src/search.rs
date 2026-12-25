@@ -1186,20 +1186,20 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
     /// The paths of a path pattern that the query reads only through its endpoints and
     /// whose duplicate rows it removes ([`crate::plan::PathPatternMatch::Reach`]: one
     /// path per pair of endpoints, from the multi-source search for `ANY`, where that search
-    /// applies; every path, as [`Self::run`] finds them, elsewhere. With `whole_paths`, that one
-    /// path is built, not only its ends.
+    /// applies; every path, as [`Self::run`] finds them, elsewhere. With `ends_only`, that one
+    /// path is not built, only its ends.
     ///
     /// `ANY` keeps one path of each partition, and a partition is a pair of endpoints
     /// (SQL/PGQ §9.8 GR 13), so its pairs are those of every path. [`msbfs::applies`] admits
     /// WALK, and under TRAIL, ACYCLIC and SIMPLE only the chain rule, where a shortest walk
     /// keeps the mode. Any other mode, and `DIFFERENT EDGES`, is matched path by path.
-    pub(crate) fn run_reach(self, whole_paths: bool) -> Result<PathPatternBinding<GT>, Stop> {
+    pub(crate) fn run_reach(self, ends_only: bool) -> Result<PathPatternBinding<GT>, Stop> {
         let any = SearchPrefix::new(SearchKind::Any, std::num::NonZeroU32::MIN);
         let fast = !self.different_edges
             && fast_path_allowed()
             && msbfs::applies(self.program, &any, false).is_some();
         if fast {
-            self.select_paths(any, None, !whole_paths)
+            self.select_paths(any, None, ends_only)
         } else {
             self.run()
         }

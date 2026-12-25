@@ -241,8 +241,8 @@ impl QueryIterator<'_> {
             strict,
         };
         let mut evaluator = GraphEvaluator::new(StoreEngine::new(store, &host));
-        if whole_paths {
-            evaluator = evaluator.with_whole_paths();
+        if !whole_paths {
+            evaluator = evaluator.with_ends_only();
         }
         let mut rows: Vec<ValueRef<'static>> = vec![];
         let mut count = None;

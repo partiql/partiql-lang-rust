@@ -176,6 +176,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-eval: an `EvalContext` that wraps another must pass on the new `EvalContext::session_binding` ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
 
 ### Added
+- partiql-graph (EXPERIMENTAL): `GraphEvaluator::with_ends_only` is for a caller that reads no whole path, so fewer paths are built ([#1039](https://github.com/partiql/partiql-lang-rust/pull/1039)).
 - partiql-graph (EXPERIMENTAL): `GraphHost::property` gives a host's property to the new `ValueFilter::Compare`, a comparison in a path `WHERE`. By default it gives none ([#1030](https://github.com/partiql/partiql-lang-rust/pull/1030)).
 - pqlite (EXPERIMENTAL): `read()` reads CSV and TSV files. Each column gets one type from all of its values, and a second argument has the options ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022)).
 - pqlite (EXPERIMENTAL): `exec --format json` writes JSON Lines and `--format csv` writes CSV. A closed output pipe ends pqlite quietly ([#1022](https://github.com/partiql/partiql-lang-rust/pull/1022)).

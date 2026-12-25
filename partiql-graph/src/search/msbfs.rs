@@ -562,14 +562,15 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
     ) -> Result<(), Stop> {
         let ops = &self.program.ops;
         let (Some(Op::Node { slot: head, .. }), Some(Op::Node { slot: last, .. })) =
+            // The program ends with the last node, the exit of the root group and `End`
             (ops.get(HEAD), ops.iter().rev().nth(2))
         else {
             return Err(self.graph.invalid_plan("a path with no node at an end"));
         };
         let slots = self.program.binders.len();
         for (i, end) in self.ends[lane].iter().enumerate() {
-            // The row, its two names and its slots. A whole path of no edge costs this too.
-            self.graph.charge(slots.saturating_add(3))?;
+            // The cost of a whole path of no edge: its one state is read, then its row is built
+            self.graph.charge(row_cost(1, slots).saturating_add(1))?;
             let empty = i == 0 && self.empty[lane];
             let vertex = &self.states[*end as usize].vertex;
             let tail = match &self.last_edge[*end as usize] {
@@ -648,11 +649,8 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
         source: &GT::NodeId,
         path: &[(u32, Option<GT::EdgeId>)],
     ) -> Result<PathPatternNodes<GT>, Stop> {
-        self.graph.charge(
-            path.len()
-                .saturating_mul(2)
-                .saturating_add(self.program.binders.len()),
-        )?;
+        self.graph
+            .charge(row_cost(path.len(), self.program.binders.len()))?;
         let mut names: Vec<(u32, Slot)> = vec![];
         let mut firsts: Vec<Option<u32>> = vec![None; self.program.binders.len()];
         let mut tail = vec![];
@@ -713,6 +711,11 @@ impl<GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'_, GT, G, M> {
     }
 }
 
+/// The units of work of building the row of a path of `states` states that has `slots` slots.
+fn row_cost(states: usize, slots: usize) -> usize {
+    states.saturating_mul(2).saturating_add(slots)
+}
+
 /// The rows the fast path selects from `heads`, in batches of up to [`LANES`] sources, in
 /// order. With `ends_only`, the rows hold the ends of each path (see [`Batch::end_rows`]).
 pub(super) fn run<GT: GraphTypes, G: GraphEngine<GT>>(
@@ -727,6 +730,7 @@ pub(super) fn run<GT: GraphTypes, G: GraphEngine<GT>>(
     let mut rows = vec![];
     if let Some((source, target)) = one_pair(heads, targets) {
         if let Some(meet) = Meet::new(program) {
+            // This search joins two halves of one path, so it builds that path with `ends_only` too
             let mut batch = Batch::<'_, GT, G, u64>::new(program, graph, kind, false, 1);
             if batch.meet(&meet, source, target)? {
                 batch.rows(0, source, &mut rows)?;
