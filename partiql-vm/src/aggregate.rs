@@ -32,6 +32,53 @@ const OUT_OF_RANGE: ValueRef<'static> = ValueRef::List(&[]);
 pub(crate) const SUM_REGS: usize = 2;
 const CARRY: usize = 1;
 
+/// Fold `input` into the accumulator at the start of `accum`, `times` times.
+pub(crate) fn step_repeated<'a>(
+    func: AggFunc,
+    accum: &mut [ValueRef<'a>],
+    input: ValueRef<'a>,
+    times: i64,
+    strict: bool,
+) -> Result<()> {
+    match (func, accum[0], input) {
+        (_, _, ValueRef::Null | ValueRef::Missing) => return Ok(()),
+        (AggFunc::Count, count, _) => {
+            let count = match count {
+                ValueRef::I64(n) => n,
+                _ => 0,
+            };
+            accum[0] = ValueRef::I64(count.checked_add(times).ok_or_else(too_many)?);
+            return Ok(());
+        }
+        // The total of integers is exact, so the order of the inputs doesn't change it
+        (AggFunc::Sum | AggFunc::Avg, ValueRef::Missing | ValueRef::I64(_), ValueRef::I64(i)) => {
+            let total = match accum[0] {
+                ValueRef::I64(low) => integer_total(low, accum),
+                _ => 0,
+            };
+            let product = i128::from(i) * i128::from(times);
+            let total = total.checked_add(product).ok_or_else(out_of_range)?;
+            let low = total as i64;
+            let carry = (total - i128::from(low)) >> i64::BITS;
+            accum[0] = ValueRef::I64(low);
+            if carry != i128::from(carried(accum)) {
+                accum[CARRY] = ValueRef::I64(carry as i64);
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    let times = match func {
+        // The same input again changes nothing
+        AggFunc::Min | AggFunc::Max | AggFunc::Any | AggFunc::Every => times.min(1),
+        _ => times,
+    };
+    for _ in 0..times {
+        step(func, accum, input, strict)?;
+    }
+    Ok(())
+}
+
 /// Fold `input` into the accumulator at the start of `accum`.
 pub(crate) fn step<'a>(
     func: AggFunc,
@@ -43,7 +90,6 @@ pub(crate) fn step<'a>(
         return Ok(());
     }
     if let AggFunc::Count = func {
-        let too_many = || EngineError::Arithmetic("the count is out of range".to_string());
         accum[0] = match accum[0] {
             ValueRef::I64(n) => ValueRef::I64(n.checked_add(1).ok_or_else(too_many)?),
             _ => ValueRef::I64(1),
@@ -266,6 +312,11 @@ fn decimal(total: i128) -> Result<Decimal> {
 }
 
 #[cold]
+fn too_many() -> EngineError {
+    EngineError::Arithmetic("the count is out of range".to_string())
+}
+
+#[cold]
 fn out_of_range() -> EngineError {
     EngineError::Arithmetic("the total is out of range".to_string())
 }
@@ -311,6 +362,50 @@ mod tests {
         };
         assert_eq!(avg(&[i(1), i(2)]), Decimal::new(15, 1));
         assert_eq!(avg(&[d("1.0"), d("2.0"), d("3.0")]), Decimal::from(2));
+    }
+
+    #[test]
+    fn an_input_taken_many_times_gives_what_it_gives_one_at_a_time() {
+        let (i, d) = (ValueRef::I64, |s: &str| {
+            ValueRef::Decimal(s.parse().unwrap())
+        });
+        let rows = [
+            vec![(i(3), 2), (i(-7), 5), (i(0), 1)],
+            vec![(i(i64::MAX), 3), (i(i64::MIN), 7), (i(1), 4)],
+            vec![(i(i64::MIN), 5), (i(i64::MAX), 5)],
+            vec![(d("0.00"), 2), (i(5), 3), (d("1.25"), 2)],
+            vec![(ValueRef::F64(0.1), 7), (i(i64::MAX), 2)],
+            vec![(ValueRef::Str("a"), 2), (i(1), 2)],
+            vec![
+                (ValueRef::Null, 3),
+                (ValueRef::Missing, 2),
+                (ValueRef::Str("b"), 2),
+            ],
+        ];
+        let funcs = [AggFunc::Sum, AggFunc::Avg, AggFunc::Min, AggFunc::Max];
+        for (func, rows) in funcs.iter().flat_map(|f| rows.iter().map(move |r| (*f, r))) {
+            let (mut once, mut many) = ([EMPTY; SUM_REGS + 1], [EMPTY; SUM_REGS + 1]);
+            for &(input, times) in rows {
+                for _ in 0..times {
+                    step(func, &mut once, input, false).unwrap();
+                    step(AggFunc::Count, &mut once[SUM_REGS..], input, false).unwrap();
+                }
+                step_repeated(func, &mut many, input, times, false).unwrap();
+                let count = &mut many[SUM_REGS..];
+                step_repeated(AggFunc::Count, count, input, times, false).unwrap();
+            }
+            let result = |accum| format!("{:?}", finish(func, accum));
+            assert_eq!(result(&many), result(&once), "{func:?} of {rows:?}");
+        }
+    }
+
+    #[test]
+    fn a_count_out_of_range_is_an_error() {
+        let mut accum = [EMPTY];
+        let mut count =
+            |times| step_repeated(AggFunc::Count, &mut accum, ValueRef::I64(1), times, false);
+        count(i64::MAX).unwrap();
+        assert!(count(1).is_err());
     }
 
     #[test]

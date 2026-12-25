@@ -12,6 +12,7 @@ pub use canonical::GraphPayload;
 pub use index::{EdgeEnds, GraphIndex, Step};
 pub use partiql_graph_store::{Adjacent, EdgeDirection};
 pub use store::property_value;
+pub use tables::TopologyBuilder;
 pub use topology::GraphTopology;
 
 mod canonical;
@@ -19,6 +20,7 @@ mod index;
 #[cfg(feature = "serde")]
 mod serde_impl;
 mod store;
+mod tables;
 mod tally;
 #[cfg(test)]
 mod tests;
@@ -301,6 +303,13 @@ impl SimpleGraph {
         })
     }
 
+    /// The topology and the payloads that [`Self::try_from_parts`] makes this graph of. What is
+    /// derived from the graph is dropped.
+    #[must_use]
+    pub fn into_parts(self) -> (Arc<GraphTopology>, Box<[Option<Value>]>) {
+        (self.topology, self.payloads)
+    }
+
     /// The `T` kept with this graph value. EXPERIMENTAL: this may change or go without notice.
     /// The first call for a `T` makes it with `T::default()`, and every later call gets the
     /// same one.
@@ -417,6 +426,9 @@ pub enum GraphBuildError {
     /// An edge names an endpoint that is not a node of the graph.
     #[error("edge '{edge}' has endpoint '{node}', which is not a node of the graph")]
     UnknownEndpoint { edge: String, node: String },
+    /// [`TopologyBuilder`] got a node after an edge.
+    #[error("graph has node '{0}' after an edge; add every node first")]
+    NodeAfterEdge(String),
     /// The parallel vectors given to [`SimpleGraph::try_from_spec`] have different lengths.
     #[error("graph spec vectors have different lengths")]
     SpecLengthMismatch,
