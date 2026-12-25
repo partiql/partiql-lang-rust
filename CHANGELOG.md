@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - partiql-graph (EXPERIMENTAL): a count of the matches of a path pattern counts its last step as soon as a path reaches it, and no longer keeps those paths. Results and `used()` are unchanged ([#992](https://github.com/partiql/partiql-lang-rust/pull/992)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): a path that starts with a label and an equality, such as `(a:Person WHERE a.id = 4)`, finds its start in the index too ([#987](https://github.com/partiql/partiql-lang-rust/pull/987)).
+- partiql-eval, partiql-vm (EXPERIMENTAL): a path whose first node has a WHERE that cannot raise an error, such as `t.w < 100` over integers, tests it with less work per node ([#991](https://github.com/partiql/partiql-lang-rust/pull/991)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): a node pattern with one label, such as `(t:Table)`, starts from the graph's list of that label's nodes. Nodes without the label are no longer charged, so `used()` drops ([#987](https://github.com/partiql/partiql-lang-rust/pull/987)).
 - *BREAKING* partiql-graph (EXPERIMENTAL): `kernel::NodePayloads` gives a property by its position, in `property_position` and `property_at`. `kernel::Proven` is private ([#987](https://github.com/partiql/partiql-lang-rust/pull/987)).
 - partiql-eval, partiql-vm: a `GROUP BY` that counts the matches of a graph pattern by columns of one element counts them per element while it matches, and reads each key once per element. `used()` usually drops ([#983](https://github.com/partiql/partiql-lang-rust/pull/983)).
@@ -155,6 +156,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-logical, partiql-logical-planner (EXPERIMENTAL): `LogicalStatement::CreatePropertyGraph` and `DropPropertyGraph` plan the two statements, and `PropertyGraphDef` holds the checked definition.
 - partiql-graph (EXPERIMENTAL): `materialize` builds the graph of a `PropertyGraphDef` from rows, with errors 22004, 22G0L and 22000 for rows that make no graph.
 - partiql-catalog: `ReadOnlyCatalog::is_property_graph` tells the planner which names are property graphs. It defaults to none.
+- partiql-graph (EXPERIMENTAL): `GraphHost::proven_where` gives an engine one test for a proven WHERE, to run at every node of a scan ([#991](https://github.com/partiql/partiql-lang-rust/pull/991)).
 - partiql-graph (EXPERIMENTAL): `kernel` and `seed` hold the node WHERE kernels and seed indexes both engines use, over any graph that implements `kernel::NodePayloads`. partiql-value's `Derived` keeps them with a graph value.
 - pqlite (EXPERIMENTAL): `read()` and friends read `$json` Ion as a value of type JSON, text output prints it in a form that reads back, and tables store it. The first one stored stamps schema version 4 ([#951](https://github.com/partiql/partiql-lang-rust/pull/951)).
 - partiql-extension-ion (EXPERIMENTAL): new `is_json` and `decode_json` read one `$json` value from any Ion reader ([#951](https://github.com/partiql/partiql-lang-rust/pull/951)).

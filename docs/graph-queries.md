@@ -1188,8 +1188,9 @@ Work is counted in units: nodes tested, edges read, paths kept, element `WHERE` 
 evaluated, join rows built and probed, and the lists that aggregates read. The default is 1,000,000 units
 (`partiql_eval::eval::DEFAULT_MAX_GRAPH_BINDINGS`).
 
-A first node with one label, such as `(t:Table)`, tests only the nodes with that label. One with no
-label, or with a label expression such as `A|B` or `!A`, tests every node.
+A first node with one label, such as `(t:Table)`, tests only the nodes with that label, over a
+graph value or a store that lists its nodes by label. One with no label, or with a label expression
+such as `A|B` or `!A`, tests every node.
 
 `BasicContext::with_max_graph_bindings` takes the `BasicContext` by value and returns a
 `GraphLimitContext` that wraps it with the given budget. `GraphLimitContext::inner` returns a

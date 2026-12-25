@@ -19,6 +19,11 @@ pub(crate) struct TestHost {
     pub(crate) declared: usize,
     /// The answers of [`GraphHost::seed`]: a variable, a filter, and the nodes it is true for.
     pub(crate) seeds: Vec<(String, FilterId, Vec<u64>)>,
+    /// Whether [`GraphHost::proven_where`] has a proof of every filter.
+    pub(crate) proven: bool,
+    /// The node that breaks that proof, if any, and how many nodes it was asked about.
+    pub(crate) broken_at: Option<u64>,
+    pub(crate) proven_tests: Cell<usize>,
     /// What [`GraphHost::failed`] answers.
     pub(crate) failed: Rc<Cell<bool>>,
 }
@@ -31,6 +36,9 @@ impl TestHost {
             filters: vec![],
             declared: 0,
             seeds: vec![],
+            proven: false,
+            broken_at: None,
+            proven_tests: Cell::new(0),
             failed: Rc::default(),
         }
     }
@@ -81,5 +89,18 @@ impl GraphHost for TestHost {
             .iter()
             .find(|(v, f, _)| v == variable && *f == filter)
             .map(|(_, _, nodes)| nodes.clone())
+    }
+
+    fn proven_where(
+        &self,
+        variable: &str,
+        filters: &[FilterId],
+    ) -> Option<impl Fn(u64) -> Option<bool>> {
+        let (variable, filters) = (variable.to_string(), filters.to_vec());
+        self.proven.then_some(move |node| {
+            self.proven_tests.set(self.proven_tests.get() + 1);
+            (self.broken_at != Some(node))
+                .then(|| self.filter(&filters, &[(&variable, ElemKey::Node(node))], &[]))
+        })
     }
 }

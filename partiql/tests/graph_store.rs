@@ -333,6 +333,7 @@ fn a_label_list_of_the_store_saves_a_scan() {
         ("City", 5),
         ("Knows", 6),
         ("Person&Admin", 0),
+        ("Person|City", 0),
     ] {
         let text = rows(&format!("MATCH (x:{label}) COLUMNS (ELEMENT_ID(x) AS i)"));
         for strict in [false, true] {

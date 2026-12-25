@@ -4,7 +4,7 @@
 use crate::error::EvaluationError;
 use crate::eval::expr::EvalExpr;
 use crate::eval::graph::binding::{MatchBindings, MatchGraph, StoreMatch};
-use crate::eval::graph::kernel::ProvenKernels;
+use crate::eval::graph::kernel::{self, ProvenKernels};
 use crate::eval::graph::seed::{
     QuietContext, SeedHint, SeedIndexes, SeedMemo, SeedRead, SeedValue,
 };
@@ -341,6 +341,24 @@ impl GraphHost for EvalHost<'_, '_> {
             }
         }
         Some(true)
+    }
+
+    fn proven_where(
+        &self,
+        variable: &str,
+        filters: &[FilterId],
+    ) -> Option<impl Fn(u64) -> Option<bool>> {
+        let HostGraph::Value(graph) = self.graph else {
+            return None;
+        };
+        if self.ctx.has_errors()
+            || !filters
+                .iter()
+                .all(|id| self.node_wheres.keeps(*id, variable))
+        {
+            return None;
+        }
+        kernel::proven_where(&self.proven, &**graph, filters)
     }
 
     fn seed(&self, variable: &str, filter: FilterId) -> Option<Vec<u64>> {
