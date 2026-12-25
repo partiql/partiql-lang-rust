@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-eval, partiql-vm: a key step on a NULL value, as in `t.a.b` where `t.a` is NULL, is NULL. It was MISSING. A step on the literal NULL and an index step on NULL stay MISSING ([#1042](https://github.com/partiql/partiql-lang-rust/pull/1042)).
+- *BREAKING* partiql-eval, partiql-vm: `=` and `<>` with a MISSING operand are NULL. They were MISSING ([#1042](https://github.com/partiql/partiql-lang-rust/pull/1042)).
+- *BREAKING* partiql-eval, partiql-vm: `<`, `<=`, `>` and `>=` of two collections or tuples, `||` with an operand that is no string, and `x IN y` where `y` is no collection are MISSING, or an error in strict mode ([#1042](https://github.com/partiql/partiql-lang-rust/pull/1042)).
+- *BREAKING* partiql-vm: `[1, 2][NULL]` is MISSING, or an error in strict mode. It was NULL. `'a' || MISSING` is MISSING, as in partiql-eval ([#1042](https://github.com/partiql/partiql-lang-rust/pull/1042)).
 - *BREAKING* partiql-eval: `DISTINCT`, `GROUP BY`, `UNION`, `INTERSECT` and `EXCEPT` take a NULL and a MISSING as one value, bare or nested, as PartiQL Kotlin does ([#1042](https://github.com/partiql/partiql-lang-rust/pull/1042)).
 - *BREAKING* partiql-eval: arithmetic and `&` on a datetime or interval and NULL is NULL. It was MISSING, or an error in strict mode ([#1042](https://github.com/partiql/partiql-lang-rust/pull/1042)).
 - *BREAKING* partiql-eval: `OUTER EXCEPT` without `ALL` drops every row that is in the right side, not one row for each ([#1042](https://github.com/partiql/partiql-lang-rust/pull/1042)).

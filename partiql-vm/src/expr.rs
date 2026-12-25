@@ -134,7 +134,7 @@ pub enum Expr {
 #[derive(Debug, Clone)]
 pub enum PathStep {
     /// `.name`, as `partiql-eval` takes it: the name matches by its case rule, and in strict mode a
-    /// step that finds no value in anything but NULL is an error.
+    /// step that finds no value is an error.
     Key(BindingsName<'static>),
     /// `[index]`: the element of a list at a position.
     Index(Expr),
@@ -492,7 +492,8 @@ pub enum Inst {
         key_idx: u16,
     },
     /// `dst = base.key`, with `key_idx` matched exactly when `exact`, else ignoring case. In
-    /// strict mode a step that finds no value is an error unless `base` is NULL.
+    /// strict mode a step that finds no value is an error. A NULL `base` gives NULL (SQL:2023 part 2,
+    /// 6.16 GR 2), as in partiql-lang-kotlin.
     PropertyStep {
         dst: SlotId,
         base: SlotId,
@@ -501,19 +502,18 @@ pub enum Inst {
         strict: bool,
     },
     /// `base[key]`: the attribute of the tuple `base` with the name the string `key` gives, in its own case.
-    /// A NULL key of a tuple gives NULL. A step that finds no value is MISSING, or in strict mode an error
-    /// unless `base` is NULL. A NULL `base` is MISSING, as for `PropertyStep`, where partiql-lang-kotlin gives
-    /// NULL for a NULL struct (see #844).
+    /// A NULL key of a tuple gives NULL, and so does a NULL `base`. A step that finds no value is MISSING, or in
+    /// strict mode an error.
     GetKey {
         dst: u16,
         base: u16,
         key: u16,
         strict: bool,
     },
-    /// `base[index]`: element `index` (from 0) of the list `base`. A NULL or MISSING base is
-    /// MISSING; otherwise a NULL index is NULL and a MISSING one MISSING. A position outside
-    /// the list, an index that is no integer, or a base that is no list (a bag has no
-    /// positions) is MISSING, or in strict mode an error.
+    /// `base[index]`: element `index` (from 0) of the list `base`. A position outside the list, an index
+    /// that is no integer (NULL and MISSING too), or a base that is no list (a bag has no positions) is
+    /// MISSING, or in strict mode an error. A NULL base is MISSING in both modes: a NULL has no type here,
+    /// so it can't be told from a NULL list, as partiql-lang-kotlin does.
     GetIndex {
         dst: u16,
         base: u16,
@@ -945,7 +945,7 @@ impl TestedType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Comparison {
     Eq,
-    /// The negation of `=`, NULL and MISSING passed on.
+    /// The negation of `=`, NULL passed on.
     NotEq,
     Lt,
     LtEq,
@@ -1736,13 +1736,8 @@ impl Program {
             Inst::ConcatDynamic { dst, a, b, strict } => {
                 let av = regs[*a as usize];
                 let bv = regs[*b as usize];
-                if matches!(av, ValueRef::Json(_)) || matches!(bv, ValueRef::Json(_)) {
-                    regs[*dst as usize] = undefined_on_json("||", *strict)?;
-                // Null/Missing propagation
-                } else if matches!(av, ValueRef::Null | ValueRef::Missing)
-                    || matches!(bv, ValueRef::Null | ValueRef::Missing)
-                {
-                    regs[*dst as usize] = ValueRef::Null;
+                if !matches!((av, bv), (ValueRef::Str(_), ValueRef::Str(_))) {
+                    regs[*dst as usize] = concat_not_strings(av, bv, *strict)?;
                 } else {
                     self.eval_inst(
                         &Inst::ConcatStr {
@@ -1768,6 +1763,19 @@ impl Program {
                 // A value of type JSON on the right is not iterated, as PLK has no overload for it
                 if matches!(coll, ValueRef::Json(_)) {
                     regs[*dst as usize] = undefined_on_json("IN", *strict)?;
+                // Nor is another value that is no collection (`x IN 1`: the parser reads `x IN (1)` as
+                // `x IN [1]`). It is a type mismatch, whatever the value on the left
+                } else if !matches!(
+                    coll,
+                    ValueRef::List(_) | ValueRef::Bag(_) | ValueRef::Null | ValueRef::Missing
+                ) {
+                    if *strict {
+                        return Err(EngineError::TypeError(format!(
+                            "IN expects a collection, found {}",
+                            compare::type_name(&coll)
+                        )));
+                    }
+                    regs[*dst as usize] = ValueRef::Missing;
                 // A NULL or MISSING value has nothing to be compared with in an empty collection, so
                 // `IN` is false, as `= ANY` over no rows is (SQL:2023 part 2, 8.9 GR 2)
                 } else if matches!(val, ValueRef::Null | ValueRef::Missing) {
@@ -1778,7 +1786,7 @@ impl Program {
                 } else {
                     regs[*dst as usize] = match coll {
                         // True if an element `=` the value; else NULL if a comparison was
-                        // NULL or MISSING (an element was absent: it might have been equal);
+                        // NULL (an element was absent: it might have been equal);
                         // else false (SQL:2023 part 2, 8.4 SR 5 and 8.9 GR 2)
                         ValueRef::List(items) | ValueRef::Bag(items) => {
                             let val = compare::EqOperand::new(val, arena)?;
@@ -1789,20 +1797,13 @@ impl Program {
                                         result = ValueRef::Bool(true);
                                         break;
                                     }
-                                    ValueRef::Null | ValueRef::Missing => result = ValueRef::Null,
+                                    ValueRef::Null => result = ValueRef::Null,
                                     _ => {}
                                 }
                             }
                             result
                         }
-                        ValueRef::Null | ValueRef::Missing => ValueRef::Null,
-                        // A value that is no collection (`x IN 1`, without parentheses; the
-                        // parser reads `x IN (1)` as `x IN [1]`): this evaluator compares the
-                        // two with `=`
-                        other => match compare::eq(val, other, arena)? {
-                            ValueRef::Missing => ValueRef::Null,
-                            result => result,
-                        },
+                        _ => ValueRef::Null,
                     };
                 }
             }
@@ -2069,6 +2070,7 @@ impl Program {
                     return Err(path_step_on_json());
                 }
                 let found = match base {
+                    ValueRef::Null => Some(ValueRef::Null),
                     ValueRef::Tuple(t) => {
                         let key_ascii = key.is_ascii();
                         t.fields
@@ -2083,7 +2085,7 @@ impl Program {
                 };
                 regs[*dst as usize] = match found {
                     Some(value) => value,
-                    None if *strict && !matches!(base, ValueRef::Null) => {
+                    None if *strict => {
                         let step = match exact {
                             true => format!(".\"{key}\""),
                             false => format!(".{key}"),
@@ -2107,12 +2109,7 @@ impl Program {
                     return Err(path_step_on_json());
                 }
                 regs[*dst as usize] = match (base, index) {
-                    // TODO(#844): in strict mode the suite has indexing an untyped NULL or
-                    // MISSING fail, but a NULL list (`CAST(NULL AS LIST)[0]`) be NULL; without
-                    // typed NULLs the VM can't tell them apart, so both are MISSING here
-                    (ValueRef::Null | ValueRef::Missing, _) => ValueRef::Missing,
-                    (_, ValueRef::Null) => ValueRef::Null,
-                    (_, ValueRef::Missing) => ValueRef::Missing,
+                    (ValueRef::Null, _) => ValueRef::Missing,
                     (ValueRef::List(items), ValueRef::I64(i)) => {
                         match usize::try_from(i).ok().and_then(|i| items.get(i)) {
                             Some(element) => *element,
@@ -3915,8 +3912,7 @@ const KEY_PREVIEW_CHARS: usize = 32;
 fn computed_key<'a>(base: ValueRef<'a>, key: ValueRef<'a>, strict: bool) -> Result<ValueRef<'a>> {
     match (base, key) {
         (ValueRef::Json(_), _) => return Err(path_step_on_json()),
-        (ValueRef::Null, _) => return Ok(ValueRef::Missing),
-        (ValueRef::Tuple(_), ValueRef::Null) => return Ok(ValueRef::Null),
+        (ValueRef::Null, _) | (ValueRef::Tuple(_), ValueRef::Null) => return Ok(ValueRef::Null),
         (ValueRef::Tuple(tuple), ValueRef::Str(key)) => {
             if let Some(field) = tuple.fields.iter().find(|f| f.name == key) {
                 return Ok(field.value);
@@ -3950,6 +3946,26 @@ fn undefined_on_json<'a>(operator: &'static str, strict: bool) -> Result<ValueRe
         )))
     } else {
         Ok(ValueRef::Missing)
+    }
+}
+
+/// `a || b` where one is no string. A value that is neither a string, NULL nor MISSING is a type
+/// mismatch, whatever the other is: MISSING, or an error in strict mode. Otherwise MISSING wins over
+/// NULL (spec section 7.1).
+#[inline(never)]
+fn concat_not_strings<'a>(a: ValueRef<'_>, b: ValueRef<'_>, strict: bool) -> Result<ValueRef<'a>> {
+    if matches!(a, ValueRef::Json(_)) || matches!(b, ValueRef::Json(_)) {
+        return undefined_on_json("||", strict);
+    }
+    let mismatch = |v| !is_null_or_missing(v) && !matches!(v, ValueRef::Str(_));
+    match mismatch(a) || mismatch(b) {
+        true if strict => Err(EngineError::TypeError(format!(
+            "`||` expects string operands, found {} and {}",
+            compare::type_name(&a),
+            compare::type_name(&b)
+        ))),
+        false if !is_missing(a) && !is_missing(b) => Ok(ValueRef::Null),
+        _ => Ok(ValueRef::Missing),
     }
 }
 

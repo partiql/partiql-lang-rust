@@ -326,6 +326,19 @@ impl Lowerer<'_> {
             };
             steps.push(step);
         }
+        // A key step on a NULL value is NULL, but a step on the literal NULL is MISSING, in both modes. The
+        // conformance tests pin that: `(NULL).a IS MISSING` in permissive and in strict mode, and
+        // `(NULL)[0] IS MISSING` in permissive mode (primitives/path.ion).
+        if !steps.is_empty()
+            && matches!(&root, ValueExpr::Lit(lit) if matches!(**lit, logical::Lit::Null))
+        {
+            let missing = ValueExpr::Lit(Box::new(logical::Lit::Missing));
+            steps.remove(0);
+            return Ok(match steps.is_empty() {
+                true => missing,
+                false => ValueExpr::Path(Box::new(missing), steps),
+            });
+        }
         Ok(ValueExpr::Path(Box::new(root), steps))
     }
 

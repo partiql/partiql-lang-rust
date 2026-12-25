@@ -297,8 +297,6 @@ pub(crate) struct ScanLoop {
     pub(crate) open: Open,
     /// The registers the cursor writes each row into.
     pub(crate) window: Range<SlotId>,
-    /// The scan loads whole rows (rather than only the fields the query reads).
-    pub(crate) whole_row: bool,
     /// `AT`: the register each row's position is written into.
     pub(crate) position: Option<SlotId>,
 }
@@ -837,7 +835,6 @@ struct ScanSlots<'p> {
     binding: PipelineSlotResolver,
     cursor: u16,
     window: Range<SlotId>,
-    whole_row: bool,
     position: Option<SlotId>,
     /// The scan's graph match may run as reachability.
     reach: bool,
@@ -1354,7 +1351,6 @@ impl<'a> Lowerer<'a> {
                 borrow: false,
             },
             window: row..row + 1,
-            whole_row: true,
             position: None,
         }))
     }
@@ -1385,7 +1381,6 @@ impl<'a> Lowerer<'a> {
             cursor: self.add_cursor(scan_id, row..row + 1, None)?,
             open: Open::Bound,
             window: row..row + 1,
-            whole_row: true,
             position: None,
         })))
     }
@@ -1444,7 +1439,6 @@ impl<'a> Lowerer<'a> {
             binding: binding.clone(),
             cursor: self.add_cursor(scan_id, window.clone(), binding.row_present)?,
             window,
-            whole_row: binding.base_row_slot.is_some(),
             position,
             reach: self
                 .reach_scans
@@ -1525,7 +1519,6 @@ impl<'a> Lowerer<'a> {
             cursor: scan.cursor,
             open,
             window: scan.window.clone(),
-            whole_row: scan.whole_row,
             position: scan.position,
         }))
     }
@@ -1962,7 +1955,6 @@ impl<'a> Lowerer<'a> {
             cursor: self.add_cursor(scan_id, window.clone(), None)?,
             open: Open::Bound,
             window,
-            whole_row: true,
             position: None,
         });
         let rows = self.alloc_reg()?;
@@ -2073,7 +2065,6 @@ impl<'a> Lowerer<'a> {
                     cursor,
                     open: Open::Bound,
                     window: row..row + 1,
-                    whole_row: true,
                     position: None,
                 }),
                 sorter,

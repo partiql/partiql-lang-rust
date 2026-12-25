@@ -11,7 +11,7 @@ use crate::eval::EvalContext;
 use partiql_json::feature;
 
 use partiql_types::{
-    type_bool, type_dynamic, type_numeric, PartiqlNoIdShapeBuilder, PartiqlShape,
+    type_bool, type_dynamic, type_numeric, type_string, PartiqlNoIdShapeBuilder, PartiqlShape,
     ShapeBuilderExtensions,
 };
 use partiql_value::Value::{Boolean, Missing, Null};
@@ -300,8 +300,8 @@ impl<const STRICT: bool> ArgChecker for MathArgChecker<STRICT> {
     }
 }
 
-/// The `=` of this engine: MISSING if either side is MISSING, else NULL if either is NULL, and deep equality
-/// for collections (spec section 7.1.1, which has no MISSING result). NaN equals nothing, but inside a
+/// The `=` of this engine: NULL if either side is NULL or MISSING, and deep equality for collections. It
+/// is never MISSING (spec section 7.1.1), unlike `<` and the other functions. NaN equals nothing, but inside a
 /// collection it equals NaN, as a NULL there equals a NULL or a MISSING.
 ///
 /// An Ion value inside a collection is not decoded, so `` [1] = [`1e0`] `` is false here and true on
@@ -309,6 +309,7 @@ impl<const STRICT: bool> ArgChecker for MathArgChecker<STRICT> {
 /// float, and not on partiql-vm.
 fn equal(lhs: &Value, rhs: &Value) -> Value {
     match (lhs, rhs) {
+        (Null | Missing, _) | (_, Null | Missing) => Null,
         // `OrderedFloat` has NaN equal to NaN
         (Value::Real(l), Value::Real(r)) if l.is_nan() && r.is_nan() => Boolean(false),
         _ => {
@@ -330,7 +331,7 @@ impl BindEvalExpr for EvalOpBinary {
         type ConcatCheck<const STRICT: bool> =
             JsonRefusingArgChecker<DefaultArgChecker<STRICT, PropagateMissing<true>>, ConcatJson>;
         type EqCheck<const STRICT: bool> =
-            JsonComparisonArgChecker<DefaultArgChecker<STRICT, PropagateMissing<false>>>;
+            JsonComparisonArgChecker<DefaultArgChecker<STRICT, PropagateNull<false>>>;
         type CompCheck<const STRICT: bool> =
             JsonComparisonArgChecker<ComparisonArgChecker<STRICT, PropagateMissing<true>>>;
 
@@ -382,10 +383,7 @@ impl BindEvalExpr for EvalOpBinary {
             EvalOpBinary::Or { skip: true } => logical!(OrCheck<true>, BinaryOr::or),
             EvalOpBinary::Or { skip: false } => logical!(OrCheck<false>, BinaryOr::or),
             EvalOpBinary::Eq => equality!(equal),
-            EvalOpBinary::Neq => equality!(|lhs, rhs| match equal(lhs, rhs) {
-                Missing => Missing,
-                eq => !eq,
-            }),
+            EvalOpBinary::Neq => equality!(|lhs, rhs| !equal(lhs, rhs)),
             EvalOpBinary::Gt => comparison!(NullableOrd::gt),
             EvalOpBinary::Gteq => comparison!(NullableOrd::gteq),
             EvalOpBinary::Lt => comparison!(NullableOrd::lt),
@@ -476,20 +474,11 @@ impl BindEvalExpr for EvalOpBinary {
             EvalOpBinary::Concat => {
                 create!(
                     ConcatCheck<STRICT>,
-                    [PartiqlShape::Dynamic, PartiqlShape::Dynamic],
-                    |lhs, rhs| {
-                        // TODO non-naive concat (i.e., don't just use debug print for non-strings).
-                        let lhs = if let Value::String(s) = lhs {
-                            s.as_ref().clone()
-                        } else {
-                            format!("{lhs:?}")
-                        };
-                        let rhs = if let Value::String(s) = rhs {
-                            s.as_ref().clone()
-                        } else {
-                            format!("{rhs:?}")
-                        };
-                        Value::String(Box::new(format!("{lhs}{rhs}")))
+                    [type_string!(bld), type_string!(bld)],
+                    |lhs, rhs| match (lhs, rhs) {
+                        (Value::String(l), Value::String(r)) => Value::from(format!("{l}{r}")),
+                        // The check lets no other value through
+                        _ => Missing,
                     }
                 )
             }
@@ -511,7 +500,8 @@ impl JsonOperands for InJson {
 }
 
 /// The [`ArgChecker`] of `x IN c`. A NULL or MISSING `x` is passed on, as the result then depends on whether `c` is
-/// empty. A `c` that is NULL, MISSING or no collection gives NULL.
+/// empty. A `c` that is NULL or MISSING gives NULL. Any other `c` that is no collection is a type mismatch,
+/// whatever `x` is: MISSING, or an error in strict mode.
 #[derive(Debug)]
 pub(crate) struct InArgChecker<const STRICT: bool>;
 
@@ -524,7 +514,10 @@ impl<const STRICT: bool> ArgChecker for InArgChecker<STRICT> {
         match typ {
             // `x`: the collection operand is the one with an expected type.
             PartiqlShape::Dynamic => ArgCheckControlFlow::Continue(arg),
-            _ => DefaultArgChecker::<{ STRICT }, PropagateNull<false>>::arg_check(typ, arg),
+            _ => match arg.as_ref() {
+                Missing => ArgCheckControlFlow::Propagate(Null),
+                _ => DefaultArgChecker::<{ STRICT }, PropagateMissing<true>>::arg_check(typ, arg),
+            },
         }
     }
 }

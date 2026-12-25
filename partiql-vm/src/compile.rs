@@ -975,17 +975,12 @@ impl<'q> Emitter<'q> {
         Ok(sub)
     }
 
-    /// Bind each variable of a join side to NULL. A scan that loads only some fields gets
-    /// MISSING in them instead, as `NULL.field` is MISSING.
+    /// Bind each variable of a join side to NULL. So is each field a scan loads, as `NULL.field` is NULL.
     fn emit_null(&mut self, side: &Op) -> Result<()> {
         match side {
             Op::Scan(scan) => {
-                let value = match scan.whole_row {
-                    true => ValueOwned::Null,
-                    false => ValueOwned::Missing,
-                };
                 for dst in scan.window.clone() {
-                    self.asm.load_const(dst, value.clone())?;
+                    self.asm.load_const(dst, ValueOwned::Null)?;
                 }
                 if let Some(dst) = scan.position {
                     self.asm.load_const(dst, ValueOwned::Null)?;
