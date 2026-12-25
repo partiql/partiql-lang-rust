@@ -8,6 +8,7 @@ use crate::json;
 use crate::overlaps;
 use crate::source::api::matches_any_case;
 use crate::value::{variant, ValueOwned, ValueRef};
+use partiql_common::quote::quoted_name;
 use partiql_json::{feature, JsonError};
 use partiql_logical::{
     BinaryOp, CallExpr, CallName, DBRef, JsonExpr, Lit, PathComponent, Type, ValueExpr, VarRefType,
@@ -3330,9 +3331,12 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
             // the catalog's schema writes one)
             .or_else(|| self.global(&global_ref(expr)?))
             .ok_or_else(|| {
-                EngineError::UnsupportedExpr(format!(
-                    "unresolved var {name:?} with scope {scope:?}"
-                ))
+                let name = match name {
+                    BindingsName::CaseSensitive(name) => quoted_name(name),
+                    BindingsName::CaseInsensitive(name) => name.to_string(),
+                    other => format!("{other:?}"),
+                };
+                EngineError::UnsupportedExpr(format!("unresolved variable {name}"))
             })
     }
 
