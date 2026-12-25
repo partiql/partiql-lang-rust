@@ -26,6 +26,22 @@ pub struct LogicalPlanner<'c> {
 
 /// The uniform "DDL not yet lowerable" error, shared by every DDL-rejection site.
 #[inline]
+/// The query in `query`, if `query` is only a query in parentheses: an INSERT stores the same rows
+/// for both. In an expression, a query in parentheses is one value instead.
+fn without_parentheses(mut query: &ast::AstNode<ast::Query>) -> &ast::AstNode<ast::Query> {
+    while let (ast::QuerySet::Expr(expr), None, None) = (
+        &query.node.set.node,
+        &query.node.order_by,
+        &query.node.limit_offset,
+    ) {
+        let ast::Expr::Query(inner) = &**expr else {
+            break;
+        };
+        query = inner;
+    }
+    query
+}
+
 fn ddl_not_yet_implemented() -> AstTransformationError {
     AstTransformationError {
         errors: vec![AstTransformError::NotYetImplemented(
@@ -113,7 +129,7 @@ impl<'c> LogicalPlanner<'c> {
                         ast::Expr::Query(q) => {
                             let wrapped = ast::TopLevelQuery {
                                 with: None,
-                                query: q.clone(),
+                                query: without_parentheses(q).clone(),
                             };
                             self.lower_query(&wrapped)?
                         }

@@ -6,6 +6,7 @@
 //! (`{...} {...}`, as in JSON Lines) or a top-level array of them (`[{...}, {...}]`), each
 //! object a row. Values may nest objects and lists.
 
+use crate::interrupt;
 use crate::row_codec::MAX_RECURSION_DEPTH;
 use ion_rs::types::IntAccess;
 use ion_rs::{IonData, IonReader, IonType, ReaderBuilder, StreamItem};
@@ -200,6 +201,11 @@ fn open_stdin() -> Result<ByteSource> {
 fn open_file(path: &str) -> Result<ByteSource> {
     let file =
         File::open(path).map_err(|e| reader_error(format!("read `{path}`: cannot open: {e}")))?;
+    if file.metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(reader_error(format!(
+            "read `{path}`: it is a directory; read one file at a time"
+        )));
+    }
     Ok(Box::new(file))
 }
 
@@ -583,6 +589,7 @@ impl DataSource for IonDataSource {
     }
 
     fn next_row(&mut self, writer: &mut RegisterWriter<'_, '_>) -> Result<bool> {
+        interrupt::check()?;
         let Some(reader) = self.reader.as_deref_mut() else {
             return Ok(false);
         };

@@ -1,14 +1,24 @@
 //! LMDB-backed storage for pqlite.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use partiql_common::quote::quoted_name;
 
-/// Virtual address space reserved for the LMDB map; sparse on disk.
-const DEFAULT_MAP_SIZE: usize = 1024 * 1024 * 1024; // 1 GiB
+/// The default of `--max-db-size`, the most bytes a database file may grow to. LMDB reserves this
+/// much address space at open, and the file grows only as it is used. On other systems it may take
+/// the disk space at once, or not fit the address space.
+pub const DEFAULT_MAX_DB_BYTES: usize = if cfg!(all(unix, target_pointer_width = "64")) {
+    1 << 36
+} else {
+    1 << 30
+};
 
-/// One catalog plus headroom for one named db per user table.
-const MAX_DBS: u32 = 128;
+/// The map size must be a multiple of the page size: this is one of every page size in use.
+const MAP_SIZE_STEP: usize = 1 << 20;
+
+/// The most tables, the system tables included. Each transaction takes about 53 bytes for each.
+const MAX_DBS: u32 = 1024;
 
 pub(crate) const TABLES_DB: &str = "_tables";
 
@@ -107,6 +117,8 @@ pub enum StorageError {
     /// Interior NUL byte (heed would otherwise panic).
     InvalidName(String),
     TableMissing(String),
+    /// The file is not a pqlite database.
+    NotADatabase,
     Execution(String),
     Codec(String),
     /// Table scan exceeded 4 GiB; row offsets do not fit in `u32`.
@@ -128,6 +140,15 @@ impl std::fmt::Display for StorageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StorageError::Io(e) => write!(f, "storage I/O error: {e}"),
+            StorageError::Heed(heed::Error::Mdb(heed::MdbError::MapFull)) => write!(
+                f,
+                "the database is full: it reached the size limit that --max-db-size sets. Start \
+                 pqlite with a larger one, such as --max-db-size 200G"
+            ),
+            StorageError::Heed(heed::Error::Mdb(heed::MdbError::DbsFull)) => write!(
+                f,
+                "the database is full: it holds at most {MAX_DBS} tables, its system tables included"
+            ),
             StorageError::Heed(e) => write!(f, "storage engine error: {e}"),
             StorageError::TableExists(name) => write!(f, "table already exists: {name}"),
             StorageError::PropertyGraphExists(name) => {
@@ -152,6 +173,7 @@ impl std::fmt::Display for StorageError {
                 write!(f, "invalid table name {name:?}: contains a NUL byte")
             }
             StorageError::TableMissing(name) => write!(f, "table not found: {name}"),
+            StorageError::NotADatabase => write!(f, "the file is not a pqlite database"),
             StorageError::Execution(msg) => write!(f, "execution error: {msg}"),
             StorageError::Codec(msg) => write!(f, "{msg}"),
             StorageError::ScanTooLarge {
@@ -182,6 +204,7 @@ impl std::error::Error for StorageError {
             | StorageError::SystemTableReadOnly(_)
             | StorageError::InvalidName(_)
             | StorageError::TableMissing(_)
+            | StorageError::NotADatabase
             | StorageError::Execution(_)
             | StorageError::Codec(_)
             | StorageError::ScanTooLarge { .. }
@@ -214,6 +237,19 @@ fn normalize_db_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Whether `path` is a file that LMDB did not write. LMDB makes a lock file before it finds that
+/// out itself. A path that does not exist yet and an empty file can become a database.
+fn is_another_file(path: &Path) -> bool {
+    /// What LMDB writes after the header of the first page, which is 16 bytes, or 12 on a 32-bit
+    /// system.
+    const MAGIC: [u8; 4] = 0xBEEF_C0DE_u32.to_ne_bytes();
+    let mut start = Vec::new();
+    let read = std::fs::File::open(path).and_then(|f| f.take(20).read_to_end(&mut start));
+    read.is_ok_and(|n| n > 0)
+        && start.get(16..20) != Some(&MAGIC)
+        && start.get(12..16) != Some(&MAGIC)
+}
+
 /// How many times `read_txn_at` opens a txn to learn its snapshot's commit id.
 const READ_TXN_ID_TRIES: usize = 3;
 
@@ -239,14 +275,26 @@ impl HeedDB {
     /// startup bootstrap running `CREATE TABLE _tables` through the query
     /// pipeline, and opened on demand thereafter.
     pub fn open(path: &Path) -> Result<HeedDB, StorageError> {
+        Self::open_sized(path, DEFAULT_MAX_DB_BYTES)
+    }
+
+    /// Like [`HeedDB::open`], with `max_bytes` as the most the file may grow to. A larger file
+    /// still opens, and stays readable.
+    pub fn open_sized(path: &Path, max_bytes: usize) -> Result<HeedDB, StorageError> {
         let normalized = normalize_db_path(path);
+        if is_another_file(&normalized) {
+            return Err(StorageError::NotADatabase);
+        }
+        let steps = max_bytes
+            .div_ceil(MAP_SIZE_STEP)
+            .clamp(1, usize::MAX / MAP_SIZE_STEP);
 
         // SAFETY: NO_SUB_DIR only changes the on-disk layout (single file vs.
         // directory). The dangerous flags (NO_SYNC / NO_META_SYNC / NO_LOCK)
         // are not set, and pqlite opens each env path at most once per process.
         let env = unsafe {
             heed::EnvOpenOptions::new()
-                .map_size(DEFAULT_MAP_SIZE)
+                .map_size(steps * MAP_SIZE_STEP)
                 .max_dbs(MAX_DBS)
                 .flags(heed::EnvFlags::NO_SUB_DIR)
                 .open(&normalized)?
@@ -1224,7 +1272,7 @@ mod tests {
             writes,
             [
                 "push_row",
-                "open",
+                "open_sized",
                 "create_table",
                 "create_property_graph",
                 "drop_property_graph",

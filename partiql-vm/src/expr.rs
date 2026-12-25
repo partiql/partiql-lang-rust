@@ -3231,9 +3231,19 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
             // the catalog's schema writes one)
             .or_else(|| self.global(&global_ref(expr)?))
             .ok_or_else(|| {
-                EngineError::UnsupportedExpr(format!(
-                    "unresolved var {name:?} with scope {scope:?}"
-                ))
+                let name = match name {
+                    BindingsName::CaseSensitive(name) => format!("\"{name}\""),
+                    BindingsName::CaseInsensitive(name) => name.to_string(),
+                    other => format!("{other:?}"),
+                };
+                EngineError::UnsupportedExpr(match scope {
+                    // The planner found the variable, so a GROUP BY or an aggregate has hidden it
+                    VarRefType::Local => format!(
+                        "unresolved variable {name}: in a query with an aggregate or GROUP BY, a \
+                         column outside an aggregate must be in GROUP BY"
+                    ),
+                    _ => format!("unresolved variable {name}"),
+                })
             })
     }
 

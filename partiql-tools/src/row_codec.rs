@@ -439,15 +439,16 @@ pub(crate) fn serialize_bag_elements(
     if view.get_type() != ValueType::Bag {
         return Ok(false);
     }
-    // `step_in` errors on an empty bag, which has no rows
-    let mut has_element = view.step_in().is_ok();
+    let unreadable = |e| SerializeError::Unsupported(format!("cannot read a bag: {e}"));
+    let mut has_element = view.container_size().map_err(unreadable)? > 0;
+    if has_element {
+        view.step_in().map_err(unreadable)?;
+    }
     while has_element {
         buf.clear();
         write_value_from_view(&mut view, None, 0, graphs, buf)?;
         push(buf);
-        has_element = view
-            .advance()
-            .map_err(|e| SerializeError::Unsupported(format!("bag advance: {e}")))?;
+        has_element = view.advance().map_err(unreadable)?;
     }
     Ok(true)
 }

@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- pqlite (EXPERIMENTAL): a database may grow to 64 GiB on 64-bit macOS and Linux, set with `--max-db-size`, and hold 1,024 tables. The limits were 1 GiB and 128 ([#PRA](https://github.com/partiql/partiql-lang-rust/pull/PRA)).
+- pqlite (EXPERIMENTAL): Ctrl-C in the REPL stops the statement that runs, not pqlite, and undoes what it wrote ([#PRA](https://github.com/partiql/partiql-lang-rust/pull/PRA)).
+- pqlite (EXPERIMENTAL): errors print plain text, not a Rust debug form, and suggest the closest table, property graph or function for a misspelled one ([#PRA](https://github.com/partiql/partiql-lang-rust/pull/PRA)).
 - partiql-value (EXPERIMENTAL): a graph finds the edges of a node with one label without a hash lookup, and usually keeps less memory. Results and `used()` are unchanged ([#994](https://github.com/partiql/partiql-lang-rust/pull/994)).
 - pqlite (EXPERIMENTAL): a session keeps the property graphs it builds within `--graph-cache-bytes`, which counts the indexes that queries add too, and builds one again only when its tables or its definition change ([#993](https://github.com/partiql/partiql-lang-rust/pull/993), [#997](https://github.com/partiql/partiql-lang-rust/pull/997)).
 - partiql-graph (EXPERIMENTAL): a count of the matches of a path pattern counts its last step as soon as a path reaches it, and no longer keeps those paths. Results and `used()` are unchanged ([#992](https://github.com/partiql/partiql-lang-rust/pull/992)).
@@ -148,6 +151,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 
 ### Added
+- pqlite (EXPERIMENTAL): `exec --file script.sql` runs the statements in a file, and `pqlite open db < script.sql` runs a script and exits, where it ran nothing. `help`, `exit` and `quit` work without a dot ([#PRA](https://github.com/partiql/partiql-lang-rust/pull/PRA)).
 - partiql-value, partiql-graph, partiql-vm (EXPERIMENTAL): `GraphTopology::heap_bytes`, `SeedIndexes::heap_bytes`, `VmGraph::heap_bytes` and `VmGraph::index_bytes` give about how much memory a graph and its indexes take, and `seed::allocated_bytes` what one allocation takes ([#997](https://github.com/partiql/partiql-lang-rust/pull/997)).
 - pqlite (EXPERIMENTAL): `--max-match-work N`, and `.match-work N` in the REPL, set how much work the graph matching of a statement may do. The error of a query that reaches the limit says how to raise it ([#995](https://github.com/partiql/partiql-lang-rust/pull/995)).
 - partiql-graph (EXPERIMENTAL): `plan::TripleStepMatch::has_no_where` tells an engine whether expanding a step evaluates no WHERE ([#994](https://github.com/partiql/partiql-lang-rust/pull/994)).
@@ -281,7 +285,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
-- pqlite: `INSERT INTO t` stores one row per element when its source is a bag, such as `<< 1, 2 >>` or a table's name. It stored the bag as one row ([#1000](https://github.com/partiql/partiql-lang-rust/pull/1000)).
+- partiql-logical-planner, pqlite (EXPERIMENTAL): `INSERT INTO t (SELECT a FROM u ORDER BY a)` stores one row per result. The parentheses made it store one array ([#PRA](https://github.com/partiql/partiql-lang-rust/pull/PRA)).
+- pqlite (EXPERIMENTAL): opening a file that is not a database says so, and leaves no lock file next to it ([#PRA](https://github.com/partiql/partiql-lang-rust/pull/PRA)).
+- partiql-vm (EXPERIMENTAL): `ValueView::container_size` takes lists and bags, not only tuples ([#PRA](https://github.com/partiql/partiql-lang-rust/pull/PRA)).
+- pqlite (EXPERIMENTAL): `INSERT INTO t` stores one row per element when its source is a bag, such as `<< 1, 2 >>` or a table's name. It stored the bag as one row ([#1000](https://github.com/partiql/partiql-lang-rust/pull/1000)).
 - partiql-vm (EXPERIMENTAL): an aggregation without `GROUP BY` whose sorter is not bound is an error, where it skipped the aggregate's error ([#985](https://github.com/partiql/partiql-lang-rust/pull/985)).
 - partiql-eval: SUM, AVG, ANY and EVERY of a value they don't take, such as `SUM(<<'a'>>)`, is MISSING, or an error in strict mode, as in partiql-vm. It could return the value itself ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).
 - partiql-vm (EXPERIMENTAL): arithmetic on a value of the wrong type, such as `'a' + 1`, is MISSING in permissive mode, where it was an error. `+'a'`, which gave `'a'`, is MISSING, or an error in strict mode ([#961](https://github.com/partiql/partiql-lang-rust/pull/961)).

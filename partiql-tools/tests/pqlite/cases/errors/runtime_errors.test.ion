@@ -48,3 +48,11 @@
   ''',
   expect: { affected_rows: 0 }
 }
+
+// A column next to an aggregate that no GROUP BY names
+{
+  sql: '''
+    SELECT t.a, COUNT(*) FROM << {'a': 1} >> AS t
+  ''',
+  expect: { error: "unresolved variable t: in a query with an aggregate or GROUP BY, a column" }
+}

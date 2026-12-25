@@ -9,21 +9,23 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use partiql_ast::ast;
-use partiql_ast_passes::error::AstTransformationError;
+use partiql_ast_passes::error::{AstTransformError, AstTransformationError};
 use partiql_common::quote::quoted_name;
 use partiql_logical::{BindingsOp, LogicalPlan, LogicalStatement, PropertyGraphDef};
 use partiql_vm::value::{RegisterReader, Shape};
 
 use crate::common;
+use crate::interrupt;
 use crate::session::debug::DebugFlags;
 use crate::session::engine_error::engine_error;
 use crate::session::naming::{canonical_table_key, normalize_query};
 use crate::session::outcome::{DebugCapture, StatementOutcome, StatementTiming};
 use crate::session::planner::{self, BagSource};
 use crate::session::property_graph;
+use crate::session::suggest;
 use crate::session::syntax_error::syntax_errors;
 use crate::session::GraphSettings;
-use crate::storage::{self, HeedDB};
+use crate::storage::{self, HeedDB, StorageError};
 
 /// Result of dispatching a statement. Queries hand back a `QueryHandle` so the
 /// caller can drain rows on its own terms; non-query statements are already
@@ -118,6 +120,9 @@ impl CountingRows<'_> {
     // Not `Iterator::next`: the row borrows `self`
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<partiql_vm::Result<RegisterReader<'_>>> {
+        if let Err(stop) = interrupt::check() {
+            return Some(Err(stop));
+        }
         let item = self.inner.next()?;
         if item.is_ok() {
             self.count += 1;
@@ -296,11 +301,12 @@ fn compile_query(
 ) -> Result<QueryHandle, Box<dyn std::error::Error>> {
     let compile_start = Instant::now();
     let (compiled, catalog_id) =
-        planner::build_compiled(&plan, ctx.debug, ctx.db.cloned(), ctx.capture)?;
+        planner::build_compiled(&plan, ctx.debug, ctx.db.cloned(), ctx.capture)
+            .map_err(|e| compile_error(e, ctx.stmt))?;
     let exec_context =
         planner::build_exec_context(ctx.db.cloned(), catalog_id, &compiled, ctx.graphs)?;
     let vm = partiql_vm::PartiQLVM::new(compiled, &exec_context)
-        .map_err(|e| format!("Execution setup error: {:?}", e))?;
+        .map_err(|e| format!("Execution setup error: {}", engine_error(&e)))?;
     let compile_time = compile_start.elapsed();
 
     let shape = vm.shape().clone();
@@ -341,7 +347,8 @@ fn exec_ctas(
         ctx.graphs,
         db,
         ctx.capture,
-    )?;
+    )
+    .map_err(|e| compile_error(e, ctx.stmt))?;
     if schema > 0 {
         crate::session::bootstrap::require_schema(db, schema)?;
     }
@@ -351,6 +358,7 @@ fn exec_ctas(
             .create_table(&key, &tables_value)
             .map_err(|e| format!("Error: {}", e))?;
         for encoded in &rows {
+            interrupt::check()?;
             writer
                 .push_row(encoded)
                 .map_err(|e| format!("Error: {}", e))?;
@@ -372,8 +380,27 @@ fn exec_ctas(
 }
 
 fn lower_error(e: &AstTransformationError) -> String {
-    let errors: Vec<_> = e.errors.iter().map(ToString::to_string).collect();
+    let text = |e: &AstTransformError| match e {
+        AstTransformError::NotYetImplemented(what) if what == "QuerySet::Values" => {
+            suggest::VALUES.to_string()
+        }
+        AstTransformError::UnsupportedFunction(name) => format!("{e}{}", suggest::function(name)),
+        _ => e.to_string(),
+    };
+    let errors: Vec<_> = e.errors.iter().map(text).collect();
     format!("Lower error: {}", errors.join("; "))
+}
+
+/// `error` from compiling `stmt`. The planner takes a SELECT without FROM, and the compiler then
+/// finds an operator with no input.
+fn compile_error(
+    error: Box<dyn std::error::Error>,
+    stmt: &ast::AstNode<ast::Statement>,
+) -> Box<dyn std::error::Error> {
+    match suggest::select_without_from(&stmt.node) {
+        true => suggest::SELECT_WITHOUT_FROM.into(),
+        false => error,
+    }
 }
 
 fn exec_insert(
@@ -404,7 +431,8 @@ fn exec_insert(
         ctx.graphs,
         db,
         ctx.capture,
-    )?;
+    )
+    .map_err(|e| compile_error(e, ctx.stmt))?;
     if schema > 0 {
         crate::session::bootstrap::require_schema(db, schema)?;
     }
@@ -414,10 +442,15 @@ fn exec_insert(
     // (existing + inserted), not this statement's insert count.
     let inserted = rows.len() as u64;
     {
-        let mut writer = db
-            .open_table_for_append(&key)
-            .map_err(|e| format!("Error: {}", e))?;
+        let mut writer = db.open_table_for_append(&key).map_err(|e| {
+            let hint = match &e {
+                StorageError::TableMissing(name) => suggest::table_or_graph(Some(db), name),
+                _ => String::new(),
+            };
+            format!("Error: {e}{hint}")
+        })?;
         for encoded in &rows {
+            interrupt::check()?;
             writer
                 .push_row(encoded)
                 .map_err(|e| format!("Error: {}", e))?;

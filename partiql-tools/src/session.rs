@@ -16,6 +16,7 @@ mod planner;
 mod property_graph;
 mod render;
 mod script;
+mod suggest;
 mod syntax_error;
 pub(crate) mod value;
 
@@ -47,7 +48,7 @@ pub enum Commands {
 
 use crate::graph_cache::{GraphCache, DEFAULT_GRAPH_CACHE_BYTES};
 use crate::row_codec::{GraphLimits, DEFAULT_MAX_QUERY_BUDGET, DEFAULT_STORED_GRAPH_BINDINGS};
-use crate::storage::HeedDB;
+use crate::storage::{HeedDB, DEFAULT_MAX_DB_BYTES};
 
 /// The default of `--max-match-work`: the engine's own.
 pub const DEFAULT_MAX_MATCH_WORK: usize = DEFAULT_MAX_GRAPH_BINDINGS;
@@ -186,7 +187,16 @@ impl Drop for PqliteSession {
 impl PqliteSession {
     /// Open the database at `db_path`, bootstrapping it to the current schema.
     pub fn open(db_path: &Path, debug: DebugFlags) -> Result<Self, Box<dyn std::error::Error>> {
-        let db = bootstrap::open_and_bootstrap(db_path)?;
+        Self::open_sized(db_path, DEFAULT_MAX_DB_BYTES, debug)
+    }
+
+    /// Like [`PqliteSession::open`], with `max_db_bytes` as the most the file may grow to.
+    pub fn open_sized(
+        db_path: &Path,
+        max_db_bytes: usize,
+        debug: DebugFlags,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let db = bootstrap::open_and_bootstrap(db_path, max_db_bytes)?;
         Ok(PqliteSession {
             db: Some(db),
             debug,

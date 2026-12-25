@@ -11,11 +11,13 @@ use partiql_vm::{CompilationContext, ExecutionCatalog, ExecutionContext, PlanCom
 
 use crate::catalog::{HeedCompilationCatalog, HeedExecutionCatalog};
 use crate::common;
+use crate::interrupt;
 use crate::row_codec::{serialize_bag_elements, GraphRead, GraphWrite};
 use crate::session::debug::DebugFlags;
 use crate::session::engine_error::engine_error;
 use crate::session::outcome::DebugCapture;
 use crate::session::property_graph;
+use crate::session::suggest;
 use crate::session::GraphSettings;
 use crate::storage::{HeedDB, StorageError};
 
@@ -77,16 +79,14 @@ pub(super) fn build_compiled(
     let unresolved_table_name: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let combined = CombinedCatalog {
         table_fns: common::TableFnCompilationCatalog::new(column_names),
-        heed: db.map(HeedCompilationCatalog::new),
+        heed: db.clone().map(HeedCompilationCatalog::new),
         unresolved_table_name: Arc::clone(&unresolved_table_name),
     };
     let catalog: Arc<dyn partiql_vm::CompilationCatalog> = Arc::new(combined);
     let catalog_id = context.add_catalog("default", catalog);
 
     let mut compiler = PlanCompiler::new(&context, EvaluationMode::Permissive);
-    let compiled = compiler
-        .compile(logical)
-        .map_err(|e| format!("Compile error: {:?}", e))?;
+    let compiled = compiler.compile(logical);
 
     // Recover from a poisoned lock so a panic in one probe doesn't downgrade a
     // hard "Table not found" error into a Permissive-mode MISSING row.
@@ -95,8 +95,15 @@ pub(super) fn build_compiled(
         .unwrap_or_else(|e| e.into_inner())
         .take();
     if let Some(name) = first_unresolved {
-        return Err(format!("Error: Table '{}' not found", name).into());
+        let hint = suggest::table_or_graph(db.as_deref(), &name);
+        // Such a name fails to compile where it could be a graph or a variable too
+        let what = match &compiled {
+            Ok(_) => format!("Table '{name}' not found"),
+            Err(_) => format!("'{name}' is not a table, property graph or variable here"),
+        };
+        return Err(format!("Error: {what}{hint}").into());
     }
+    let compiled = compiled.map_err(|e| format!("Compile error: {}", engine_error(&e)))?;
 
     if debug.program {
         capture.program = Some(format!("[Program]\n{}", compiled));
@@ -159,9 +166,9 @@ pub(super) type DrainedSource = (Vec<Vec<u8>>, std::time::Duration, Instant, u32
 /// rows of a SELECT are not affected.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BagSource {
-    /// One row per element
+    /// One row per element, as INSERT takes a bag of rows
     Rows,
-    /// One row, the bag itself
+    /// One row, the bag itself, as CREATE TABLE AS stores the query's one result
     Value,
 }
 
@@ -186,7 +193,7 @@ pub(super) fn drain_source_rows(
     let exec_start = Instant::now();
     let exec_context = build_exec_context(Some(Arc::clone(db)), catalog_id, &compiled, graphs)?;
     let mut vm = partiql_vm::PartiQLVM::new(compiled, &exec_context)
-        .map_err(|e| format!("Execution setup error: {:?}", e))?;
+        .map_err(|e| format!("Execution setup error: {}", engine_error(&e)))?;
 
     // Snapshot RowShape before vm.execute() borrows the VM mutably.
     let row_shape = vm.shape().row_shape().clone();
@@ -207,6 +214,7 @@ pub(super) fn drain_source_rows(
     match vm.execute() {
         Ok(partiql_vm::ExecutionResult::Query(mut source)) => {
             while let Some(r) = source.next() {
+                interrupt::check()?;
                 let row =
                     r.map_err(|e| format!("Error: {}", StorageError::Execution(engine_error(&e))))?;
                 let codec_error = |e| format!("Error: {}", StorageError::Codec(format!("{e}")));

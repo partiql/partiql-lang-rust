@@ -1,9 +1,10 @@
 use std::borrow::Cow;
-use std::io::Write;
+use std::io::{IsTerminal, Read, Write};
 use std::str::SplitWhitespace;
 
 use partiql_tools::graph_cache::DEFAULT_GRAPH_CACHE_BYTES;
 use partiql_tools::highlight::{color_enabled, PqliteHighlighter};
+use partiql_tools::interrupt;
 use partiql_tools::row_codec::{
     GraphLimits, DEFAULT_MAX_GRAPH_BYTES, DEFAULT_MAX_GRAPH_EDGES, DEFAULT_MAX_GRAPH_NODES,
     DEFAULT_MAX_QUERY_BUDGET, DEFAULT_STORED_GRAPH_BINDINGS,
@@ -14,6 +15,7 @@ use partiql_tools::session::{
     GraphSettings, OutputFormat, PqliteSession, RunOutcome, Script, StatementTiming,
     DEFAULT_MAX_MATCH_WORK,
 };
+use partiql_tools::storage::DEFAULT_MAX_DB_BYTES;
 
 use clap::builder::{PossibleValue, PossibleValuesParser};
 use clap::{CommandFactory, Parser, Subcommand, ValueHint};
@@ -29,9 +31,8 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "@", env!("PQLITE_GIT_S
 
 /// Pqlite: An interactive PartiQL database engine and REPL.
 ///
-/// Use table functions in queries to access data:
-///   SELECT t.a FROM mem(100, 2) t;
-///   SELECT t.name FROM read('data.json') t;
+/// Start with `pqlite open my.pqlite`, which makes the file if it is new, or run one query on a file
+/// of JSON lines: pqlite exec "SELECT t.name FROM read('data.json') AS t"
 ///
 /// Shell completions: `pqlite completions <bash|zsh|fish|powershell|elvish>`.
 /// See PQLITE.md for install instructions.
@@ -82,8 +83,32 @@ struct Cli {
     #[arg(long, global = true, value_name = "BYTES", default_value_t = DEFAULT_GRAPH_CACHE_BYTES)]
     graph_cache_bytes: usize,
 
+    /// The most bytes the database file may grow to, or a number with K, M, G or T. The file only
+    /// takes the space it uses. Lower it where a process may reserve little memory address space.
+    #[arg(long, global = true, value_name = "SIZE", default_value_t = DEFAULT_MAX_DB_BYTES,
+          value_parser = parse_size)]
+    max_db_size: usize,
+
     #[command(subcommand)]
     command: CliCommand,
+}
+
+/// A number of bytes, or of K, M, G or T: 1024 bytes, and 1024 times each before it.
+fn parse_size(text: &str) -> Result<usize, String> {
+    let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let shift = match text[digits.len()..].to_ascii_uppercase().as_str() {
+        "" => 0,
+        "K" => 10,
+        "M" => 20,
+        "G" => 30,
+        "T" => 40,
+        _ => return Err("write a number of bytes, or a number with K, M, G or T".to_string()),
+    };
+    let size = digits.parse::<usize>().map_err(|e| e.to_string())?;
+    1usize
+        .checked_shl(shift)
+        .and_then(|unit| size.checked_mul(unit))
+        .ok_or_else(|| "the size is too large".to_string())
 }
 
 impl Cli {
@@ -117,9 +142,10 @@ fn debug_values() -> PossibleValuesParser {
 
 #[derive(Subcommand)]
 enum CliCommand {
-    /// Open a database file and start the interactive REPL.
+    /// Open a database file and start the interactive REPL. If stdin is not a terminal, run what it
+    /// gives instead, and exit with 1 at the first failure.
     Open {
-        /// Path to the database file. The parent directory must already exist.
+        /// Path to the database file, made if it is new. The parent directory must already exist.
         #[arg(value_hint = ValueHint::FilePath)]
         db: std::path::PathBuf,
         /// Disable syntax highlighting. Also off when `NO_COLOR` is set or
@@ -131,9 +157,12 @@ enum CliCommand {
     /// against a database file. Statements run in order; the first failure
     /// stops the run and exits non-zero.
     Exec {
-        /// The PartiQL statement(s) to run, e.g. "SELECT 1; SELECT 2".
-        #[arg(value_hint = ValueHint::Other)]
-        query: String,
+        /// The PartiQL statement(s) to run, e.g. "SELECT * FROM t; SELECT COUNT(*) FROM t".
+        #[arg(value_hint = ValueHint::Other, required_unless_present = "file")]
+        query: Option<String>,
+        /// Run the statements in this file instead.
+        #[arg(short, long, value_hint = ValueHint::FilePath, conflicts_with = "query")]
+        file: Option<std::path::PathBuf>,
         /// Path to the database file. Omit for db-free queries.
         #[arg(long, value_hint = ValueHint::FilePath)]
         db: Option<std::path::PathBuf>,
@@ -161,7 +190,19 @@ fn main() {
     };
 
     match cli.command {
-        CliCommand::Exec { query, db, format } => {
+        CliCommand::Exec {
+            query,
+            file,
+            db,
+            format,
+        } => {
+            let query = match file {
+                Some(path) => std::fs::read_to_string(&path).unwrap_or_else(|e| {
+                    eprintln!("Error: could not read {}: {e}", path.display());
+                    std::process::exit(1);
+                }),
+                None => query.unwrap_or_default(),
+            };
             // Reject empty or unparseable input before opening the database so
             // a `--db <path>` invocation that cannot run does not create the
             // file on disk.
@@ -181,7 +222,7 @@ fn main() {
                 }
             };
             let session = match db.as_deref() {
-                Some(p) => match PqliteSession::open(p, debug) {
+                Some(p) => match PqliteSession::open_sized(p, cli.max_db_size, debug) {
                     Ok(s) => s,
                     Err(e) => {
                         eprintln!("Error: could not open database at {}: {}", p.display(), e);
@@ -198,7 +239,22 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        CliCommand::Open { db, no_color } => run_repl(debug, graphs, &db, color_enabled(no_color)),
+        CliCommand::Open { db, no_color } => {
+            // Hard-fail rather than fall back to in-memory: a silently non-persisting
+            // db is worse than refusing to start.
+            let mut session = match PqliteSession::open_sized(&db, cli.max_db_size, debug) {
+                Ok(s) => s.with_graph_settings(graphs),
+                Err(e) => {
+                    eprintln!("Error: could not open database at {}: {e}", db.display());
+                    std::process::exit(1);
+                }
+            };
+            if std::io::stdin().is_terminal() {
+                run_repl(&mut session, &db, color_enabled(no_color));
+            } else if !run_stdin(&mut session) {
+                std::process::exit(1);
+            }
+        }
         CliCommand::Completions { shell } => {
             let mut command = Cli::command();
             let bin_name = command.get_name().to_string();
@@ -208,8 +264,8 @@ fn main() {
 }
 
 /// Run a parsed script's statements in order. Stops at the first failure and
-/// returns its error labeled with the 1-based statement number; output of the
-/// statements before it has already been written.
+/// returns its error, labeled with the 1-based statement number if there are
+/// several; output of the statements before it has already been written.
 ///
 /// Outside Ion mode, timing goes to stderr: with several statements, one
 /// `Statement N:` line after each, then a `Total Timing:` line (which adds the
@@ -234,8 +290,12 @@ fn run_script(
     let mut total_rows: Option<u64> = None;
     for (i, stmt) in statements.iter().enumerate() {
         let n = i + 1;
-        let (rows, timing) = dispatch(session, stmt, format, stdout, stderr)
-            .map_err(|e| format!("Statement {n}: {e}"))?;
+        let (rows, timing) = dispatch(session, stmt, format, stdout, stderr).map_err(|e| {
+            match statements.len() {
+                1 => e.to_string(),
+                _ => format!("Statement {n}: {e}"),
+            }
+        })?;
         total += timing;
         if let Some(r) = rows {
             *total_rows.get_or_insert(0) += r;
@@ -320,14 +380,25 @@ impl Prompt for PqlitePrompt {
     }
 }
 
-/// Marks a REPL entry as complete when it ends with `;` or is a `.`-prefixed
-/// meta-command; anything else keeps reading on the next line.
+/// The meta-command that `entry` is without its dot, as a new user types `help` or `exit;`.
+fn undotted_command(entry: &str) -> Option<&'static str> {
+    let word = normalize_query(entry);
+    [".help", ".exit", ".quit"]
+        .into_iter()
+        .find(|command| command[1..].eq_ignore_ascii_case(word))
+}
+
+/// Marks a REPL entry as complete when it ends with `;` or is a meta-command; anything
+/// else keeps reading on the next line.
 struct PqliteValidator;
 
 impl Validator for PqliteValidator {
     fn validate(&self, line: &str) -> ValidationResult {
         let trimmed = line.trim_end();
-        if trimmed.trim_start().starts_with('.') || trimmed.ends_with(';') {
+        if trimmed.trim_start().starts_with('.')
+            || trimmed.ends_with(';')
+            || undotted_command(trimmed).is_some()
+        {
             ValidationResult::Complete
         } else {
             ValidationResult::Incomplete
@@ -371,7 +442,7 @@ fn home_dir() -> Option<std::path::PathBuf> {
 }
 
 fn print_help() {
-    println!("PartiQL REPL — available commands:");
+    println!("PartiQL REPL: available commands");
     println!("  .help         Show this help message");
     println!("  .budget       Show the graph work budget per statement; `.budget N` sets it,");
     println!("                up to the cap (--max-query-budget)");
@@ -384,7 +455,8 @@ fn print_help() {
     println!();
     println!("To run a query, type any PartiQL statement ending in ';' and press Enter.");
     println!("Several ';'-separated statements in one entry run in order; the first");
-    println!("failing statement stops the rest of that entry.");
+    println!("failing statement stops the rest of that entry. Ctrl-C stops the statement that");
+    println!("runs, and what it wrote is undone.");
     println!("Available table functions:");
     println!("  mem(rows, cols)       — sequential integer data");
     println!("  read(path)            — read Ion or JSON from a file");
@@ -487,6 +559,8 @@ fn print_startup_banner(db_path: &std::path::Path) {
 /// What the REPL loop does after an entry.
 enum EntryOutcome {
     Continue,
+    /// The entry failed, and its error is written. The REPL goes on; a script stops.
+    Failed,
     Quit,
 }
 
@@ -500,6 +574,7 @@ fn handle_entry(
     stderr: &mut dyn Write,
 ) -> EntryOutcome {
     let trimmed = buffer.trim();
+    let trimmed = undotted_command(trimmed).unwrap_or(trimmed);
     if trimmed.starts_with('.') {
         return match handle_meta_command(session, trimmed, stdout, stderr) {
             MetaOutcome::Handled => EntryOutcome::Continue,
@@ -515,28 +590,57 @@ fn handle_entry(
     let result = parse_script(trimmed, session.debug_flags())
         .map_err(|e| e.to_string())
         .and_then(|script| run_script(session, &script, OutputFormat::Text, stdout, stderr));
-    if let Err(e) = result {
-        let _ = writeln!(stderr, "{}", e);
+    let Err(e) = result else {
+        return EntryOutcome::Continue;
+    };
+    let _ = match interrupt::requested() {
+        true => writeln!(stderr, "Interrupted. The statement changed nothing"),
+        false => writeln!(stderr, "{e}"),
+    };
+    EntryOutcome::Failed
+}
+
+/// Run stdin as a script: its statements, and its meta-commands, each on a line of its own where a
+/// statement could start. Returns whether all of it ran.
+fn run_stdin(session: &mut PqliteSession) -> bool {
+    let mut script = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut script) {
+        eprintln!("Error: could not read stdin: {e}");
+        return false;
     }
-    EntryOutcome::Continue
+    let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
+    for entry in script_entries(&script) {
+        match handle_entry(session, entry, &mut stdout, &mut stderr) {
+            EntryOutcome::Continue => {}
+            EntryOutcome::Failed => return false,
+            EntryOutcome::Quit => break,
+        }
+    }
+    true
+}
+
+/// Splits `script` before and after each line that is a meta-command. A line that starts with `.`
+/// inside a statement is part of it.
+fn script_entries(script: &str) -> Vec<&str> {
+    let (mut entries, mut start, mut at) = (vec![], 0, 0);
+    for line in script.split_inclusive('\n') {
+        let before = script[start..at].trim_end();
+        if line.trim_start().starts_with('.') && (before.is_empty() || before.ends_with(';')) {
+            entries.push(before);
+            entries.push(line);
+            start = at + line.len();
+        }
+        at += line.len();
+    }
+    entries.push(&script[start..]);
+    entries
 }
 
 /// Per-statement errors are reported but never terminate the session.
-fn run_repl(debug: DebugFlags, graphs: GraphSettings, db_path: &std::path::Path, color: bool) {
-    // Hard-fail rather than fall back to in-memory: a silently non-persisting
-    // db is worse than refusing to start.
-    let mut session = match PqliteSession::open(db_path, debug) {
-        Ok(s) => s.with_graph_settings(graphs),
-        Err(e) => {
-            eprintln!(
-                "Error: could not open database at {}: {}",
-                db_path.display(),
-                e
-            );
-            std::process::exit(1);
-        }
-    };
-
+fn run_repl(session: &mut PqliteSession, db_path: &std::path::Path, color: bool) {
+    if let Err(e) = interrupt::listen() {
+        eprintln!("Warning: Ctrl-C will end pqlite, not only the statement: {e}");
+    }
     print_startup_banner(db_path);
 
     let mut line_editor = Reedline::create()
@@ -553,8 +657,12 @@ fn run_repl(debug: DebugFlags, graphs: GraphSettings, db_path: &std::path::Path,
             Ok(Signal::Success(buffer)) => {
                 let mut stdout = std::io::stdout();
                 let mut stderr = std::io::stderr();
-                match handle_entry(&mut session, &buffer, &mut stdout, &mut stderr) {
-                    EntryOutcome::Continue => {}
+                // Saved now, so that a session that ends in a crash keeps its entries. An entry
+                // that cannot be saved still runs
+                let _ = line_editor.sync_history();
+                interrupt::reset();
+                match handle_entry(session, &buffer, &mut stdout, &mut stderr) {
+                    EntryOutcome::Continue | EntryOutcome::Failed => {}
                     EntryOutcome::Quit => break,
                 }
             }
@@ -687,6 +795,37 @@ mod tests {
         assert_eq!(entry_in(&mut session, ".match-work 500").0, shown(500));
         let (_, err) = entry_in(&mut session, ".match-work 1000001");
         assert!(err.contains("above the cap of 1000000"), "{err}");
+    }
+
+    #[test]
+    fn help_and_exit_work_without_a_dot() {
+        let mut session = PqliteSession::open_without_db(DebugFlags::default());
+        for word in ["exit", "QUIT;", " quit ;"] {
+            assert!(complete(word), "{word}");
+            let outcome = handle_entry(&mut session, word, &mut Vec::new(), &mut Vec::new());
+            assert!(matches!(outcome, EntryOutcome::Quit), "{word}");
+        }
+        assert!(complete("help") && !complete("SELECT help") && !complete("SELECT 1 AS\nexit"));
+    }
+
+    #[test]
+    fn a_script_splits_only_at_meta_commands() {
+        let script = "SELECT 1\n;\n.budget 5\nSELECT '\n.x\n';SELECT 2";
+        assert_eq!(
+            script_entries(script),
+            ["SELECT 1\n;", ".budget 5\n", "SELECT '\n.x\n';SELECT 2"]
+        );
+        assert_eq!(script_entries(".help"), ["", ".help", ""]);
+    }
+
+    #[test]
+    fn sizes_take_a_unit() {
+        for (text, bytes) in [("5", 5), ("2k", 2048), ("64G", 64 << 30), ("1T", 1 << 40)] {
+            assert_eq!(parse_size(text), Ok(bytes), "{text}");
+        }
+        for text in ["", "G", "1X", "1.5G", "-1", "99999999999999T"] {
+            assert!(parse_size(text).is_err(), "{text}");
+        }
     }
 
     fn complete(line: &str) -> bool {

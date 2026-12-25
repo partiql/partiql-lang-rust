@@ -43,21 +43,35 @@ pub fn render_query_text(
         Shape::List(_) => (Some("["), "  ", Some("]")),
         Shape::Single(_) => (None, "", None),
     };
-    if let Some(p) = prefix {
-        writeln!(out, "{}", p)?;
-    }
-
-    let mut is_first = true;
+    // Written with the first row, so that a query that fails before it prints only its error
+    let mut opened = false;
+    let open = |out: &mut dyn Write| match prefix {
+        Some(p) => writeln!(out, "{p}"),
+        None => Ok(()),
+    };
     while let Some(row_result) = rows.next() {
-        let row = row_result.map_err(|e| format!("Execution error: {}", engine_error(&e)))?;
+        let row = match row_result {
+            Ok(row) => row,
+            Err(e) => {
+                // The error starts on a line of its own, after the rows before it
+                if opened {
+                    writeln!(out)?;
+                    out.flush()?;
+                }
+                return Err(format!("Execution error: {}", engine_error(&e)).into());
+            }
+        };
         let v = row_to_value(&row, shape).map_err(|e| format!("Execution error: {e}"))?;
-        if is_first {
-            is_first = false;
-        } else {
+        if std::mem::replace(&mut opened, true) {
             writeln!(out, ",")?;
+        } else {
+            open(out)?;
         }
         let text = value_text(&v).map_err(|e| format!("Execution error: {e}"))?;
         write!(out, "{tab}{text}")?;
+    }
+    if !opened {
+        open(out)?;
     }
     writeln!(out)?;
     if let Some(s) = suffix {

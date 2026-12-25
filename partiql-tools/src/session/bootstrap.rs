@@ -97,9 +97,12 @@ mod schema_stamp_tests {
     }
 }
 
-/// Open the DB and bring it to CURRENT_SCHEMA_VERSION. Idempotent + crash-safe.
-pub(super) fn open_and_bootstrap(path: &Path) -> Result<Arc<HeedDB>, Box<dyn std::error::Error>> {
-    let db = Arc::new(HeedDB::open(path)?);
+/// Open the DB, which may grow to `max_bytes`, and bring it to CURRENT_SCHEMA_VERSION. Idempotent + crash-safe.
+pub(super) fn open_and_bootstrap(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Arc<HeedDB>, Box<dyn std::error::Error>> {
+    let db = Arc::new(HeedDB::open_sized(path, max_bytes)?);
     let version = db.read_schema_version()?;
     if version > CURRENT_SCHEMA_VERSION {
         return Err(format!(

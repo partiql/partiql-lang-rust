@@ -17,6 +17,7 @@ use partiql_vm::value::VmGraph;
 use partiql_vm::{CompilationCatalog, EngineError, ExecutionCatalog};
 use smallvec::SmallVec;
 
+use crate::interrupt;
 use crate::row_codec::{deserialize_row_into, DeserializeError, GraphRead, RowOrigin};
 use crate::storage::{is_system_table, HeedDB, StorageError};
 
@@ -460,6 +461,7 @@ impl DataSource for HeedTableSource {
     }
 
     fn next_row(&mut self, writer: &mut RegisterWriter<'_, '_>) -> EvalResult<bool> {
+        interrupt::check()?;
         if self.pos >= self.rows.block().offsets.len() {
             if self.exhausted {
                 return Ok(false);

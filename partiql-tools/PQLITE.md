@@ -89,7 +89,9 @@ cargo build --release --bin pqlite
 
 ```
 pqlite open [--no-color] <db>                 # REPL against <db>
+pqlite open <db> < script.sql                 # run a script of statements and REPL commands
 pqlite exec [--db <path>] [--format text|ion|none] "<stmt>[; <stmt>...]"
+pqlite exec [--db <path>] --file script.sql   # run the statements in a file
 pqlite --version
 pqlite --debug ast,plan,program ...           # or --debug all (alias '*')
 pqlite completions <shell>                    # print a shell completion script (see Installation)
@@ -115,9 +117,11 @@ In the REPL an entry runs once it ends with `;`, so a script can span several li
   ```
   At most 10 errors are shown. A control character in the source line is shown as `�`.
 - Otherwise statements run in order. The first failing statement stops the run
-  and its error is labeled `Statement N: ...`. Earlier statements' output and
+  and, if there are several, its error is labeled `Statement N: ...`. Earlier statements' output and
   writes are kept. `exec` then exits 1; the REPL skips the rest of that entry and
   keeps the session open.
+- When stdin is not a terminal, `pqlite open` runs it as a script and exits, with 1 at the first
+  failure. A REPL command such as `.match-work 5000000` goes on a line of its own, after a `;`.
 
 **Output formats** (`exec --format`)
 
@@ -148,6 +152,11 @@ A single statement prints only the `Total Timing:` line.
 .match-work [N]   show the graph match limit per statement, or set it up to its cap
 .quit             (alias .exit)
 ```
+
+`help`, `exit` and `quit` work without the dot too. Ctrl-C stops the statement that runs. What it
+wrote is undone, and the session goes on. It takes effect at the next row the statement reads, so a
+statement that works on one row for long goes on until a second Ctrl-C, which ends pqlite. LMDB
+undoes an unfinished write then too.
 
 **REPL syntax highlighting**
 
@@ -508,8 +517,21 @@ per element:
 | `[ {'a': 1}, {'a': 2} ]`, an array | 1, the array |
 | `{'a': 1}` or `5`, a tuple or a scalar | 1 |
 
+A source that is a bag is in memory as a whole. For a large table `u`,
+`INSERT INTO t SELECT VALUE x FROM u AS x` stores the same rows with less than half the memory of
+`INSERT INTO t u`. Parentheses around a source change nothing.
+
 `CREATE TABLE t AS (<< ... >>)` stores the bag as one row. To store its elements, write
 `CREATE TABLE t AS (SELECT VALUE x FROM << ... >> AS x)`.
+
+**Size of a database**
+
+A database file grows as it is used, up to `--max-db-size`: 64 GiB by default on 64-bit macOS and
+Linux, and 1 GiB elsewhere. pqlite reserves this much address space, not disk space or memory. A
+write that would pass the limit, or that fills the disk, fails as a whole, and the rows from before
+stay. The size is not stored in the file, so give the option each time, as in
+`pqlite --max-db-size 200G open big.pqlite`. A file larger than the limit still opens for reading.
+A database holds at most 1,024 tables, its system tables included.
 
 **Files**
 
@@ -585,7 +607,7 @@ Full stack from REPL down to disk:
 
 ## Overview
 
-Currently supports INSERT INTO with a SELECT or a single value (a bag is one row per element), and CREATE TABLE AS (SELECT)
+Currently supports INSERT INTO with a SELECT or a single value (a bag is one row per element), and CREATE TABLE AS with a SELECT or a single value (stored as one row)
 
 The CLI orchestrates writes from the Session. `exec.rs::dispatch_write` reads a `LogicalStatement`, and routes CTAS/INSERT/CREATE TABLE statements to their handler functions. After that, each handler will drain rows through the engine and open an LMDB write and commit.
 
@@ -661,8 +683,7 @@ A bare string step is a setup script. In a struct step, `expect: $bag::[...]` is
 
 ## Common Issues
 
-
-- `Error: storage engine error: MDB_MAP_FULL: Environment mapsize limit reached` happens because there is a 1GiB map size cap ( `storage.rs:6` , `DEFAULT_MAP_SIZE`). Increase and rebuild
+- `the database is full: it reached the size limit that --max-db-size sets`: see "Size of a database" above.
  - `Table alias fails: SELECT t.x FROM foo t returns MISSING` - Known bug in stored-table aliasing ([#657](https://github.com/partiql/partiql-lang-rust/issues/657))
 - Wrapped-array API response returns one row because currently curl() unwraps a top-level JSON array but not a wrapper struct. `SELECT * FROM curl('.../search/issues')` returns one row containing `{total_count, items: [...]}`. Workaround: remove wrapper with jq till fixed.
 

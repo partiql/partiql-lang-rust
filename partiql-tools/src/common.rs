@@ -1,4 +1,5 @@
 use crate::catalog::HeedPlannerCatalog;
+use crate::interrupt;
 use crate::storage::HeedDB;
 use partiql_ast_passes::error::AstTransformationError;
 use partiql_catalog::call_defs::{CallDef, CallSpec};
@@ -174,6 +175,7 @@ impl DataSource for InMemGeneratedReader {
     }
 
     fn next_row(&mut self, writer: &mut RegisterWriter<'_, '_>) -> EvalResult<bool> {
+        interrupt::check()?;
         if self.current_row >= self.total_rows as i64 {
             return Ok(false);
         }

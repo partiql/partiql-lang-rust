@@ -2292,3 +2292,172 @@ fn ion_multi_statement_emits_one_envelope_per_statement() {
     let expected = Element::read_all(b"{rows: $bag::[1]} {rows: $bag::[2]}").unwrap();
     assert_eq!(actual, expected, "stdout: {stdout}");
 }
+
+/// Runs `pqlite` with `args` in `dir`, with `stdin` piped to it.
+fn run_in(dir: &std::path::Path, args: &[&str], stdin: &str) -> (Option<i32>, String, String) {
+    use std::io::Write;
+    let mut child = Command::new(PQLITE)
+        .args(args)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn pqlite");
+    // A run that fails before it reads stdin closes the pipe
+    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// An error says what is wrong in words, and names what a misspelled word may mean.
+#[test]
+fn errors_say_what_to_change() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("words.txt"), "not rows").unwrap();
+    let setup =
+        "CREATE TABLE person AS (SELECT * FROM << {'id': 1} >>); CREATE TABLE \"Big One\"; \
+                 CREATE PROPERTY GRAPH social VERTEX TABLES (person KEY (id))";
+    let (code, _, err) = run_in(dir.path(), &["exec", "--db", "t.pqlite", setup], "");
+    assert_eq!(code, Some(0), "{err}");
+    for (query, error) in [
+        ("SELECT * FROM persn", "Error: Table 'persn' not found. Did you mean person?\n"),
+        ("SELECT * FROM \"big one\"", "Error: Table 'big one' not found. Did you mean \"Big One\"?\n"),
+        ("SELECT * FROM zebra", "Error: Table 'zebra' not found\n"),
+        (
+            "INSERT INTO persons << {'id': 2} >>",
+            "Error: table not found: persons. Did you mean person?\n",
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (socal MATCH (a) COLUMNS (a.id AS id))",
+            "Error: 'socal' is not a table, property graph or variable here. Did you mean social?\n",
+        ),
+        (
+            "SELECT uper(p.id) FROM person AS p",
+            "Lower error: Unsupported function: uper. Did you mean upper?\n",
+        ),
+        (
+            "SELECT 1",
+            "Error: SELECT needs a FROM clause. To compute a value, write the expression alone, \
+             as in 1 + 1\n",
+        ),
+        (
+            "SELECT * FROM read('nope.json')",
+            "Execution error: read `nope.json`: cannot open: No such file or directory (os error 2)\n",
+        ),
+        (
+            "SELECT * FROM read('.')",
+            "Execution error: read `.`: it is a directory; read one file at a time\n",
+        ),
+    ] {
+        let (code, out, err) = run_in(dir.path(), &["exec", "--db", "t.pqlite", query], "");
+        assert_eq!((code, out.as_str(), err.as_str()), (Some(1), "", error), "{query}");
+    }
+    for (query, hint) in [
+        ("CREATE TABLE p (id INT)", "A table has no column list"),
+        (
+            "CREATE TABLE p AS SELECT * FROM person",
+            "CREATE TABLE p AS (SELECT ...)",
+        ),
+        (
+            "INSERT INTO person (id) VALUES (1)",
+            "INSERT INTO t << {'id': 1",
+        ),
+        ("INSERT INTO person VALUES (1)", "INSERT INTO t << {'id': 1"),
+    ] {
+        let (code, _, err) = run_in(dir.path(), &["exec", "--db", "t.pqlite", query], "");
+        assert!(code == Some(1) && err.contains(hint), "{query}: {err}");
+    }
+}
+
+/// A file that is no database is refused as it is, with no lock file next to it.
+#[test]
+fn another_file_is_not_opened_as_a_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "id,name\n1,Ada\n2,a row long enough to pass the header\n";
+    for (name, text) in [("people.csv", text), ("short.csv", "id\n")] {
+        std::fs::write(dir.path().join(name), text).unwrap();
+        let (code, _, err) = run_in(dir.path(), &["exec", "--db", name, "1 + 1"], "");
+        assert_eq!(code, Some(1));
+        assert!(
+            err.ends_with("the file is not a pqlite database\n"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(name)).unwrap(),
+            text
+        );
+        assert!(!dir.path().join(format!("{name}-lock")).exists());
+    }
+    // An empty file, as from `mktemp`, becomes a database
+    std::fs::write(dir.path().join("empty"), "").unwrap();
+    let (code, _, err) = run_in(dir.path(), &["exec", "--db", "empty", "CREATE TABLE t"], "");
+    assert_eq!(code, Some(0), "{err}");
+}
+
+/// A database takes disk space only as it is used, and one that is full keeps what it has.
+#[test]
+fn a_full_database_says_so_and_keeps_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let small = |sql: &str| {
+        run_in(
+            dir.path(),
+            &["--max-db-size", "2M", "exec", "--db", "t.pqlite", sql],
+            "",
+        )
+    };
+    let (code, _, err) = small("CREATE TABLE t AS (SELECT * FROM mem(1000, 2))");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        std::fs::metadata(dir.path().join("t.pqlite"))
+            .unwrap()
+            .len()
+            < 1 << 20
+    );
+    let (code, _, err) = small("INSERT INTO t SELECT * FROM mem(100000, 2)");
+    assert_eq!(code, Some(1));
+    assert!(
+        err.contains("the database is full") && err.contains("--max-db-size 200G"),
+        "{err}"
+    );
+    let (_, out, _) = small("SELECT VALUE COUNT(*) FROM t");
+    assert_eq!(out, "<<\n  1000\n>>\n");
+    // With more room the same file takes them, and then opens with a small size too
+    let grow = "INSERT INTO t SELECT * FROM mem(100000, 2)";
+    let (code, _, err) = run_in(dir.path(), &["exec", "--db", "t.pqlite", grow], "");
+    assert_eq!(code, Some(0), "{err}");
+    let (_, out, _) = small("SELECT VALUE COUNT(*) FROM t");
+    assert_eq!(out, "<<\n  101000\n>>\n");
+}
+
+/// Statements come from a file, or from stdin, where a line can also be a meta-command.
+#[test]
+fn scripts_run_from_a_file_and_from_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = "CREATE TABLE t;\nINSERT INTO t << {'a': 1},\n  {'a': 2} >>;\n-- done; really\n";
+    std::fs::write(dir.path().join("make.sql"), make).unwrap();
+    let (code, _, err) = run_in(
+        dir.path(),
+        &["exec", "--db", "t.pqlite", "--file", "make.sql"],
+        "",
+    );
+    assert_eq!(code, Some(0), "{err}");
+    let open = ["open", "t.pqlite"];
+    let script = ".match-work 7\nSELECT VALUE a\nFROM t;\n.quit\nSELECT * FROM ghost;";
+    let (code, out, err) = run_in(dir.path(), &open, script);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.starts_with("graph match limit: 7 ") && out.ends_with("<<\n  1,\n  2\n>>\n"),
+        "{out}"
+    );
+    let (code, out, err) = run_in(dir.path(), &open, "SELECT * FROM ghost;\n.budget\n");
+    assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
+    assert!(err.contains("Table 'ghost' not found"), "{err}");
+    let (code, _, err) = run_in(dir.path(), &["exec", "--file", "none.sql"], "");
+    assert_eq!(code, Some(1));
+    assert!(err.starts_with("Error: could not read none.sql: "), "{err}");
+}
