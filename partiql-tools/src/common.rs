@@ -53,19 +53,21 @@ pub fn create_planner_catalog(db: Option<Arc<HeedDB>>) -> Box<dyn SharedCatalog>
     ))
 }
 
+/// Each table function of pqlite, with the numbers of arguments it takes.
+/// `planner::build_exec_context` registers what runs them.
+pub(crate) const TABLE_FUNCTIONS: [(&str, &[usize]); 5] = [
+    ("mem", &[2]),
+    ("read", &[1, 2]),
+    ("stdin", &[0]),
+    ("exec", &[1]),
+    ("curl", &[1]),
+];
+
 /// Register the table function stubs; returns the catalog's id.
 fn register_table_fn_stubs(catalog: &mut PartiqlCatalog) -> CatalogId {
     use partiql_catalog::call_defs::CallSpecArg::Positional;
-    // The numbers of arguments each function takes
-    let stubs: &[(&'static str, &[usize])] = &[
-        ("mem", &[2]),
-        ("read", &[1, 2]),
-        ("stdin", &[0]),
-        ("exec", &[1]),
-        ("curl", &[1]),
-    ];
     let mut catalog_id = None;
-    for (name, arities) in stubs {
+    for (name, arities) in TABLE_FUNCTIONS {
         let id = catalog
             .add_table_function(TableFunction::new(Box::new(StubTableFn::new(
                 name,

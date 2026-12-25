@@ -77,7 +77,7 @@ impl DataSourceMetadata for HeedTableMetadata {
 }
 
 /// A property graph is one graph value, not a collection of rows.
-struct PropertyGraphMetadata;
+pub(crate) struct PropertyGraphMetadata;
 
 impl DataSourceMetadata for PropertyGraphMetadata {
     fn buffer_stability(&self) -> BufferStability {
@@ -97,12 +97,22 @@ impl DataSourceMetadata for PropertyGraphMetadata {
 pub(crate) type PropertyGraphs = HashMap<EntryId, Arc<VmGraph>>;
 
 /// Reads one property graph: a single row that is the graph.
-struct PropertyGraphSource {
+pub(crate) struct PropertyGraphSource {
     graph: Arc<VmGraph>,
     /// Keeps the statement's [`GraphRead`] until the query ends, since that is when the indexes
     /// the query added to the graph are counted.
     _graphs: Arc<GraphRead>,
     done: bool,
+}
+
+impl PropertyGraphSource {
+    pub(crate) fn new(graph: Arc<VmGraph>, graphs: Arc<GraphRead>) -> Self {
+        PropertyGraphSource {
+            graph,
+            _graphs: graphs,
+            done: false,
+        }
+    }
 }
 
 impl DataSource for PropertyGraphSource {
@@ -201,11 +211,10 @@ impl ExecutionCatalog for HeedExecutionCatalog {
             ))
         })?;
         if let Some(graph) = self.property_graphs.get(&entry_id) {
-            return Ok(Box::new(PropertyGraphSource {
-                graph: Arc::clone(graph),
-                _graphs: Arc::clone(&self.graphs),
-                done: false,
-            }));
+            return Ok(Box::new(PropertyGraphSource::new(
+                Arc::clone(graph),
+                Arc::clone(&self.graphs),
+            )));
         }
         let name = self.entry_to_name.get(&entry_id).ok_or_else(|| {
             EngineError::IllegalState(format!(

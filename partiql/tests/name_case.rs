@@ -1,4 +1,4 @@
-//! The case rule of an attribute name in a path, on both engines. An unquoted name (`t.id`) matches any case. A quoted
+//! The names of a query on both engines: the case rule of an attribute name in a path, and what an alias hides. An unquoted name (`t.id`) matches any case. A quoted
 //! name (`t."Id"`) and a string in brackets (`t['Id']`) match only their own.
 
 use partiql_catalog::catalog::PartiqlCatalog;
@@ -183,5 +183,128 @@ fn a_variable_in_brackets_is_a_position() {
     check(
         "SELECT l[i] FROM <<[10, 20]>> AS l, <<1>> AS i",
         bag![tuple![("_1", 20)]].into(),
+    );
+}
+
+/// `FROM g AS o` binds `o` alone. In a query inside `FROM g`, `g` is the row of the outer one.
+#[test]
+fn an_alias_hides_the_table_name_from_an_inner_query() {
+    let xs = |a: i64, b: i64| bag![tuple![("x", a)], tuple![("x", b)]];
+    check("SELECT VALUE g.id FROM g", bag![1, 2].into());
+    for (query, expected) in [
+        (
+            "SELECT (SELECT o.id FROM g AS o WHERE o.id <> g.id) AS x FROM g",
+            xs(2, 1),
+        ),
+        // Any case, and quoted
+        (
+            "SELECT (SELECT o.id FROM G AS o WHERE o.id <> \"g\".id) AS x FROM g",
+            xs(2, 1),
+        ),
+        (
+            "SELECT (SELECT \"O\".id FROM \"g\" AS \"O\" WHERE \"O\".id <> G.id) AS x FROM g",
+            xs(2, 1),
+        ),
+        // The outer binding has the table's name, but another source
+        (
+            "SELECT (SELECT o.id FROM g AS o WHERE o.id = g.id) AS x FROM <<{'id': 2}, {'id': 1}>> AS g",
+            xs(2, 1),
+        ),
+        // Three levels deep
+        (
+            "SELECT (SELECT (SELECT p.id FROM g AS p WHERE p.id <> g.id) AS y FROM g AS o WHERE o.id = g.id) AS x FROM g",
+            xs(2, 1),
+        ),
+        (
+            "SELECT g.id AS k FROM g WHERE EXISTS (SELECT 1 FROM g AS o WHERE o.id > g.id)",
+            bag![tuple![("k", 1)]],
+        ),
+        (
+            "SELECT VALUE g.id FROM g WHERE g.id IN (SELECT VALUE o.id + 1 FROM g AS o WHERE o.id < g.id)",
+            bag![2],
+        ),
+        (
+            "SELECT (SELECT COUNT(*) AS c FROM g AS o WHERE o.id >= g.id) AS x FROM g",
+            xs(2, 1),
+        ),
+        (
+            "SELECT (SELECT o.s FROM g AS o WHERE o.s.key <> g.s.key) AS x FROM g",
+            bag![
+                tuple![("x", tuple![("key", "y")])],
+                tuple![("x", tuple![("Key", "x")])]
+            ],
+        ),
+        // In a join, on either side
+        (
+            "SELECT (SELECT o.id FROM g AS o, <<2, 1>> AS w WHERE o.id = w AND o.id <> g.id) AS x FROM g",
+            xs(2, 1),
+        ),
+        (
+            "SELECT (SELECT o.id FROM <<2, 1>> AS w JOIN g AS o ON o.id = w AND o.id <> g.id) AS x FROM g",
+            xs(2, 1),
+        ),
+        // In the keys of GROUP BY and of ORDER BY
+        (
+            "SELECT (SELECT k FROM g AS o GROUP BY g.id AS k) AS x FROM g",
+            xs(1, 2),
+        ),
+        (
+            "SELECT (SELECT o.id FROM g AS o ORDER BY o.id * (3 - 2 * g.id) LIMIT 1) AS x FROM g",
+            xs(1, 2),
+        ),
+    ] {
+        check_steps(query, expected.into(), false);
+    }
+}
+
+/// `FROM g` in a query inside another reads the table, though the outer query binds `g`. `@g`, and a name that is no
+/// table, read the outer query's.
+#[test]
+fn from_reads_a_table_before_a_variable_of_an_outer_query() {
+    for (query, expected) in [
+        (
+            "SELECT (SELECT COUNT(*) AS c FROM g) AS x FROM <<[7]>> AS g",
+            2,
+        ),
+        (
+            "SELECT (SELECT COUNT(*) AS c FROM @g) AS x FROM <<[7]>> AS g",
+            1,
+        ),
+        (
+            "SELECT (SELECT COUNT(*) AS c FROM r) AS x FROM <<[7]>> AS r",
+            1,
+        ),
+        (
+            "SELECT (SELECT COUNT(*) AS c FROM r.a) AS x FROM <<{'a': [7]}>> AS r",
+            1,
+        ),
+    ] {
+        check(query, bag![tuple![("x", expected)]].into());
+    }
+}
+
+/// In the query that aliases it, a table's name is the table, whose rows are not one row.
+#[test]
+fn an_alias_hides_the_table_name_from_its_own_query() {
+    let missing = || Value::Missing;
+    for name in ["g", "G", "\"g\""] {
+        check(
+            &format!("SELECT VALUE {name}.id FROM g AS o"),
+            bag![missing(), missing()].into(),
+        );
+        check(
+            &format!("SELECT VALUE {name}.id FROM g AS o, <<1>> AS w"),
+            bag![missing(), missing()].into(),
+        );
+    }
+    check("SELECT VALUE g FROM g AS o", bag![rows(), rows()].into());
+    // Another binding may take the name
+    check(
+        "SELECT VALUE g.k FROM g AS o, <<{'k': 5}>> AS g",
+        bag![5, 5].into(),
+    );
+    check(
+        "SELECT VALUE g.k FROM <<{'k': 5}>> AS g, g AS o",
+        bag![5, 5].into(),
     );
 }

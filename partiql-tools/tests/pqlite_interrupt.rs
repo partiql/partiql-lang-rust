@@ -25,12 +25,16 @@ fn ctrl_c_undoes_the_running_write_and_keeps_the_session() {
     let dir = tempfile::tempdir().unwrap();
     let session = PqliteSession::open(&dir.path().join("t.pqlite"), DebugFlags::default()).unwrap();
     run(&session, "CREATE TABLE t AS (SELECT * FROM mem(3, 1))").unwrap();
+    // The second call must not make the first Ctrl-C end the process
+    interrupt::listen().unwrap();
     interrupt::listen().unwrap();
 
     // Each of these reads more rows than it could in a day
     for endless in [
         "INSERT INTO t SELECT m.a FROM mem(1000000000000, 1) AS m WHERE m.a < 5",
         "CREATE TABLE u AS (SELECT m.a FROM mem(1000000000000, 1) AS m WHERE m.a < 5)",
+        "UPDATE t SET a = 9 WHERE (SELECT VALUE COUNT(*) FROM mem(1000000000000, 1)) = 0",
+        "DELETE FROM t WHERE (SELECT VALUE COUNT(*) FROM mem(1000000000000, 1)) > 0",
         "SELECT COUNT(*) FROM mem(1000000000000, 1)",
         "SELECT COUNT(*) FROM t AS a, t AS b, mem(1000000, 1) AS c, t AS d, mem(1000000, 1) AS e",
     ] {

@@ -6,6 +6,7 @@ use partiql_ast::ast;
 use partiql_parser::Parsed;
 
 use crate::common::parse_statements;
+use crate::highlight::{classify, Category};
 use crate::session::debug::DebugFlags;
 use crate::session::outcome::DebugCapture;
 use crate::session::syntax_error::syntax_errors;
@@ -23,6 +24,19 @@ pub struct Script<'a> {
 impl Script<'_> {
     pub fn statements(&self) -> &[ast::AstNode<ast::Statement>] {
         &self.parsed.statements
+    }
+
+    /// The text of statement `index`, without its `;`. It has the comments that follow.
+    pub fn text(&self, index: usize) -> &str {
+        let statement = self.statements().get(index);
+        let place = statement.and_then(|s| self.parsed.locations.get(&s.id));
+        place
+            .and_then(|at| {
+                let (start, end) = (at.start.0.to_usize(), at.end.0.to_usize());
+                self.parsed.text.get(start..end)
+            })
+            .unwrap_or_default()
+            .trim_end()
     }
 }
 
@@ -50,6 +64,32 @@ pub fn parse_script<'a>(
     })
 }
 
+/// Splits `script` before and after each line that `is_command` accepts where a statement could start:
+/// after a `;`, comments, or nothing. A `;` or a line inside a string, a comment or a statement does
+/// not count. After a command with an unclosed quote the split is wrong, but no command takes one, so
+/// a script stops there.
+pub fn script_entries(script: &str, is_command: impl Fn(&str) -> bool) -> Vec<&str> {
+    let (mut entries, mut start, mut between) = (vec![], 0, true);
+    for token in classify(script) {
+        // The rest of a command's line
+        if token.span.start < start || token.category == Category::Comment {
+            continue;
+        }
+        let line_start = script[..token.span.start].rfind('\n').map_or(0, |i| i + 1);
+        let line = script[line_start..].split_inclusive('\n').next();
+        let first = script[line_start..token.span.start].trim().is_empty();
+        match line.filter(|line| between && first && is_command(line)) {
+            Some(line) => {
+                entries.extend([&script[start..line_start], line]);
+                start = line_start + line.len();
+            }
+            None => between = &script[token.span] == ";",
+        }
+    }
+    entries.push(&script[start..]);
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,6 +113,14 @@ mod tests {
     }
 
     #[test]
+    fn each_statement_has_its_text() {
+        let text = " SELECT 'é;' ;\n\nSELECT 2 -- two\n; SELECT 3";
+        let script = parse_script(text, &DebugFlags::default()).unwrap();
+        let texts: Vec<_> = (0..4).map(|i| script.text(i)).collect();
+        assert_eq!(texts, ["SELECT 'é;'", "SELECT 2 -- two", "SELECT 3", ""]);
+    }
+
+    #[test]
     fn semicolons_in_strings_identifiers_and_comments_do_not_split() {
         assert_eq!(
             count("SELECT 'a;b' FROM t; SELECT \"x;y\" FROM t -- c;d\n; /* e;f */ SELECT 3"),
@@ -85,6 +133,36 @@ mod tests {
         assert_eq!(count(""), 0);
         assert_eq!(count("  \n "), 0);
         assert_eq!(count("-- nothing here\n"), 0);
+    }
+
+    #[test]
+    fn a_script_splits_only_at_command_lines_between_statements() {
+        let is_command = |line: &str| line.starts_with('.') || line.trim() == "exit";
+        for (script, entries) in [
+            (
+                "SELECT 1\n;\n.budget 5\nSELECT '\n.x\n';SELECT 2",
+                vec!["SELECT 1\n;\n", ".budget 5\n", "SELECT '\n.x\n';SELECT 2"],
+            ),
+            ("SELECT 1;\nexit\n", vec!["SELECT 1;\n", "exit\n", ""]),
+            // Comments may come between, on the line of the `;` too
+            (
+                "SELECT 1; -- one\n/* two;\n */\n.budget 5\nexit",
+                vec![
+                    "SELECT 1; -- one\n/* two;\n */\n",
+                    ".budget 5\n",
+                    "",
+                    "exit",
+                    "",
+                ],
+            ),
+            // Inside a string, a comment or a statement
+            ("SELECT 'a;\n.b';", vec!["SELECT 'a;\n.b';"]),
+            ("/* a;\n.b */", vec!["/* a;\n.b */"]),
+            ("SELECT * FROM\nexit\n;", vec!["SELECT * FROM\nexit\n;"]),
+            (".help", vec!["", ".help", ""]),
+        ] {
+            assert_eq!(script_entries(script, is_command), entries, "{script}");
+        }
     }
 
     #[test]

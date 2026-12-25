@@ -16,13 +16,17 @@ const EXIT_CODE: i32 = 130;
 /// Set only once a REPL listens, so other sessions never stop.
 static STOP: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
-/// Makes Ctrl-C stop the running statement from now on.
+/// Makes Ctrl-C stop the running statement from now on. A second call does nothing: with the handlers
+/// there twice, the first Ctrl-C would end the process.
 pub fn listen() -> std::io::Result<()> {
-    let stop = STOP.get_or_init(Arc::default);
+    let stop = Arc::default();
+    if STOP.set(Arc::clone(&stop)).is_err() {
+        return Ok(());
+    }
     // The first handler runs first, so it sees the flag as the last Ctrl-C left it
     let sigint = signal_hook::consts::SIGINT;
-    signal_hook::flag::register_conditional_shutdown(sigint, EXIT_CODE, Arc::clone(stop))?;
-    signal_hook::flag::register(sigint, Arc::clone(stop))?;
+    signal_hook::flag::register_conditional_shutdown(sigint, EXIT_CODE, Arc::clone(&stop))?;
+    signal_hook::flag::register(sigint, stop)?;
     Ok(())
 }
 
@@ -41,7 +45,9 @@ pub fn reset() {
 /// An error if Ctrl-C asked the running statement to stop.
 pub(crate) fn check() -> Result<(), EngineError> {
     match requested() {
-        true => Err(EngineError::ReaderError("interrupted".to_string())),
+        true => Err(EngineError::ReaderError(
+            "interrupted. The statement changed nothing".to_string(),
+        )),
         false => Ok(()),
     }
 }

@@ -54,5 +54,5 @@
   sql: '''
     SELECT t.a, COUNT(*) FROM << {'a': 1} >> AS t
   ''',
-  expect: { error: "unresolved variable t: in a query with an aggregate or GROUP BY, a column" }
+  expect: { error: "unresolved variable t. In a query with an aggregate or GROUP BY, a column" }
 }

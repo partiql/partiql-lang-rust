@@ -1,6 +1,7 @@
 #![deny(rust_2018_idioms)]
 #![deny(clippy::all)]
 
+use crate::dml::{dml_target, lower_drop_table, lower_targets};
 use crate::lower::{symprim_to_binding, Lowerer};
 
 use partiql_ast::ast;
@@ -11,6 +12,7 @@ use partiql_parser::Parsed;
 use partiql_catalog::catalog::SharedCatalog;
 
 mod builtins;
+mod dml;
 mod functions;
 mod graph;
 mod graph_ddl;
@@ -24,8 +26,6 @@ pub struct LogicalPlanner<'c> {
     var_resolution: VarRefResolution,
 }
 
-/// The uniform "DDL not yet lowerable" error, shared by every DDL-rejection site.
-#[inline]
 /// The query in `query`, if `query` is only a query in parentheses: an INSERT stores the same rows
 /// for both. In an expression, a query in parentheses is one value instead.
 fn without_parentheses(mut query: &ast::AstNode<ast::Query>) -> &ast::AstNode<ast::Query> {
@@ -42,6 +42,8 @@ fn without_parentheses(mut query: &ast::AstNode<ast::Query>) -> &ast::AstNode<as
     query
 }
 
+/// The uniform "DDL not yet lowerable" error, shared by every DDL-rejection site.
+#[inline]
 fn ddl_not_yet_implemented() -> AstTransformationError {
     AstTransformationError {
         errors: vec![AstTransformError::NotYetImplemented(
@@ -106,6 +108,10 @@ impl<'c> LogicalPlanner<'c> {
                 let name = graph_ddl::lower_drop_property_graph(drop)?;
                 Ok(logical::LogicalStatement::DropPropertyGraph { name })
             }
+            ast::Statement::Ddl(ast::DdlOp::DropTable(drop)) => {
+                let table_name = lower_drop_table(drop)?;
+                Ok(logical::LogicalStatement::DropTable { table_name })
+            }
             ast::Statement::Ddl(_) => Err(ddl_not_yet_implemented()),
             ast::Statement::Dml(dml) => match &dml.op {
                 ast::DmlOp::Insert(insert) => {
@@ -143,9 +149,11 @@ impl<'c> LogicalPlanner<'c> {
                     };
                     Ok(logical::LogicalStatement::InsertInto { table_name, query })
                 }
+                ast::DmlOp::Delete(_) => self.lower_delete(dml),
+                ast::DmlOp::Set(set) => self.lower_update(dml, set),
                 _ => Err(AstTransformationError {
                     errors: vec![AstTransformError::NotYetImplemented(
-                        "non-INSERT DML".to_string(),
+                        "this DML statement".to_string(),
                     )],
                 }),
             },
@@ -203,6 +211,39 @@ impl<'c> LogicalPlanner<'c> {
             // is a defensive fallback.
             _ => Err(ddl_not_yet_implemented()),
         }
+    }
+
+    fn lower_delete(
+        &self,
+        dml: &ast::Dml,
+    ) -> Result<logical::LogicalStatement, AstTransformationError> {
+        let (table_name, target) = dml_target("DELETE", dml)?;
+        let query = Lowerer::new(self.catalog, self.var_resolution).lower_row_changes(
+            target,
+            None,
+            dml.where_clause.as_deref(),
+        )?;
+        Ok(logical::LogicalStatement::Delete { table_name, query })
+    }
+
+    fn lower_update(
+        &self,
+        dml: &ast::Dml,
+        set: &ast::Set,
+    ) -> Result<logical::LogicalStatement, AstTransformationError> {
+        let (table_name, target) = dml_target("UPDATE", dml)?;
+        let targets = lower_targets(&set.assignments)
+            .map_err(|e| AstTransformationError { errors: vec![e] })?;
+        let query = Lowerer::new(self.catalog, self.var_resolution).lower_row_changes(
+            target,
+            Some(&set.assignments),
+            dml.where_clause.as_deref(),
+        )?;
+        Ok(logical::LogicalStatement::Update {
+            table_name,
+            targets,
+            query,
+        })
     }
 
     /// Shared lowering of a `TopLevelQuery`.

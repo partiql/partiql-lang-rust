@@ -4,10 +4,8 @@ use std::fmt::Write as _;
 use std::io::Write;
 
 use partiql_common::quote::quoted_name;
-use partiql_common::syntax::line_offset_tracker::LineOffsetTracker;
 use partiql_value::{DateTime, Value};
 
-use crate::lexer::{PartiqlLexer, Token};
 use crate::session::engine_error::engine_error;
 use crate::session::property_graph;
 use crate::session::suggest;
@@ -20,17 +18,6 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// The rows of a table that `.schema` reads. A table has no declared columns, so its rows are the
 /// only place to find them.
 const SCHEMA_ROWS: u64 = 1000;
-
-/// `name` as a query has to write it.
-fn shown(name: &str) -> String {
-    let mut lines = LineOffsetTracker::default();
-    let mut tokens = PartiqlLexer::new(name, &mut lines);
-    let one_name = matches!(tokens.next(), Some(Ok((_, Token::UnquotedIdent(n), _))) if n == name);
-    match one_name && name.to_lowercase() == name {
-        true => name.to_string(),
-        false => quoted_name(name),
-    }
-}
 
 fn rows(n: u64) -> String {
     format!("{n} row{}", if n == 1 { "" } else { "s" })
@@ -109,7 +96,10 @@ impl PqliteSession {
                 "No tables. Make one from a file: CREATE TABLE t AS (SELECT * FROM read('t.csv'));"
             )?;
         }
-        let names: Vec<String> = tables.iter().map(|(name, _)| shown(name)).collect();
+        let names: Vec<String> = tables
+            .iter()
+            .map(|(name, _)| suggest::as_written(name))
+            .collect();
         let width = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
         for (name, (_, n)) in names.iter().zip(&tables) {
             writeln!(out, "{name:width$}  {}", rows(*n))?;
@@ -133,7 +123,7 @@ impl PqliteSession {
             return self.show_tables(out);
         }
         for (table, n) in tables {
-            write!(out, "{} ({})", shown(&table), rows(n))?;
+            write!(out, "{} ({})", suggest::as_written(&table), rows(n))?;
             match n > SCHEMA_ROWS {
                 true => writeln!(out, ", columns from a sample, its first {SCHEMA_ROWS} rows")?,
                 false => writeln!(out)?,
@@ -166,7 +156,7 @@ impl PqliteSession {
             .iter()
             .map(|c| match c.name.as_str() {
                 "" => "(a row that is not a tuple)".to_string(),
-                name => shown(name),
+                name => suggest::as_written(name),
             })
             .collect();
         let width = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);

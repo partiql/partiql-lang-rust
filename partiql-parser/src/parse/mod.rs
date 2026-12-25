@@ -4424,6 +4424,52 @@ mod tests {
             }
         }
 
+        #[test]
+        fn drop_table() {
+            for (q, name, behavior) in [
+                ("DROP TABLE t", "t", None),
+                (
+                    "drop table t restrict",
+                    "t",
+                    Some(ast::DropBehavior::Restrict),
+                ),
+                (
+                    "DROP TABLE t CASCADE",
+                    "t",
+                    Some(ast::DropBehavior::Cascade),
+                ),
+                ("DROP TABLE restrict", "restrict", None),
+                (
+                    "DROP TABLE drop RESTRICT",
+                    "drop",
+                    Some(ast::DropBehavior::Restrict),
+                ),
+                (r#"DROP TABLE "My t""#, "My t", None),
+            ] {
+                let ast::Statement::Ddl(ast::DdlOp::DropTable(drop)) = parse!(q).node else {
+                    panic!("{q}");
+                };
+                assert_eq!(
+                    (drop.table_name.value.as_str(), drop.behavior),
+                    (name, behavior)
+                );
+                round_trip(q);
+            }
+            for q in [
+                "DROP TABLE",
+                "DROP TABLE IF EXISTS t",
+                "DROP TABLE t, u",
+                "DROP TABLE s.t",
+                "DROP TABLE t RESTRICT CASCADE",
+                "DROP t",
+            ] {
+                assert!(parse_partiql(q).is_err(), "{q}");
+            }
+            let script = "DROP TABLE t; SELECT drop, restrict FROM drop; DROP TABLE u RESTRICT";
+            let parsed = super::super::parse_partiql_statements(script);
+            assert_eq!(parsed.expect("a script").statements.len(), 3);
+        }
+
         // The eight words are not reserved: outside the two statements they are names.
         #[test]
         fn words_stay_names_outside_the_ddl() {
@@ -4443,7 +4489,7 @@ mod tests {
                 round_trip(q);
             }
             // `DROP` is not a statement on its own
-            assert!(parse_partiql("DROP TABLE t").is_err());
+            assert!(parse_partiql("DROP t").is_err());
         }
 
         // Inside the DDL, the words are names in name positions and in expressions.
@@ -4639,6 +4685,132 @@ mod tests {
         #[test]
         fn insert_missing_source() {
             assert!(parse_partiql(r"INSERT INTO foo").is_err());
+        }
+
+        fn dml(q: &str) -> ast::Dml {
+            match parse!(q).node {
+                ast::Statement::Dml(dml) => dml,
+                other => panic!("{q}: not DML: {other:?}"),
+            }
+        }
+
+        fn target(dml: &ast::Dml) -> &ast::FromLet {
+            match &dml.from_clause {
+                Some(ast::FromClause {
+                    source: ast::FromSource::FromLet(target),
+                }) => &target.node,
+                other => panic!("not a table: {other:?}"),
+            }
+        }
+
+        fn alias(dml: &ast::Dml) -> Option<&str> {
+            target(dml).as_alias.as_ref().map(|a| a.value.as_str())
+        }
+
+        #[test]
+        fn delete_forms() {
+            for (q, name, has_where) in [
+                ("DELETE FROM t", None, false),
+                ("delete from t WHERE a = 2", None, true),
+                ("DELETE FROM t AS x WHERE x.a = 2", Some("x"), true),
+                ("DELETE FROM t x", Some("x"), false),
+                ("DELETE FROM \"My t\" WHERE a = 2", None, true),
+                ("DELETE FROM update", None, false),
+                ("DELETE FROM t delete", Some("delete"), false),
+            ] {
+                let dml = dml(q);
+                assert!(matches!(dml.op, ast::DmlOp::Delete(_)), "{q}");
+                assert!(matches!(*target(&dml).expr, ast::Expr::VarRef(_)), "{q}");
+                assert_eq!(alias(&dml), name, "{q}");
+                assert_eq!(dml.where_clause.is_some(), has_where, "{q}");
+            }
+            // A qualified name parses, as in partiql-lang-kotlin
+            let dml = dml(r#"DELETE FROM "CaT1".schema1."TBL_1" WHERE a = 2"#);
+            assert!(matches!(*target(&dml).expr, ast::Expr::Path(_)));
+        }
+
+        #[test]
+        fn update_forms() {
+            for (q, name, sets, has_where) in [
+                ("UPDATE t SET x = 1", None, 1, false),
+                ("update t set x = 1, y = x WHERE a = 2", None, 2, true),
+                ("UPDATE t AS a SET x = a.y", Some("a"), 1, false),
+                ("UPDATE t a SET x = a.y", Some("a"), 1, false),
+                (
+                    "UPDATE t SET x.y.z = 1, x['y'].z[0].\"a\".b = 2",
+                    None,
+                    2,
+                    false,
+                ),
+                ("UPDATE set SET set = set", None, 1, false),
+                ("UPDATE t AS set SET x = 1", Some("set"), 1, false),
+                (
+                    "UPDATE t SET x = (SELECT set FROM update AS set)",
+                    None,
+                    1,
+                    false,
+                ),
+                // A table name before `(` is not `JSON(`, but the value is
+                ("UPDATE json SET x = JSON('1')", None, 1, false),
+            ] {
+                let dml = dml(q);
+                let ast::DmlOp::Set(set) = &dml.op else {
+                    panic!("{q}: {:?}", dml.op);
+                };
+                assert_eq!(set.assignments.len(), sets, "{q}");
+                assert_eq!(alias(&dml), name, "{q}");
+                assert_eq!(dml.where_clause.is_some(), has_where, "{q}");
+            }
+        }
+
+        /// The statements partiql-lang-kotlin's parser refuses, and forms of SQL it does not have.
+        #[test]
+        fn bad_deletes_and_updates() {
+            for q in [
+                "UPDATE SET x = 1 WHERE a = 2",
+                "UPDATE t SET x = 1 WHERE",
+                "UPDATE t WHERE a = 2",
+                "UPDATE t SET",
+                "UPDATE t SET x",
+                "UPDATE t SET x = 1,",
+                "UPDATE t SET x[1 + 2] = 0",
+                "UPDATE t SET x['a' || 'b'] = 0",
+                "UPDATE t SET x[-1] = 0",
+                "UPDATE t SET x[*] = 0",
+                "UPDATE t SET x.* = 0",
+                "UPDATE t SET 1 = 0",
+                "UPDATE t SET 'a' = 0",
+                "UPDATE t SET {'a': 1}.a = 0",
+                "UPDATE t SET (x, y) = (1, 2)",
+                "UPDATE t, u SET x = 1",
+                "UPDATE t SET x = 1 RETURNING x",
+                "DELETE t",
+                "DELETE FROM",
+                "DELETE FROM WHERE a = 2",
+                "DELETE FROM t WHERE",
+                "DELETE FROM t, u",
+                "DELETE FROM t WHERE a = 1 RETURNING a",
+            ] {
+                assert!(parse_partiql(q).is_err(), "{q}");
+            }
+        }
+
+        /// `DELETE`, `UPDATE` and `SET` are keywords only in the two statements.
+        #[test]
+        fn delete_update_and_set_stay_names() {
+            for q in [
+                "SELECT delete, update, set FROM delete AS update, set",
+                "INSERT INTO update SELECT set FROM delete",
+                "CREATE TABLE set",
+                "delete",
+                "update.set",
+                "UPDATE t SET delete = update, update = delete WHERE set = 1",
+            ] {
+                assert!(parse_partiql(q).is_ok(), "{q}");
+            }
+            let script = "UPDATE t SET a = 1; DELETE FROM t; UPDATE set SET set = 1; set";
+            let parsed = super::super::parse_partiql_statements(script);
+            assert_eq!(parsed.expect("a script").statements.len(), 4);
         }
 
         // `INSERT`/`INTO` are reserved keywords, so they can no longer be used as
