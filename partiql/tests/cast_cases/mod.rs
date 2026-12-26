@@ -309,6 +309,18 @@ pub const TEXT_TO_DATETIMES: Cases = &[
         "'2020-01-02T03:04:05'",
     ),
     ("CAST(CAST('03:04:05Z' AS TIME) AS STRING)", "'03:04:05'"),
+    // The years are 1 to 9999, and `-00:00` is an offset, as in SQL. A literal has neither rule.
+    ("CAST(CAST('0001-01-01' AS DATE) AS STRING)", "'0001-01-01'"),
+    ("CAST('0000-01-01' AS DATE)", "MISSING"),
+    ("CAST('0000-12-31 23:59:59' AS TIMESTAMP)", "MISSING"),
+    (
+        "CAST(CAST('2020-01-02 03:04:05-00:00' AS TIMESTAMP WITH TIME ZONE) AS STRING)",
+        "'2020-01-02T03:04:05Z'",
+    ),
+    (
+        "CAST(CAST('10:00:00-00:00' AS TIME) AS STRING)",
+        "'10:00:00'",
+    ),
     // Text that is not a date, or not one of the calendar
     ("CAST('' AS DATE)", "MISSING"),
     ("CAST('abc' AS DATE)", "MISSING"),

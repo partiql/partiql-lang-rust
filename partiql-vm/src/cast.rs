@@ -51,7 +51,7 @@ pub(crate) fn cast<'a>(
     if let ValueRef::Str(s) = value {
         let s = s.trim_matches(' ');
         let datetime = match t {
-            Type::DateType => Some(DateTime::parse_date(s)),
+            Type::DateType => Some(DateTime::parse_date(s, TextForm::Cast)),
             Type::TimeType => Some(DateTime::parse_time(s, TextForm::Cast)),
             Type::TimestampType | Type::ZonedTimestampType => {
                 Some(DateTime::parse_timestamp(s, TextForm::Cast))

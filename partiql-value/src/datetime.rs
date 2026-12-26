@@ -129,10 +129,10 @@ const NANOS_PER_SECOND: i64 = 1_000_000_000;
 const SECONDS_PER_DAY: i64 = 86_400;
 const NANOS_PER_DAY: i64 = SECONDS_PER_DAY * NANOS_PER_SECOND;
 
-/// What a datetime is in a comparison (EXPERIMENTAL). Two datetimes are equal exactly when their keys are, and
+/// What a datetime is in a comparison. Two datetimes are equal exactly when their keys are, and
 /// ordered as them. See [`DateTime::key`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum DateTimeKey {
+pub(crate) enum DateTimeKey {
     /// The nanoseconds since midnight UTC of a TIME.
     TimeOfDay(i64),
     /// The seconds since the start of 1970 UTC of a DATE or a TIMESTAMP, and the nanoseconds after them.
@@ -153,7 +153,7 @@ impl Hash for DateTimeKey {
 }
 
 impl DateTime {
-    /// The one rule of how datetimes compare (EXPERIMENTAL): `=`, `<`, DISTINCT, GROUP BY, joins, MIN and the keys
+    /// The one rule of how datetimes compare: `=`, `<`, DISTINCT, GROUP BY, joins, MIN and the keys
     /// of a property graph all use it. ORDER BY sorts by kind first ([`DateTime::sort_cmp`]).
     ///
     /// - A DATE and a TIMESTAMP are instants, a DATE the one of its midnight. SQL has no comparison of the two, so
@@ -163,8 +163,7 @@ impl DateTime {
     ///   is none here.
     /// - A `TIME WITH TIME ZONE` wraps at midnight, so `23:30:00-02:00` equals `01:30:00+00:00`, as the UTC part of
     ///   one in SQL. partiql-lang-kotlin does not wrap.
-    #[must_use]
-    pub fn key(&self) -> DateTimeKey {
+    pub(crate) fn key(&self) -> DateTimeKey {
         match self {
             DateTime::Date(d) => DateTimeKey::Instant(days(*d) * SECONDS_PER_DAY, 0),
             DateTime::Time(t) => DateTimeKey::TimeOfDay(nanos_of_day(*t)),
@@ -174,7 +173,7 @@ impl DateTime {
         }
     }
 
-    /// The order of `<` (EXPERIMENTAL): the one of the keys, and none for a time and an instant.
+    /// The order of `<` (EXPERIMENTAL): that of [`Ord`], and none for a TIME and a DATE or TIMESTAMP.
     #[inline]
     #[must_use]
     pub fn compare(&self, other: &DateTime) -> Option<Ordering> {
@@ -184,11 +183,10 @@ impl DateTime {
         comparable.then(|| self.cmp(other))
     }
 
-    /// The order of ORDER BY (EXPERIMENTAL): dates, then times, then timestamps, each in the order of their keys. It
+    /// The order of ORDER BY: dates, then times, then timestamps, each in the order of their keys. It
     /// is the one of partiql-tests, where partiql-lang-kotlin 1.9.0 puts a date among the timestamps. So a DATE sorts
     /// before a TIMESTAMP that it equals.
-    #[must_use]
-    pub fn sort_cmp(&self, other: &DateTime) -> Ordering {
+    pub(crate) fn sort_cmp(&self, other: &DateTime) -> Ordering {
         let kind = |d: &DateTime| match d {
             DateTime::Date(_) => 0,
             DateTime::Time(_) | DateTime::TimeWithTz(..) => 1,
@@ -289,6 +287,8 @@ impl PartialOrd for DateTime {
     }
 }
 
+/// By instant, a value without a time zone in UTC, so a DATE is equal to a TIMESTAMP of its midnight. A TIME is before
+/// every DATE and TIMESTAMP. `==` and the hash agree with it.
 impl Ord for DateTime {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {

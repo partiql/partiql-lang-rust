@@ -461,7 +461,7 @@ pub fn json_value_cast<'a>(
 fn datetime_of(s: &str, ty: &SqlJsonType) -> Option<Result<JsonScalar<'static>, CastError>> {
     let s = s.trim_matches(' ');
     let datetime = match ty {
-        SqlJsonType::Date => parse_date(s).map(JsonScalar::Date),
+        SqlJsonType::Date => parse_date(s, TextForm::Cast).map(JsonScalar::Date),
         SqlJsonType::Time | SqlJsonType::TimeTz => {
             parse_time(s, TextForm::Cast).map(|(t, offset)| match offset {
                 None => JsonScalar::Time(t),

@@ -7,10 +7,11 @@ use std::num::NonZeroU8;
 pub use partiql_json_item::TextForm;
 
 impl DateTime {
-    /// The DATE that `text`, `YYYY-MM-DD`, is (EXPERIMENTAL). The years are 0 to 9999.
+    /// The DATE that `text`, `YYYY-MM-DD`, is (EXPERIMENTAL). The years are 0 to 9999, and 1 to
+    /// 9999 in a cast.
     #[must_use]
-    pub fn parse_date(text: &str) -> Option<DateTime> {
-        let date = parse_date(text)?;
+    pub fn parse_date(text: &str, form: TextForm) -> Option<DateTime> {
+        let date = parse_date(text, form)?;
         let month = NonZeroU8::new(date.month)?;
         Some(DateTime::from_ymd(date.year.into(), month, date.day))
     }

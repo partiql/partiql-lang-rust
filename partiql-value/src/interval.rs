@@ -10,6 +10,7 @@
 
 use crate::datetime::DateTimeKey;
 use crate::DateTime;
+use partiql_json_item::MAX_YEAR;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -264,14 +265,14 @@ impl Interval {
             DateTime::TimestampWithTz(ts) => ts.year(),
             DateTime::Time(_) | DateTime::TimeWithTz(..) => return Some(sum),
         };
-        (1..=9999).contains(&year).then_some(sum)
+        (1..=i32::from(MAX_YEAR)).contains(&year).then_some(sum)
     }
 }
 
 impl DateTime {
     /// `self - start`, a day-time interval (SQL:2023 part 2, 6.44 GR 7); `None` for a time and a value
     /// with a date, which do not compare (SR 4). These are choices made here:
-    /// - A date and a timestamp are the instants of [`DateTime::key`], and a value without a time zone is in
+    /// - A date and a timestamp are instants, as they compare, and a value without a time zone is in
     ///   UTC, so two values that are equal have a difference of zero.
     /// - The difference of two times is that of their local times less that of their offsets. SQL
     ///   has it between -24 and 24 hours and leaves which of the two values it is to the

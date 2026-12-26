@@ -80,14 +80,15 @@ fn datetime(parts: &[ast::CustomTypePart], text: &str) -> Result<DateTime> {
     let (form, name) = form(parts)?;
     let written = || format!("{name} {}", quoted(text));
     let rejected = |why: &str| literal_error(written(), why);
-    let value = match form.0 {
-        Form::Date => DateTime::parse_date(text).ok_or_else(|| rejected("not a DATE"))?,
-        Form::Time => {
-            DateTime::parse_time(text, TextForm::Literal).ok_or_else(|| rejected("not a TIME"))?
-        }
-        Form::Timestamp => DateTime::parse_timestamp(text, TextForm::Literal)
-            .ok_or_else(|| rejected("not a TIMESTAMP"))?,
-    };
+    let value =
+        match form.0 {
+            Form::Date => DateTime::parse_date(text, TextForm::Literal)
+                .ok_or_else(|| rejected("not a DATE"))?,
+            Form::Time => DateTime::parse_time(text, TextForm::Literal)
+                .ok_or_else(|| rejected("not a TIME"))?,
+            Form::Timestamp => DateTime::parse_timestamp(text, TextForm::Literal)
+                .ok_or_else(|| rejected("not a TIMESTAMP"))?,
+        };
     let zoned = matches!(
         value,
         DateTime::TimeWithTz(..) | DateTime::TimestampWithTz(_)

@@ -14,12 +14,11 @@ use crate::compare::type_name;
 use crate::error::{EngineError, Result};
 use crate::expr::arithmetic_mismatch;
 use crate::value::{Date, DatetimeKey, Time, Timestamp, ValueRef, MAX_PRECISION};
+use partiql_json_item::MAX_YEAR;
 use partiql_value::{Interval, IntervalKind};
 
 const NANOS_PER_DAY: i128 = 86_400_000_000_000;
 const MICROS_PER_DAY: i64 = 86_400_000_000;
-/// The last year of a datetime (SQL:2023 part 2, table 13), though the VM's dates reach further.
-const MAX_YEAR: i32 = 9999;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 
 /// `a + b`, where they are not two numbers.
@@ -104,7 +103,8 @@ pub(crate) fn plus<'a>(datetime: ValueRef<'a>, interval: Interval) -> Option<Val
         // `plus_unbounded` makes only datetimes.
         _ => return None,
     };
-    (1..=MAX_YEAR).contains(&year).then_some(sum)
+    // SQL:2023 part 2, table 13, though the VM's dates reach further
+    (1..=i32::from(MAX_YEAR)).contains(&year).then_some(sum)
 }
 
 fn plus_unbounded<'a>(datetime: ValueRef<'a>, interval: Interval) -> Option<ValueRef<'a>> {

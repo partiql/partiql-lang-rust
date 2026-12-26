@@ -48,6 +48,8 @@
 //! one, such as `'2023-02-29'`, does not convert (22007 in SQL). These are choices made here:
 //! - `T` is accepted between the date and the time, and `Z` for `+00:00`. SQL has neither, but a
 //!   datetime cast to text has both, so the text casts back.
+//! - The years are 1 to 9999, as in SQL, though a literal takes the year 0. The offset can be `-00:00`, which is
+//!   `+00:00`, though a literal does not take it. `$.date()` and the like do the same for JSON text.
 //! - The fraction of a second is kept to nanoseconds, and later digits are dropped. `partiql-vm`
 //!   rounds it to microseconds. SQL leaves the rounding to the implementation (IA002). By 6.1 SR
 //!   38, a `TIME` without a precision has no fraction and a `TIMESTAMP` has 6 digits, but these
@@ -201,7 +203,7 @@ fn cast(value: &Value, t: &Type) -> Result<Value, String> {
     if let Value::String(s) = value {
         let s = s.trim_matches(' ');
         let datetime = match t {
-            Type::DateType => Some(DateTime::parse_date(s)),
+            Type::DateType => Some(DateTime::parse_date(s, TextForm::Cast)),
             Type::TimeType => Some(DateTime::parse_time(s, TextForm::Cast)),
             Type::TimestampType | Type::ZonedTimestampType => {
                 Some(DateTime::parse_timestamp(s, TextForm::Cast))

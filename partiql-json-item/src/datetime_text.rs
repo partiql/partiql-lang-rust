@@ -9,14 +9,15 @@ pub enum TextForm {
     /// A typed literal, such as `TIMESTAMP '2020-01-02 03:04:05+01:00'`.
     Literal,
     /// A cast from text. It also accepts what ISO 8601 and a cast to text write: a `T` between
-    /// the date and the time, and `Z` for `+00:00`.
+    /// the date and the time, and `Z` for `+00:00`. As SQL has them, the years are 1 to 9999
+    /// (SQL:2023 part 2, table 13), and an offset can be `-00:00` (5.3).
     Cast,
 }
 
-/// The date that `text`, `YYYY-MM-DD`, is (EXPERIMENTAL). The years are 0 to 9999.
+/// The date that `text`, `YYYY-MM-DD`, is (EXPERIMENTAL). The years are 0 to 9999, and 1 to 9999 in a cast.
 #[must_use]
-pub fn parse_date(text: &str) -> Option<JsonDate> {
-    date(text.as_bytes())
+pub fn parse_date(text: &str, form: TextForm) -> Option<JsonDate> {
+    date(text.as_bytes(), form)
 }
 
 /// The time that `text`, `hh:mm:ss[.f][(+|-)hh:mm]`, is, and its offset in minutes (EXPERIMENTAL). The offset is at
@@ -37,20 +38,24 @@ pub fn parse_timestamp(text: &str, form: TextForm) -> Option<(JsonDate, JsonTime
     if !separated {
         return None;
     }
-    let date = date(&b[..10])?;
+    let date = date(&b[..10], form)?;
     let (time, offset) = time(&b[11..], form)?;
     Some((date, time, offset))
 }
 
-/// `YYYY-MM-DD`, a valid date of the years 0 to 9999.
-fn date(b: &[u8]) -> Option<JsonDate> {
+/// `YYYY-MM-DD`, a valid date.
+fn date(b: &[u8], form: TextForm) -> Option<JsonDate> {
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
     }
     let year = i16::try_from(digits(&b[0..4])?).ok()?;
     let month = u8::try_from(digits(&b[5..7])?).ok()?;
     let day = u8::try_from(digits(&b[8..10])?).ok()?;
-    ((1..=12).contains(&month) && (1..=days_in_month(year, month)).contains(&day))
+    let first = match form {
+        TextForm::Literal => 0,
+        TextForm::Cast => 1,
+    };
+    (year >= first && (1..=12).contains(&month) && (1..=days_in_month(year, month)).contains(&day))
         .then_some(JsonDate { year, month, day })
 }
 
@@ -83,7 +88,8 @@ fn time(b: &[u8], form: TextForm) -> Option<(JsonTime, Option<i16>)> {
             let h = i16::try_from(digits(&[*h1, *h2])?).ok()?;
             let m = i16::try_from(digits(&[*m1, *m2])?).ok()?;
             let total = h * 60 + m;
-            if m > 59 || total > MAX_OFFSET_MINUTES || (*sign == b'-' && total == 0) {
+            let unknown = form == TextForm::Literal && *sign == b'-' && total == 0;
+            if m > 59 || total > MAX_OFFSET_MINUTES || unknown {
                 return None;
             }
             Some(if *sign == b'-' { -total } else { total })

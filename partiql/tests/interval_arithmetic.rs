@@ -96,6 +96,19 @@ fn operands_of_other_types() {
     has_no_value("INTERVAL '1' DAY + 'a'");
     is("DATE '2025-01-01' + NULL", "NULL");
     is("NULL - INTERVAL '1' DAY", "NULL");
+    is("INTERVAL '1' DAY + NULL", "NULL");
+    for unknown in [
+        "DATE '2025-01-01' + MISSING",
+        "MISSING - INTERVAL '1' DAY",
+        "INTERVAL '1' DAY + MISSING",
+        "MISSING - DATE '2025-01-01'",
+    ] {
+        is(unknown, "MISSING");
+    }
+    is(
+        "INTERVAL '1' DAY + INTERVAL '2' HOUR",
+        "INTERVAL '1 02' DAY TO HOUR",
+    );
 }
 
 #[test]
