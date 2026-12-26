@@ -11,7 +11,7 @@ use partiql_ast::visit::{Traverse, Visit, Visitor};
 use partiql_common::node::NodeId;
 use partiql_common::{MAX_GRAPH_GROUP_DEPTH, MAX_GRAPH_QUANTIFIER_BOUND};
 use std::collections::{HashMap, HashSet};
-use std::slice;
+use std::iter;
 
 /// Which syntax a graph match was written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,12 +39,30 @@ pub enum GraphElementKind {
 pub struct GraphVariable {
     /// The name as first declared, which rows and messages use.
     pub name: SymbolPrimitive,
-    /// Each different way the pattern spells the name, [`Self::name`] first: `x` and `"X"` in
-    /// `(x) -> ("X")`. [`find_graph_name`] finds the variable by any of them.
-    pub spellings: Vec<SymbolPrimitive>,
+    /// The other ways the pattern spells the name: `"X"` in `(x) -> ("X")`. [`find_graph_name`]
+    /// finds the variable by any of them.
+    pub other_spellings: Vec<SymbolPrimitive>,
     /// Whether the variable binds to nodes or to edges.
     pub kind: GraphElementKind,
 }
+
+impl GraphVariable {
+    fn spellings(&self) -> Spellings<'_> {
+        (&self.name, &self.other_spellings)
+    }
+
+    fn find_spelling(
+        &self,
+        find: impl FnMut(&&SymbolPrimitive) -> bool,
+    ) -> Option<&SymbolPrimitive> {
+        iter::once(&self.name)
+            .chain(&self.other_spellings)
+            .find(find)
+    }
+}
+
+/// The name of a graph variable as first declared, and the other ways the pattern spells it.
+pub type Spellings<'n> = (&'n SymbolPrimitive, &'n [SymbolPrimitive]);
 
 /// How many elements a reference to an element variable stands for (§4.7.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,7 +255,7 @@ pub struct GraphAggregate {
 impl GraphAnalysis {
     /// The index in [`Self::variables`] of the variable that the pattern declares as `name`.
     pub fn variable_named(&self, name: &SymbolPrimitive) -> Option<usize> {
-        named(name, self.variables.iter().map(|v| &v.spellings[..])).next()
+        named(name, self.variables.iter().map(GraphVariable::spellings)).next()
     }
 
     /// Records where the WHERE at `site` goes, if it reads variables declared `outside` it.
@@ -515,33 +533,36 @@ impl<'ast> Visitor<'ast> for FindAggregate {
 /// `name` finds more than one variable, as `x` does after `("x") -> ("X")`.
 pub fn find_graph_name<'n>(
     name: &'n SymbolPrimitive,
-    spellings: impl Iterator<Item = &'n [SymbolPrimitive]> + Clone + 'n,
+    spellings: impl Iterator<Item = Spellings<'n>>,
 ) -> Result<Option<usize>, AstTransformError> {
-    let mut found = named(name, spellings.clone());
-    let first = found.next();
-    let Some(second) = found.next() else {
-        return Ok(first);
+    let mut found = spellings.enumerate().filter(|(_, s)| finds(name, s));
+    let Some((at, (first, _))) = found.next() else {
+        return Ok(None);
     };
-    let spelling = |at| spellings.clone().nth(at).and_then(<[_]>::first);
-    Err(match (first.and_then(spelling), spelling(second)) {
-        (Some(first), Some(second)) => ambiguous_name(name, first, second),
-        _ => AstTransformError::IllegalState("a graph variable without a name".into()),
-    })
+    match found.next() {
+        None => Ok(Some(at)),
+        Some((_, (second, _))) => Err(ambiguous_name(name, first, second)),
+    }
 }
 
 /// The positions of the variables that a reference to `name` finds.
 fn named<'n>(
     name: &'n SymbolPrimitive,
-    spellings: impl Iterator<Item = &'n [SymbolPrimitive]> + 'n,
+    spellings: impl Iterator<Item = Spellings<'n>> + 'n,
 ) -> impl Iterator<Item = usize> + 'n {
-    let finds = move |s: &SymbolPrimitive| match name.case {
+    spellings
+        .enumerate()
+        .filter(|(_, spellings)| finds(name, spellings))
+        .map(|(i, _)| i)
+}
+
+/// Whether a reference to `name` finds the variable with these spellings.
+fn finds(name: &SymbolPrimitive, (first, others): &Spellings<'_>) -> bool {
+    let is = |s: &SymbolPrimitive| match name.case {
         CaseSensitivity::CaseSensitive => name.value == s.value,
         _ => unicase::eq(&name.value, &s.value),
     };
-    spellings
-        .enumerate()
-        .filter(move |(_, spellings)| spellings.iter().any(finds))
-        .map(|(i, _)| i)
+    is(first) || others.iter().any(is)
 }
 
 /// The error for an unquoted `name` that equals the names of two different variables.
@@ -686,13 +707,13 @@ struct Declared {
 }
 
 /// The name of each of `paths`, for [`find_graph_name`]. A path variable is declared once.
-fn path_spellings(paths: &[GraphPathVariable]) -> impl Iterator<Item = &[SymbolPrimitive]> + Clone {
-    paths.iter().map(|p| slice::from_ref(&p.name))
+fn path_spellings(paths: &[GraphPathVariable]) -> impl Iterator<Item = Spellings<'_>> {
+    paths.iter().map(|p| (&p.name, &[][..]))
 }
 
 /// The spellings of each of `vars`, for [`find_graph_name`].
-fn spellings(vars: &[Declared]) -> impl Iterator<Item = &[SymbolPrimitive]> + Clone {
-    vars.iter().map(|d| &d.var.spellings[..])
+fn spellings(vars: &[Declared]) -> impl Iterator<Item = Spellings<'_>> {
+    vars.iter().map(|d| d.var.spellings())
 }
 
 /// The element variables declared where a WHERE clause is written.
@@ -916,23 +937,20 @@ impl<'a> Collector<'a> {
     /// two different quoted ones are an error, wherever they are.
     fn declared_as(&mut self, name: &SymbolPrimitive) -> Option<usize> {
         let mut same = (0..self.vars.len()).filter(|v| {
-            self.vars[*v]
-                .var
-                .spellings
-                .iter()
-                .any(|s| same_name(s, name))
+            let var = &self.vars[*v].var;
+            var.find_spelling(|s| same_name(s, name)).is_some()
         });
         let idx = same.next()?;
         let other = same.next();
         let quoted = |s: &&SymbolPrimitive| s.case == CaseSensitivity::CaseSensitive;
-        let known = &self.vars[idx].var.spellings;
+        let known = &self.vars[idx].var;
         let different = match other {
             // `name` is unquoted, and equals two quoted names.
-            Some(other) => Some((name, &known[0], &self.vars[other].var.spellings[0])),
+            Some(other) => Some((name, &known.name, &self.vars[other].var.name)),
             // An unquoted name equals this one and an earlier quoted one.
             None if quoted(&name) => {
-                let unquoted = known.iter().find(|s| !quoted(s));
-                let earlier = known.iter().find(|s| quoted(s) && s.value != name.value);
+                let unquoted = known.find_spelling(|s| !quoted(s));
+                let earlier = known.find_spelling(|s| quoted(s) && s.value != name.value);
                 unquoted.zip(earlier).map(|(u, e)| (u, e, name))
             }
             None => None,
@@ -941,9 +959,9 @@ impl<'a> Collector<'a> {
             let error = ambiguous_name(name, first, second);
             self.errors.push(error);
         }
-        let known = &mut self.vars[idx].var.spellings;
-        if !known.contains(name) {
-            known.push(name.clone());
+        let known = &mut self.vars[idx].var;
+        if known.find_spelling(|s| *s == name).is_none() {
+            known.other_spellings.push(name.clone());
         }
         Some(idx)
     }
@@ -980,7 +998,7 @@ impl<'a> Collector<'a> {
                 self.vars.push(Declared {
                     var: GraphVariable {
                         name: name.clone(),
-                        spellings: vec![name.clone()],
+                        other_spellings: vec![],
                         kind,
                     },
                     quantifier: self.scopes.last().copied(),

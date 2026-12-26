@@ -20,7 +20,6 @@ use partiql_logical::{
 };
 use partiql_value::BindingsName;
 use std::borrow::Cow;
-use std::slice;
 
 use super::cast;
 use super::datetime::{self, DatetimeError};
@@ -722,11 +721,11 @@ impl Lowerer<'_> {
             }
         };
         for variable in &analysis.variables {
-            pattern_scope.bind_graph(&variable.name, &variable.spellings, kind);
+            pattern_scope.bind_graph(&variable.name, &variable.other_spellings, kind);
         }
         // A path variable hides an outer name with the same name, as an element variable does.
         for path in &analysis.paths {
-            pattern_scope.bind_graph(&path.name, slice::from_ref(&path.name), kind);
+            pattern_scope.bind_graph(&path.name, &[], kind);
         }
         // Path variables follow the element variables in `GraphMatchExpr::variables`.
         let elements = analysis.variables.len();

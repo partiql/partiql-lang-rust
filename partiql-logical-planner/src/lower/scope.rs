@@ -63,8 +63,8 @@ pub(super) struct Binding {
     /// The name was generated (`_1`, ...) because the query gave none.
     pub generated: bool,
     pub kind: BindingKind,
-    /// For a variable of a graph pattern, each way the pattern spells the name.
-    pub spellings: Vec<SymbolPrimitive>,
+    /// For a variable of a graph pattern, the other ways the pattern spells the name.
+    other_spellings: Vec<SymbolPrimitive>,
     /// Every attribute its rows can have, when lowering knows them: for a FROM item that is a graph
     /// match, the pattern's variables or the `COLUMNS`.
     attributes: Option<Vec<String>>,
@@ -74,7 +74,10 @@ impl Binding {
     /// Whether `name` finds it.
     fn is_named(&self, name: &SymbolPrimitive) -> bool {
         names_match(name, &self.name.value)
-            || self.spellings.iter().any(|s| names_match(name, &s.value))
+            || self
+                .other_spellings
+                .iter()
+                .any(|s| names_match(name, &s.value))
     }
 
     /// Whether its rows have the attribute `name`, or `None` when only the rows tell.
@@ -168,7 +171,7 @@ impl<'p> Scope<'p> {
             name,
             generated,
             kind,
-            spellings: vec![],
+            other_spellings: vec![],
             attributes: None,
         });
     }
@@ -184,23 +187,23 @@ impl<'p> Scope<'p> {
             name,
             generated,
             kind: BindingKind::FromAs,
-            spellings: vec![],
+            other_spellings: vec![],
             attributes,
         });
     }
 
-    /// Binds a variable of a graph pattern, which the pattern spells in each of `spellings`.
+    /// Binds a variable of a graph pattern, which the pattern also spells as `other_spellings`.
     pub fn bind_graph(
         &mut self,
         name: &SymbolPrimitive,
-        spellings: &[SymbolPrimitive],
+        other_spellings: &[SymbolPrimitive],
         kind: BindingKind,
     ) {
         self.bindings.push(Binding {
             name: name.clone(),
             generated: false,
             kind,
-            spellings: spellings.to_vec(),
+            other_spellings: other_spellings.to_vec(),
             attributes: None,
         });
     }
@@ -247,7 +250,10 @@ impl<'p> Scope<'p> {
     fn binding(&self, name: &SymbolPrimitive) -> Result<Option<Source>> {
         for scope in self.levels() {
             let at = match scope.graph {
-                true => find_graph_name(name, scope.bindings.iter().map(|b| &b.spellings[..]))?,
+                true => {
+                    let all = scope.bindings.iter();
+                    find_graph_name(name, all.map(|b| (&b.name, &b.other_spellings[..])))?
+                }
                 false => scope.bindings.iter().position(|b| b.is_named(name)),
             };
             if let Some(binding) = at.map(|at| &scope.bindings[at]) {
