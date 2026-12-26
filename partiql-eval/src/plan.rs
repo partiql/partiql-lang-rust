@@ -1395,10 +1395,11 @@ fn required_name(candidates: &[ValueExpr]) -> Option<BindingsName<'static>> {
             ValueExpr::VarRef(_, VarRefType::Local) => return None,
             ValueExpr::VarRef(name, VarRefType::Global) => global = Some(name),
             ValueExpr::DBRef(db_ref) => table = db_ref.path.last(),
-            ValueExpr::Path(_, steps) => match &steps[..] {
-                [PathComponent::Key(name)] => attribute = Some(name),
-                _ => {}
-            },
+            ValueExpr::Path(_, steps) => {
+                if let [PathComponent::Key(name)] = &steps[..] {
+                    attribute = Some(name);
+                }
+            }
             _ => {}
         }
     }
