@@ -938,11 +938,10 @@ impl VmHost<'_, '_, '_> {
         match field {
             ElemField::Value(ValueOwned::I64(i)) => SeedValue::Key(SeedKey::Int(*i)),
             ElemField::Value(ValueOwned::String(s)) => SeedValue::Key(SeedKey::Str(s.clone())),
-            ElemField::Value(ValueOwned::Null) => SeedValue::Null,
+            // A step on NULL is NULL
+            ElemField::Value(ValueOwned::Null) | ElemField::Null => SeedValue::Null,
             ElemField::Value(ValueOwned::Missing) => SeedValue::Missing,
             ElemField::Value(_) => SeedValue::Inexact,
-            // A step on NULL finds MISSING with no error
-            ElemField::Null => SeedValue::Missing,
             // A step that finds no value is an error in strict mode
             ElemField::NoPayload | ElemField::NotStruct | ElemField::Absent if self.strict => {
                 SeedValue::Inexact
@@ -1030,11 +1029,9 @@ impl GraphHost for VmHost<'_, '_, '_> {
         match graph.field(Elem::from_key(element)?, key) {
             ElemField::Value(ValueOwned::I64(i)) => Some(Operable::Int(*i)),
             ElemField::Value(ValueOwned::String(s)) => Some(Operable::Str(s)),
-            ElemField::Value(ValueOwned::Null) => Some(Operable::Absent),
+            ElemField::Value(ValueOwned::Null) | ElemField::Null => Some(Operable::Absent),
             // A step that finds no value is an error in strict mode
-            ElemField::NoPayload | ElemField::Null | ElemField::NotStruct | ElemField::Absent
-                if !self.strict =>
-            {
+            ElemField::NoPayload | ElemField::NotStruct | ElemField::Absent if !self.strict => {
                 Some(Operable::Absent)
             }
             _ => None,

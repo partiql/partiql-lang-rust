@@ -106,13 +106,8 @@ fn an_unknown_in_a_collection_with_elements_is_unknown() {
             assert_eq!(of_row(&format!("{x} NOT IN {c}")), Value::Null, "{x} {c}");
         }
     }
-    // What is no collection has no elements to count.
-    for q in [
-        "NULL IN NULL",
-        "MISSING IN NULL",
-        "NULL IN MISSING",
-        "NULL IN 1",
-    ] {
+    // An unknown collection has no elements to count.
+    for q in ["NULL IN NULL", "MISSING IN NULL", "NULL IN MISSING"] {
         assert_eq!(of_row(q), Value::Null, "{q}");
     }
 }

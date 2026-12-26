@@ -966,8 +966,8 @@ fn strict_select_star() {
     );
 }
 
-/// In strict mode, a key step that finds no value is an error, unless its base is NULL, as in the
-/// legacy evaluator. That holds for a field of a scanned row too, which permissive mode loads
+/// In strict mode, a key step that finds no value is an error. On NULL it finds NULL. That holds
+/// for a field of a scanned row too, which permissive mode loads
 /// without the row. An unquoted name matches any case, and a quoted one only its own.
 #[test]
 fn strict_key_steps() {
@@ -991,19 +991,22 @@ fn strict_key_steps() {
             "$bag::[\"x\"]",
         ),
         ("SELECT VALUE t.s.b FROM t WHERE t.a = 1", "$bag::[2]"),
-        // A step on NULL is MISSING, not an error
+        // A step on NULL is NULL, also when the row itself is NULL
         (
-            "SELECT VALUE t.a.b IS MISSING FROM t WHERE t.a IS NULL",
-            "$bag::[true]",
+            "SELECT VALUE t.a.b FROM t WHERE t.a IS NULL",
+            "$bag::[null]",
         ),
-        (
-            "SELECT VALUE r.a IS MISSING FROM [NULL] AS r",
-            "$bag::[true]",
-        ),
+        ("SELECT VALUE r.a FROM [NULL] AS r", "$bag::[null]"),
+        ("SELECT VALUE n.a FROM n", "$bag::[null, 1]"),
+        ("SELECT VALUE n.a IS MISSING FROM n", "$bag::[false, false]"),
         // So is one on the NULL that pads an outer join's row
         (
-            "SELECT VALUE r.a IS MISSING FROM <<1>> AS x LEFT JOIN t AS r ON x = 2",
-            "$bag::[true]",
+            "SELECT VALUE r.a FROM <<1>> AS x LEFT JOIN t AS r ON x = 2",
+            "$bag::[null]",
+        ),
+        (
+            "SELECT VALUE r.nope FROM <<1>> AS x LEFT JOIN t AS r ON x = 2",
+            "$bag::[null]",
         ),
     ] {
         for mode in modes {
@@ -1276,6 +1279,13 @@ fn null_and_missing_in_a_collection_are_one_value() {
         (
             format!("SELECT DISTINCT VALUE u.k FROM {u}"),
             "<<<<1, NULL>>>>",
+        ),
+        // A column that is MISSING is an absent attribute
+        (
+            "SELECT DISTINCT v[0] AS a, v[1] AS b FROM [[NULL, MISSING], [MISSING, NULL], \
+             [MISSING, MISSING], [NULL, NULL], [NULL, MISSING], [MISSING, MISSING]] AS v"
+                .to_string(),
+            "<<{ 'a': NULL }, { 'b': NULL }, {}, { 'a': NULL, 'b': NULL }>>",
         ),
         (
             format!("SELECT VALUE COUNT(DISTINCT t.k) FROM {t}"),
@@ -2097,8 +2107,7 @@ fn strict_at_over_no_list() {
 }
 
 /// In strict mode, an index that finds no element is an error, each cause its own: a position
-/// outside the list, an index that is no integer, a base that is no list. A NULL or MISSING
-/// base, or a NULL or MISSING index, is an absent value instead.
+/// outside the list, an index that is no integer, a base that is no list. On NULL it finds MISSING.
 #[test]
 fn strict_index_without_element() {
     for (query, message) in [
@@ -2118,31 +2127,30 @@ fn strict_index_without_element() {
         ("[1, 2, 3][1.0]", "an index must be an integer, not DECIMAL"),
         ("<<1, 2>>[0]", "cannot index BAG"),
         ("{'a': 1}[0]", "cannot index STRUCT"),
+        ("MISSING[0]", "cannot index MISSING"),
+        ("[1, 2, 3][NULL]", "an index must be an integer, not NULL"),
+        (
+            "[1, 2, 3][MISSING]",
+            "an index must be an integer, not MISSING",
+        ),
+        ("<<1>>[NULL]", "cannot index BAG"),
     ] {
         let err = strict_error(query);
         assert!(err.contains(message), "{query}: {err}");
     }
-    for query in [
-        "[1, 2, 3][2]",
-        "NULL[0]",
-        "MISSING[0]",
-        "[1, 2, 3][NULL]",
-        "[1, 2, 3][MISSING]",
-        "<<1>>[NULL]",
-    ] {
+    for query in ["[1, 2, 3][2]", "NULL[0]", "CAST(NULL AS LIST)[0]"] {
         assert_eq!(strict_error(query), "None", "{query}");
     }
 }
 
-/// A NULL index is NULL and a MISSING one MISSING, of any base but a NULL or MISSING one (which
-/// is MISSING); a huge position is outside the list.
+/// An index that is NULL or MISSING finds no element, and a huge position is outside the list.
 #[test]
 fn index_of_absent_values() {
     assert_vm_eval(
         "[[1, 2, 3][NULL], [1, 2, 3][MISSING], <<1>>[NULL], NULL[NULL], MISSING[NULL], \
          [1][9223372036854775807]]",
         &[],
-        "[null, $missing::null, null, $missing::null, $missing::null, $missing::null]",
+        "[$missing::null, $missing::null, $missing::null, $missing::null, $missing::null, $missing::null]",
     );
 }
 
@@ -2447,7 +2455,7 @@ fn graph_values_in_min_and_max() {
     assert_eq!(actual, bag_of(vec![pair(1, 1), pair(3, 4)]));
 }
 
-/// `=` with NULL or MISSING is NULL or MISSING. `<` between graphs is MISSING in permissive
+/// `=` with NULL or MISSING is NULL. `<` between graphs is MISSING in permissive
 /// mode and an error in strict mode, since graphs have no order for `<`. A graph nested in a
 /// list compares structurally under `=` and `DISTINCT`.
 #[test]
@@ -2455,7 +2463,7 @@ fn graph_value_comparison_edge_cases() {
     assert_vm_eval(
         "SELECT VALUE [t.g = NULL, t.g = MISSING, t.g IS MISSING] FROM data AS t WHERE t.n = 1",
         &[("data", GRAPHS)],
-        "$bag::[[null, $missing::null, false]]",
+        "$bag::[[null, null, false]]",
     );
     let lt = "SELECT VALUE t.g < u.g FROM data AS t, data AS u WHERE t.n = 3 AND u.n = 1";
     assert_vm_eval(lt, &[("data", GRAPHS)], "$bag::[$missing::null]");

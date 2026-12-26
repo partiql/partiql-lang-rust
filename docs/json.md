@@ -121,7 +121,7 @@ When the planner does not know the type of an integer in `PASSING`, the integer 
 data declares a BIGINT. So `$v + 2147483647` with a BIGINT 1 for `$v` overflows. `PASSING CAST(x AS BIGINT)` keeps it a
 BIGINT.
 
-A row that holds a NULL of type JSON is a row that holds NULL. A path step on it, as in `x.a`, gives `MISSING` and not
+A row that holds a NULL of type JSON is a row that holds NULL. A path step on it, as in `x.a`, gives `NULL` and not
 the error that a value of type JSON gives.
 
 A string with a control character, in a value of type JSON written as text Ion, does not read back. Binary Ion keeps it.

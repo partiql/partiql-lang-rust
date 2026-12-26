@@ -708,6 +708,7 @@ impl<'q> Emitter<'q> {
         };
         match &limit.input {
             Op::Sort(sort) if limit.limit.is_some() => {
+                // The first `DecrOrJump` runs before the sorter is reset, so `rows_read` adds that row again
                 let top = TopRows {
                     counter_reg: limit.counter,
                     skip_reg: limit.offset.is_some().then_some(limit.skip),
@@ -1033,17 +1034,12 @@ impl<'q> Emitter<'q> {
         Ok(sub)
     }
 
-    /// Bind each variable of a join side to NULL. A scan that loads only some fields gets
-    /// MISSING in them instead, as `NULL.field` is MISSING.
+    /// Bind each variable of a join side to NULL. So is each field a scan loads, as `NULL.field` is NULL.
     fn emit_null(&mut self, side: &Op) -> Result<()> {
         match side {
             Op::Scan(scan) => {
-                let value = match scan.whole_row {
-                    true => ValueOwned::Null,
-                    false => ValueOwned::Missing,
-                };
                 for dst in scan.window.clone() {
-                    self.asm.load_const(dst, value.clone())?;
+                    self.asm.load_const(dst, ValueOwned::Null)?;
                 }
                 if let Some(dst) = scan.position {
                     self.asm.load_const(dst, ValueOwned::Null)?;
@@ -1963,7 +1959,7 @@ mod tests {
             table_fn_scans: HashMap::new(),
             sorters: vec![],
             subqueries: vec![subquery(None), subquery(Some(0))],
-            hash_tables: 0,
+            hash_tables: vec![],
             joins: 0,
             row_joins: 0,
             source_checks: 0,
