@@ -777,12 +777,21 @@ impl Part {
         let mut cost = ElementCost::new(row.ids, row.left_out);
         cost.add_values(row.properties.values, row.properties.text);
         self.units += cost.units();
-        let pushed = |costs: &mut Costs| costs.push(self.units - row.before, needed - row.before);
-        self.costs = self
-            .costs
-            .take()
-            .and_then(|mut costs| pushed(&mut costs).map(|()| costs));
+        let (units, needed) = (self.units - row.before, needed - row.before);
+        self.push_cost(|costs| costs.push(units, needed));
         spender.reach(self.units)
+    }
+
+    /// Keeps the units of a row, unless `push` finds that they do not fit.
+    fn push_cost(&mut self, push: impl FnOnce(&mut Costs) -> Option<()>) {
+        // Not moved out and back, since this runs for every row
+        if self
+            .costs
+            .as_mut()
+            .is_some_and(|costs| push(costs).is_none())
+        {
+            self.costs = None;
+        }
     }
 
     /// Counts the units of `row`, which a filter drops.
@@ -791,11 +800,8 @@ impl Part {
         row: &NewRow,
         spender: &mut Spender<'_, impl Fn(usize) -> bool>,
     ) -> Option<()> {
-        let pushed = |costs: &mut Costs| costs.push_without(self.units - row.before);
-        self.costs = self
-            .costs
-            .take()
-            .and_then(|mut costs| pushed(&mut costs).map(|()| costs));
+        let units = self.units - row.before;
+        self.push_cost(|costs| costs.push_without(units));
         spender.reach(self.units)
     }
 
@@ -929,9 +935,8 @@ impl Plain<'_> {
         let mut end_ids = vertices.map_or(vec![], |vertices| vertices.ends.to_vec());
         for (position, row) in rows.clone().zip(self.rows.rows(rows)) {
             let mut new = part.start(row);
-            new.copied = read_row(row, &mut attributes)?;
+            let mut copied = read_row(row, &mut attributes)?;
             let attributes = &attributes;
-            let copied = &mut new.copied;
             // The first attribute of the name, as the engine reads one
             let mut column = |name: Column<'_>| {
                 let found = attributes.iter().find(|a| field_matches(name, a.name))?;
@@ -955,20 +960,17 @@ impl Plain<'_> {
             let id = id_of_key(&mut id, row, self.key.iter().map(|name| at(column(name))))?;
             text += id.len();
             part.ids.push(id);
-            let mut declared: SmallVec<[(Arc<str>, usize, Size); 8]> = SmallVec::new();
-            for (name, of) in &self.properties {
-                if let Some((at, of_value)) = column(of) {
-                    declared.push((Arc::clone(name), at, of_value));
-                }
-            }
             new.ids = text;
 
             // Each property: its name, and where its value starts
             let mut kept = stored_properties(self.def, attributes, &mut names, &mut new);
-            for (name, at, of_value) in declared {
-                new.property(&name, of_value);
-                kept.push((name, at));
+            for (name, of) in &self.properties {
+                if let Some((at, of_value)) = column(of) {
+                    new.property(name, of_value);
+                    kept.push((Arc::clone(name), at));
+                }
             }
+            new.copied = copied;
             part.count(&new, spender)?;
             let fields = kept
                 .into_iter()
