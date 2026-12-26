@@ -504,3 +504,140 @@ fn a_select_on_the_left_is_its_value() {
         of_row,
     );
 }
+
+/// A long literal list is hashed, and one from a column is read element by element. Both give the same results and
+/// errors, on random lists of these values, for each value on the left.
+#[test]
+fn a_literal_list_gives_what_a_column_gives() {
+    const VALUES: &[&str] = &[
+        "0",
+        "1",
+        "2",
+        "-7",
+        "1.0",
+        "1.00",
+        "2.5",
+        "0.1",
+        "`1e0`",
+        "`-0e0`",
+        "`2.5e0`",
+        "`0.1e0`",
+        "`0.10000000000000002e0`",
+        "`1.0000000000000002e0`",
+        "`1e-40`",
+        "`1e300`",
+        "`nan`",
+        "`+inf`",
+        "`-inf`",
+        "9007199254740992",
+        "9007199254740993",
+        "9007199254740993.0",
+        "`9007199254740992e0`",
+        "999999999999999",
+        "`999999999999999e0`",
+        "1000000000000000",
+        "`1e15`",
+        "1000000000000000.5",
+        "9223372036854775807",
+        "9223372036854775807.0",
+        "9223372036854775808",
+        "`9223372036854775808e0`",
+        "true",
+        "false",
+        "''",
+        "'a'",
+        "'1'",
+        "`'a'`",
+        "`{{aGk=}}`",
+        "`2024-01-02T00:00Z`",
+        "`null.int`",
+        "NULL",
+        "MISSING",
+        "DATE '2024-01-02'",
+        "DATE '2024-01-03'",
+        "TIMESTAMP '2024-01-02 00:00:00'",
+        "TIME '10:00:00'",
+        "TIME WITH TIME ZONE '10:00:00+00:00'",
+        "TIME WITH TIME ZONE '12:00:00+02:00'",
+        "TIMESTAMP WITH TIME ZONE '2024-01-02 02:00:00+02:00'",
+        "INTERVAL '1' DAY",
+        "INTERVAL '24' HOUR",
+        "INTERVAL '12' MONTH",
+        "INTERVAL '1' YEAR",
+        "[]",
+        "[1]",
+        "[1.0]",
+        "[`1e0`]",
+        "[`nan`]",
+        "[NULL]",
+        "[MISSING]",
+        "[1, 2]",
+        "[2, 1]",
+        "<<1, 2>>",
+        "<<2.0, 1.0>>",
+        "<<NULL>>",
+        "{}",
+        "{'a': 1}",
+        "{'a': 1.0}",
+        "{'a': NULL}",
+        "{'a': MISSING}",
+        "{'a': 1, 'b': 2}",
+        "{'b': 2, 'a': 1}",
+        "[[1], {'a': <<`nan`>>}]",
+    ];
+    let json = ["JSON('1')", "[JSON('1')]"];
+    let mut seed = 7_u64;
+    let mut random = |below: usize| {
+        // The generator of Knuth's MMIX
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % below
+    };
+    let outcomes = |query: &str| {
+        let mut outcomes = vec![];
+        for (mode, strict) in [
+            (EvaluationMode::Permissive, false),
+            (EvaluationMode::Strict, true),
+        ] {
+            outcomes.push(
+                eval_query(query, mode)
+                    .map(|r| r.result)
+                    .map_err(|e| format!("{e:?}")),
+            );
+            outcomes.push(
+                vm_runner::run_vm(&Value::Null, strict, DEFAULT_MAX_GRAPH_BINDINGS, query).result,
+            );
+        }
+        outcomes
+    };
+    for round in 0..40 {
+        // Some lists have few kinds of values, so that a value is often in no list
+        let kinds: Vec<_> = (0..1 + random(30))
+            .map(|_| VALUES[random(VALUES.len())])
+            .collect();
+        let elements: Vec<_> = (0..random(40))
+            .map(|_| kinds[random(kinds.len())])
+            .collect();
+        let list = match round % 2 {
+            0 => format!("[{}]", elements.join(", ")),
+            _ => format!("<<{}>>", elements.join(", ")),
+        };
+        let query = |lefts: &[&str], right: &str| {
+            let tests: Vec<_> = lefts.iter().map(|x| format!("{x} IN {right}")).collect();
+            format!(
+                "SELECT VALUE [{}] FROM <<{{'c': {list}}}>> AS t",
+                tests.join(", ")
+            )
+        };
+        // A value of type JSON is refused, so each of those has a query of its own
+        for lefts in [VALUES, &json[..1], &json[1..]] {
+            let hashed = outcomes(&query(lefts, &list));
+            assert_eq!(hashed, outcomes(&query(lefts, "t.c")), "{lefts:?} {list}");
+            assert!(
+                lefts.len() == 1 || hashed.iter().all(Result::is_ok),
+                "{hashed:?}"
+            );
+        }
+    }
+}

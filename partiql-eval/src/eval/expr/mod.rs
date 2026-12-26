@@ -28,6 +28,7 @@ mod graph_group;
 pub(crate) use graph_group::*;
 pub(crate) use graph_match::*;
 mod functions;
+mod in_list;
 mod operators;
 
 pub(crate) use operators::*;
@@ -64,6 +65,12 @@ pub trait EvalExpr: Debug {
         'c: 'a,
     {
         self.evaluate(bindings, ctx)
+    }
+
+    /// The value of a literal, which is the same for every row.
+    #[doc(hidden)]
+    fn literal(&self) -> Option<&Value> {
+        None
     }
 }
 

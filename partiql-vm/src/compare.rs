@@ -10,7 +10,7 @@ use crate::value::{variant, DatetimeKey, TupleField, TupleRef, ValueRef};
 use partiql_json::{feature, JsonError};
 use partiql_json_item::JsonView;
 use rust_decimal::Decimal;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 use std::cmp::Ordering;
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 
@@ -289,6 +289,15 @@ impl<'a> EqOperand<'a> {
         Ok(EqOperand { value, key, json })
     }
 
+    /// The [`literal_hash`] of the value. `None` if it is NULL or MISSING, or holds a value of type JSON.
+    pub(crate) fn literal_hash(&self) -> Option<u64> {
+        match self.key.as_ref().unwrap_or(&self.value) {
+            ValueRef::Null | ValueRef::Missing => None,
+            _ if self.json => None,
+            key => Some(literal_hash(key)),
+        }
+    }
+
     /// `self = other`.
     pub(crate) fn eq(&self, other: ValueRef<'a>, scratch: &'a Arena) -> Result<ValueRef<'a>> {
         let other = variant::lower(other, scratch)?;
@@ -536,6 +545,14 @@ pub(crate) fn distinct<'a>(items: &[ValueRef<'a>], arena: &'a Arena) -> Result<V
 #[derive(Debug, Default)]
 pub(crate) struct EqgHasher {
     keys: RandomState,
+}
+
+/// A hash of a key that [`eqg_cmp`] agrees with, for the literals of a query: unlike that of [`EqgHasher`], it is the
+/// same in every run, so values can be chosen to collide.
+pub(crate) fn literal_hash(key: &ValueRef<'_>) -> u64 {
+    let mut state = FxHasher::default();
+    write_key(key, &mut state);
+    state.finish()
 }
 
 impl EqgHasher {

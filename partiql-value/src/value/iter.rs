@@ -26,6 +26,18 @@ impl<'a> Iterator for ValueIter<'a> {
     }
 
     #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        match self {
+            ValueIter::List(list) => list.nth(n),
+            ValueIter::Bag(bag) => bag.nth(n),
+            ValueIter::Variant(_doc) => {
+                todo!("nth for ValueIter::Variant")
+            }
+            ValueIter::Single(v) => v.take().filter(|_| n == 0),
+        }
+    }
+
+    #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         match self {
             ValueIter::List(list) => list.size_hint(),

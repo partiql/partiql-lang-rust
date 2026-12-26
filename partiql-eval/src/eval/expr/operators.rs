@@ -6,6 +6,7 @@ use crate::eval::eval_expr_wrapper::{
 };
 
 use crate::error::EvaluationError;
+use crate::eval::expr::in_list::{in_index, literal_index};
 use crate::eval::expr::{refuse_json, value_type_name, BindError, BindEvalExpr, EvalExpr};
 use crate::eval::EvalContext;
 use partiql_json::feature;
@@ -19,6 +20,7 @@ use partiql_value::{
     BinaryAnd, BinaryOr, Comparable, EqualityValue, NullableEq, NullableOrd, Value,
 };
 
+use rust_decimal::Decimal;
 use std::borrow::{Borrow, Cow};
 use std::fmt::{Debug, Formatter};
 
@@ -27,7 +29,6 @@ use std::marker::PhantomData;
 use partiql_value::datum::{
     Datum, DatumCategory, DatumCategoryRef, DatumLower, RefTupleView, SequenceDatum, TupleDatum,
 };
-use std::ops::ControlFlow;
 
 /// Represents a literal in (sub)query, e.g. `1` in `a + 1`.
 #[derive(Clone)]
@@ -67,6 +68,10 @@ impl EvalExpr for EvalLitExpr {
         'a: 'o,
     {
         Cow::Borrowed(&self.val)
+    }
+
+    fn literal(&self) -> Option<&Value> {
+        Some(&self.val)
     }
 }
 
@@ -352,12 +357,74 @@ impl<const STRICT: bool, const DATETIMES: bool> ArgChecker for MathArgChecker<ST
 fn equal(lhs: &Value, rhs: &Value) -> Value {
     match (lhs, rhs) {
         (Null | Missing, _) | (_, Null | Missing) => Null,
+        _ => Boolean(equals(lhs, rhs)),
+    }
+}
+
+/// Whether [`equal`] is true.
+#[inline]
+pub(crate) fn equals(lhs: &Value, rhs: &Value) -> bool {
+    match (lhs, rhs) {
+        // The most common pairs, without a `Value` for the result
+        (Value::Integer(l), Value::Integer(r)) => l == r,
+        (Value::String(l), Value::String(r)) => l == r,
         // `OrderedFloat` has NaN equal to NaN
-        (Value::Real(l), Value::Real(r)) if l.is_nan() && r.is_nan() => Boolean(false),
+        (Value::Real(l), Value::Real(r)) => l.0 == r.0,
+        // As `EqualityValue` converts them
+        (Value::Integer(i), Value::Real(f)) | (Value::Real(f), Value::Integer(i)) => {
+            *i as f64 == f.0
+        }
+        (Value::Integer(i), Value::Decimal(d)) | (Value::Decimal(d), Value::Integer(i)) => {
+            Decimal::from(*i) == **d
+        }
         _ => {
             let wrap = EqualityValue::<false, true, Value>;
-            NullableEq::eq(&wrap(lhs), &wrap(rhs))
+            NullableEq::eq(&wrap(lhs), &wrap(rhs)) == Boolean(true)
         }
+    }
+}
+
+/// `lhs IN rhs`, comparing `lhs` with each element.
+fn in_collection(lhs: &Value, rhs: &Value, ctx: &dyn EvalContext) -> Value {
+    // TODO apply the changes once we clarify the rules of coercion for `IN` RHS.
+    // See also:
+    // - https://github.com/partiql/partiql-docs/pull/13
+    // - https://github.com/partiql/partiql-lang-kotlin/issues/524
+    // - https://github.com/partiql/partiql-lang-kotlin/pull/621#issuecomment-1147754213
+    let Some(mut elements) = rhs.sequence_iter() else {
+        return Null;
+    };
+    // A NULL or MISSING `lhs` is compared with nothing in an empty collection, so `IN` is false, as `= ANY` over
+    // no rows is (SQL:2023 part 2, 8.4 SR 5 and 8.9 GR 2). Any comparison with it is unknown.
+    if lhs.is_absent() {
+        return elements.next().map_or(Boolean(false), |_| Null);
+    }
+    // Each element, decoded, is compared with `lhs` as `=` compares them: a NULL or MISSING element is skipped,
+    // and a compared pair that holds a value of type JSON is refused, as RFC 0107 doesn't specify how JSON compares.
+    let lhs_json = lhs.contains_json();
+    let mut has_absent = false;
+    for element in elements {
+        let decoded;
+        let element = match element {
+            Value::Variant(_) => {
+                decoded = lowered(element);
+                &*decoded
+            }
+            element => element,
+        };
+        match element {
+            Null | Missing => has_absent = true,
+            x if lhs_json || x.contains_json() => {
+                refuse_json(ctx, feature::COMPARISON);
+                return Missing;
+            }
+            x if equals(x, lhs) => return Boolean(true),
+            _ => {}
+        }
+    }
+    match has_absent {
+        true => Null,
+        false => Boolean(false),
     }
 }
 
@@ -493,53 +560,18 @@ impl BindEvalExpr for EvalOpBinary {
                     type_dynamic!(bld),
                     [bld.new_array_of_dyn(), bld.new_bag_of_dyn()].into_any_of(&mut bld),
                 ];
+                let index = args.get(1).and_then(|list| literal_index(list.literal()?));
                 EvalExprWrapper::create_checked::<{ STRICT }, 2, InCheck<STRICT>>(
                     BinaryValueExpr::default(),
                     types,
                     args,
-                    |lhs, rhs, ctx| {
-                        match rhs.sequence_iter() {
-                            // TODO apply the changes once we clarify the rules of coercion for `IN` RHS.
-                            // See also:
-                            // - https://github.com/partiql/partiql-docs/pull/13
-                            // - https://github.com/partiql/partiql-lang-kotlin/issues/524
-                            // - https://github.com/partiql/partiql-lang-kotlin/pull/621#issuecomment-1147754213
-
-                            // A NULL or MISSING `lhs` is compared with nothing in an empty collection, so
-                            // `IN` is false, as `= ANY` over no rows is (SQL:2023 part 2, 8.4 SR 5 and
-                            // 8.9 GR 2). Any comparison with it is unknown.
-                            Some(mut iter) if lhs.is_absent() => match iter.next() {
-                                None => Boolean(false),
-                                Some(_) => Null,
-                            },
-                            Some(mut iter) => {
-                                // Each element, decoded, is compared with `lhs` as `=` compares them: a NULL or MISSING
-                                // element is skipped, and a compared pair that holds a value of type JSON is
-                                // refused, as RFC 0107 doesn't specify how JSON compares.
-                                let lhs_json = lhs.contains_json();
-                                let ret = iter.try_fold(Boolean(false), |accum, elem| {
-                                    match &*lowered(elem) {
-                                        // found null/missing; return `Null` if `lhs` is not subsequently found
-                                        Null | Missing => ControlFlow::Continue(Null),
-                                        x if lhs_json || x.contains_json() => {
-                                            refuse_json(ctx, feature::COMPARISON);
-                                            ControlFlow::Break(Missing)
-                                        }
-                                        // found it, short circuit and immediately return `true`
-                                        x if equal(x, lhs) == Boolean(true) => {
-                                            ControlFlow::Break(Boolean(true))
-                                        }
-                                        // something else; carry forward knowledge of previous null/missing and keep looking
-                                        _ => ControlFlow::Continue(accum),
-                                    }
-                                });
-                                match ret {
-                                    ControlFlow::Continue(v) => v,
-                                    ControlFlow::Break(v) => v,
-                                }
+                    move |lhs, rhs, ctx| {
+                        if let (Some(index), false) = (&index, lhs.is_absent()) {
+                            if let Some(found) = in_index(lhs, rhs, index) {
+                                return found;
                             }
-                            None => Null,
                         }
+                        in_collection(lhs, rhs, ctx)
                     },
                 )
             }
@@ -798,7 +830,7 @@ impl BindEvalExpr for EvalFnInRows {
 }
 
 /// `value`, with a variant decoded as the value it holds.
-fn lowered(value: &Value) -> Cow<'_, Value> {
+pub(crate) fn lowered(value: &Value) -> Cow<'_, Value> {
     value.lower().unwrap_or(Cow::Borrowed(value))
 }
 
