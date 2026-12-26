@@ -601,7 +601,12 @@ fn write_key(key: &ValueRef<'_>, state: &mut impl Hasher) {
         }
         ValueRef::Date(_) | ValueRef::Time(_) | ValueRef::Timestamp(_) => {
             state.write_u8(10);
-            DatetimeKey::of(key).hash(state);
+            // The number alone: a time and an instant rarely share one
+            if let Some(DatetimeKey::TimeOfDay(micros) | DatetimeKey::Instant(micros)) =
+                DatetimeKey::of(key)
+            {
+                state.write_i64(micros);
+            }
         }
         ValueRef::Interval(i) => {
             state.write_u8(13);

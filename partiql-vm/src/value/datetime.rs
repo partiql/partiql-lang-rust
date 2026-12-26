@@ -347,7 +347,7 @@ impl Timestamp {
 
 /// What a datetime is in a comparison, by the rule of [`partiql_value::DateTime::key`], in microseconds. A value
 /// without a time zone has no offset to subtract, so it is in UTC.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum DatetimeKey {
     /// Since midnight UTC.
     TimeOfDay(i64),
