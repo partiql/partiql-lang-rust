@@ -793,10 +793,11 @@ impl PartiqlEncodedIonValueDecoder {
                 TIME_PARTS_HOUR => time.hour = Some(expect_u8(reader, typ, "hour", 23)?),
                 TIME_PARTS_MINUTE => time.minute = Some(expect_u8(reader, typ, "minute", 59)?),
                 TIME_PARTS_SECOND => time.second = Some(expect_f64(reader, typ, "second")?),
-                // The hours that a TIME WITH TIME ZONE can hold.
+                // The hours of a `UtcOffset` of the `time` crate, -25 to 25. SQL's own limit is 14.
                 TIME_PARTS_TZ_HOUR => time.tz_hour = maybe_i8(reader, typ, "tz_hour", 25)?,
                 TIME_PARTS_TZ_MINUTE => time.tz_minute = maybe_i8(reader, typ, "tz_minute", 59)?,
-                _ => (time.tz_hour, time.tz_minute) = maybe_offset(reader, typ)?,
+                TIME_PARTS_OFFSET => (time.tz_hour, time.tz_minute) = maybe_offset(reader, typ)?,
+                _ => unreachable!("a part that no pattern of `TIME_PARTS_PATTERN_SET` has"),
             }
         }
         if seen[TIME_PARTS_OFFSET] && (seen[TIME_PARTS_TZ_HOUR] || seen[TIME_PARTS_TZ_MINUTE]) {

@@ -4023,7 +4023,7 @@ fn arithmetic<T>(result: Option<T>) -> Result<T> {
 /// The result of arithmetic on `operands`, one of which is not a number: MISSING, or an error in
 /// strict mode, as in the tree-walking evaluator. A datetime or an INTERVAL is an error in both
 /// modes: PartiQL defines arithmetic on them that the VM doesn't have (`+` and `-`
-/// are in [`datetime_math`]), so MISSING would be wrong.
+/// over them are in [`datetime_math`]), so MISSING would be wrong.
 pub(crate) fn arithmetic_mismatch<'a>(
     operands: &[ValueRef<'_>],
     strict: bool,

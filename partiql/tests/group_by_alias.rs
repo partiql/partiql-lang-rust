@@ -1,8 +1,9 @@
 //! GROUP BY names a SELECT alias: both engines group by the aliased expression when the query is
 //! not valid without the alias, and by the column of that name when it is.
 
-use crate::common::eval_query;
+use crate::common::{eval_query, TestError};
 use crate::vm_runner::run_vm;
+use partiql_ast_passes::error::AstTransformError;
 use partiql_eval::plan::EvaluationMode;
 use partiql_value::Value;
 
@@ -576,7 +577,15 @@ fn subquery_that_binds_a_name_of_the_key() {
     let query = format!(
         "SELECT * FROM {R} GROUP BY t.a HAVING EXISTS (SELECT a FROM << 1 >> AS a WHERE a = t.a)"
     );
-    assert_eq!(run(&query, false), [None, None]);
+    let not_yet = "SELECT * where a subquery reads a GROUP BY key and binds its name";
+    let Err(TestError::Lower(error)) = eval_query(&query, EvaluationMode::Permissive) else {
+        panic!("no error for `{query}`");
+    };
+    assert!(
+        matches!(&error.errors[..], [AstTransformError::NotYetImplemented(what)] if what == not_yet)
+    );
+    let error = run_vm(&Value::Missing, false, usize::MAX, &query).result;
+    assert!(error.is_err_and(|error| error.contains(not_yet)));
 }
 
 /// Whether a SELECT item reads the columns of its query, by what the item and its subqueries bind.

@@ -177,19 +177,18 @@ impl Lowerer<'_> {
                 value: name.clone(),
                 case: CaseSensitivity::CaseInsensitive,
             };
-            let name = match hidden(&symbol) {
-                false => name.clone(),
-                true => {
-                    let mut second_names = group.second_names.borrow_mut();
-                    match second_names.iter().find(|(_, key)| *key == index) {
-                        Some((name, _)) => name.clone(),
-                        None => {
-                            let name = self.fresh_name(BindingKind::FromAs).value;
-                            second_names.push((name.clone(), index));
-                            name
-                        }
+            let name = if hidden(&symbol) {
+                let mut second_names = group.second_names.borrow_mut();
+                match second_names.iter().find(|(_, key)| *key == index) {
+                    Some((name, _)) => name.clone(),
+                    None => {
+                        let name = self.fresh_name(BindingKind::FromAs).value;
+                        second_names.push((name.clone(), index));
+                        name
                     }
                 }
+            } else {
+                name.clone()
             };
             // The evaluator binds the variables of the queries around this one as globals
             let kind = match self.resolution {
