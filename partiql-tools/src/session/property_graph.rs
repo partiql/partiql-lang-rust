@@ -596,6 +596,7 @@ fn build_or_refuse(
         let row = db
             .property_graph_row(&rtxn, &name)?
             .ok_or_else(|| StorageError::PropertyGraphMissing(name.clone()))?;
+        // Planned for every statement, so the date in a `DEFAULT` is never that of another day
         let (def, text) = load(row, &name, &names)
             .map_err(|e| in_graph(&name, &format!("its stored definition is not valid: {e}")))?;
         let tables = tables_of(&def)?;
