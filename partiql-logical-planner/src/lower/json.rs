@@ -689,7 +689,9 @@ impl Lowerer<'_> {
             let mut on = [JsonValueOn::Null, JsonValueOn::Null];
             for (slot, default) in on.iter_mut().zip(defaults) {
                 if let Some(lit) = default {
-                    *slot = logical::cast_default(&lit?, &returning, logical::today_utc()?)?;
+                    #[allow(clippy::disallowed_methods, reason = "`reads_today` is true for it")]
+                    let today = logical::today_utc()?;
+                    *slot = logical::cast_default(&lit?, &returning, today)?;
                 }
             }
             check_input(&api)?;

@@ -60,7 +60,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const DEFINITION_WIDTH: usize = 80;
 
 /// A stored definition may nest at most this many levels, counted as [`nested_tokens`] does.
-/// A debug build runs about 370 levels of the deepest forms on a stack of 8 MiB.
+/// A debug build runs about 370 levels of the deepest forms on a stack of 8 MiB, which is `QUERY_STACK`.
 const MAX_NESTED_TOKENS: usize = 128;
 
 /// The longest value a `CHAR(n)` cast gives, in bytes: the engine's limit on `n` for ASCII text.
@@ -530,7 +530,7 @@ pub(super) fn build(
     entries: &HashSet<EntryId>,
     graphs: &Arc<GraphRead>,
 ) -> Result<PropertyGraphs> {
-    let built = build_or_refuse(snapshot, entries, graphs, AllRows::Read)?;
+    let built = build_or_refuse(snapshot, entries, graphs, AllRows::Read, now_utc())?;
     Ok(built.into_iter().map(|b| (b.id, b.graph)).collect())
 }
 
@@ -542,22 +542,27 @@ struct Ready {
     today: Option<ClockDate>,
 }
 
-/// As [`build`], but the result is empty if `all_rows` refuses to read what it needs.
+/// The time of a statement. The date in UTC is all of the clock that a definition can read, see
+/// [`CompiledPlan::reads_today`].
+fn now_utc() -> DateTime {
+    #[allow(clippy::disallowed_methods, reason = "the one time of the statement")]
+    DateTime::from_system_now_utc()
+}
+
+/// As [`build`], but the result is empty if `all_rows` refuses to read what it needs. `now` is from
+/// before a definition is planned, since that can read the date.
 fn build_or_refuse(
     snapshot: &Snapshot,
     entries: &HashSet<EntryId>,
     graphs: &Arc<GraphRead>,
     all_rows: AllRows,
+    now: DateTime,
 ) -> Result<Vec<Ready>> {
     if entries.is_empty() {
         return Ok(vec![]);
     }
     let db = snapshot.db();
     let rtxn = snapshot.txn();
-    // Before a definition is planned, since that can read the date. The date in UTC is all of the
-    // clock that a definition can read, see `CompiledPlan::reads_today`. The test
-    // `the_engine_reads_the_clock_in_known_places` lists the places that read a clock.
-    let now = DateTime::from_system_now_utc();
     let today = ClockDate::from(&now);
     let mut stored: Vec<(EntryId, String)> = db
         .list_property_graph_names(&rtxn)?
@@ -951,6 +956,7 @@ pub(super) fn now(
 ) -> Result<GraphNow> {
     let cache = graphs.graph_cache();
     let snapshot = Snapshot::new(db)?;
+    let now = now_utc();
     let (source, all_rows) = {
         let rtxn = snapshot.txn();
         let Some(row) = db.property_graph_row(&rtxn, name)? else {
@@ -968,7 +974,7 @@ pub(super) fn now(
             rows = rows.saturating_add(db.open_table(&rtxn, &table)?.len(&rtxn)?);
             source.tables.push((table, version));
         }
-        let today = ClockDate::from(&DateTime::from_system_now_utc());
+        let today = ClockDate::from(&now);
         let right = |held: &&HeldGraph| {
             held.name == name && held.source == source && held.today.is_none_or(|of| of == today)
         };
@@ -989,7 +995,7 @@ pub(super) fn now(
     let id = hash_to_entry_id(name);
     let read = GraphRead::new(graphs.max_graph_bindings()).with_cache(Arc::clone(cache));
     let entries = HashSet::from([id]);
-    let built = build_or_refuse(&snapshot, &entries, &Arc::new(read), all_rows)?;
+    let built = build_or_refuse(&snapshot, &entries, &Arc::new(read), all_rows, now)?;
     // The snapshot has the graph, so it is only missing if it needs all rows
     let ready = built.into_iter().next().map(|built| {
         GraphNow::Ready(HeldGraph {
@@ -1266,13 +1272,14 @@ fn build_with_engine(
 mod tests {
     use super::*;
     use crate::session::graph_errors::{FIND_NOTHING, FOUND};
-    use crate::session::{render_query_text, Commands, DebugFlags, PqliteSession, RunOutcome};
+    use crate::session::{
+        render_query_text, Commands, DebugFlags, PqliteSession, RunOutcome, QUERY_STACK,
+    };
     use crate::storage::{RowChange, PROPERTY_GRAPH_SCHEMA_VERSION};
     use partiql_parser::Parser;
     use partiql_value::{DateTime, GElemRef};
-    use std::collections::BTreeMap;
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     /// Data that no message may repeat.
     const SECRET: &str = "sentinel-7f3a";
@@ -1554,6 +1561,20 @@ mod tests {
             )
             .unwrap();
             run(&session, "CREATE PROPERTY GRAPH g").unwrap();
+            // Enough rows that several threads each take some
+            const MANY: usize = 3 * graph_rows::PART_ROWS;
+            let ids: Vec<_> = (0..MANY).map(|i| format!("{{'id': {i}}}")).collect();
+            let many = format!(
+                "CREATE TABLE many AS (SELECT * FROM << {} >>)",
+                ids.join(", ")
+            );
+            run(&session, &many).unwrap();
+            let threads = PqliteSession {
+                _one_thread: std::marker::PhantomData,
+                db: session.db.clone(),
+                debug: DebugFlags::default(),
+                graphs: GraphSettings::default().with_build_threads(4),
+            };
             let property = |value: &str| {
                 format!(
                     "CREATE PROPERTY GRAPH g VERTEX TABLES (t KEY (id) PROPERTIES ({value} AS p))"
@@ -1591,9 +1612,17 @@ mod tests {
                 let row = stored("g", &text(levels), &["t"]).encode().unwrap();
                 db(&session).inject_property_graph_for_tests("g", &row);
                 assert_eq!(run(&session, MATCH_G), Ok(1), "{levels} levels of {open}");
+                // Also on the threads that build a larger graph
+                if !is_from {
+                    let all = format!("<< {MANY} >>");
+                    let text = text(levels).replace("(t KEY", "(many KEY");
+                    let row = stored("g", &text, &["many"]).encode().unwrap();
+                    db(&threads).inject_property_graph_for_tests("g", &row);
+                    assert_eq!(rows(&threads, MATCH_G), all, "{levels} levels of {open}");
+                }
             }
         };
-        let thread = std::thread::Builder::new().stack_size(8 << 20);
+        let thread = std::thread::Builder::new().stack_size(QUERY_STACK);
         thread.spawn(check).unwrap().join().unwrap();
     }
 
@@ -2441,77 +2470,6 @@ mod tests {
         let writer = db(&session).open_table_for_append("t").unwrap();
         writer.commit().unwrap();
         assert_eq!([read("t"), read("u")], [(0, 1), (1, 0)]);
-    }
-
-    /// The places that can read a clock, by file: a statement that reaches a new one may give
-    /// another graph each time. If this fails, check that [`CompiledPlan::reads_today`]
-    /// is true for every plan that reaches the new place, add a case to
-    /// `a_graph_that_reads_the_clock_is_kept_for_a_day`, and then change the list.
-    #[test]
-    fn the_engine_reads_the_clock_in_known_places() {
-        // Every crate that a query runs through
-        const CRATES: [&str; 15] = [
-            "partiql-parser",
-            "partiql-ast",
-            "partiql-ast-passes",
-            "partiql-catalog",
-            "partiql-common",
-            "partiql-logical",
-            "partiql-logical-planner",
-            "partiql-value",
-            "partiql-vm",
-            "partiql-graph",
-            "partiql-graph-store",
-            "partiql-tools",
-            "partiql-json",
-            "partiql-json-item",
-            "partiql-types",
-        ];
-        // Reads of the system's clock, and uses of the two functions and the field that hold one
-        const READS: [&str; 7] = [
-            "now_utc(",
-            "now_local(",
-            "current_local_offset(",
-            "SystemTime",
-            "UNIX_EPOCH",
-            "today_utc(",
-            "json_today",
-        ];
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let mut dirs: Vec<PathBuf> = CRATES.iter().map(|c| root.join(c).join("src")).collect();
-        let mut found = BTreeMap::new();
-        while let Some(dir) = dirs.pop() {
-            for entry in fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else if path.extension().is_some_and(|e| e == "rs") {
-                    let text = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
-                    let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
-                    let lines = code.lines().filter(|l| !l.trim_start().starts_with("//"));
-                    let count = lines
-                        .filter(|l| READS.iter().any(|r| l.contains(r)))
-                        .count();
-                    if count > 0 {
-                        let name = path.strip_prefix(&root).unwrap();
-                        found.insert(name.to_string_lossy().replace('\\', "/"), count);
-                    }
-                }
-            }
-        }
-        // `partiql-json` and `partiql-vm/src/json.rs` turn the clock's time into a date. Lowering
-        // reads it for a DEFAULT, and the plan's run for a path's TIME. This file reads it to
-        // know when a graph that the graph page holds is of another day.
-        let known = [
-            ("partiql-json/src/ops/run.rs", 1),
-            ("partiql-logical-planner/src/lower/json.rs", 1),
-            ("partiql-logical/src/json.rs", 2),
-            ("partiql-tools/src/session/property_graph.rs", 3),
-            ("partiql-value/src/datetime.rs", 2),
-            ("partiql-vm/src/json.rs", 1),
-            ("partiql-vm/src/plan.rs", 5),
-        ];
-        assert_eq!(found, known.map(|(f, n)| (f.to_string(), n)).into());
     }
 
     /// The indexes that queries add to a kept graph count, and the limit holds with them. A graph

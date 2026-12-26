@@ -6,3 +6,16 @@ ignore-interior-mutability = [
     "partiql_value::graph::Derived",
     "partiql_value::graph::canonical::LazyOrder",
 ]
+
+# pqlite keeps a property graph across statements, and `CompiledPlan::reads_today` says whether the
+# graph is only right for one day. So it must be true for every plan whose result can depend on a clock.
+# Before you allow a new use, check that, and add a case to
+# `a_graph_that_reads_the_clock_is_kept_for_a_day`.
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "a query's clock is its `now`" },
+    { path = "time::OffsetDateTime::now_utc", reason = "a query's clock is its `now`" },
+    { path = "time::OffsetDateTime::now_local", reason = "a query's clock is its `now`" },
+    { path = "time::UtcOffset::current_local_offset", reason = "a query's clock is its `now`" },
+    { path = "partiql_value::DateTime::from_system_now_utc", reason = "a query's clock is its `now`" },
+    { path = "partiql_logical::today_utc", reason = "a query's clock is its `now`" },
+]

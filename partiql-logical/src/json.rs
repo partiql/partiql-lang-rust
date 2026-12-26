@@ -545,7 +545,12 @@ fn json_date(d: &time::Date) -> Result<JsonDate, JsonPlanError> {
 /// Today's date in UTC, from the system clock: the date a `DEFAULT` TIME takes when lowering casts it to a
 /// TIMESTAMP. PLK reads its clock when the query compiles too (`json_value_default`), so a plan keeps that date.
 pub fn today_utc() -> Result<JsonDate, JsonPlanError> {
-    json_date(&time::OffsetDateTime::now_utc().date())
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a plan with such a DEFAULT has `reads_today`"
+    )]
+    let now = time::OffsetDateTime::now_utc();
+    json_date(&now.date())
 }
 
 #[cfg(test)]

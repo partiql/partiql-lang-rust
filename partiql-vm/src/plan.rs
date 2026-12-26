@@ -1753,9 +1753,14 @@ impl<'vm> QueryIterator<'vm> {
                             let clock = &self.vm.json_clock;
                             match self.vm.json_today.get_or_insert_with(|| match clock {
                                 Some(now) => crate::json::today(now),
-                                None => crate::json::today(
-                                    &partiql_value::DateTime::from_system_now_utc(),
-                                ),
+                                None => {
+                                    #[allow(
+                                        clippy::disallowed_methods,
+                                        reason = "only for an operator whose `reads_today` is true"
+                                    )]
+                                    let now = partiql_value::DateTime::from_system_now_utc();
+                                    crate::json::today(&now)
+                                }
                             }) {
                                 Ok(today) => Ok(*today),
                                 Err(e) => Err(e.clone()),

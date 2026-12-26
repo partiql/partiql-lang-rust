@@ -555,8 +555,9 @@ definition is another one, or if a table that the definition reads, in a subquer
 to since, in this process or another one. The file counts the writes to each table for this. A write
 to any other table keeps the graph.
 
-A definition can read today's date in one way: `JSON_VALUE(... RETURNING TIMESTAMP)` gives it to a
-TIME. The graph of such a definition is built again on the first query of each day, in UTC.
+A definition can read today's date in only one way: `JSON_VALUE(... RETURNING TIMESTAMP)` of a TIME
+value adds today's date, in UTC. pqlite builds the graph of such a definition again on the first
+query of each day.
 
 After an `INSERT`, `UPDATE` or `DELETE` in this session, the next query makes the new graph from
 the kept one and the rows that changed. It does not read the other rows again. It builds the graph

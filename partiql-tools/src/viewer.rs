@@ -30,6 +30,7 @@ use self::server::{Elements, Publisher, Server};
 use crate::session::value::cut;
 use crate::session::{
     GraphNow, HeldGraph, Matches, NoMatches, PqliteSession, QueryAgain, StatementTiming,
+    QUERY_STACK,
 };
 
 /// The rows that the tables of the graph may have together for the shell to build it again after a
@@ -39,8 +40,6 @@ const REBUILD_ROWS: u64 = if cfg!(test) { 10_000 } else { 250_000 };
 /// A query that ran for longer is not run again to find its matches, and the second run ends at
 /// the first row after this long.
 const MAX_AGAIN: Duration = Duration::from_secs(5);
-/// The stack of the thread that runs a query again, as large as a main thread's.
-const VIEW_STACK: usize = 8 << 20;
 /// The most of a statement's or an error's text that the page gets, in bytes.
 const MAX_SHOWN_TEXT: usize = 4096;
 
@@ -155,7 +154,7 @@ impl Viewer {
         let (inbox, publisher) = (Arc::clone(&mailbox), server.publisher());
         Builder::new()
             .name("graph-view".to_string())
-            .stack_size(VIEW_STACK)
+            .stack_size(QUERY_STACK)
             .spawn(move || view(&inbox, &publisher))
             .map_err(|e| format!("the page could not start: {e}"))?;
         let mut viewer = Viewer {

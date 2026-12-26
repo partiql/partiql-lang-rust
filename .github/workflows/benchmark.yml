@@ -37,8 +37,8 @@ jobs:
         shell: bash
         env:
           # Each bench target is built with fat LTO (see `[profile.bench]`), and most of them link the whole workspace.
-          # With line tables only, such a build needs up to 5 GB, so two at once need about 10 GB of the runner's 15 GB
-          # (CodeBuild, 8 vCPU). With full debug info one needed up to 10 GB, and two ran out of memory.
+          # The CodeBuild runner has 8 vCPU and 15 GB. On macOS such a build took up to 5 GB with line tables only, so
+          # two at once should fit. With full debug info one took 10 GB there, and two ran out of memory on the runner.
           CARGO_BUILD_JOBS: 2
           # The graph suite runs in the `graph` job below, in its own series.
           PARTIQL_SKIP_GRAPH_BENCH: 1

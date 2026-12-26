@@ -46,6 +46,7 @@ use crate::session::graph_edits::{Became, Before, Costs, Edits, Step};
 use crate::session::graph_queries::RowQuery;
 use crate::session::property_graph::{row_units, ROW_BYTES_PER_UNIT};
 use crate::session::value::{date_to_value, time_to_value, timestamp_to_value, VALUE_BYTES};
+use crate::session::QUERY_STACK;
 
 /// The rows that a thread takes at a time. A table of fewer is read on the caller's thread.
 pub(super) const PART_ROWS: usize = 8192;
@@ -623,7 +624,10 @@ impl Workers {
         let threads = self.threads.min(parts);
         let mut done = thread::scope(|scope| {
             // If the system has no thread to give, the others do its work
-            let start = |_| thread::Builder::new().spawn_scoped(scope, run).ok();
+            let start = |_| {
+                let thread = thread::Builder::new().stack_size(QUERY_STACK);
+                thread.spawn_scoped(scope, run).ok()
+            };
             let helpers: Vec<_> = (1..threads).map_while(start).collect();
             let mut done = run();
             for helper in helpers {
