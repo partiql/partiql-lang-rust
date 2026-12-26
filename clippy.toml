@@ -14,8 +14,8 @@ ignore-interior-mutability = [
 disallowed-methods = [
     { path = "std::time::SystemTime::now", reason = "a query's clock is its `now`" },
     { path = "time::OffsetDateTime::now_utc", reason = "a query's clock is its `now`" },
-    { path = "time::OffsetDateTime::now_local", reason = "a query's clock is its `now`" },
-    { path = "time::UtcOffset::current_local_offset", reason = "a query's clock is its `now`" },
-    { path = "partiql_value::DateTime::from_system_now_utc", reason = "a query's clock is its `now`" },
+    { path = "time::OffsetDateTime::now_local", reason = "a query's clock is its `now`", allow-invalid = true },
+    { path = "time::UtcOffset::current_local_offset", reason = "a query's clock is its `now`", allow-invalid = true },
+    { path = "partiql_value::DateTime::from_system_now_utc", reason = "a query's clock is its `now`", allow-invalid = true },
     { path = "partiql_logical::today_utc", reason = "a query's clock is its `now`" },
 ]

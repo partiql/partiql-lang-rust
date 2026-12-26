@@ -446,7 +446,7 @@ pub(super) fn create(
     let empty = tables.iter().map(|t| (t.clone(), Arc::default()));
     let catalog = SnapshotCatalog::new(&db, &Arc::new(GraphRead::new(0)), empty)?;
     for table in def.vertex_tables.iter().chain(&def.edge_tables) {
-        compile(&table.rows, &catalog, &DateTime::from_system_now_utc()).map_err(|e| {
+        compile(&table.rows, &catalog, &now_utc()).map_err(|e| {
             let table = quoted_name(&table.alias);
             graph(format!("element table {table} cannot be read: {e}").into())
         })?;
