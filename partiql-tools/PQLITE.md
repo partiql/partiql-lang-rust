@@ -596,10 +596,9 @@ The rows must make a graph, and an error names the graph, the table and the row,
 | `22G0L` | is an edge whose source or destination key matches no vertex, or is NULL or MISSING |
 | `22000` | has the `KEY` of an earlier row of its table, a key of a type other than a number, string, boolean, blob or datetime, or a key that makes an id over 4,096 bytes |
 
-Numbers in keys compare as `=` does: `1`, `1.0` and `1e0` are one key. Datetimes in keys compare by
-their instant, with UTC for a value without a time zone, so a `DATE` key matches the `TIMESTAMP` at
-its midnight. `=` is false for such a pair today, as it is for a value with a time zone and one
-without. A definition's expressions run in permissive mode, so a property is MISSING when its column
+Keys compare as `=` does: `1`, `1.0` and `1e0` are one key, and a `DATE` key matches the `TIMESTAMP`
+at its midnight. `DATE` and `TIMESTAMP` values compare as instants, and a value without a time zone
+is in UTC. A definition's expressions run in permissive mode, so a property is MISSING when its column
 is MISSING or its expression fails, and NULL when it is NULL. `ELEMENT_ID` gives an element table's
 alias and the key as Ion text, such as `["person",1]`.
 

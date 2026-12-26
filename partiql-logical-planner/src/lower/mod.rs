@@ -861,7 +861,8 @@ impl<'a> Lowerer<'a> {
                 .clone()
                 .or_else(|| infer_alias(&item.expr))
                 .map_or_else(
-                    // Items without a name are `_1`, `_2`, ...: items with a name don't count
+                    // Items without a name are `_1`, `_2`, ... Items with a name don't count, as in
+                    // `select_item_counter` of partiql-irgen.
                     || {
                         unnamed += 1;
                         format!("_{unnamed}")

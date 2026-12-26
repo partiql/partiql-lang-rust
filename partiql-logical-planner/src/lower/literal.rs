@@ -35,8 +35,7 @@
 use partiql_ast::ast;
 use partiql_ast_passes::error::AstTransformError;
 use partiql_logical as logical;
-use partiql_value::{DateTime, Interval};
-use std::num::NonZeroU8;
+use partiql_value::{DateTime, Interval, TextForm};
 
 type Result<T> = std::result::Result<T, AstTransformError>;
 
@@ -81,44 +80,27 @@ fn datetime(parts: &[ast::CustomTypePart], text: &str) -> Result<DateTime> {
     let (form, name) = form(parts)?;
     let written = || format!("{name} {}", quoted(text));
     let rejected = |why: &str| literal_error(written(), why);
-    match form.0 {
-        Form::Date => {
-            let (y, m, d) = date(text.as_bytes()).ok_or_else(|| rejected("not a DATE"))?;
-            Ok(DateTime::from_ymd(y, m, d))
-        }
-        Form::Time => {
-            let t = time(text.as_bytes()).ok_or_else(|| rejected("not a TIME"))?;
-            Ok(match zone_offset(t.offset, form.1).map_err(rejected)? {
-                None => DateTime::from_hms_nano(t.hour, t.minute, t.second, t.nanos),
-                Some(minutes) => DateTime::from_hms_nano_tz(
-                    t.hour,
-                    t.minute,
-                    t.second,
-                    t.nanos,
-                    Some(i8::try_from(minutes / 60).expect("|offset| <= 18 hours")),
-                    Some(i8::try_from(minutes % 60).expect("|minutes| < 60")),
-                ),
-            })
-        }
-        Form::Timestamp => {
-            let b = text.as_bytes();
-            let parsed = (b.len() > 11 && is_space(b[10]))
-                .then(|| Some((date(&b[..10])?, time(&b[11..])?)))
-                .flatten();
-            let ((y, mo, d), t) = parsed.ok_or_else(|| rejected("not a TIMESTAMP"))?;
-            let offset = zone_offset(t.offset, form.1).map_err(rejected)?;
-            Ok(DateTime::from_ymdhms_nano_offset_minutes(
-                y, mo, d, t.hour, t.minute, t.second, t.nanos, offset,
-            ))
-        }
-    }
-}
-
-fn zone_offset(offset: Option<i32>, zone: Zone) -> std::result::Result<Option<i32>, &'static str> {
-    match (offset, zone) {
-        (None, Zone::With) => Err("WITH TIME ZONE needs an offset in the literal text"),
-        (Some(_), Zone::Without) => Err("WITHOUT TIME ZONE takes no offset in the literal text"),
-        (offset, _) => Ok(offset),
+    let value =
+        match form.0 {
+            Form::Date => DateTime::parse_date(text, TextForm::Literal)
+                .ok_or_else(|| rejected("not a DATE"))?,
+            Form::Time => DateTime::parse_time(text, TextForm::Literal)
+                .ok_or_else(|| rejected("not a TIME"))?,
+            Form::Timestamp => DateTime::parse_timestamp(text, TextForm::Literal)
+                .ok_or_else(|| rejected("not a TIMESTAMP"))?,
+        };
+    let zoned = matches!(
+        value,
+        DateTime::TimeWithTz(..) | DateTime::TimestampWithTz(_)
+    );
+    match (zoned, form.1) {
+        (false, Zone::With) => Err(rejected(
+            "WITH TIME ZONE needs an offset in the literal text",
+        )),
+        (true, Zone::Without) => Err(rejected(
+            "WITHOUT TIME ZONE takes no offset in the literal text",
+        )),
+        _ => Ok(value),
     }
 }
 
@@ -201,95 +183,11 @@ pub(super) fn precision(l: &ast::Lit) -> Option<i64> {
     (0..=9).contains(&n).then_some(n)
 }
 
-struct Time {
-    hour: u8,
-    minute: u8,
-    second: u8,
-    nanos: u32,
-    offset: Option<i32>,
-}
-
-/// `YYYY-MM-DD`, a valid date of the years 0 to 9999.
-fn date(b: &[u8]) -> Option<(i32, NonZeroU8, u8)> {
-    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
-        return None;
-    }
-    let y = i32::from(digits(&b[0..4])?);
-    let m = u8::try_from(digits(&b[5..7])?).ok()?;
-    let d = u8::try_from(digits(&b[8..10])?).ok()?;
-    let m = NonZeroU8::new(m).filter(|m| m.get() <= 12)?;
-    (d >= 1 && d <= days_in_month(y, m.get())).then_some((y, m, d))
-}
-
-/// `hh:mm:ss[.f][(+|-)hh:mm]`.
-fn time(b: &[u8]) -> Option<Time> {
-    if b.len() < 8 || b[2] != b':' || b[5] != b':' {
-        return None;
-    }
-    let hour = u8::try_from(digits(&b[0..2])?).ok()?;
-    let minute = u8::try_from(digits(&b[3..5])?).ok()?;
-    let second = u8::try_from(digits(&b[6..8])?).ok()?;
-    let mut rest = &b[8..];
-    let mut nanos = 0u32;
-    if let Some(after) = rest.strip_prefix(b".") {
-        let n = after.iter().take_while(|c| c.is_ascii_digit()).count();
-        if n == 0 {
-            return None;
-        }
-        nanos = nine_digits(&after[..n]);
-        rest = &after[n..];
-    }
-    let offset = match rest {
-        [] => None,
-        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
-            let h = i32::from(digits(&[*h1, *h2])?);
-            let m = i32::from(digits(&[*m1, *m2])?);
-            let total = h * 60 + m;
-            if m > 59 || total > 18 * 60 || (*sign == b'-' && total == 0) {
-                return None;
-            }
-            Some(if *sign == b'-' { -total } else { total })
-        }
-        _ => return None,
-    };
-    if hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    Some(Time {
-        hour,
-        minute,
-        second,
-        nanos,
-        offset,
-    })
-}
-
 /// The first nine digits of a fraction as nanoseconds; later digits are dropped.
 fn nine_digits(fraction: &[u8]) -> u32 {
     (0..9).fold(0u32, |n, i| {
         n * 10 + fraction.get(i).map_or(0, |c| u32::from(c - b'0'))
     })
-}
-
-/// ASCII digits as a number (1 to 4 of them).
-fn digits(b: &[u8]) -> Option<u16> {
-    if b.is_empty() || b.len() > 4 || !b.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    Some(b.iter().fold(0u16, |n, c| n * 10 + u16::from(c - b'0')))
-}
-
-fn is_space(c: u8) -> bool {
-    matches!(c, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r')
-}
-
-fn days_in_month(y: i32, m: u8) -> u8 {
-    match m {
-        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
 }
 
 // ---- interval literals ----
@@ -566,6 +464,7 @@ fn interval(text: &str, q: &ast::IntervalQualifier) -> Result<Interval> {
 mod tests {
     use super::*;
     use ast::DatetimeField as F;
+    use std::num::NonZeroU8;
 
     fn single(field: F, precision: Option<u32>, fractional: Option<u32>) -> ast::IntervalQualifier {
         ast::IntervalQualifier::Single {

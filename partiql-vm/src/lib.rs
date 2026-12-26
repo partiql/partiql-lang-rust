@@ -8,6 +8,7 @@ mod cast;
 mod catalog;
 mod compare;
 mod compile;
+mod datetime_math;
 mod error;
 mod expr;
 mod field_resolver;

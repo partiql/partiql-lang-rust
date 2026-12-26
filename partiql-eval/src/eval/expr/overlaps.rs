@@ -166,28 +166,22 @@ fn start_end(d: Point, second: Point) -> Result<(Point, Point), String> {
     }
 }
 
-/// The order of two known datetimes of one type; `None` if either is unknown.
+/// The order of two known datetimes; `None` if either is unknown. It is that of `<`, but a DATE with a TIMESTAMP
+/// is refused. SQL has no comparison of the two (8.14 SR 2 here), and each operator follows partiql-lang-kotlin 1.9.0:
+/// its `=` and `<` take the pair, and its OVERLAPS does not.
 fn compare(a: &Point, b: &Point) -> Result<Option<Ordering>, String> {
-    use DateTime as D;
-    let (a, b) = match (a, b) {
-        (Point::At(a), Point::At(b)) => (a, b),
-        _ => return Ok(None),
-    };
-    Ok(Some(match (a, b) {
-        (D::Date(l), D::Date(r)) => l.cmp(r),
-        (D::Time(l), D::Time(r)) => l.cmp(r),
-        // In UTC, wrapping at midnight (see `DateTime`'s `Ord`).
-        (D::TimeWithTz(..), D::TimeWithTz(..)) => a.cmp(b),
-        (D::Timestamp(l), D::Timestamp(r)) => l.cmp(r),
-        (D::TimestampWithTz(l), D::TimestampWithTz(r)) => l.cmp(r),
-        _ => {
-            return Err(format!(
+    let is_date = |d: &DateTime| matches!(d, DateTime::Date(_));
+    match (a, b) {
+        (Point::At(a), Point::At(b)) => match a.compare(b) {
+            Some(order) if is_date(a) == is_date(b) => Ok(Some(order)),
+            _ => Err(format!(
                 "a {} does not compare with a {}",
                 datetime_type_name(a),
                 datetime_type_name(b)
-            ))
-        }
-    }))
+            )),
+        },
+        _ => Ok(None),
+    }
 }
 
 fn and(a: Option<bool>, b: Option<bool>) -> Option<bool> {

@@ -306,12 +306,12 @@ fn json_value_casts_to_the_returning_type() {
             .run(),
         "1"
     );
-    // A string isn't a datetime to PartiQL's CAST, so it is 2203G; a path's .date() reads it.
+    // CAST reads a string as a datetime, and so does a path's .date().
     assert_eq!(
         v(s(r#"{"d": "2024-01-31"}"#), "lax $.d")
             .returning(Date)
             .run(),
-        "NULL"
+        "Date(JsonDate { year: 2024, month: 1, day: 31 })"
     );
     assert_eq!(
         v(s(r#"{"d": "2024-01-31"}"#), "lax $.d.date()").run(),
