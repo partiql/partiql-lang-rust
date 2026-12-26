@@ -173,6 +173,12 @@ impl<'p> Scope<'p> {
         self.levels().filter(|scope| !scope.graph).count()
     }
 
+    /// Whether `source` is of a query inside the innermost one that binds `name`.
+    fn is_inside(&self, source: &Source, name: &SymbolPrimitive) -> bool {
+        let binds = self.levels().find(|scope| scope.has(name));
+        source.level() > binds.map(Scope::level)
+    }
+
     /// Whether `name` is the name of several GROUP BY keys, or of a key and the `GROUP AS`, of the
     /// innermost query that has it. It is none of them then, as in partiql-lang-kotlin's
     /// `Scope.matchRoot`, so `a` after `GROUP BY t.a, u.a` can only be a column.
@@ -586,6 +592,11 @@ impl Lowerer<'_> {
         cx: &Cx<'_>,
     ) -> Result<ValueExpr> {
         match source {
+            Source::Attribute { .. } | Source::Unknown
+                if cx.scope.names_several_keys(name) && !cx.scope.is_inside(source, name) =>
+            {
+                Err(AstTransformError::AmbiguousGroupKey(name.value.clone()))
+            }
             Source::Binding { .. } => local(name),
             Source::Table(_) => self.table(name),
             Source::Attribute {
@@ -601,7 +612,6 @@ impl Lowerer<'_> {
                     "{name} is a property graph: query it with GRAPH_TABLE ({name} MATCH ...)"
                 )))
             }
-            Source::Unknown if cx.scope.names_several_keys(name) => Err(cx.scope.ambiguous(name)),
             Source::Unknown if self.position == Position::Query => global(name),
             Source::Unknown => Err(AstTransformError::InvalidPropertyGraph(format!(
                 "it reads {}, which is not a table",

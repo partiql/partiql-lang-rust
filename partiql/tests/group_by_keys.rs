@@ -250,6 +250,9 @@ fn a_name_of_several_keys() {
     }
     let query = "SELECT VALUE a FROM [{'a': 1, 'b': 2}] AS t GROUP BY t.a, t.b AS a";
     assert_values(&BOTH, &[(query, "<<1>>")]);
+    let query = "SELECT VALUE (SELECT VALUE a FROM [{'a': 5}] AS x) FROM [{'a': 1, 'b': 2}] AS t \
+                 GROUP BY t.a AS a, t.b AS a";
+    assert_values(&BOTH, &[(query, "<<<<5>>>>")]);
 }
 
 /// A column that is no key is not in the group, also if a key has its name. SQL refuses it.
