@@ -1,6 +1,6 @@
 // `a[i]` is element i (from 0) of the list a; MISSING for a position outside it, an index
-// that is no integer, or an a that is no list (a bag has no positions). A NULL index is NULL,
-// a MISSING one MISSING, and a NULL or MISSING a MISSING.
+// that is no integer, or an a that is no list (a bag has no positions). NULL and MISSING are
+// no integer and no list.
 
 {
   sql: '''
@@ -22,7 +22,7 @@
   sql: '''
     [[1, 2, 3][NULL], [1, 2, 3][MISSING], NULL[0], MISSING[0], NULL[NULL]]
   ''',
-  expect: { rows: [null, $missing::null, $missing::null, $missing::null, $missing::null] }
+  expect: { rows: [$missing::null, $missing::null, $missing::null, $missing::null, $missing::null] }
 }
 
 // On a variable, through attributes, and computed per row

@@ -1,6 +1,6 @@
 use crate::error::EvaluationError;
 
-use crate::eval::expr::EvalExpr;
+use crate::eval::expr::{value_type_name, EvalExpr};
 use crate::eval::EvalContext;
 
 use partiql_value::Value::Missing;
@@ -20,6 +20,33 @@ pub(crate) struct EvalTupleExpr {
     pub(crate) vals: Vec<Box<dyn EvalExpr>>,
 }
 
+/// The attribute name that `key` gives. A value that is no string names no attribute, and in strict mode it is an
+/// error (specification section 14).
+pub(crate) fn attribute_name(
+    key: Cow<'_, Value>,
+    strict: bool,
+    ctx: &dyn EvalContext,
+) -> Option<String> {
+    let key = match key.as_ref() {
+        Value::Variant(ion) => match ion.lower() {
+            Ok(held) => Cow::Owned(held.into_owned()),
+            // One that cannot be read is no string
+            Err(_) => key,
+        },
+        _ => key,
+    };
+    if let Value::String(name) = key.as_ref() {
+        return Some(name.to_string());
+    }
+    if strict && !ctx.has_errors() {
+        ctx.add_error(EvaluationError::IllegalState(format!(
+            "an attribute name must be a string, not `{}`",
+            value_type_name(&key)
+        )));
+    }
+    None
+}
+
 impl EvalExpr for EvalTupleExpr {
     fn evaluate<'a, 'c, 'o>(
         &'a self,
@@ -35,16 +62,11 @@ impl EvalExpr for EvalTupleExpr {
             .iter()
             .zip(self.vals.iter())
             .filter_map(|(attr, val)| {
-                let key = attr.evaluate(bindings, ctx);
-                match key.as_ref() {
-                    Value::String(key) => {
-                        let val = val.evaluate(bindings, ctx);
-                        match val.as_ref() {
-                            Missing => None,
-                            _ => Some((key.to_string(), val.into_owned())),
-                        }
-                    }
-                    _ => None,
+                let name = attribute_name(attr.evaluate(bindings, ctx), false, ctx)?;
+                let val = val.evaluate(bindings, ctx);
+                match val.as_ref() {
+                    Missing => None,
+                    _ => Some((name, val.into_owned())),
                 }
             })
             .collect::<Tuple>();

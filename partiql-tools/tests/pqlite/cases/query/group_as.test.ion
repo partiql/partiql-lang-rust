@@ -76,7 +76,7 @@
 // A subquery's groups are its own
 {
   sql: '''
-    SELECT VALUE (SELECT a, g FROM o.xs x GROUP BY x AS a GROUP AS g)
+    SELECT VALUE (SELECT VALUE {'a': a, 'g': g} FROM o.xs x GROUP BY x AS a GROUP AS g)
     FROM << {'xs': [1, 1, 2]}, {'xs': [3]} >> o
   ''',
   expect: $bag::[

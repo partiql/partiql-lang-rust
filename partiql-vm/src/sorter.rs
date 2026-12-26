@@ -12,6 +12,8 @@ const BLOCK: usize = 1024;
 const SAMPLE: usize = 256;
 /// The fewest of those that repeat the sort keys before the last, for records to be dropped.
 const FEWEST_TIES: usize = 16;
+/// The rows come in the reverse order if the best records are all in this last part, one in so many, of those held.
+const NEWEST: usize = 4;
 
 /// The records of a GROUP BY's sorter by insertion, while its groups change.
 pub(crate) struct Records<'s> {
@@ -211,6 +213,7 @@ impl Sorter {
     /// Keep the best records only.
     #[inline(never)]
     fn trim(&mut self) {
+        debug_assert!(self.weights.is_empty(), "only GROUP BY has weights");
         let (SortKeys::Order(orders), Some(mut top)) = (&self.keys, self.top.take()) else {
             return;
         };
@@ -251,7 +254,7 @@ impl Sorter {
         // the worst record would drop none, and in insertion order the records and those after them are one run to
         // sort. Ties are in insertion order either way.
         let oldest = best.iter().min().copied().unwrap_or(0);
-        top.compares = oldest < self.len - self.len / 4;
+        top.compares = oldest < self.len - self.len / NEWEST;
         if !top.compares {
             best.sort_unstable();
         }

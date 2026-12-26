@@ -172,8 +172,8 @@ fn holds_json(value: &ValueRef<'_>) -> bool {
     false
 }
 
-/// PartiQL's `=` (spec section 7.1): MISSING if either side is MISSING, else NULL if either is
-/// NULL; numbers are equal by value whatever their type (exactly: `0.1e0` is not `0.1`), and NaN
+/// PartiQL's `=` (spec section 7.1.1): NULL if either side is NULL or MISSING, and never MISSING;
+/// numbers are equal by value whatever their type (exactly: `0.1e0` is not `0.1`), and NaN
 /// equals nothing; lists, bags and tuples are equal when their contents are `eqg` (so a NULL in
 /// one equals a NULL in the other, NaN equals NaN, and the result is never NULL); values of
 /// different types are not equal. Ion variants are compared as the values they hold, keys made
@@ -268,8 +268,9 @@ impl<'a> EqOperand<'a> {
     pub(crate) fn eq(&self, other: ValueRef<'a>, scratch: &'a Arena) -> Result<ValueRef<'a>> {
         let other = variant::lower(other, scratch)?;
         Ok(match (self.value, other) {
-            (ValueRef::Missing, _) | (_, ValueRef::Missing) => ValueRef::Missing,
-            (ValueRef::Null, _) | (_, ValueRef::Null) => ValueRef::Null,
+            (ValueRef::Null | ValueRef::Missing, _) | (_, ValueRef::Null | ValueRef::Missing) => {
+                ValueRef::Null
+            }
             (ValueRef::Bool(a), ValueRef::Bool(b)) => ValueRef::Bool(a == b),
             (ValueRef::Str(a), ValueRef::Str(b)) => ValueRef::Bool(a == b),
             (ValueRef::Bytes(a), ValueRef::Bytes(b)) => ValueRef::Bool(a == b),
@@ -359,15 +360,14 @@ pub(crate) enum Order {
     Null,
     /// Values that are ordered: numbers by value exactly whatever their type, strings by code
     /// point, booleans (false first), blobs by byte, dates, times and timestamps (with a time
-    /// zone, as instants: in UTC) of the same kind, and two lists, bags or tuples by their `eqg`
-    /// keys, so that `<=` is `<` or `=` however nested (NULL equal to MISSING, NaN equal to
-    /// NaN and before every other number).
+    /// zone, as instants: in UTC) of the same kind.
     Ordered(Ordering),
     /// A NaN: no order holds.
     Unordered,
     /// Values of types that don't compare (`1 < 'a'`): MISSING, or an error in strict mode.
     /// So are a date, a time and a timestamp of different kinds (or one with a time zone and
-    /// one without), and an Ion value the VM has no type for, or a collection holding one.
+    /// one without), an Ion value the VM has no type for, and any two lists, bags or tuples
+    /// (SQL:2023 part 2, 9.14 CR 3).
     Incomparable,
 }
 
@@ -396,15 +396,6 @@ pub(crate) fn order<'a>(a: ValueRef<'a>, b: ValueRef<'a>, scratch: &'a Arena) ->
         }
         // RFC 0107 doesn't specify how a value of type JSON compares, at any depth. The pairs above hold none
         _ if contains_json(&a) || contains_json(&b) => return Err(comparison_refused()),
-        (ValueRef::List(_), ValueRef::List(_))
-        | (ValueRef::Bag(_), ValueRef::Bag(_))
-        | (ValueRef::Tuple(_), ValueRef::Tuple(_)) => {
-            let (a, b) = (eqg_key(a, scratch)?, eqg_key(b, scratch)?);
-            match variant::holds_variant(&a) || variant::holds_variant(&b) {
-                true => Order::Incomparable,
-                false => Order::Ordered(eqg_cmp(&a, &b)),
-            }
-        }
         (a, b) => match number_cmp(&a, &b) {
             Some(Some(order)) => Order::Ordered(order),
             Some(None) => Order::Unordered,
@@ -441,10 +432,8 @@ pub(crate) fn number_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Option<Option<Or
 /// `equalListDifferentTypesWithNullMissingEquivalenceTrue` expects this of `=`, with a TODO that
 /// finds no support for it in the specification.
 ///
-/// Two others differ. partiql-eval's `=` agrees, but its GROUP BY, DISTINCT and set operations keep
-/// `[NULL]` and `[MISSING]` apart (`partiql_value`'s `canonical`). PartiQL Kotlin turns a MISSING
-/// that is itself an element of an operand of INTERSECT, EXCEPT or an ALL form into NULL; here it
-/// stays MISSING.
+/// partiql-eval agrees (`duplicates.rs`). PartiQL Kotlin turns a MISSING that is itself an element of
+/// an operand of INTERSECT, EXCEPT or an ALL form into NULL; here it stays MISSING.
 ///
 /// See `null_and_missing_in_a_collection_are_one_value` in `partiql-vm/tests/vm_tests.rs`.
 pub(crate) fn eqg_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Ordering {
@@ -488,6 +477,17 @@ pub(crate) fn eqg_rows_cmp(a: &[ValueRef<'_>], b: &[ValueRef<'_>]) -> Ordering {
         .map(|(x, y)| eqg_cmp(x, y))
         .find(|cmp| cmp.is_ne())
         .unwrap_or(Ordering::Equal)
+}
+
+/// Whether two rows of keys, the attributes of tuples with the same names, make tuples that are `eqg`. A MISSING
+/// attribute is absent, so it is not `eqg` to one that is NULL.
+pub(crate) fn eqg_attributes(a: &[ValueRef<'_>], b: &[ValueRef<'_>]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|pair| match pair {
+            (ValueRef::Missing, ValueRef::Missing) => true,
+            (ValueRef::Missing, _) | (_, ValueRef::Missing) => false,
+            (x, y) => eqg_cmp(x, y).is_eq(),
+        })
 }
 
 /// Whether two rows of keys are `eqg`, key by key.
@@ -539,6 +539,19 @@ impl EqgHasher {
         let mut state = self.keys.build_hasher();
         for key in row {
             write_key(key, &mut state);
+        }
+        state.finish()
+    }
+
+    /// The hash of a row of keys that [`eqg_attributes`] compares.
+    pub(crate) fn hash_attributes(&self, row: &[ValueRef<'_>]) -> u64 {
+        let mut state = self.keys.build_hasher();
+        for key in row {
+            match key {
+                // No tag of `write_key`
+                ValueRef::Missing => state.write_u8(0),
+                _ => write_key(key, &mut state),
+            }
         }
         state.finish()
     }
@@ -1369,7 +1382,7 @@ mod tests {
     }
 
     /// `=` of collections and tuples agrees with `eqg` of them, over every pair of values; at
-    /// the top NULL and MISSING propagate, and NaN equals nothing.
+    /// the top NULL and MISSING give NULL, and NaN equals nothing.
     #[test]
     fn eq_of_collections_is_eqg() {
         let arena = Arena::default();
@@ -1378,8 +1391,8 @@ mod tests {
             for b in &v {
                 let result = eq(*a, *b, &arena).unwrap();
                 let expected = match (a, b) {
-                    (ValueRef::Missing, _) | (_, ValueRef::Missing) => ValueRef::Missing,
-                    (ValueRef::Null, _) | (_, ValueRef::Null) => ValueRef::Null,
+                    (ValueRef::Null | ValueRef::Missing, _)
+                    | (_, ValueRef::Null | ValueRef::Missing) => ValueRef::Null,
                     _ if [a, b]
                         .iter()
                         .any(|v| matches!(v, ValueRef::F64(f) if f.is_nan())) =>

@@ -1,10 +1,11 @@
 use crate::error::EvaluationError;
+use crate::eval::duplicates::Row;
 use crate::eval::evaluable::{add_to_total, average, finish_total, SetQuantifier, Takes};
 
 use crate::eval::expr::{refuse_json, BindError, BindEvalExpr, EvalExpr};
 use partiql_json::feature;
 
-use itertools::{Itertools, Unique};
+use itertools::{Either, Itertools};
 
 use partiql_types::{
     type_numeric, PartiqlNoIdShapeBuilder, PartiqlShape, ShapeBuilderExtensions, Static,
@@ -14,7 +15,6 @@ use partiql_value::{BinaryAnd, BinaryOr, List, Value, ValueIter};
 
 use std::borrow::Cow;
 use std::fmt::Debug;
-use std::hash::Hash;
 
 use crate::eval::eval_expr_wrapper::UnaryValueExpr;
 use partiql_value::datum::Datum;
@@ -206,59 +206,20 @@ impl Compares {
     }
 }
 
-/// An [`Iterator`] over either `ALL` or `DISTINCT` items
-enum SetQuantified<V, I>
-where
-    V: Clone + Eq + Hash,
-    I: Iterator<Item = V>,
-{
-    All(I),
-    Distinct(Unique<I>),
-}
-
-impl<V, I> Iterator for SetQuantified<V, I>
-where
-    V: Clone + Eq + Hash,
-    I: Iterator<Item = V>,
-{
-    type Item = V;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            SetQuantified::All(i) => i.next(),
-            SetQuantified::Distinct(i) => i.next(),
-        }
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        match self {
-            SetQuantified::All(i) => i.size_hint(),
-            SetQuantified::Distinct(i) => i.size_hint(),
-        }
-    }
-}
-
-/// An [`Iterator`] over a 'set' of values
-trait SetIterator: Iterator {
-    #[inline]
-    fn set_quantified(self, setq: SetQuantifier) -> SetQuantified<Self::Item, Self>
-    where
-        Self: Sized,
-        Self::Item: Clone + Eq + Hash,
-    {
-        match setq {
-            SetQuantifier::All => SetQuantified::All(self),
-            SetQuantifier::Distinct => SetQuantified::Distinct(self.unique()),
-        }
-    }
-}
-
-impl<T: ?Sized> SetIterator for T where T: Iterator {}
-
 /// [`Iterator`] methods for performing `COLL_*` operations
 trait CollIterator<'a>: Iterator<Item = &'a Value> {
+    /// Each value, or the first of each group of duplicates
+    #[inline]
+    fn set_quantified(self, setq: SetQuantifier) -> impl Iterator<Item = &'a Value>
+    where
+        Self: Sized,
+    {
+        match setq {
+            SetQuantifier::All => Either::Left(self),
+            SetQuantifier::Distinct => Either::Right(self.unique_by(|v| Row::new(*v))),
+        }
+    }
+
     #[inline]
     fn coll_sum(self, setq: SetQuantifier) -> Result<Value, EvaluationError>
     where
