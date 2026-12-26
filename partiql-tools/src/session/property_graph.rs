@@ -2976,6 +2976,17 @@ mod tests {
             theirs.err()
         );
         assert!(kept(session) == kept(&new), "{after}");
+        if ours.is_ok() {
+            // Ours has the indexes of the graph before, and theirs none at its first query
+            for value in ["3", "'n'", "'v3'"] {
+                let query = format!(
+                    "SELECT VALUE r.i FROM GRAPH_TABLE (g MATCH (a WHERE a.n = {value}) \
+                     COLUMNS (ELEMENT_ID(a) AS i)) AS r"
+                );
+                let ours = rows(session, &query);
+                assert_eq!(ours, rows(&new, &query), "{after}: {value}");
+            }
+        }
         updated
     }
 
@@ -3541,6 +3552,54 @@ mod tests {
         let other = another(&session, 1);
         run(&other, "DELETE FROM v WHERE id = 50").unwrap();
         changed();
+    }
+
+    /// The index that a query by name built is there after a change, with the changed names.
+    #[test]
+    fn an_updated_graph_keeps_its_index() {
+        let (_dir, session) = open();
+        run_each(
+            &session,
+            &[
+                "CREATE TABLE v",
+                "INSERT INTO v << {'id': 1, 'n': 'a'}, {'id': 2, 'n': 'b'}, {'id': 3} >>",
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (v KEY (id))",
+            ],
+        );
+        let ids = |name: &str| {
+            let query = format!("SELECT VALUE a.id FROM (g MATCH (a WHERE a.n = '{name}')) AS m");
+            let text = rows(&session, &query);
+            let ids: Vec<_> = text.split(|c: char| !c.is_ascii_digit()).collect();
+            ids.concat()
+        };
+        assert_eq!(ids("b"), "2");
+        assert_eq!(ids("b"), "2");
+        let index_bytes = || {
+            let mut bytes = 0;
+            let cache = session.graphs.graph_cache();
+            cache.has_built(db(&session).id(), "g", |built| {
+                bytes = built.graph.index_bytes();
+                true
+            });
+            bytes
+        };
+        assert!(index_bytes() > 0);
+        for (statement, b, c) in [
+            (
+                "INSERT INTO v << {'id': 4, 'n': 'b'}, {'id': 5, 'n': 'c'} >>",
+                "24",
+                "5",
+            ),
+            ("DELETE FROM v WHERE id = 1", "24", "5"),
+            ("UPDATE v SET n = 'c' WHERE id = 2", "4", "25"),
+        ] {
+            let before = UPDATED.get();
+            run_each(&session, &[statement, MATCH_G]);
+            assert_eq!(UPDATED.get(), before + 1, "{statement}");
+            assert!(index_bytes() > 0, "{statement}");
+            assert_eq!(ids("b"), b, "{statement}");
+            assert_eq!(ids("c"), c, "{statement}");
+        }
     }
 
     /// A graph that fits the cache only without the ids for the next update is kept without them.

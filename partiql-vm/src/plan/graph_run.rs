@@ -926,28 +926,12 @@ impl VmHost<'_, '_, '_> {
     /// What seed read `read` gives at `node`, as the VM's path step reads it with only the
     /// head bound: the index is exact only where the step raises no error.
     fn seed_value(&self, graph: &VmGraph, read: &SeedRead, node: GNodeId) -> SeedValue {
-        let field = match read {
-            SeedRead::ElementId => {
-                return match graph.topology().id(Elem::Node(node)) {
-                    Some(id) => SeedValue::Key(SeedKey::Str(id.to_string())),
-                    None => SeedValue::Inexact,
-                }
-            }
-            SeedRead::Property(key) => graph.field(Elem::Node(node), key),
-        };
-        match field {
-            ElemField::Value(ValueOwned::I64(i)) => SeedValue::Key(SeedKey::Int(*i)),
-            ElemField::Value(ValueOwned::String(s)) => SeedValue::Key(SeedKey::Str(s.clone())),
-            ElemField::Value(ValueOwned::Null) => SeedValue::Null,
-            ElemField::Value(ValueOwned::Missing) => SeedValue::Missing,
-            ElemField::Value(_) => SeedValue::Inexact,
-            // A step on NULL finds MISSING with no error
-            ElemField::Null => SeedValue::Missing,
-            // A step that finds no value is an error in strict mode
-            ElemField::NoPayload | ElemField::NotStruct | ElemField::Absent if self.strict => {
-                SeedValue::Inexact
-            }
-            ElemField::NoPayload | ElemField::NotStruct | ElemField::Absent => SeedValue::Missing,
+        match read {
+            SeedRead::ElementId => match graph.topology().id(Elem::Node(node)) {
+                Some(id) => SeedValue::Key(SeedKey::Str(id.to_string())),
+                None => SeedValue::Inexact,
+            },
+            SeedRead::Property(key) => graph.field(Elem::Node(node), key).seed(self.strict),
         }
     }
 }
