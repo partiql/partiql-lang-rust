@@ -365,6 +365,17 @@ fn a_subquery_reads_only_the_names_it_needs() {
         let from = format!("SELECT VALUE [(SELECT VALUE s FROM ({subquery}) AS s)] {from}");
         check(&from, bag![list![bag![row]]].into());
     }
+    // Names that a subquery reads for its `*`, for a bare attribute, or in a subquery inside it
+    for subquery in [
+        "SELECT * FROM << T.r >> AS o",
+        "SELECT * FROM T.l AS o",
+        "SELECT k FROM << T.r >> AS o",
+        "SELECT (SELECT * FROM T.l AS p) AS k FROM << {} >> AS o",
+    ] {
+        let t = "<< {'k': 1, 'r': {'k': 1}, 'l': [{'k': 1}]} >> AS t";
+        let query = format!("SELECT VALUE ({subquery}) FROM {t}");
+        check(&query, bag![1].into());
+    }
     check_steps(
         "SELECT VALUE (SELECT VALUE (SELECT VALUE [u IS MISSING, v] FROM << 0 >> AS o) FROM << {} >> AS r, << r.none >> AS u) FROM << 2 >> AS u, << 3 >> AS v",
         bag![bag![bag![list![true, 3]]]].into(),
