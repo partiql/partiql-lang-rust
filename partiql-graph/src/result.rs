@@ -1,4 +1,4 @@
-use crate::plan::BindSpec;
+use crate::plan::{BindSpec, ValueFilter};
 use crate::types::GraphTypes;
 use indexmap::IndexSet;
 use rustc_hash::FxBuildHasher;
@@ -36,6 +36,22 @@ pub struct PathPatternNodes<GT: GraphTypes> {
 pub enum GraphElement<'a, GT: GraphTypes> {
     Node(&'a GT::NodeId),
     Edge(&'a GT::EdgeId),
+}
+
+/// A node or an edge, owned.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Item<GT: GraphTypes> {
+    Node(GT::NodeId),
+    Edge(GT::EdgeId),
+}
+
+impl<GT: GraphTypes> Item<GT> {
+    pub fn element(&self) -> GraphElement<'_, GT> {
+        match self {
+            Item::Node(n) => GraphElement::Node(n),
+            Item::Edge(e) => GraphElement::Edge(e),
+        }
+    }
 }
 
 impl<GT: GraphTypes> PathPatternNodes<GT> {
@@ -79,6 +95,28 @@ pub struct PathSlots {
     pub group: Vec<bool>,
 }
 
+/// Tests of the paths of one path pattern that read variables of others, so only a joined row can
+/// answer them.
+#[derive(Debug, Clone)]
+pub(crate) struct WaitingTests<GT: GraphTypes> {
+    /// The WHERE of each group, and the variables of other path patterns it reads.
+    pub wheres: Vec<(ValueFilter, Vec<BindSpec<GT>>)>,
+    /// For each path, the ways it was found that differ in which repetitions ran, each with the
+    /// tests of those repetitions. The path passes when all the tests of one way are true: a WHERE
+    /// is tested before equal paths become one (SQL/PGQ §10.4 GR 9a and GR 14).
+    pub ways: Vec<Vec<Vec<RepetitionTest<GT>>>>,
+}
+
+/// The test of one repetition of a group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RepetitionTest<GT: GraphTypes> {
+    /// The index of the group's WHERE in [`WaitingTests::wheres`].
+    pub group: usize,
+    /// The elements of its own path pattern that the WHERE sees, by slot, and the lists.
+    pub singles: Vec<(Slot, Item<GT>)>,
+    pub groups: Vec<(Slot, Vec<Item<GT>>)>,
+}
+
 /// A result of matching against a [`PathPatternMatch`]
 #[derive(Debug, Clone)]
 pub struct PathPatternBinding<GT: GraphTypes> {
@@ -88,6 +126,8 @@ pub struct PathPatternBinding<GT: GraphTypes> {
     pub bindings: FxIndexSet<PathPatternNodes<GT>>,
     /// For a searched path pattern, its slots; `None` when binders are fixed by position.
     pub slots: Option<PathSlots>,
+    /// The tests of its paths that wait for the join, if any.
+    pub(crate) waiting: Option<WaitingTests<GT>>,
 }
 
 impl<GT: GraphTypes> PathPatternBinding<GT> {

@@ -106,12 +106,14 @@ fn pattern() -> PathPatternMatch<StringGraphTypes> {
         mode: PathMode::Walk,
         filter: ValueFilter::Always,
         quantifier: Some((1, Some(3))),
+        outside: vec![],
     };
     PathPatternMatch::Group(PathGroup {
         elements: vec![node("a"), PathElement::Group(Box::new(body)), node("b")],
         mode: PathMode::Walk,
         filter: ValueFilter::Filter(Box::new([FilterId(0)])),
         quantifier: None,
+        outside: vec![],
     })
 }
 

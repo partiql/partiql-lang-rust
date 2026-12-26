@@ -66,7 +66,7 @@ enum FrameGraph {
 /// What a declared variable binds, as `partiql-eval`'s match bindings have it.
 #[derive(Clone, Debug)]
 enum FrameVar {
-    /// Declared, but not bound here (an element WHERE sees only its own element).
+    /// Declared, but not bound here.
     Unbound,
     One(ElemKey),
     /// A variable under a quantifier, seen from outside it: its elements in path order.

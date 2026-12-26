@@ -600,15 +600,10 @@ fn graph_table_errors() {
             "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[e]->{1,2} (y) COLUMNS (e.amount AS a)) AS r",
             "variable `e` is declared under a quantifier, so it binds a list here; use it inside an aggregate, such as `COUNT(e.id)`",
         ),
-        // G041 is not supported: an element WHERE sees only its own element.
+        // §4.7.5: a WHERE inside the pattern reads no list from outside.
         (
-            "SELECT * FROM GRAPH_TABLE (g MATCH (a) -[e WHERE e.amount > a.cap]-> (b) COLUMNS (e.amount AS a)) AS r",
-            "Not yet implemented: a WHERE clause of an element pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G041); move the condition to the WHERE after the whole pattern",
-        ),
-        // G051 is not supported: a parenthesized pattern's WHERE sees only its own variables.
-        (
-            "SELECT * FROM GRAPH_TABLE (g MATCH (a) ((b) -> (c) WHERE b.amount > a.cap) COLUMNS (b.owner AS o)) AS r",
-            "Not yet implemented: a WHERE clause of a parenthesized path pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G051); move the condition to the WHERE after the whole pattern",
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,2} (b) -[f WHERE f.amount > e.amount]-> (c) COLUMNS (a.owner AS o)) AS r",
+            "variable `e` is declared under a quantifier outside this WHERE, so it binds a list here, and a WHERE inside the pattern can read only single elements from outside; move the condition to the WHERE after the whole pattern",
         ),
         // Other rows clauses and EXPORT are not supported, in either form.
         (
@@ -1372,17 +1367,14 @@ fn the_graph_pattern_where_sees_every_variable() {
 }
 
 #[test]
-fn the_match_form_element_where_sees_only_its_element() {
-    // The (g MATCH ...) form runs no locality check: an element WHERE that names another path
-    // pattern's variable reads MISSING there, so nothing matches, and in Strict mode the
-    // property reference on MISSING is an error. SQL/PGQ §10.4 GR 9a would use the joined
-    // binding; the graph pattern's WHERE does that in both forms.
-    let query = "SELECT * FROM (g MATCH (a:Account WHERE a.owner = 'Scott'), (b:Account WHERE b.owner = a.owner))";
-    assert_rows(gpml_rows_absent(query), "<<  >>");
-    assert_eq!(
-        gpml_count("SELECT * FROM (g MATCH (a:Account WHERE a.owner = 'Scott'), (b:Account) WHERE b.owner = a.owner)"),
-        1
-    );
+fn an_element_where_reads_another_path_pattern() {
+    // §10.4 GR 9a: an element WHERE is tested with the joined binding.
+    for query in [
+        "SELECT * FROM (g MATCH (a:Account WHERE a.owner = 'Scott'), (b:Account WHERE b.owner = a.owner))",
+        "SELECT * FROM (g MATCH (a:Account WHERE a.owner = 'Scott'), (b:Account) WHERE b.owner = a.owner)",
+    ] {
+        assert_eq!(gpml_count(query), 1);
+    }
 }
 
 #[test]

@@ -531,9 +531,7 @@ FROM GRAPH_TABLE (g MATCH (a:Person WHERE a.age > 30) -[k:Knows WHERE k.since < 
 << { 'a': 'Alice', 'b': 'Bob' } >>
 ```
 
-An element's `WHERE` can read its own variable and the `FROM` items before the `GRAPH_TABLE`. It
-cannot read other pattern variables. Put a condition on several variables in the `WHERE` after
-the whole pattern, before `COLUMNS`:
+The `WHERE` after the whole pattern, before `COLUMNS`, can read every variable:
 
 ```sql
 SELECT * FROM GRAPH_TABLE (g MATCH (a:Person) -[k:Knows]-> (b) WHERE k.since > a.age COLUMNS (a.name AS a)) AS r
@@ -542,6 +540,29 @@ SELECT * FROM GRAPH_TABLE (g MATCH (a:Person) -[k:Knows]-> (b) WHERE k.since > a
 ```text
 << { 'a': 'Alice' }, { 'a': 'Bob' } >>
 ```
+
+So can a `WHERE` inside the pattern, on an element or on a part in parentheses. This is the same
+query:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (a:Person) -[k:Knows WHERE k.since > a.age]-> (b) COLUMNS (a.name AS a)) AS r
+```
+
+Under a [quantifier](#quantifiers-and-path-modes), a `WHERE` has to be true in each repetition.
+Here both edges of a longer path have to be newer than Alice's age, not Bob's:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (a:Person WHERE a.name = 'Alice') -[k:Knows WHERE k.since > a.age]->{1,2} (b)
+                           COLUMNS (b.name AS b)) AS r
+```
+
+```text
+<< { 'b': 'Bob' }, { 'b': 'Carol' } >>
+```
+
+A `WHERE` inside the pattern can read only single elements from outside it. A variable declared
+under a quantifier elsewhere is a list there, and is an error. A path pattern with a
+[search prefix](#search-prefixes) can read only its own variables.
 
 A `WHERE` can read an earlier `FROM` item, so a `GRAPH_TABLE` can run once per row:
 
@@ -1408,12 +1429,6 @@ How it differs from `GRAPH_TABLE`:
 - Patterns, labels, directions, several path patterns, match modes, quantifiers, path modes
   and the work budget work the same way. Aggregates over group variables and path variables
   are `GRAPH_TABLE` only.
-- An element `WHERE` that names any variable other than its own reads `MISSING` for it. In
-  `Permissive` mode it matches nothing, with no error. For example,
-  `(g MATCH (a) -[k WHERE k.since > a.age]-> (b))` returns `<<  >>`. In `Strict` mode the
-  property reference on `MISSING` is an error. Put such a condition in the `WHERE` after the
-  whole pattern: `(g MATCH (a:Person) -[k:Knows]-> (b) WHERE k.since > a.age)` returns Alice and
-  Bob in both modes, as `GRAPH_TABLE` does.
 
 ## Common errors
 
@@ -1429,7 +1444,7 @@ runs.
 | `(g MATCH (p WHERE ELEMENT_ID(p) = 'alice'))` | ``ELEMENT_ID needs element variables, so it is only allowed inside GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))` `` | Use `GRAPH_TABLE`. |
 | `(g MATCH (p:Person) COLUMNS (p.name AS name))` | ``COLUMNS is only allowed in GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))` `` | Add `GRAPH_TABLE`, or drop `COLUMNS`. |
 | `MATCH (x) -[x]-> (y)` | ``variable `x` is declared as a node and as an edge: give the node variable and the edge variable different names `` | Rename the edge, as in `-[e]->`. |
-| `GRAPH_TABLE (g MATCH (a) -[k WHERE k.since > a.age]-> (b) ...)` | ``Not yet implemented: a WHERE clause of an element pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G041); move the condition to the WHERE after the whole pattern `` | Write `MATCH (a:Person) -[k:Knows]-> (b) WHERE k.since > a.age`. |
+| `MATCH (a) -[k:Knows]->{1,2} (b) -[l WHERE l.since > k.since]-> (c)` | ``variable `k` is declared under a quantifier outside this WHERE, so it binds a list here, and a WHERE inside the pattern can read only single elements from outside; move the condition to the WHERE after the whole pattern`` | Write `WHERE l.since > MAX(k.since)` after the pattern. |
 | `COLUMNS (a IS DIRECTED AS d)`, with `a` a node | ``argument 1 of IS DIRECTED must be an edge variable, but `a` is a node variable `` | Pass an edge variable. |
 | `COLUMNS (ELEMENT_ID(p.name) AS i)` | ``argument 1 of ELEMENT_ID must be an element variable, such as `x`, but it is a path `` | Pass the variable, `ELEMENT_ID(p)`. |
 | `MATCH (p:Person) COLUMNS (COUNT(p.name) AS n)` | ``an aggregate in a graph pattern must aggregate a variable declared under a quantifier, such as `COUNT(e.id)` `` | Aggregate in the outer `SELECT`, or over a group variable. |

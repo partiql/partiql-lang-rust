@@ -311,6 +311,11 @@ pub struct PathGroup {
     pub filter: ValueFilter,
     /// How often the group repeats; `None` for exactly once.
     pub quantifier: Option<Quantifier>,
+    /// The variables declared outside the group that its WHERE reads. Each binds one element
+    /// there: one declared in this path pattern, outside the repetitions of the group, or in
+    /// another path pattern.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub outside: Vec<BindSpec>,
 }
 
 impl PathGroup {
@@ -326,6 +331,7 @@ impl PathGroup {
             mode,
             filter,
             quantifier,
+            outside: vec![],
         }
     }
 

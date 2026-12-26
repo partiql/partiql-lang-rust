@@ -1074,6 +1074,7 @@ fn pair(dir: DirectionFilter, kind: SearchKind) -> PathPatternMatch<StringGraphT
         mode: PathMode::Walk,
         filter: ValueFilter::Always,
         quantifier,
+        outside: vec![],
     };
     let any = || ValueFilter::Always;
     let body = group(

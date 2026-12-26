@@ -1,6 +1,8 @@
 use crate::engine::{kept_path_cost, GraphEngine, Steps, Stop};
 use crate::kernel::{CmpOp, Operable, Operand};
-use crate::result::{GraphElement, PathPatternBinding, PathPatternNodes};
+use crate::result::{
+    GraphElement, Item, PathPatternBinding, PathPatternNodes, RepetitionTest, Slot,
+};
 use partiql_logical::graph::bind_name::BindNameExt;
 
 use crate::plan::{
@@ -409,6 +411,9 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             other => {
                 self.graph.set_pattern(0, 1);
                 let path = self.eval_path_pattern(other, false, None)?;
+                if path.waiting.is_some() {
+                    return Err(self.graph.invalid_plan(UNKNOWN_VARIABLE));
+                }
                 let rows = (0..path.bindings.len())
                     .map(|i| Ok(smallvec![self.row_index(i)?]))
                     .collect::<Result<_, Stop>>()?;
@@ -569,6 +574,9 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 return Err(Stop);
             }
         }
+        for p in 0..count {
+            self.test_waiting(&paths, p, &mut rows)?;
+        }
         if let ValueFilter::Filter(_) = filter {
             // §10.4 GR 9b: the graph pattern's WHERE sees every variable of the match.
             let mut singles_at = vec![];
@@ -606,6 +614,61 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             }
         }
         Ok(Matches { paths, rows })
+    }
+
+    /// Keeps the rows where the WHERE clauses inside path pattern `p` that read variables of
+    /// other path patterns hold ([`WaitingTests`]).
+    fn test_waiting(
+        &self,
+        paths: &[PathPatternBinding<GT>],
+        p: usize,
+        rows: &mut Vec<MatchRow>,
+    ) -> Result<(), Stop> {
+        let own = &paths[p];
+        let Some(waiting) = &own.waiting else {
+            return Ok(());
+        };
+        // Where each variable of another path pattern is bound: the path pattern and its slot.
+        let mut foreign: Vec<Vec<(&BindSpec<GT>, usize, usize)>> = vec![];
+        for (_, binders) in &waiting.wheres {
+            let mut found = vec![];
+            for binder in binders {
+                let at = paths.iter().enumerate().find_map(|(q, path)| {
+                    let at = path.binders.iter().position(|b| b == binder)?;
+                    let single = path.slots.as_ref().is_none_or(|s| !s.group[at]);
+                    (q != p && single).then_some((binder, q, at))
+                });
+                found.push(at.ok_or_else(|| self.graph.invalid_plan(UNKNOWN_VARIABLE))?);
+            }
+            foreign.push(found);
+        }
+        let holds = |row: &MatchRow, test: &RepetitionTest<GT>| {
+            let own = |slot: &Slot| &own.binders[usize::from(*slot)];
+            let outside = foreign[test.group].iter().filter_map(|(binder, q, at)| {
+                let path = paths[*q].bindings.get_index(row[*q] as usize)?;
+                Some((*binder, paths[*q].first_element(path, *at)?))
+            });
+            let singles: Vec<_> = (test.singles.iter())
+                .map(|(slot, item)| (own(slot), item.element()))
+                .chain(outside)
+                .collect();
+            let groups: Vec<_> = (test.groups.iter())
+                .map(|(slot, items)| (own(slot), items.iter().map(Item::element).collect()))
+                .collect();
+            let (filter, _) = &waiting.wheres[test.group];
+            self.graph.filter_bound(&singles, &groups, filter)
+        };
+        let mut stopped = false;
+        rows.retain(|row| {
+            let ways = &waiting.ways[row[p] as usize];
+            let tests = ways.iter().fold(1usize, |n, w| n.saturating_add(w.len()));
+            stopped = stopped || self.graph.charge(tests).is_err();
+            !stopped && ways.iter().any(|way| way.iter().all(|t| holds(row, t)))
+        });
+        match stopped {
+            true => Err(Stop),
+            false => Ok(()),
+        }
     }
 
     /// The bindings of a path pattern: a node, or a series of steps.
@@ -648,6 +711,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 let binding = self.graph.heads(&n)?;
                 Ok(PathPatternBinding {
                     slots: None,
+                    waiting: None,
                     binders: vec![n.binder],
                     bindings: binding
                         .into_iter()
@@ -752,6 +816,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 binders: vec![],
                 bindings: Default::default(),
                 slots: None,
+                waiting: None,
             });
         };
         let head = NodeMatch {
@@ -805,6 +870,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                         binders,
                         bindings: Default::default(),
                         slots: None,
+                        waiting: None,
                     });
                 }
             }
@@ -831,6 +897,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             binders,
             bindings,
             slots: None,
+            waiting: None,
         })
     }
 
@@ -1221,6 +1288,10 @@ enum GroupElement<GT: GraphTypes> {
     Node(GT::NodeId),
     Edge(GT::EdgeId),
 }
+
+/// What is wrong with a plan whose WHERE reads a variable that no path pattern binds to one
+/// element.
+const UNKNOWN_VARIABLE: &str = "a WHERE that reads a variable no path pattern binds";
 
 /// The paths of each path pattern of a graph pattern, and its matches as rows of path indexes.
 struct Matches<GT: GraphTypes> {
@@ -2154,6 +2225,7 @@ mod search_count_tests {
             mode,
             filter: ValueFilter::Always,
             quantifier,
+            outside: vec![],
         }
     }
 

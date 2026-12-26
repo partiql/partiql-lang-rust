@@ -275,6 +275,8 @@ pub struct PathGroup<GT: GraphTypes> {
     /// The fewest and most repetitions; `None` for exactly once. No upper bound repeats
     /// without one.
     pub quantifier: Option<(u32, Option<u32>)>,
+    /// The variables declared outside the group that the WHERE reads, each one element there.
+    pub outside: Vec<BindSpec<GT>>,
 }
 
 /// How a graph pattern may bind edges (SQL/PGQ §4.7.9).
@@ -347,6 +349,11 @@ pub trait GraphPlanConvert<In: GraphTypes, Out: GraphTypes>: Debug {
             mode: group.mode,
             filter: group.filter.clone(),
             quantifier: group.quantifier,
+            outside: group
+                .outside
+                .iter()
+                .map(|b| self.convert_binder(b))
+                .collect(),
         }
     }
     fn convert_path_match(&self, matcher: &TripleStepMatch<In>) -> TripleStepMatch<Out> {

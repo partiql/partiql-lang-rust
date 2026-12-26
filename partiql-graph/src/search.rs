@@ -15,7 +15,9 @@ use crate::plan::{
     BindSpec, EdgeStep, LabelFilter, NodeFilter, NodeMatch, PathElement, PathGroup, PathMode,
     SearchKind, SearchPrefix, TripleFilter, TripleStepFilter, TripleStepMatch, ValueFilter,
 };
-use crate::result::{GraphElement, PathPatternBinding, PathPatternNodes, PathSlots};
+use crate::result::{
+    Item, PathPatternBinding, PathPatternNodes, PathSlots, RepetitionTest, WaitingTests,
+};
 use crate::types::GraphTypes;
 use indexmap::IndexSet;
 use partiql_common::MAX_GRAPH_GROUP_DEPTH;
@@ -61,13 +63,6 @@ pub(crate) use crate::result::Slot;
 /// `Enter`. The node scan tests it, so the search does not test it again.
 const HEAD: usize = 1;
 
-/// A node or an edge on the path being searched.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Item<GT: GraphTypes> {
-    Node(GT::NodeId),
-    Edge(GT::EdgeId),
-}
-
 #[derive(Debug, Clone, Copy)]
 enum Op {
     /// Test the current node against node pattern `node`, with no move, and bind `slot`.
@@ -83,7 +78,7 @@ enum Op {
 }
 
 #[derive(Debug)]
-struct GroupInfo {
+struct GroupInfo<GT: GraphTypes> {
     lower: u32,
     upper: Option<u32>,
     mode: PathMode,
@@ -110,6 +105,22 @@ struct GroupInfo {
     /// them out keeps the keys finite. A restrictive mode around a quantifier bounds the
     /// lists, so those stay in the key.
     keyed: Vec<Slot>,
+    /// The variables declared outside the group that the WHERE reads: those of this path pattern,
+    /// each with whether the group's repetitions come before it, and those of other path patterns.
+    outside: Vec<(Slot, bool)>,
+    foreign: Vec<BindSpec<GT>>,
+    tested: Tested,
+}
+
+/// When the WHERE of a repetition is tested: once every variable it reads is bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tested {
+    /// As the repetition ends.
+    AtItsEnd,
+    /// As the repetition of this group around it ends.
+    AtEndOf(usize),
+    /// Once the path pattern is joined with the others.
+    AfterJoin,
 }
 
 /// A path pattern compiled for [`Search`].
@@ -118,7 +129,7 @@ pub(crate) struct PathProgram<GT: GraphTypes> {
     ops: Vec<Op>,
     nodes: Vec<NodeMatch<GT>>,
     steps: Vec<TripleStepMatch<GT>>,
-    groups: Vec<GroupInfo>,
+    groups: Vec<GroupInfo<GT>>,
     /// The binder of each slot, in the order they first appear.
     binders: Vec<BindSpec<GT>>,
     /// Whether each slot is a named variable.
@@ -128,7 +139,8 @@ pub(crate) struct PathProgram<GT: GraphTypes> {
     /// The slot of each binder.
     slots: FxHashMap<BindSpec<GT>, Slot>,
     /// The named slots that more than one node or edge pattern binds: a later one checks the
-    /// element an earlier one bound, so a selective search keeps it in its key.
+    /// element an earlier one bound, so a selective search keeps it in its key. The variables that
+    /// a WHERE reads from outside its group are here for the same reason.
     joined: Vec<Slot>,
     /// The node pattern of the path's last node, which a selective search reads its targets
     /// from.
@@ -163,7 +175,8 @@ impl<GT: GraphTypes> PathProgram<GT> {
             last_node: None,
         };
         let mut subtree = vec![];
-        program.group(root, 0, None, &mut subtree, graph)?;
+        let mut outside = vec![];
+        program.group(root, 0, None, &mut subtree, &mut outside, graph)?;
         program.ops.push(Op::End);
         // Every edge step has a node test on each side in program order, so the path log
         // alternates nodes and edges; the planner's normal form ensures it.
@@ -245,6 +258,9 @@ impl<GT: GraphTypes> PathProgram<GT> {
             .filter(|s| program.named[*s] && uses[*s] > 1)
             .filter_map(|s| Slot::try_from(s).ok())
             .collect();
+        for (g, binders) in outside.into_iter().enumerate() {
+            program.read_outside(g, binders)?;
+        }
         // The root's last part is its last node pattern, just before the root's `Exit`.
         program.last_node = match program.ops.iter().rev().nth(2) {
             Some(Op::Node { node, .. }) => Some(*node),
@@ -259,6 +275,7 @@ impl<GT: GraphTypes> PathProgram<GT> {
         parent_scope: usize,
         parent: Option<usize>,
         subtree: &mut Vec<Vec<Slot>>,
+        outside: &mut Vec<Vec<BindSpec<GT>>>,
         graph: &G,
     ) -> Result<usize, &'static str> {
         if group.elements.is_empty() {
@@ -285,9 +302,13 @@ impl<GT: GraphTypes> PathProgram<GT> {
             seen: vec![],
             parent,
             keyed: vec![],
+            outside: vec![],
+            foreign: vec![],
+            tested: Tested::AtItsEnd,
         });
         self.ops.push(Op::Enter(index));
         subtree.push(vec![]);
+        outside.push(group.outside.clone());
         let mut slots = vec![];
         for element in &group.elements {
             match element {
@@ -310,7 +331,7 @@ impl<GT: GraphTypes> PathProgram<GT> {
                     });
                 }
                 PathElement::Group(inner) => {
-                    let inner = self.group(inner, scope, Some(index), subtree, graph)?;
+                    let inner = self.group(inner, scope, Some(index), subtree, outside, graph)?;
                     slots.extend(subtree[inner].iter().copied());
                 }
             }
@@ -321,6 +342,42 @@ impl<GT: GraphTypes> PathProgram<GT> {
         slots.dedup();
         subtree[index] = slots;
         Ok(index)
+    }
+
+    /// Finds the variables `binders`, which the WHERE of group `g` reads from outside the group,
+    /// and when the last of them is bound.
+    fn read_outside(&mut self, g: usize, binders: Vec<BindSpec<GT>>) -> Result<(), &'static str> {
+        for binder in binders {
+            let Some(slot) = self.slots.get(&binder).copied() else {
+                self.groups[g].tested = Tested::AfterJoin;
+                self.groups[g].foreign.push(binder);
+                continue;
+            };
+            let scope = self.slot_scope[usize::from(slot)];
+            let mut around = self.groups[g].parent;
+            while let Some(group) = around.filter(|group| *group != scope) {
+                around = self.groups[group].parent;
+            }
+            let first = self.ops.iter().position(|op| {
+                matches!(op, Op::Node { slot: s, .. } | Op::Edge { slot: s, .. } if *s == slot)
+            });
+            let (Some(_), Some(first), true) = (around, first, self.groups[g].scope == g) else {
+                return Err("a WHERE that reads a variable from outside where it binds no element");
+            };
+            let after = first > self.groups[g].exit;
+            let info = &mut self.groups[g];
+            info.outside.push((slot, after));
+            // Groups have their numbers in the order they open, so the outermost is the least.
+            info.tested = match info.tested {
+                Tested::AtItsEnd if after => Tested::AtEndOf(scope),
+                Tested::AtEndOf(other) if after => Tested::AtEndOf(other.min(scope)),
+                tested => tested,
+            };
+            if !self.joined.contains(&slot) {
+                self.joined.push(slot);
+            }
+        }
+        Ok(())
     }
 
     fn slot<G: GraphEngine<GT>>(
@@ -386,6 +443,11 @@ fn depth<GT: GraphTypes>(group: &PathGroup<GT>) -> usize {
 }
 
 impl<GT: GraphTypes> PathProgram<GT> {
+    /// Whether a WHERE inside this path pattern reads a variable of another one.
+    fn waits_for_join(&self) -> bool {
+        self.groups.iter().any(|g| g.tested == Tested::AfterJoin)
+    }
+
     /// The size of the program, which building it took time in proportion to.
     pub(crate) fn size(&self) -> usize {
         self.ops.len().saturating_add(self.binders.len())
@@ -404,6 +466,21 @@ struct Instance {
     closed: bool,
 }
 
+/// A repetition whose WHERE waits for a variable declared after it, or in another path pattern.
+#[derive(Debug, Clone, Copy)]
+struct Noted {
+    group: usize,
+    /// Its entries in the path log.
+    start: usize,
+    end: usize,
+}
+
+/// What the WHERE of one repetition reads: single elements and lists, by slot.
+struct Reads<'s, GT: GraphTypes> {
+    singles: Vec<(Slot, &'s Item<GT>)>,
+    groups: Vec<(Slot, Vec<&'s Item<GT>>)>,
+}
+
 /// A change to undo when the search backtracks.
 #[derive(Debug)]
 enum Undo<GT: GraphTypes> {
@@ -415,16 +492,10 @@ enum Undo<GT: GraphTypes> {
     InstancePush,
     InstancePop(Instance),
     Closed(usize),
+    Noted,
     LastEdge(GT::EdgeId, Option<u32>),
     LastVertex(GT::NodeId, Option<u32>),
     Edges(u32),
-}
-
-fn element<GT: GraphTypes>(item: &Item<GT>) -> GraphElement<'_, GT> {
-    match item {
-        Item::Node(n) => GraphElement::Node(n),
-        Item::Edge(e) => GraphElement::Edge(e),
-    }
 }
 
 /// A choice not yet tried.
@@ -457,6 +528,7 @@ pub(crate) struct Search<'p, GT: GraphTypes, G: GraphEngine<GT>> {
     bound: Vec<Option<Item<GT>>>,
     counts: Vec<u32>,
     instances: Vec<Instance>,
+    noted: Vec<Noted>,
     /// The latest position of each edge and each vertex on the path.
     last_edge: FxHashMap<GT::EdgeId, u32>,
     last_vertex: FxHashMap<GT::NodeId, u32>,
@@ -464,6 +536,9 @@ pub(crate) struct Search<'p, GT: GraphTypes, G: GraphEngine<GT>> {
     undo: Vec<Undo<GT>>,
     frames: Vec<Frame<GT>>,
     rows: FxIndexSet<PathPatternNodes<GT>>,
+    /// For each row, its tests that wait for the join ([`WaitingTests::ways`]). Empty when the
+    /// program has none.
+    ways: Vec<Vec<Vec<RepetitionTest<GT>>>>,
     /// For a selective path pattern: the hash of the reduced path at each entry of the log, and
     /// what the search has selected.
     hashes: Vec<u64>,
@@ -480,12 +555,14 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
             bound: vec![None; program.binders.len()],
             counts: vec![],
             instances: vec![],
+            noted: vec![],
             last_edge: FxHashMap::default(),
             last_vertex: FxHashMap::default(),
             edges: 0,
             undo: vec![],
             frames: vec![],
             rows: FxIndexSet::default(),
+            ways: vec![],
             hashes: vec![],
             select: None,
         }
@@ -501,14 +578,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
             self.last_vertex.insert(head.clone(), 0);
             self.drive(head)?;
         }
-        let group = (0..self.program.binders.len())
-            .map(|s| self.program.named[s] && self.program.slot_scope[s] != 0)
-            .collect();
-        Ok(PathPatternBinding {
-            binders: self.program.binders.clone(),
-            bindings: self.rows,
-            slots: Some(PathSlots { group }),
-        })
+        Ok(self.binding())
     }
 
     fn reset(&mut self) {
@@ -516,6 +586,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
         self.bound.iter_mut().for_each(|b| *b = None);
         self.counts.clear();
         self.instances.clear();
+        self.noted.clear();
         self.last_edge.clear();
         self.last_vertex.clear();
         self.edges = 0;
@@ -592,6 +663,9 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
                 }
                 Some(Undo::InstancePop(instance)) => self.instances.push(instance),
                 Some(Undo::Closed(i)) => self.instances[i].closed = false,
+                Some(Undo::Noted) => {
+                    self.noted.pop();
+                }
                 Some(Undo::LastEdge(edge, previous)) => match previous {
                     Some(p) => {
                         self.last_edge.insert(edge, p);
@@ -668,7 +742,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
                 }
                 Op::Exit(group) => {
                     self.graph.charge(1)?;
-                    if !self.group_filter(group)? {
+                    if !self.end_repetition(group)? {
                         continue;
                     }
                     if let Some(instance) = self.instances.pop() {
@@ -842,16 +916,65 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
         Ok(true)
     }
 
-    /// Whether the WHERE of `group` holds for the repetition that ends now. It sees the
-    /// variables declared in the group: each one bound in the repetition as one element, and
-    /// each one under a quantifier inside it as the list of its elements.
-    fn group_filter(&self, group: usize) -> Result<bool, Stop> {
+    /// Whether the search may go on as a repetition of `group` ends: the WHERE of the group holds,
+    /// and so does each WHERE of a repetition inside it that waited for this end.
+    fn end_repetition(&mut self, group: usize) -> Result<bool, Stop> {
         let info = &self.program.groups[group];
+        let start = self.instances.last().map_or(0, |i| i.log_start);
+        for i in (0..self.noted.len()).rev() {
+            let noted = self.noted[i];
+            if noted.start < start {
+                break;
+            }
+            self.graph.charge(1)?;
+            let tested = self.program.groups[noted.group].tested;
+            if tested == Tested::AtEndOf(group) && !self.where_holds(noted)? {
+                return Ok(false);
+            }
+        }
         if matches!(info.filter, ValueFilter::Always) {
             return Ok(true);
         }
-        let start = self.instances.last().map_or(0, |i| i.log_start);
-        let span = &self.log[start..];
+        let ended = Noted {
+            group,
+            start,
+            end: self.log.len(),
+        };
+        if info.tested == Tested::AtItsEnd {
+            return self.where_holds(ended);
+        }
+        self.graph.charge(1)?;
+        self.noted.push(ended);
+        self.undo.push(Undo::Noted);
+        Ok(true)
+    }
+
+    /// Whether the WHERE of the repetition `ended` holds.
+    fn where_holds(&self, ended: Noted) -> Result<bool, Stop> {
+        let read = self.where_reads(ended)?;
+        let binder = |slot: &Slot| &self.program.binders[usize::from(*slot)];
+        let singles: Vec<_> = read
+            .singles
+            .iter()
+            .map(|(slot, item)| (binder(slot), item.element()))
+            .collect();
+        let groups: Vec<_> = read
+            .groups
+            .iter()
+            .map(|(slot, items)| (binder(slot), items.iter().map(|i| i.element()).collect()))
+            .collect();
+        let filter = &self.program.groups[ended.group].filter;
+        Ok(self.graph.filter_bound(&singles, &groups, filter))
+    }
+
+    /// What the WHERE of the repetition `ended` reads in this path. It sees the variables declared
+    /// in the group: each one bound in the repetition as one element, and each one under a
+    /// quantifier inside it as the list of its elements. A variable declared outside the group
+    /// has the element of the repetition around this one: the nearest in the path before or after
+    /// it (§9.9 GR 4).
+    fn where_reads(&self, ended: Noted) -> Result<Reads<'_, GT>, Stop> {
+        let info = &self.program.groups[ended.group];
+        let span = &self.log[ended.start..ended.end];
         // One pass over the repetition's log sorts each entry into its slot: charged first.
         self.graph.charge(span.len())?;
         // The tables have one entry per variable the WHERE sees, so they are charged too.
@@ -866,33 +989,94 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
             }
         }
         let at = |slot: &Slot| seen.binary_search(slot).ok();
-        let singles: Vec<_> = info
+        let mut singles: Vec<(Slot, &Item<GT>)> = info
             .singles
             .iter()
-            .filter_map(|slot| {
-                let item = first[at(slot)?]?;
-                Some((&self.program.binders[usize::from(*slot)], element(item)))
-            })
+            .filter_map(|slot| Some((*slot, first[at(slot)?]?)))
             .collect();
-        let groups: Vec<_> = info
+        for (slot, after) in &info.outside {
+            // At the end of the repetition itself, the variable is still bound.
+            let item = match (after, ended.end == self.log.len()) {
+                (false, true) => self.bound[usize::from(*slot)].as_ref(),
+                (false, false) => self.nearest(self.log[..ended.start].iter().rev(), *slot)?,
+                (true, _) => self.nearest(self.log[ended.end..].iter(), *slot)?,
+            };
+            singles.extend(item.map(|item| (*slot, item)));
+        }
+        let groups = info
             .groups
             .iter()
-            .map(|slot| {
-                let elements = at(slot)
-                    .map(|i| all[i].iter().map(|item| element(item)).collect())
-                    .unwrap_or_default();
-                (&self.program.binders[usize::from(*slot)], elements)
-            })
+            .map(|slot| (*slot, at(slot).map(|i| all[i].clone()).unwrap_or_default()))
             .collect();
-        Ok(self.graph.filter_bound(&singles, &groups, &info.filter))
+        Ok(Reads { singles, groups })
+    }
+
+    /// The first element of `entries` that `slot` binds. Each entry passed costs one unit.
+    fn nearest<'s>(
+        &'s self,
+        entries: impl Iterator<Item = &'s (Slot, Item<GT>)>,
+        slot: Slot,
+    ) -> Result<Option<&'s Item<GT>>, Stop> {
+        for (s, item) in entries {
+            self.graph.charge(1)?;
+            if *s == slot {
+                return Ok(Some(item));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The tests of this path that wait for the join. Each element kept costs one unit.
+    fn waiting_tests(&self) -> Result<Vec<RepetitionTest<GT>>, Stop> {
+        let mut tests: Vec<RepetitionTest<GT>> = vec![];
+        for noted in &self.noted {
+            self.graph.charge(1)?;
+            if self.program.groups[noted.group].tested != Tested::AfterJoin {
+                continue;
+            }
+            let read = self.where_reads(*noted)?;
+            let kept = read.groups.iter().map(|(_, items)| items.len());
+            self.graph
+                .charge(kept.fold(read.singles.len(), usize::saturating_add))?;
+            let own = |items: &[&Item<GT>]| items.iter().map(|i| (*i).clone()).collect();
+            tests.push(RepetitionTest {
+                group: noted.group,
+                singles: read
+                    .singles
+                    .into_iter()
+                    .map(|(slot, item)| (slot, item.clone()))
+                    .collect(),
+                groups: read
+                    .groups
+                    .iter()
+                    .map(|(slot, items)| (*slot, own(items)))
+                    .collect(),
+            });
+        }
+        Ok(tests)
     }
 
     /// Stores the path found, reduced: consecutive nodes on one vertex become one position,
     /// with the named variables bound there (§9.6 GR 13c, GR 14). Storing costs one unit for
     /// each node and edge copied.
     fn store(&mut self) -> Result<(), Stop> {
-        if let Some(row) = self.reduced_row()? {
+        let Some(row) = self.reduced_row()? else {
+            return Ok(());
+        };
+        if !self.program.waits_for_join() {
             self.rows.insert(row);
+            return Ok(());
+        }
+        let tests = self.waiting_tests()?;
+        let (index, _) = self.rows.insert_full(row);
+        match self.ways.get_mut(index) {
+            None => self.ways.push(vec![tests]),
+            Some(ways) => {
+                self.graph.charge(ways.len())?;
+                if !ways.contains(&tests) {
+                    ways.push(tests);
+                }
+            }
         }
         Ok(())
     }
@@ -1027,6 +1211,9 @@ struct Key<GT: GraphTypes> {
 enum ScopeKey<GT: GraphTypes> {
     /// For each slot a WHERE can read, its elements so far.
     Read(Vec<Vec<Item<GT>>>),
+    /// The repetitions whose WHERE is still to be tested, each different one once: its group, and
+    /// what the WHERE can read. As a set they are finitely many, however often the group repeats.
+    Noted(Vec<(usize, Vec<Vec<Item<GT>>>)>),
     Edges(Vec<GT::EdgeId>),
     Vertices(Vec<GT::NodeId>),
     Simple {
@@ -1039,11 +1226,30 @@ impl<GT: GraphTypes> ScopeKey<GT> {
     fn len(&self) -> usize {
         match self {
             ScopeKey::Read(read) => read.iter().fold(0usize, |n, r| n.saturating_add(r.len())),
+            ScopeKey::Noted(noted) => (noted.iter().flat_map(|(_, read)| read))
+                .fold(noted.len(), |n, r| n.saturating_add(r.len())),
             ScopeKey::Edges(e) => e.len(),
             ScopeKey::Vertices(v) => v.len(),
             ScopeKey::Simple { others, .. } => others.len().saturating_add(1),
         }
     }
+}
+
+/// What the WHERE at the end of `info`'s group can read of the entries `span` of a repetition:
+/// each keyed slot's elements, the first one for a single. One pass over the span.
+fn keyed_items<GT: GraphTypes>(
+    info: &GroupInfo<GT>,
+    span: &[(Slot, Item<GT>)],
+) -> Vec<Vec<Item<GT>>> {
+    let mut read: Vec<Vec<Item<GT>>> = vec![vec![]; info.keyed.len()];
+    for (slot, item) in span {
+        if let Some(at) = info.keyed.iter().position(|k| k == slot) {
+            if read[at].is_empty() || !info.singles.contains(slot) {
+                read[at].push(item.clone());
+            }
+        }
+    }
+    read
 }
 
 /// `items` in the order of their hashes.
@@ -1224,6 +1430,12 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
         seeds: Option<Vec<GT::NodeId>>,
         ends_only: bool,
     ) -> Result<PathPatternBinding<GT>, Stop> {
+        if self.program.waits_for_join() {
+            // §10.5 SR 8
+            return Err(self
+                .graph
+                .invalid_plan("a selective path pattern that reads a variable of another one"));
+        }
         let Some(Op::Node { node, .. }) = self.program.ops.get(HEAD).copied() else {
             return Err(self.graph.invalid_plan("a path pattern with no first node"));
         };
@@ -1318,6 +1530,12 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
             binders: self.program.binders.clone(),
             bindings: self.rows,
             slots: Some(PathSlots { group }),
+            waiting: self.program.waits_for_join().then(|| WaitingTests {
+                wheres: (self.program.groups.iter())
+                    .map(|g| (g.filter.clone(), g.foreign.clone()))
+                    .collect(),
+                ways: self.ways,
+            }),
         }
     }
 
@@ -1357,7 +1575,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
 
     /// Which passes over an open scope's log [`Self::key`] makes: one for what a WHERE reads,
     /// and one for what a restrictive mode has used. [`Self::key_reads`] charges the same.
-    fn key_passes(info: &GroupInfo) -> (bool, bool) {
+    fn key_passes(info: &GroupInfo<GT>) -> (bool, bool) {
         (
             !matches!(info.filter, ValueFilter::Always),
             info.mode != PathMode::Walk,
@@ -1376,6 +1594,11 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
         }
         if self.different_edges {
             reads = reads.saturating_add(self.log.len());
+        }
+        // Each one reads its own entries and looks back for the variables from outside.
+        reads = reads.saturating_add(self.noted.len());
+        for noted in self.waiting() {
+            reads = reads.saturating_add(noted.end);
         }
         reads
     }
@@ -1407,18 +1630,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
             let span = &self.log[instance.log_start..];
             let (read_pass, mode_pass) = Self::key_passes(info);
             if read_pass {
-                // What the WHERE at the group's end can read: each keyed slot's elements in
-                // the repetition so far, the first one for a single.
-                // One pass over the span sorts its entries into the keyed slots.
-                let mut read: Vec<Vec<Item<GT>>> = vec![vec![]; info.keyed.len()];
-                for (slot, item) in span {
-                    if let Some(at) = info.keyed.iter().position(|k| k == slot) {
-                        if read[at].is_empty() || !info.singles.contains(slot) {
-                            read[at].push(item.clone());
-                        }
-                    }
-                }
-                scopes.push(ScopeKey::Read(read));
+                scopes.push(ScopeKey::Read(keyed_items(info, span)));
             }
             match info.mode {
                 _ if !mode_pass => {}
@@ -1441,6 +1653,12 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
         if self.different_edges {
             scopes.push(ScopeKey::Edges(by_hash(positions(&self.log).2)));
         }
+        if !self.noted.is_empty() {
+            let mut waiting: Vec<_> = self.waiting().map(|n| self.noted_key(n)).collect();
+            waiting = by_hash(waiting);
+            waiting.dedup();
+            scopes.push(ScopeKey::Noted(waiting));
+        }
         Key {
             pc,
             vertex: vertex.clone(),
@@ -1448,6 +1666,34 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
             joined,
             scopes,
         }
+    }
+
+    /// The repetitions whose WHERE is still to be tested.
+    fn waiting(&self) -> impl Iterator<Item = &Noted> {
+        self.noted.iter().filter(|noted| {
+            let tested = self.program.groups[noted.group].tested;
+            self.instances
+                .iter()
+                .any(|open| tested == Tested::AtEndOf(open.group) && open.log_start <= noted.start)
+        })
+    }
+
+    /// What the WHERE of a noted repetition can read of the path so far, as [`Self::key`] keys
+    /// an open one.
+    fn noted_key(&self, noted: &Noted) -> (usize, Vec<Vec<Item<GT>>>) {
+        let info = &self.program.groups[noted.group];
+        let before = info
+            .outside
+            .iter()
+            .filter(|(_, after)| !after)
+            .map(|(slot, _)| {
+                let mut entries = self.log[..noted.start].iter().rev();
+                let found = entries.find(|(s, _)| s == slot);
+                found.map(|(_, item)| item.clone()).into_iter().collect()
+            });
+        let mut read = keyed_items(info, &self.log[noted.start..noted.end]);
+        read.extend(before);
+        (noted.group, read)
     }
 
     /// Selects the path found at `End`, if the pass is at its length and its partition takes

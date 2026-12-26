@@ -174,6 +174,7 @@ impl<W: WhereLowering> Lowering<'_, W> {
             mode: path_mode(&group.mode)?,
             filter: self.value_filter(&group.filter, WhereSite::Other)?,
             quantifier: group.quantifier.map(|q| (q.lower, q.upper)),
+            outside: group.outside.iter().map(bind_spec).collect(),
         })
     }
 
