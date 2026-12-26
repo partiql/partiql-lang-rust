@@ -244,24 +244,32 @@ fn in_order(graph: &Value, query: &str, vm: bool, budget: usize) -> (Option<Stri
     (result, ctx.used())
 }
 
-/// Checks `pattern`, read only through its ends, against `ANY`, which keeps the same pairs of
-/// ends and builds each path: the same rows in the same order, for no more work, on both engines.
-/// Whatever fits a budget with `ANY` fits it here. Gives whether the work was less.
+/// Checks `pattern`, read only through its ends, against `ANY` with the length of each path, which
+/// keeps the same pairs of ends and builds each path: the same rows in the same order, for no more
+/// work, on both engines. Whatever fits a budget with `ANY` fits it here. Gives whether the work was
+/// less.
 fn check_ends(graph: &Value, pattern: &str, case: &str) -> bool {
-    let rest = format!("{pattern} COLUMNS (a.id AS a, b.id AS b)) AS r");
-    let ends = format!("SELECT DISTINCT r.a, r.b FROM GRAPH_TABLE (g MATCH {rest}");
-    let paths = format!("SELECT r.a, r.b FROM GRAPH_TABLE (g MATCH ANY {rest}");
+    let rest = format!("{pattern} COLUMNS (a.id AS a, b.id AS b");
+    let ends = format!("SELECT DISTINCT r.a, r.b FROM GRAPH_TABLE (g MATCH {rest})) AS r");
+    let paths = format!(
+        "SELECT r.a, r.b FROM GRAPH_TABLE (g MATCH p = ANY {rest}, PATH_LENGTH(p) AS n)) AS r"
+    );
+    less_work(graph, &ends, &paths, case)
+}
+
+/// Whether `ends` did less work than `paths`, which gives the same rows in the same order, and never
+/// did more, on both engines and at several budgets.
+fn less_work(graph: &Value, ends: &str, paths: &str, case: &str) -> bool {
     let mut less = false;
     for vm in [false, true] {
-        let case = format!("{case}: `{pattern}`, VM: {vm}");
-        let (expected, most) = in_order(graph, &paths, vm, LARGE);
-        let (rows, used) = in_order(graph, &ends, vm, LARGE);
-        assert!(expected.is_some(), "{case}");
+        let case = format!("{case}: `{ends}`, VM: {vm}");
+        let (expected, most) = in_order(graph, paths, vm, LARGE);
+        let (rows, used) = in_order(graph, ends, vm, LARGE);
         assert_eq!(rows, expected, "{case}");
         assert!(used <= most, "{case}: {used} units, {most} for whole paths");
         less = used < most;
         for budget in [used / 2, used.saturating_sub(1), used, most] {
-            let (rows, _) = in_order(graph, &ends, vm, budget);
+            let (rows, _) = in_order(graph, ends, vm, budget);
             let fits = budget >= used;
             assert_eq!(rows, expected.clone().filter(|_| fits), "{case}: {budget}");
         }
@@ -286,6 +294,183 @@ fn the_ends_come_in_the_order_of_whole_paths() {
         cheaper += usize::from(check_ends(&graph, pattern, &shape));
     }
     assert!(cheaper > 100, "{cheaper} cases did less work");
+}
+
+/// A selective path pattern read only through its ends builds no path. The reference also reads the
+/// length of each path.
+#[test]
+fn a_selective_pattern_read_by_its_ends_builds_no_path() {
+    let mut rng = StdRng::seed_from_u64(0x0011_5E1E);
+    let mut cheaper = 0;
+    for i in 0..390 {
+        let (graph, shape) = random_graph(&mut rng, 10);
+        // `{P}` is the path variable of the reference.
+        let pattern = [
+            "{P}ANY (a) -[]->+ (b)",
+            "{P}ANY SHORTEST (a) -[]->* (b)",
+            "{P}ANY (a WHERE a.id = 'n1') (<-[e]- (m) -[]-> (n))+ (b)",
+            "{P}ANY ACYCLIC (a) -[]->+ (b)",
+            // Each element of the path is tested, `w` with an error in strict mode.
+            "{P}ANY (a) (-[]-> (m WHERE m.id <> 'n2') -[]-> ())* (b WHERE b.id <> 'n0')",
+            "{P}ANY (a) (-[]-> (m WHERE m.w < 4))+ (b)",
+            "{P}ANY (a) -[]->+ (b), (b) -[]-> (c)",
+            "(c) -[]-> (a), {P}ANY (a) -[]->+ (b), ANY (b) -[]->* (c)",
+            "{P}ANY (a) -[]->+ (b) WHERE a.id < b.id",
+            // Several paths can have the same ends, and each gives a row.
+            "{P}ALL SHORTEST (a) -[]->+ (b)",
+            "{P}ALL SHORTEST (a WHERE a.id = 'n1') -[]-> () -[]-> (b)",
+            "{P}SHORTEST 2 (a) -[]->{1,3} (b)",
+            "{P}SHORTEST 2 GROUPS (a) -[]->{1,3} (b)",
+        ][i % 13];
+        let query = |path: &str, more: &str| {
+            let pattern = pattern.replace("{P}", path);
+            format!(
+                "SELECT r.a, r.b FROM GRAPH_TABLE (g MATCH {pattern} \
+                 COLUMNS (a.id AS a, b.id AS b{more})) AS r"
+            )
+        };
+        let (ends, paths) = (query("", ""), query("p = ", ", PATH_LENGTH(p) AS n"));
+        cheaper += usize::from(less_work(&graph, &ends, &paths, &shape));
+        // The errors too, in both modes, and against the search that has no such rule.
+        for strict in [false, true] {
+            let (expected, _) = run(&graph, &paths, strict, SearchPath::Auto, LARGE);
+            for path in [SearchPath::Auto, SearchPath::General] {
+                let (outcome, _) = run(&graph, &ends, strict, path, LARGE);
+                assert_eq!(outcome, expected, "{shape}, strict {strict}: `{ends}`");
+            }
+        }
+    }
+    assert!(cheaper > 120, "{cheaper} cases did less work");
+}
+
+/// Every selector with every path mode gives a pair of ends once for each path it selects, however
+/// few of the paths' variables are read. The references read the length of each path, on the usual
+/// search and on the general one, which has no rule for the ends.
+#[test]
+fn every_selector_and_mode_keeps_the_number_of_paths() {
+    let selectors = [
+        "{M}",
+        "ANY {M}",
+        "ANY 2 {M}",
+        "ANY SHORTEST {M}",
+        "ALL SHORTEST {M}",
+        "SHORTEST 2 {M}",
+        "SHORTEST 2 {M} GROUPS",
+    ];
+    let patterns = [
+        "(a) {D}{Q} (b)",
+        "(a WHERE a.id = 'n0') {D}{Q} (b)",
+        "(a) (-[]-> () {D}){Q} (b)",
+        "(a) {D} (m) {D}{Q} (b)",
+        "(b) {D}{Q} (a) {D} (b)",
+        "(a) {D}{Q} (b) {D}{0,1} (b)",
+        // One vertex at both ends
+        "(a) {D}{Q} (a)",
+    ];
+    let mut rng = StdRng::seed_from_u64(0x0011_5E20);
+    let (mut repeated, mut checked) = (0, 0);
+    for selector in selectors {
+        for mode in ["WALK", "TRAIL", "ACYCLIC", "SIMPLE"] {
+            for quant in ["*", "+", "{0,1}", "{0,2}", "{1,3}", "{2,}"] {
+                // A WALK with no selector needs an upper bound.
+                let open = matches!(quant, "*" | "+" | "{2,}");
+                if selector == "{M}" && mode == "WALK" && open {
+                    continue;
+                }
+                for pattern in patterns {
+                    let (graph, shape) = random_graph(&mut rng, 7);
+                    let direction = ["->", "<-", "-", "~"][rng.random_range(0..4)];
+                    let edges = ["", "DIFFERENT EDGES"][usize::from(rng.random_bool(0.2))];
+                    let pattern = fill(pattern, "", quant, direction);
+                    let prefix = selector.replace("{M}", mode);
+                    let end = if pattern.contains("(b)") { "b" } else { "a" };
+                    let query = |select: &str, path: &str, more: &str| {
+                        format!(
+                            "SELECT {select} FROM GRAPH_TABLE (g MATCH {edges} {path}{prefix} \
+                             {pattern} COLUMNS (a.id AS a, {end}.id AS b{more})) AS r"
+                        )
+                    };
+                    let whole = |select| query(select, "p = ", ", PATH_LENGTH(p) AS n");
+                    for select in [
+                        "VALUE [r.a, r.b]",
+                        "COUNT(*) AS n, COUNT(DISTINCT r.b) AS d",
+                        "COUNT(DISTINCT r.b) AS d",
+                        "r.b AS b, COUNT(*) AS n, COUNT(DISTINCT r.a) AS d",
+                    ] {
+                        let group = if select.starts_with("r.b") {
+                            " GROUP BY r.b"
+                        } else {
+                            ""
+                        };
+                        let ends = query(select, "", "") + group;
+                        let paths = whole(select) + group;
+                        let (expected, most) = run(&graph, &paths, false, SearchPath::Auto, LARGE);
+                        for (text, path) in [
+                            (&paths, SearchPath::General),
+                            (&ends, SearchPath::General),
+                            (&ends, SearchPath::Auto),
+                        ] {
+                            let (outcome, used) = run(&graph, text, false, path, LARGE);
+                            assert_eq!(outcome, expected, "{shape}: `{text}`");
+                            // With no selector, `DISTINCT` runs a search instead of an enumeration, which
+                            // another test compares.
+                            let more = path == SearchPath::Auto && selector != "{M}" && used > most;
+                            assert!(!more, "`{text}`: {used}, {most}");
+                        }
+                        checked += 1;
+                        if let ("VALUE [r.a, r.b]", Ok(mut rows)) = (select, expected) {
+                            let count = rows.len();
+                            rows.dedup();
+                            repeated += usize::from(rows.len() < count);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // In many cases several paths have the same ends.
+    assert!(checked > 4000 && repeated > 200, "{checked}, {repeated}");
+}
+
+/// Whole paths stay when anything reads what is between the ends. The reference also reads the length
+/// of each path.
+#[test]
+fn a_selective_pattern_read_between_its_ends_keeps_its_paths() {
+    let mut rng = StdRng::seed_from_u64(0x0011_5E1F);
+    for i in 0..160 {
+        let (graph, shape) = random_graph(&mut rng, 10);
+        let (pattern, column) = [
+            ("ANY (a) -[]-> (t) -[]->+ (b)", "t.id"),
+            ("ANY (a) (-[]-> (m))+ (b)", "COUNT(m.w)"),
+            ("ANY (a) (-[]-> (m))+ (b)", "MAX(m.id)"),
+            ("ANY (a) -[]-> (t) -[]->+ (b) WHERE t.id <> 'n1'", "a.id"),
+            (
+                "ANY (a) -[]-> (t) -[]->+ (b), ((b) -[]-> (c) WHERE c.id <> t.id)",
+                "c.id",
+            ),
+        ][i % 5];
+        let table = |pattern: &str, more: &str| {
+            format!(
+                "SELECT r.a, r.k, r.b FROM GRAPH_TABLE (g MATCH {pattern} \
+                 COLUMNS (a.id AS a, {column} AS k, b.id AS b{more})) AS r"
+            )
+        };
+        let mut query = table(pattern, "");
+        let whole = table(&format!("p = {pattern}"), ", PATH_LENGTH(p) AS n");
+        for form in ["GRAPH_TABLE", "MATCH"] {
+            if form == "MATCH" {
+                if column != "t.id" {
+                    continue;
+                }
+                query = format!(
+                    "SELECT m.a.id AS a, m.t.id AS k, m.b.id AS b FROM (g MATCH {pattern}) AS m"
+                );
+            }
+            let (expected, _) = run(&graph, &whole, false, SearchPath::Auto, LARGE);
+            let (outcome, _) = run(&graph, &query, false, SearchPath::Auto, LARGE);
+            assert_eq!(outcome, expected, "{shape}: `{query}`");
+        }
+    }
 }
 
 #[test]

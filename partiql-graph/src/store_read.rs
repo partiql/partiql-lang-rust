@@ -199,14 +199,24 @@ fn unreadable(what: &'static str) -> GraphError {
 /// A property a match reads: its name in the store, and its key.
 type Prop = (String, u64);
 
+/// The properties that a match reads of one variable's element.
+#[derive(Debug, Clone, Default)]
+struct VarProps {
+    props: Vec<Prop>,
+    /// Whether an unquoted name can find several of `props`. It then reads the first one the
+    /// element has, so [`StoreReader::payload`] keeps them in the element's order.
+    in_order: bool,
+}
+
 /// A store for the time of one match, with the properties the match reads looked up once.
 #[derive(Debug)]
 pub struct StoreReader {
     store: GraphStoreHandle,
-    /// Each name the match reads a property by, and the property, if the store has it.
-    names: Vec<(BindingsName<'static>, Option<Prop>)>,
+    /// Each name the match reads a property by, and the properties of the store it matches: more
+    /// than one only for an unquoted name, such as `name` over `name` and `Name`.
+    names: Vec<(BindingsName<'static>, Vec<Prop>)>,
     /// Each variable that is read, with its properties, or `None` when it is read whole.
-    vars: Vec<(String, Option<Vec<Prop>>)>,
+    vars: Vec<(String, Option<VarProps>)>,
     /// Whether `vars` has every read. If not, every element is read whole.
     known: bool,
 }
@@ -216,26 +226,22 @@ impl StoreReader {
     /// all the store's property names, and each of them charges one unit to `work`.
     ///
     /// # Errors
-    /// A failure of the store, [`GraphError::LimitExceeded`], and [`GraphError::AmbiguousProperty`] for an unquoted name that
-    /// several properties match. Which one a query would read could change with the data, so it
-    /// is an error even where one of them has exactly that name.
+    /// A failure of the store, and [`GraphError::LimitExceeded`].
     pub fn new(
         store: GraphStoreHandle,
         reads: &StoreReads,
         work: Option<&GraphWork>,
     ) -> Result<Self, GraphError> {
-        let mut names: Vec<(BindingsName<'static>, Option<Prop>)> =
-            reads.names.iter().map(|n| (n.clone(), None)).collect();
-        let mut folded: Vec<(usize, Vec<Prop>)> = vec![];
-        for (i, (name, prop)) in names.iter_mut().enumerate() {
+        let mut names: Vec<(BindingsName<'static>, Vec<Prop>)> =
+            reads.names.iter().map(|n| (n.clone(), vec![])).collect();
+        let mut folded = vec![];
+        for (i, (name, props)) in names.iter_mut().enumerate() {
             match name {
                 BindingsName::CaseSensitive(exact) => {
-                    *prop = store
-                        .prop(exact)
-                        .map_err(GraphError::StoreReadFailed)?
-                        .map(|key| (exact.to_string(), key));
+                    let key = store.prop(exact).map_err(GraphError::StoreReadFailed)?;
+                    props.extend(key.map(|key| (exact.to_string(), key)));
                 }
-                _ => folded.push((i, vec![])),
+                _ => folded.push(i),
             }
         }
         if !folded.is_empty() {
@@ -250,8 +256,9 @@ impl StoreReader {
                         });
                         return ControlFlow::Break(());
                     }
-                    for (i, props) in &mut folded {
-                        if names[*i].0.matcher().matches(found) {
+                    for i in &folded {
+                        let (name, props) = &mut names[*i];
+                        if name.matcher().matches(found) {
                             props.push((found.to_string(), key));
                         }
                     }
@@ -262,33 +269,21 @@ impl StoreReader {
                 return Err(stopped);
             }
         }
-        for (i, mut props) in folded {
-            let (name, prop) = &mut names[i];
-            if props.len() > 1 {
-                return Err(GraphError::AmbiguousProperty {
-                    name: match name {
-                        BindingsName::CaseSensitive(n) | BindingsName::CaseInsensitive(n) => {
-                            n.to_string()
-                        }
-                        _ => "?".to_string(),
-                    },
-                    count: props.len(),
-                });
-            }
-            *prop = props.pop();
-        }
         let vars = reads
             .vars
             .iter()
             .map(|(var, reads)| {
                 let props = reads.as_ref().map(|keys| {
-                    let mut props: Vec<Prop> = vec![];
-                    for prop in keys.iter().filter_map(|at| names[*at].1.as_ref()) {
-                        if !props.contains(prop) {
-                            props.push(prop.clone());
+                    let mut read = VarProps::default();
+                    for (_, found) in keys.iter().map(|at| &names[*at]) {
+                        read.in_order |= found.len() > 1;
+                        for prop in found {
+                            if !read.props.contains(prop) {
+                                read.props.push(prop.clone());
+                            }
                         }
                     }
-                    props
+                    read
                 });
                 (var.clone(), props)
             })
@@ -309,14 +304,22 @@ impl StoreReader {
     /// The payload the variable `var` reads at `elem`: a tuple of its properties, only of those
     /// the match reads when it names them all. `None` for an element read whole that has no
     /// property.
+    ///
+    /// A name then reads the tuple as it reads a graph value's: an unquoted one the first property
+    /// that matches ignoring case, in the element's order, and a quoted one exactly. Kotlin's rows
+    /// do the same, and one node's properties never make a read of another node fail.
     pub fn payload(&self, var: &str, elem: ElemKey) -> Result<Option<Value>, GraphError> {
         let mut tuple = Tuple::new();
         let props = match self.vars.iter().find(|(name, _)| name == var) {
             _ if !self.known => None,
-            Some((_, props)) => props.as_deref(),
-            None => Some(&[][..]),
+            Some((_, props)) => props.as_ref(),
+            None => return Ok(Some(Value::from(tuple))),
         };
-        if let Some(props) = props {
+        if let Some(VarProps {
+            props,
+            in_order: false,
+        }) = props
+        {
             for (name, prop) in props {
                 let read = self
                     .store
@@ -330,37 +333,45 @@ impl StoreReader {
         }
         let mut failed = None;
         self.store
-            .for_each_prop(elem, |name, read| match property_value(read) {
-                Ok(value) => {
-                    if let Some(value) = value {
-                        tuple.insert(name, value);
-                    }
-                    ControlFlow::Continue(())
+            .for_each_prop(elem, |name, read| {
+                if props.is_some_and(|p| p.props.iter().all(|(read, _)| read != name)) {
+                    return ControlFlow::Continue(());
                 }
-                Err(what) => {
-                    failed = Some(unreadable(what));
-                    ControlFlow::Break(())
+                match property_value(read) {
+                    Ok(value) => {
+                        if let Some(value) = value {
+                            tuple.insert(name, value);
+                        }
+                        ControlFlow::Continue(())
+                    }
+                    Err(what) => {
+                        failed = Some(unreadable(what));
+                        ControlFlow::Break(())
+                    }
                 }
             })
             .map_err(GraphError::StoreReadFailed)?;
         match failed {
             Some(error) => Err(error),
-            None => Ok((!tuple.is_empty()).then(|| Value::from(tuple))),
+            None => Ok((props.is_some() || !tuple.is_empty()).then(|| Value::from(tuple))),
         }
     }
 
     /// Calls `each` with every node whose property `name` equals `key`, from an index of the
-    /// store ([`GraphStore::seed`]). `None` when there is none.
+    /// store ([`GraphStore::seed`]). `None` when there is none, or when `name` finds several
+    /// properties: an index of one of them does not know which one a node has first.
     pub fn seed(
         &self,
         name: &BindingsName<'_>,
         key: &SeedKey,
         each: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Option<Result<(), StoreError>> {
-        let (_, prop) = self.names.iter().find(|(n, _)| n == name)?;
-        let Some((_, prop)) = prop else {
+        let (_, props) = self.names.iter().find(|(n, _)| n == name)?;
+        let prop = match props.as_slice() {
             // No element has the property, so no node matches.
-            return Some(Ok(()));
+            [] => return Some(Ok(())),
+            [(_, prop)] => prop,
+            _ => return None,
         };
         let key = match key {
             SeedKey::Int(i) => StoreSeedKey::Int(*i),

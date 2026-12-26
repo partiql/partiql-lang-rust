@@ -86,6 +86,7 @@ impl<'p, GT: GraphTypes> Unrolled<'p, GT> {
             mode,
             filter,
             quantifier: Some((lower, Some(upper))),
+            outside: _,
         } = group.as_ref()
         else {
             return None;

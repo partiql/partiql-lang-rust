@@ -11,6 +11,8 @@ mod engine_error;
 mod exec;
 mod export;
 mod graph_edits;
+mod graph_errors;
+mod graph_queries;
 pub(crate) mod graph_rows;
 mod ion_output;
 mod json_text;
@@ -62,6 +64,10 @@ use crate::graph_cache::{GraphCache, DEFAULT_GRAPH_CACHE_BYTES};
 use crate::row_codec::{GraphLimits, DEFAULT_MAX_QUERY_BUDGET, DEFAULT_STORED_GRAPH_BINDINGS};
 use crate::session::property_graph::Names;
 use crate::storage::{HeedDB, DEFAULT_MAX_DB_BYTES};
+
+/// The stack of a thread that runs queries, as large as a main thread's. The default of a spawned
+/// thread is too small for a deeply nested query.
+pub(crate) const QUERY_STACK: usize = 8 << 20;
 
 /// The default of `--max-match-work`: the engine's own.
 pub const DEFAULT_MAX_MATCH_WORK: usize = DEFAULT_MAX_GRAPH_BINDINGS;

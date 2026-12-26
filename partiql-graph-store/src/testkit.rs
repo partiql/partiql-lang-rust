@@ -57,10 +57,19 @@ struct Node {
     id: String,
     labels: Vec<u32>,
     /// The values of each property. Several are a bag.
-    props: BTreeMap<u32, Vec<TestValue>>,
+    /// Each property with its values, in the order they were given.
+    props: Vec<(u32, Vec<TestValue>)>,
     /// The edge, its label, and the node at the other end.
     out: Vec<(u64, u32, u64)>,
     into: Vec<(u64, u32, u64)>,
+}
+
+impl Node {
+    /// The values of `prop`, if the node has it.
+    fn values(&self, prop: u32) -> Option<&[TestValue]> {
+        let (_, values) = self.props.iter().find(|(p, _)| *p == prop)?;
+        Some(values)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -99,6 +108,10 @@ pub struct ShardedTestStore {
     /// Whether the store counts its elements by label, and whether it counts one too many.
     counts: bool,
     miscounts: Option<ElemKind>,
+    /// Whether every second list of an element's properties is backward, which breaks a rule, and
+    /// how many there were.
+    shifting_props: bool,
+    shifts: AtomicU64,
 }
 
 /// How a [`ShardedTestStore`] lists the nodes of a label wrongly.
@@ -134,6 +147,8 @@ impl ShardedTestStore {
             degree_reads_edges: true,
             counts: false,
             miscounts: None,
+            shifting_props: false,
+            shifts: AtomicU64::new(0),
         }
     }
 
@@ -187,6 +202,13 @@ impl ShardedTestStore {
         self.with_label_counts()
     }
 
+    /// The store, with the properties of an element in another order each time they are listed, which
+    /// breaks a rule.
+    pub fn with_shifting_props(mut self) -> Self {
+        self.shifting_props = true;
+        self
+    }
+
     /// The store, failing every call after the first `calls`.
     pub fn failing_after(mut self, calls: u64) -> Self {
         self.max_calls = calls;
@@ -210,10 +232,13 @@ impl ShardedTestStore {
     /// The store with the node `id`. A property named more than once has all of the values.
     pub fn node(mut self, id: &str, labels: &[&str], props: &[(&str, TestValue)]) -> Self {
         let labels = labels.iter().map(|l| self.name(l)).collect();
-        let mut values: BTreeMap<u32, Vec<TestValue>> = BTreeMap::new();
+        let mut values: Vec<(u32, Vec<TestValue>)> = vec![];
         for (name, value) in props {
             let name = self.name(name);
-            values.entry(name).or_default().push(value.clone());
+            match values.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, all)) => all.push(value.clone()),
+                None => values.push((name, vec![value.clone()])),
+            }
         }
         let mut hasher = DefaultHasher::new();
         id.hash(&mut hasher);
@@ -438,9 +463,8 @@ impl GraphStore for ShardedTestStore {
         };
         let (shard, at) = place(node);
         Ok(self.shard(shard).nodes[at]
-            .props
-            .get(&prop)
-            .map_or(PropRead::Missing, |values| read_values(values)))
+            .values(prop)
+            .map_or(PropRead::Missing, read_values))
     }
 
     fn for_each_prop<F>(&self, elem: ElemKey, mut f: F) -> Result<(), StoreError>
@@ -450,7 +474,12 @@ impl GraphStore for ShardedTestStore {
         self.call()?;
         if let Elem::Node(node) = elem {
             let (shard, at) = place(node);
-            for (prop, values) in &self.shard(shard).nodes[at].props {
+            let backward =
+                self.shifting_props && self.shifts.fetch_add(1, Ordering::Relaxed) % 2 == 1;
+            let shard = self.shard(shard);
+            let props = &shard.nodes[at].props;
+            for i in 0..props.len() {
+                let (prop, values) = &props[if backward { props.len() - 1 - i } else { i }];
                 if f(&self.names[*prop as usize], read_values(values)).is_break() {
                     break;
                 }
@@ -499,7 +528,7 @@ impl GraphStore for ShardedTestStore {
         let mut found = vec![];
         for shard in 0..self.shards.len() {
             for (at, node) in self.shard(shard).nodes.iter().enumerate() {
-                if let Some([one]) = node.props.get(&prop).map(Vec::as_slice) {
+                if let Some([one]) = node.values(prop) {
                     if one.scalar().is_some_and(|s| equals(&s, seed)) {
                         found.push(key(shard, at));
                     }
@@ -929,7 +958,9 @@ fn check_props<S: GraphStore>(
     for elem in elems {
         let mut listed = BTreeMap::new();
         let mut twice = None;
+        let mut order = vec![];
         ok(store.for_each_prop(*elem, |name, value| {
+            order.push(name.to_string());
             if listed
                 .insert(name.to_string(), format!("{value:?}"))
                 .is_some()
@@ -939,6 +970,15 @@ fn check_props<S: GraphStore>(
             ControlFlow::Continue(())
         }))?;
         ensure!(twice.is_none(), "{elem:?} has the property {twice:?} twice");
+        let mut again = vec![];
+        ok(store.for_each_prop(*elem, |name, _| {
+            again.push(name.to_string());
+            ControlFlow::Continue(())
+        }))?;
+        ensure!(
+            order == again,
+            "{elem:?} lists its properties in the order {order:?}, then {again:?}"
+        );
         ensure!(
             listed.keys().all(|name| props.contains_key(name)),
             "{elem:?} has a property that for_each_prop_name does not give"
@@ -1057,6 +1097,15 @@ mod tests {
         }
         let error = check_store(&store().failing_after(40), LABELS, VALUES);
         assert_eq!(error, Err("the graph store failed".to_string()));
+        let two = [("k", TestValue::Int(1)), ("m", TestValue::Int(2))];
+        let shifting = store().node("two", &[], &two);
+        assert_eq!(check_store(&shifting, LABELS, VALUES), Ok(()));
+        let shifting = shifting.with_shifting_props();
+        let error = check_store(&shifting, LABELS, VALUES).expect_err("a broken rule");
+        assert!(
+            error.contains("lists its properties in the order"),
+            "{error}"
+        );
         let mut labeled = store();
         labeled.all_labeled = true;
         let error = check_store(&labeled, LABELS, VALUES).expect_err("a broken rule");

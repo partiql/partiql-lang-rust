@@ -35,7 +35,7 @@ const MAX_ID_BYTES: usize = 4096;
 
 /// The bytes of text and binary data that cost one unit of graph work. Below this, a value's own
 /// unit covers it.
-const TEXT_BYTES_PER_UNIT: usize = 64;
+pub const TEXT_BYTES_PER_UNIT: usize = 64;
 
 /// "Null value not allowed" (SQL:2023 Part 2 §24.1).
 const NULL_NOT_ALLOWED: &str = "22004";
@@ -70,11 +70,95 @@ struct Vertices {
     before: usize,
 }
 
-/// The edges of the current table that match no vertex.
-struct Unmatched {
-    /// What is wrong with the first.
-    first: String,
-    count: u64,
+/// What is wrong with a row of an element table. Rows and their numbers start at 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowError {
+    /// It has the key of the row `first`.
+    SameKey { first: u64 },
+    /// The `KEY` column at this position is NULL or MISSING.
+    NoKey { column: usize },
+    /// An edge matches no vertex at its source (0) or its destination (1), because the key there is
+    /// NULL or MISSING, or not. `rows` counts the table's edges that match no vertex.
+    NoVertex { end: usize, absent: bool, rows: u64 },
+}
+
+/// The error of the graph `def` for `row` of its element table `table`, the vertex tables first.
+pub fn row_error(
+    def: &PropertyGraphDef,
+    table: usize,
+    row: u64,
+    error: RowError,
+) -> MaterializeError {
+    let Some(table) = table_at(def, table) else {
+        return MaterializeError::InvalidRows("a row after the last table");
+    };
+    let name = table_name(table);
+    let (sqlstate, message) = match error {
+        RowError::SameKey { first } => {
+            let message = format!(
+                "rows {first} and {row} of {name} have the same KEY: element ids come from keys, \
+                 so keys must be unique"
+            );
+            (DATA_EXCEPTION, message)
+        }
+        RowError::NoKey { column } => {
+            let column = table
+                .key
+                .get(column)
+                .map_or_else(String::new, |c| quoted_name(c));
+            let message = format!("row {row} of {name} has a NULL or MISSING KEY column {column}");
+            (NULL_NOT_ALLOWED, message)
+        }
+        RowError::NoVertex { end, absent, rows } => {
+            let which = if end == 0 { "source" } else { "destination" };
+            let end = table.ends.as_ref().and_then(|ends| ends.get(end));
+            let vertices = end.and_then(|end| def.vertex_tables.get(end.vertex_table));
+            let vertices = vertices.map_or_else(String::new, |t| quoted_name(&t.alias));
+            let mut message = match absent {
+                true => format!(
+                    "row {row} of {name} has a NULL or MISSING {which} key, so it matches no row \
+                     of vertex table {vertices}"
+                ),
+                false => format!(
+                    "row {row} of {name} has a {which} key that matches no row of vertex table \
+                     {vertices}"
+                ),
+            };
+            if rows > 1 {
+                let _ = write!(message, "; {rows} rows of the table match no vertex");
+            }
+            (INCOMPLETE_EDGE, message)
+        }
+    };
+    data_error(def, sqlstate, message)
+}
+
+/// The element table at a position, the vertex tables first.
+fn table_at(def: &PropertyGraphDef, table: usize) -> Option<&ElementTableDef> {
+    match table.checked_sub(def.vertex_tables.len()) {
+        None => def.vertex_tables.get(table),
+        Some(edges) => def.edge_tables.get(edges),
+    }
+}
+
+/// `table` in a message, such as `vertex table "person"`.
+fn table_name(table: &ElementTableDef) -> String {
+    let kind = match table.ends {
+        None => "vertex",
+        Some(_) => "edge",
+    };
+    format!("{kind} table {}", quoted_name(&table.alias))
+}
+
+fn data_error(def: &PropertyGraphDef, sqlstate: &'static str, message: String) -> MaterializeError {
+    let (BindingsName::CaseSensitive(name) | BindingsName::CaseInsensitive(name)) = &def.name
+    else {
+        return MaterializeError::InvalidRows("the graph has no name");
+    };
+    MaterializeError::Data {
+        sqlstate,
+        message: format!("property graph {}: {message}", quoted_name(name)),
+    }
 }
 
 /// Builds one property graph from the rows of its element tables. Feed it the rows of
@@ -92,7 +176,8 @@ pub struct Materializer<'a> {
     vertices: Vec<Vertices>,
     /// The keys of the current edge table, with the number of each one's row.
     edges: HashMap<List, u64>,
-    unmatched: Option<Unmatched>,
+    /// The first edge of the current table that matches no vertex, and what is wrong with it.
+    unmatched: Option<(u64, RowError)>,
     /// The current table's position, the vertex tables first.
     table: usize,
     /// The number of rows of the current table so far.
@@ -145,38 +230,13 @@ impl<'a> Materializer<'a> {
 
     /// The element table whose rows come next, or `None` when every table has ended.
     pub fn current(&self) -> Option<&'a ElementTableDef> {
-        let vertex_tables = self.def.vertex_tables.len();
-        match self.table < vertex_tables {
-            true => self.def.vertex_tables.get(self.table),
-            false => self.def.edge_tables.get(self.table - vertex_tables),
-        }
+        table_at(self.def, self.table)
     }
 
     /// The number of columns of a row of `table`.
     pub fn columns(table: &ElementTableDef) -> usize {
         let ends = table.ends.iter().flatten();
         1 + table.key.len() + ends.map(|e| e.key.len()).sum::<usize>() + table.properties.len()
-    }
-
-    /// The current table in a message, such as `vertex table "person"`.
-    fn table_name(&self, table: &ElementTableDef) -> String {
-        let kind = match table.ends {
-            None => "vertex",
-            Some(_) => "edge",
-        };
-        format!("{kind} table {}", quoted_name(&table.alias))
-    }
-
-    fn data_error(&self, sqlstate: &'static str, message: String) -> MaterializeError {
-        let (BindingsName::CaseSensitive(name) | BindingsName::CaseInsensitive(name)) =
-            &self.def.name
-        else {
-            return MaterializeError::InvalidRows("the graph has no name");
-        };
-        MaterializeError::Data {
-            sqlstate,
-            message: format!("property graph {}: {message}", quoted_name(name)),
-        }
     }
 
     /// Adds the element of the current table's next row, which has the columns that
@@ -199,7 +259,7 @@ impl<'a> Materializer<'a> {
             match self.find_vertex(end, end_key) {
                 Ok(vertex) => ends[i] = Some(vertex),
                 Err(why) => {
-                    self.edge_unmatched(table, end, i, why);
+                    self.edge_unmatched(i, matches!(why, NoVertex::Absent));
                     return Ok(());
                 }
             }
@@ -210,9 +270,9 @@ impl<'a> Materializer<'a> {
         }
 
         let Some(Value::Tuple(whole_row)) = whole_row else {
-            let (row, name) = (self.row, self.table_name(table));
+            let (row, name) = (self.row, table_name(table));
             let message = format!("row {row} of {name} is not a tuple, so it has no columns");
-            return Err(self.data_error(DATA_EXCEPTION, message));
+            return Err(data_error(self.def, DATA_EXCEPTION, message));
         };
         let (key, id) = self.element_key(table, key)?;
         let (payload, left_out) = payload(table, *whole_row, columns);
@@ -223,10 +283,10 @@ impl<'a> Materializer<'a> {
         let ends_text: usize = end_ids.map(str::len).sum();
         let mut cost = ElementCost::new(id.len() + ends_text, left_out);
         if !cost.add_tuple(&payload) {
-            let (row, name) = (self.row, self.table_name(table));
+            let (row, name) = (self.row, table_name(table));
             let message =
                 format!("row {row} of {name} has an Ion value, which a graph cannot hold");
-            return Err(self.data_error(DATA_EXCEPTION, message));
+            return Err(data_error(self.def, DATA_EXCEPTION, message));
         }
         if !(self.charge)(cost.units()) {
             return Err(MaterializeError::LimitExceeded);
@@ -264,12 +324,8 @@ impl<'a> Materializer<'a> {
         match first {
             None => Ok(()),
             Some(first) => {
-                let (row, name) = (self.row, self.table_name(table));
-                let message = format!(
-                    "rows {first} and {row} of {name} have the same KEY: element ids come from \
-                     keys, so keys must be unique"
-                );
-                Err(self.data_error(DATA_EXCEPTION, message))
+                let error = RowError::SameKey { first };
+                Err(row_error(self.def, self.table, self.row, error))
             }
         }
     }
@@ -280,29 +336,30 @@ impl<'a> Materializer<'a> {
         table: &ElementTableDef,
         key: Vec<Value>,
     ) -> Result<(List, String), MaterializeError> {
-        let refuse = |sqlstate, what: String| {
-            let (row, table) = (self.row, self.table_name(table));
-            Err(self.data_error(sqlstate, format!("row {row} of {table} has a {what}")))
+        let refuse = |what: String| {
+            let (row, table) = (self.row, table_name(table));
+            let message = format!("row {row} of {table} has a {what}");
+            Err(data_error(self.def, DATA_EXCEPTION, message))
         };
         let mut id = ElementId::new(&table.alias);
         let mut canonical = Vec::with_capacity(key.len());
-        for (value, name) in key.into_iter().zip(&table.key) {
+        for (column, (value, name)) in key.into_iter().zip(&table.key).enumerate() {
             if !id.part(|id| write_id_part(id, &value)) {
                 let what =
                     format!("KEY that makes an element id of more than {MAX_ID_BYTES} bytes");
-                return refuse(DATA_EXCEPTION, what);
+                return refuse(what);
             }
-            let name = quoted_name(name);
             match key_part(value) {
                 KeyPart::Key(value) => canonical.push(value),
                 KeyPart::Absent => {
-                    let what = format!("NULL or MISSING KEY column {name}");
-                    return refuse(NULL_NOT_ALLOWED, what);
+                    let error = RowError::NoKey { column };
+                    return Err(row_error(self.def, self.table, self.row, error));
                 }
                 KeyPart::Refused(ty) => {
+                    let name = quoted_name(name);
                     let what =
                         format!("KEY column {name} of type {ty}; a key column holds a scalar");
-                    return refuse(DATA_EXCEPTION, what);
+                    return refuse(what);
                 }
             }
         }
@@ -336,44 +393,21 @@ impl<'a> Materializer<'a> {
             .ok_or(NoVertex::NoMatch)
     }
 
-    /// Records an edge without a vertex at `end`, the source (0) or the destination (1).
-    fn edge_unmatched(
-        &mut self,
-        table: &ElementTableDef,
-        end: &EdgeEndDef,
-        i: usize,
-        why: NoVertex,
-    ) {
-        if let Some(unmatched) = &mut self.unmatched {
-            unmatched.count += 1;
+    /// Records that the current row, an edge, has no vertex at its source (0) or destination (1).
+    fn edge_unmatched(&mut self, end: usize, absent: bool) {
+        if let Some((_, RowError::NoVertex { rows, .. })) = &mut self.unmatched {
+            *rows += 1;
             return;
         }
-        let row = self.row;
-        let name = self.table_name(table);
-        let which = ["source", "destination"][i];
-        let vertices = self.def.vertex_tables.get(end.vertex_table);
-        let vertices = vertices.map_or_else(String::new, |t| quoted_name(&t.alias));
-        let first = match why {
-            NoVertex::Absent => format!(
-                "row {row} of {name} has a NULL or MISSING {which} key, so it matches no row of \
-                 vertex table {vertices}"
-            ),
-            NoVertex::NoMatch => format!(
-                "row {row} of {name} has a {which} key that matches no row of vertex table \
-                 {vertices}"
-            ),
-        };
-        self.unmatched = Some(Unmatched { first, count: 1 });
+        let rows = 1;
+        self.unmatched = Some((self.row, RowError::NoVertex { end, absent, rows }));
     }
 
     /// Ends the current table. An edge that matches no vertex is an error (§9.5 GR 6)b)ii)),
     /// which names the first such row and counts them all.
     pub fn end_table(&mut self) -> Result<(), MaterializeError> {
-        if let Some(Unmatched { mut first, count }) = self.unmatched.take() {
-            if count > 1 {
-                let _ = write!(first, "; {count} rows of the table match no vertex");
-            }
-            return Err(self.data_error(INCOMPLETE_EDGE, first));
+        if let Some((row, error)) = self.unmatched.take() {
+            return Err(row_error(self.def, self.table, row, error));
         }
         self.edges.clear();
         self.row = 0;

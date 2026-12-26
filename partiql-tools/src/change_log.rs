@@ -43,7 +43,8 @@ pub(crate) struct Followed {
     /// The tables that kept graphs read, and for each the lowest number of writes that it had when
     /// one of them was built.
     pub(crate) tables: HashMap<String, u64>,
-    /// The most changed rows to have: those of the tables when the graphs were built.
+    /// The most changed rows to have: those of the tables, each at the oldest version that one of
+    /// the graphs has.
     pub(crate) rows: usize,
     /// The most memory to take, in bytes.
     pub(crate) bytes: usize,
@@ -133,8 +134,8 @@ impl WriteLog {
     }
 
     /// Notes the writes to these tables from now on. Forgets those that no graph needs, and all if
-    /// the others do not fit.
-    pub(crate) fn follow(&mut self, followed: Followed) {
+    /// the others do not fit. Returns the memory of the others.
+    pub(crate) fn follow(&mut self, followed: Followed) -> usize {
         let old: Vec<(String, usize)> = (self.tables.iter())
             .map(|(name, writes)| {
                 let from = followed.tables.get(name).copied().unwrap_or(u64::MAX);
@@ -145,11 +146,20 @@ impl WriteLog {
         for (name, n) in old {
             self.drop_first(&name, n);
         }
-        if self.rows > followed.rows || self.bytes() > followed.bytes {
+        let bytes = followed.bytes;
+        self.followed = followed;
+        self.limit(bytes)
+    }
+
+    /// Takes at most `bytes` of memory from now on, and forgets all writes if they do not fit.
+    /// Returns the memory of those that stay.
+    pub(crate) fn limit(&mut self, bytes: usize) -> usize {
+        self.followed.bytes = bytes;
+        if self.rows > self.followed.rows || self.bytes() > bytes {
             self.tables.clear();
             self.rows = 0;
         }
-        self.followed = followed;
+        self.bytes()
     }
 
     /// The memory that it takes, about.

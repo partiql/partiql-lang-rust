@@ -298,9 +298,6 @@ graph, so call it in a test of your store.
 
 A query over a store differs from one over a graph value in these ways:
 
-- An unquoted property name that matches two properties of the store, such as `name` and `Name`,
-  is an error. A graph value gives the first one the element has. Inside a subquery of the match,
-  and over the tuples that `(g MATCH ...)` returns, a store gives the first one too.
 - Looking up an unquoted property name charges one unit of the
   [work budget](#the-work-budget) for each property name in the store, each time the match runs. A quoted
   name charges nothing.
@@ -350,13 +347,8 @@ The bytecode engine, `partiql-vm`, runs the same queries with the same matcher, 
 the same rows and spends the same graph work, except in an `EXISTS`, `IN` or join that it runs
 as a hash join (see [the budget](#the-work-budget)). Register the graph as a catalog object that is
 a single value, and set the budget with `ExecutionContext::with_max_graph_bindings`. pqlite
-runs graph queries this way. Two gaps of the VM that are not about graphs remain:
-
-- The static name resolution it needs cannot place a name of a `(g MATCH ...)` row next to
-  another `FROM` item, as in `FROM t, (g MATCH (x) WHERE x.owner = t.o)`. The VM reports an
-  ambiguous reference.
-- A name that neither the pattern nor the catalog declares is an error in the VM, and MISSING
-  in partiql-eval.
+runs graph queries this way. One gap of the VM that is not about graphs remains: a name that neither
+the pattern nor the catalog declares is an error in the VM, and MISSING in partiql-eval.
 
 A first query lists the people:
 
@@ -529,9 +521,7 @@ FROM GRAPH_TABLE (g MATCH (a:Person WHERE a.age > 30) -[k:Knows WHERE k.since < 
 << { 'a': 'Alice', 'b': 'Bob' } >>
 ```
 
-An element's `WHERE` can read its own variable and the `FROM` items before the `GRAPH_TABLE`. It
-cannot read other pattern variables. Put a condition on several variables in the `WHERE` after
-the whole pattern, before `COLUMNS`:
+The `WHERE` after the whole pattern, before `COLUMNS`, can read every variable:
 
 ```sql
 SELECT * FROM GRAPH_TABLE (g MATCH (a:Person) -[k:Knows]-> (b) WHERE k.since > a.age COLUMNS (a.name AS a)) AS r
@@ -541,7 +531,33 @@ SELECT * FROM GRAPH_TABLE (g MATCH (a:Person) -[k:Knows]-> (b) WHERE k.since > a
 << { 'a': 'Alice' }, { 'a': 'Bob' } >>
 ```
 
-A `WHERE` can read an earlier `FROM` item, so a `GRAPH_TABLE` can run once per row:
+So can a `WHERE` inside the pattern, on an element or on a part in parentheses. This is the same
+query:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (a:Person) -[k:Knows WHERE k.since > a.age]-> (b) COLUMNS (a.name AS a)) AS r
+```
+
+Under a [quantifier](#quantifiers-and-path-modes), a `WHERE` has to be true in each repetition.
+Here each edge of a longer path needs a `since` above Alice's `age`, the `age` of the first node, not
+Bob's:
+
+```sql
+SELECT * FROM GRAPH_TABLE (g MATCH (a:Person WHERE a.name = 'Alice') -[k:Knows WHERE k.since > a.age]->{1,2} (b)
+                           COLUMNS (b.name AS b)) AS r
+```
+
+```text
+<< { 'b': 'Bob' }, { 'b': 'Carol' } >>
+```
+
+A `WHERE` inside the pattern can read only single elements from outside it. A variable declared
+under a quantifier elsewhere is a list there, and is an error. A path pattern with a
+[search prefix](#search-prefixes) can read only its own variables.
+
+A `WHERE` can read an earlier `FROM` item. A name in a pattern that no variable has, such as `k`, is a
+column of such an item, also when an element has a property `k`: write `x.k` for the property. So a
+`GRAPH_TABLE` can run once per row:
 
 ```sql
 SELECT t.who, r.knows
@@ -1154,7 +1170,12 @@ SELECT r.b FROM GRAPH_TABLE (g MATCH ANY (a WHERE a.name = 'Alice') -[:Knows]->+
                              COLUMNS (b.name AS b)) AS r
 ```
 
-The planner does the same for a query that reads only the first and last node of a path and
+When a query reads only the first and last node of each path it selects, as this one does, the search
+does not build the paths, and the work drops. The rows, their order and the errors stay the same. A
+path variable, a variable between the two nodes, `ALL SHORTEST`, `DIFFERENT EDGES`, or `ANY k` or
+`SHORTEST k` with a `k` above 1 keeps the whole paths.
+
+The planner runs the same search for a query that reads only the first and last node of a path and
 removes duplicate rows anyway. Its results, errors and MISSING values are those of matching
 every path; only the work spent drops. It applies when all of these hold:
 
@@ -1188,6 +1209,10 @@ running too long, each query has a work budget for its graph matching, `max_grap
 Work is counted in units: nodes tested, edges read, paths kept, element `WHERE` clauses
 evaluated, join rows built and probed, and the lists that aggregates read. The default is 1,000,000 units
 (`partiql_eval::eval::DEFAULT_MAX_GRAPH_BINDINGS`).
+
+A `WHERE` costs one unit for each variable of the pattern that it reads, each time it is evaluated,
+and at least one. A variable that a subquery in it reads counts too. A group variable costs one unit
+more for each of its elements.
 
 A first node with one label, such as `(t:Table)`, tests only the nodes with that label, over a
 graph value or a store that lists its nodes by label. One with no label, or with a label expression
@@ -1407,12 +1432,6 @@ How it differs from `GRAPH_TABLE`:
 - Patterns, labels, directions, several path patterns, match modes, quantifiers, path modes
   and the work budget work the same way. Aggregates over group variables and path variables
   are `GRAPH_TABLE` only.
-- An element `WHERE` that names any variable other than its own reads `MISSING` for it. In
-  `Permissive` mode it matches nothing, with no error. For example,
-  `(g MATCH (a) -[k WHERE k.since > a.age]-> (b))` returns `<<  >>`. In `Strict` mode the
-  property reference on `MISSING` is an error. Put such a condition in the `WHERE` after the
-  whole pattern: `(g MATCH (a:Person) -[k:Knows]-> (b) WHERE k.since > a.age)` returns Alice and
-  Bob in both modes, as `GRAPH_TABLE` does.
 
 ## Common errors
 
@@ -1428,7 +1447,8 @@ runs.
 | `(g MATCH (p WHERE ELEMENT_ID(p) = 'alice'))` | ``ELEMENT_ID needs element variables, so it is only allowed inside GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))` `` | Use `GRAPH_TABLE`. |
 | `(g MATCH (p:Person) COLUMNS (p.name AS name))` | ``COLUMNS is only allowed in GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))` `` | Add `GRAPH_TABLE`, or drop `COLUMNS`. |
 | `MATCH (x) -[x]-> (y)` | ``variable `x` is declared as a node and as an edge: give the node variable and the edge variable different names `` | Rename the edge, as in `-[e]->`. |
-| `GRAPH_TABLE (g MATCH (a) -[k WHERE k.since > a.age]-> (b) ...)` | ``Not yet implemented: a WHERE clause of an element pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G041); move the condition to the WHERE after the whole pattern `` | Write `MATCH (a:Person) -[k:Knows]-> (b) WHERE k.since > a.age`. |
+| `MATCH ("x") -> (X) -> ("X")` | ``variable `X` can be `"x"` or `"X"`, which are different variables: put the one you mean in quotes`` | Quote the name you mean, as in `("x") -> ("X") -> ("X")`. |
+| `MATCH (a) -[k:Knows]->{1,2} (b) -[l WHERE l.since > k.since]-> (c)` | ``variable `k` is declared under a quantifier outside this WHERE, so it binds a list here, and a WHERE inside the pattern can read only single elements from outside; in GRAPH_TABLE, aggregate it in the WHERE after the whole pattern, such as `MAX(k.id)` `` | Write `WHERE l.since > MAX(k.since)` after the pattern. |
 | `COLUMNS (a IS DIRECTED AS d)`, with `a` a node | ``argument 1 of IS DIRECTED must be an edge variable, but `a` is a node variable `` | Pass an edge variable. |
 | `COLUMNS (ELEMENT_ID(p.name) AS i)` | ``argument 1 of ELEMENT_ID must be an element variable, such as `x`, but it is a path `` | Pass the variable, `ELEMENT_ID(p)`. |
 | `MATCH (p:Person) COLUMNS (COUNT(p.name) AS n)` | ``an aggregate in a graph pattern must aggregate a variable declared under a quantifier, such as `COUNT(e.id)` `` | Aggregate in the outer `SELECT`, or over a group variable. |
@@ -1444,18 +1464,20 @@ runs.
 | `(g MATCH p = (a) -> (b))` | ``Not yet implemented: path variables in the (g MATCH ...) form, which does not define a path result; write `GRAPH_TABLE (g MATCH p = ... COLUMNS (PATH_LENGTH(p) AS len))` `` | Use `GRAPH_TABLE`. |
 | `('not a graph' MATCH (x))` | ``Illegal State: expected a graph, found `STRING` `` in `Strict` mode; `MISSING` in `Permissive` mode | Bind a graph value. |
 | `MATCH (p:Person) COLUMNS (p.age AS age)`, with Carol, who has no `age` | ``Illegal State: path step `.age` found no value in a value of type `STRUCT` `` in `Strict` mode, even under `IS MISSING`; `MISSING` in `Permissive` mode | Keep only the elements that have it, as in `MATCH (p:Person WHERE PROPERTY_EXISTS(p, age)) COLUMNS (p.age AS age)`, which returns Alice's and Bob's ages in both modes. `PROPERTY_EXISTS` tests for the property without reading it. Or run in `Permissive` mode. |
-| `COLUMNS (p.name AS n)`, over a store that has `name` and `Name` | ``property name `name` matches 2 properties of this graph that differ only in case; quote the name`` | Write `p."name"`. |
 | Any query over a store that fails | `the graph store failed while matching path pattern 1 of 1`, or `the graph store failed while reading a property` | Look at the store's own log. The error does not say what failed. |
 
-Three more things to check when a query returns fewer rows than you expect:
+Four more things to check when a query returns fewer rows than you expect:
 
 - Labels are case-sensitive, so `:person` does not match `Person`.
 - Unquoted variable names ignore case, so `(x) -> (X)` is one variable and matches only edges
   from a node to itself. Quoted names match exactly, so `("x") -> ("X")` is two variables.
-- With one name quoted and one not, the result today depends on how the later occurrence is
-  written. `("x") -> (X)` is one variable, since the unquoted `X` ignores case. `(x) -> ("X")`
-  is two, since the quoted `"X"` must match exactly. This may change, so spell each variable the
-  same way every time.
+- With one name quoted and one not, the two are one variable, in either order: `("x") -> (X)` and
+  `(X) -> ("x")` both match only edges from a node to itself. The rows use the first spelling.
+  A name that equals two different variables, as in `("x") -> (X) -> ("X")`, is an
+  [error](#common-errors).
+- An unquoted property name ignores case too. When an element has both `name` and `Name`, `x.name`
+  reads the one it lists first, in a graph value and in a store, as a field of a row does. To read
+  one of them, quote it: `x."Name"`.
 
 ## Coming soon
 

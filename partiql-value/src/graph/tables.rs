@@ -530,6 +530,16 @@ mod tests {
     }
 
     #[test]
+    fn element_ids_come_back_in_order() {
+        let mut ids = ElementIds::new();
+        assert_eq!(ids.iter().next(), None);
+        for id in ["a", "", "bc"] {
+            ids.push(id);
+        }
+        assert!(ids.iter().eq(["a", "", "bc"]));
+    }
+
+    #[test]
     fn it_builds_what_the_graph_builder_does() {
         let max = u64::from(u32::MAX);
         let (a, b) = (

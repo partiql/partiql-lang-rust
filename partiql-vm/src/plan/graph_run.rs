@@ -66,7 +66,7 @@ enum FrameGraph {
 /// What a declared variable binds, as `partiql-eval`'s match bindings have it.
 #[derive(Clone, Debug)]
 enum FrameVar {
-    /// Declared, but not bound here (an element WHERE sees only its own element).
+    /// Declared, but not bound here.
     Unbound,
     One(ElemKey),
     /// A variable under a quantifier, seen from outside it: its elements in path order.
@@ -255,7 +255,7 @@ impl QueryIterator<'_> {
                 let mut add = |named: &[(&str, GraphElement<'_, StoreTypes<S>>)],
                                groups: &[(&str, Vec<GraphElement<'_, StoreTypes<S>>>)],
                                lengths: &[Option<usize>],
-                               paths: &[Option<&PathPatternNodes<StoreTypes<S>>>],
+                               paths: &[Option<PathPatternNodes<'_, StoreTypes<S>>>],
                                matches: Option<(&str, i64)>| {
                     if host.failed.get() {
                         return;
@@ -718,7 +718,7 @@ impl Cx<'_, '_> {
         named: &[(&str, GraphElement<'_, StoreTypes<S>>)],
         groups: &[(&str, Vec<GraphElement<'_, StoreTypes<S>>>)],
         lengths: &[Option<usize>],
-        paths: &[Option<&PathPatternNodes<StoreTypes<S>>>],
+        paths: &[Option<PathPatternNodes<'_, StoreTypes<S>>>],
         matches: Option<(&str, i64)>,
     ) -> Result<ValueRef<'static>> {
         let groups: Vec<(&str, Vec<ElemKey>)> = groups
@@ -926,36 +926,17 @@ impl VmHost<'_, '_, '_> {
     /// What seed read `read` gives at `node`, as the VM's path step reads it with only the
     /// head bound: the index is exact only where the step raises no error.
     fn seed_value(&self, graph: &VmGraph, read: &SeedRead, node: GNodeId) -> SeedValue {
-        let field = match read {
-            SeedRead::ElementId => {
-                return match graph.topology().id(Elem::Node(node)) {
-                    Some(id) => SeedValue::Key(SeedKey::Str(id.to_string())),
-                    None => SeedValue::Inexact,
-                }
-            }
-            SeedRead::Property(key) => graph.field(Elem::Node(node), key),
-        };
-        match field {
-            ElemField::Value(ValueOwned::I64(i)) => SeedValue::Key(SeedKey::Int(*i)),
-            ElemField::Value(ValueOwned::String(s)) => SeedValue::Key(SeedKey::Str(s.clone())),
-            // A step on NULL is NULL
-            ElemField::Value(ValueOwned::Null) | ElemField::Null => SeedValue::Null,
-            ElemField::Value(ValueOwned::Missing) => SeedValue::Missing,
-            ElemField::Value(_) => SeedValue::Inexact,
-            // A step that finds no value is an error in strict mode
-            ElemField::NoPayload | ElemField::NotStruct | ElemField::Absent if self.strict => {
-                SeedValue::Inexact
-            }
-            ElemField::NoPayload | ElemField::NotStruct | ElemField::Absent => SeedValue::Missing,
+        match read {
+            SeedRead::ElementId => match graph.topology().id(Elem::Node(node)) {
+                Some(id) => SeedValue::Key(SeedKey::Str(id.to_string())),
+                None => SeedValue::Inexact,
+            },
+            SeedRead::Property(key) => graph.field(Elem::Node(node), key).seed(self.strict),
         }
     }
 }
 
 impl GraphHost for VmHost<'_, '_, '_> {
-    fn declared_variables(&self) -> usize {
-        self.code.declared.len()
-    }
-
     fn max_graph_bindings(&self) -> usize {
         self.work.limit()
     }

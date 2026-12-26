@@ -23,7 +23,7 @@
 use super::{Op, PathProgram, HEAD};
 use crate::engine::{GraphEngine, Stop};
 use crate::plan::{DirectionFilter, PathMode, SearchKind, SearchPrefix, ValueFilter};
-use crate::result::{PathPatternNodes, Slot};
+use crate::result::{Paths, Slot};
 use crate::types::GraphTypes;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -558,7 +558,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
         &mut self,
         lane: usize,
         source: &GT::NodeId,
-        out: &mut Vec<PathPatternNodes<GT>>,
+        out: &mut Paths<GT>,
     ) -> Result<(), Stop> {
         let ops = &self.program.ops;
         let (Some(Op::Node { slot: head, .. }), Some(Op::Node { slot: last, .. })) =
@@ -571,40 +571,31 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
         for (i, end) in self.ends[lane].iter().enumerate() {
             // The cost of a whole path of no edge: its one state is read, then its row is built
             self.graph.charge(row_cost(1, slots).saturating_add(1))?;
+            // The search ends first at the source itself, if a path of no edge matches
             let empty = i == 0 && self.empty[lane];
             let vertex = &self.states[*end as usize].vertex;
-            let tail = match &self.last_edge[*end as usize] {
-                _ if empty => vec![],
-                Some(edge) => vec![(edge.clone(), vertex.clone())],
+            let end_position = match &self.last_edge[*end as usize] {
+                _ if empty => 0,
+                Some(edge) => {
+                    out.push_step(edge.clone(), vertex.clone());
+                    2
+                }
                 None => return Err(self.graph.invalid_plan("a fast path step with no edge")),
             };
-            let mut names = vec![];
-            let mut firsts = vec![None; slots];
-            for (slot, position) in [(*head, 0), (*last, 2 * tail.len() as u32)] {
+            for (slot, position) in [(*head, 0), (*last, end_position)] {
                 if self.program.named[usize::from(slot)] {
-                    names.push((position, slot));
-                    firsts[usize::from(slot)].get_or_insert(position);
+                    out.push_name(position, slot);
                 }
             }
-            self.graph.count_stored(1 + 2 * tail.len());
-            out.push(PathPatternNodes {
-                head: source.clone(),
-                tail,
-                names,
-                firsts,
-            });
+            self.graph.count_stored(1 + end_position as usize);
+            out.end_path(source.clone());
         }
         Ok(())
     }
 
     /// The paths of `lane`, from `source`, as reduced rows: one per target for `ANY`, every
     /// shortest one for `ALL SHORTEST`.
-    fn rows(
-        &mut self,
-        lane: usize,
-        source: &GT::NodeId,
-        out: &mut Vec<PathPatternNodes<GT>>,
-    ) -> Result<(), Stop> {
+    fn rows(&mut self, lane: usize, source: &GT::NodeId, out: &mut Paths<GT>) -> Result<(), Stop> {
         for end in self.ends[lane].clone() {
             // Each path, from its end back to its first state, depth first, with one path
             // buffer: a step forward or back costs one unit, and each path found is copied
@@ -619,7 +610,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
                     None => {
                         if at == 0 {
                             let path: Vec<_> = back.iter().rev().cloned().collect();
-                            out.push(self.rebuild(source, &path)?);
+                            self.rebuild(source, &path, out)?;
                         }
                         None
                     }
@@ -641,26 +632,20 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
         Ok(())
     }
 
-    /// The reduced row of the path from `source` through `path`: each state, with the edge
+    /// Adds to `out` the reduced row of the path from `source` through `path`: each state, with the edge
     /// that leaves it. The node-only moves between two states are found again, for their
     /// variables.
     fn rebuild(
         &mut self,
         source: &GT::NodeId,
         path: &[(u32, Option<GT::EdgeId>)],
-    ) -> Result<PathPatternNodes<GT>, Stop> {
+        out: &mut Paths<GT>,
+    ) -> Result<(), Stop> {
         self.graph
             .charge(row_cost(path.len(), self.program.binders.len()))?;
-        let mut names: Vec<(u32, Slot)> = vec![];
-        let mut firsts: Vec<Option<u32>> = vec![None; self.program.binders.len()];
-        let mut tail = vec![];
-        let mut name = |position: u32, slot: Slot, names: &mut Vec<(u32, Slot)>| {
-            names.push((position, slot));
-            firsts[usize::from(slot)].get_or_insert(position);
-        };
         let start = self.place(0, Counts::new());
         for slot in self.route(start, source, path[0].0)? {
-            name(0, slot, &mut names);
+            out.push_name(0, slot);
         }
         for (i, window) in path.windows(2).enumerate() {
             let (from, edge) = &window[0];
@@ -674,22 +659,18 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
             };
             let position = (2 * i + 1) as u32;
             if self.program.named[usize::from(slot)] {
-                name(position, slot, &mut names);
+                out.push_name(position, slot);
             }
             let place = self.after_edge(self.states[*from as usize].place);
             for slot in self.route(place, &vertex, to)? {
-                name(position + 1, slot, &mut names);
+                out.push_name(position + 1, slot);
             }
-            tail.push((edge.clone(), vertex));
+            out.push_step(edge.clone(), vertex);
         }
         self.graph
-            .count_stored(1usize.saturating_add(tail.len().saturating_mul(2)));
-        Ok(PathPatternNodes {
-            head: source.clone(),
-            tail,
-            names,
-            firsts,
-        })
+            .count_stored(1usize.saturating_add(path.len().saturating_sub(1).saturating_mul(2)));
+        out.end_path(source.clone());
+        Ok(())
     }
 }
 
@@ -717,7 +698,7 @@ fn row_cost(states: usize, slots: usize) -> usize {
 }
 
 /// The rows the fast path selects from `heads`, in batches of up to [`LANES`] sources, in
-/// order. With `ends_only`, the rows hold the ends of each path (see [`Batch::end_rows`]).
+/// order. With `ends_only` and one path per target, the rows hold the ends of each path (see [`Batch::end_rows`]).
 pub(super) fn run<GT: GraphTypes, G: GraphEngine<GT>>(
     program: &PathProgram<GT>,
     graph: &G,
@@ -726,8 +707,10 @@ pub(super) fn run<GT: GraphTypes, G: GraphEngine<GT>>(
     ends_only: bool,
     heads: &[GT::NodeId],
     targets: Option<&FxHashSet<GT::NodeId>>,
-) -> Result<Vec<PathPatternNodes<GT>>, Stop> {
-    let mut rows = vec![];
+) -> Result<Paths<GT>, Stop> {
+    // `ALL SHORTEST` gives a row for each path, and several can have the same ends.
+    let ends_only = ends_only && kind != SearchKind::ShortestGroups;
+    let mut rows = Paths::new(program.binders.len());
     if let Some((source, target)) = one_pair(heads, targets) {
         if let Some(meet) = Meet::new(program) {
             // This search joins two halves of one path, so it builds that path with `ends_only` too
@@ -746,7 +729,7 @@ pub(super) fn run<GT: GraphTypes, G: GraphEngine<GT>>(
         }
     }
     if fast == (FastPath::Chain { drop_cycles: true }) {
-        rows.retain(|row| row.tail.last().is_none_or(|(_, last)| *last != row.head));
+        rows.retain(|row| row.tail.last().is_none_or(|(_, last)| last != row.head));
     }
     Ok(rows)
 }
@@ -772,7 +755,7 @@ fn batch<GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask>(
     ends_only: bool,
     sources: &[GT::NodeId],
     targets: Option<&FxHashSet<GT::NodeId>>,
-    rows: &mut Vec<PathPatternNodes<GT>>,
+    rows: &mut Paths<GT>,
 ) -> Result<(), Stop> {
     let mut batch: Batch<'_, GT, G, M> = Batch::new(program, graph, kind, ends_only, sources.len());
     batch.run(sources, targets)?;

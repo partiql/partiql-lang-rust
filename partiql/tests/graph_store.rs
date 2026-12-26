@@ -8,7 +8,7 @@ use partiql_graph::evaluator::GraphEvaluator;
 use partiql_graph::plan::{
     BindSpec, DirectionFilter, EdgeFilter, EdgeStep, GraphPlanConvert, LabelFilter, NodeFilter,
     NodeMatch, PathElement, PathGroup, PathMode, PathPatternMatch, SearchKind, SearchPrefix,
-    TripleFilter, TripleStepFilter, TripleStepMatch, ValueFilter,
+    TripleFilter, TripleStepFilter, TripleStepMatch, ValueFilter, Where,
 };
 use partiql_graph::result::GraphElement;
 use partiql_graph::store_engine::StoreEngine;
@@ -916,41 +916,77 @@ fn an_index_in_the_wrong_order_is_an_error() {
     );
 }
 
+/// An unquoted property name reads the first property of the element that matches ignoring case, and
+/// a quoted one is exact, wherever the graph is kept and in every way to read it.
 #[test]
-fn an_unquoted_name_of_two_properties_is_ambiguous() {
-    let graph = handle(
-        ShardedTestStore::new(2)
-            .node("a", &[], &[("name", text("Ann"))])
-            .node("b", &[], &[("NAME", text("Bob"))]),
-    );
-    for strict in [false, true] {
-        for columns in [
-            "MATCH (x) COLUMNS (x.name AS n)",
-            "MATCH (x WHERE x.Name = 'Ann') COLUMNS (ELEMENT_ID(x) AS n)",
-            // Also when the match reads whole elements
-            "MATCH (x WHERE ELEMENT_ID(x) IN (SELECT VALUE n FROM <<'a'>> AS n)) COLUMNS (x.name AS n)",
-        ] {
-            let error = both(&graph, strict, usize::MAX, &rows(columns)).0;
-            let error = error.expect_err("an error");
-            assert!(error.contains("matches 2 properties"), "{error}");
+fn an_unquoted_name_reads_the_first_property_that_matches() {
+    let nodes: [(&str, &[(&str, &str)]); 5] = [
+        ("both", &[("name", "low"), ("Name", "up")]),
+        ("turned", &[("Name", "up"), ("name", "low")]),
+        ("upper", &[("Name", "up")]),
+        ("lower", &[("name", "low")]),
+        ("neither", &[("other", "x")]),
+    ];
+    let graphs = |nodes: &[(&str, &[(&str, &str)])]| {
+        let mut store = ShardedTestStore::new(2);
+        let mut memory = GraphBuilder::new();
+        for (id, props) in nodes {
+            let values: Vec<_> = props.iter().map(|(n, v)| (*n, text(v))).collect();
+            store = store.node(id, &["N"], &values);
+            let payload: Tuple = props.iter().map(|(n, v)| (*n, Value::from(*v))).collect();
+            memory = memory.node(*id, ["N"], Some(Value::from(payload)));
+        }
+        let memory = Value::from(Graph::from(memory.build().expect("graph")));
+        (memory, store)
+    };
+    // What `x.name`, `x."name"` and `x."Name"` read of each node.
+    let reads = |id: &str| match id {
+        "both" => [Some("low"), Some("low"), Some("up")],
+        "turned" => [Some("up"), Some("low"), Some("up")],
+        "upper" => [Some("up"), None, Some("up")],
+        "lower" => [Some("low"), Some("low"), None],
+        _ => [None; 3],
+    };
+    // One node at a time, then all in one graph, where the spellings are also on different nodes
+    let sets = nodes.iter().map(std::slice::from_ref).chain([&nodes[..]]);
+    for set in sets {
+        let (memory, store) = graphs(set);
+        let (_, seeded) = graphs(set);
+        let kept = [memory, handle(store), handle(seeded.with_seeds())];
+        for (at, name) in ["name", "\"name\"", "\"Name\""].into_iter().enumerate() {
+            let read: Vec<_> = set.iter().map(|(id, _)| (*id, reads(id)[at])).collect();
+            let absent = read.iter().any(|(_, v)| v.is_none());
+            let mut values: Vec<_> = read.iter().filter_map(|(_, v)| *v).collect();
+            values.sort_unstable();
+            let ups: Vec<_> = values.iter().filter(|v| **v == "up").copied().collect();
+            for (query, expected) in [
+                (format!("SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH (x) COLUMNS (x.{name} AS n)) AS r"), &values),
+                (format!("SELECT VALUE r.x.{name} FROM (g MATCH (x)) AS r"), &values),
+                (format!("SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH (x WHERE x.{name} = 'up') COLUMNS (x.{name} AS n)) AS r"), &ups),
+                (format!("SELECT VALUE r.n FROM GRAPH_TABLE (g MATCH (x WHERE 'up' = x.{name} AND 1 = 1) COLUMNS (x.{name} AS n)) AS r"), &ups),
+                (format!("SELECT VALUE r.x.{name} FROM (g MATCH (x WHERE x.{name} = 'up')) AS r"), &ups),
+                (format!("SELECT VALUE r.x.{name} FROM (g MATCH (x) WHERE EXISTS(SELECT 1 FROM <<1>> AS t WHERE x.{name} = 'up')) AS r"), &ups),
+            ] {
+                for graph in &kept {
+                    for strict in [false, true] {
+                        let found = both(graph, strict, usize::MAX, &query).0;
+                        if strict && absent {
+                            assert!(found.is_err(), "`{query}` of {set:?}");
+                            continue;
+                        }
+                        let mut found: Vec<_> = found
+                            .expect(&query)
+                            .into_iter()
+                            .filter(|v| *v != Value::Missing)
+                            .collect();
+                        found.sort();
+                        let expected: Vec<_> = expected.iter().map(|v| Value::from(*v)).collect();
+                        assert_eq!(found, expected, "`{query}` of {set:?}, strict: {strict}");
+                    }
+                }
+            }
         }
     }
-    let whole = "SELECT VALUE r FROM (g MATCH (x WHERE x.name = 'Ann')) AS r";
-    let error = both(&graph, false, usize::MAX, whole)
-        .0
-        .expect_err("an error");
-    assert!(error.contains("matches 2 properties"), "{error}");
-    // Each row of that form is a tuple of its own, where a name finds the first attribute.
-    let tuples = "SELECT VALUE r.x.name FROM (g MATCH (x)) AS r";
-    assert!(both(&graph, false, usize::MAX, tuples).0.is_ok());
-    let quoted = rows("MATCH (x WHERE x.\"NAME\" = 'Bob') COLUMNS (x.\"NAME\" AS n)");
-    let found = both(&graph, false, usize::MAX, &quoted).0;
-    assert_eq!(
-        found,
-        Ok(Value::from(Bag::from(vec![Value::from(tuple![(
-            "n", "Bob"
-        )])])))
-    );
 }
 
 /// The value of property `v`, or the error of reading it.
@@ -1026,10 +1062,6 @@ struct Ends {
 }
 
 impl GraphHost for Ends {
-    fn declared_variables(&self) -> usize {
-        3
-    }
-
     fn max_graph_bindings(&self) -> usize {
         self.limit
     }
@@ -1060,7 +1092,7 @@ fn pair(dir: DirectionFilter, kind: SearchKind) -> PathPatternMatch<StringGraphT
             },
         })
     };
-    let is = |i| ValueFilter::Filter(Box::new([FilterId(i)]));
+    let is = |i| ValueFilter::Filter(Where::new(Box::new([FilterId(i)]), 1));
     let edge = PathElement::Edge(EdgeStep {
         binder: BindSpec("e".to_string()),
         dir,
@@ -1074,6 +1106,7 @@ fn pair(dir: DirectionFilter, kind: SearchKind) -> PathPatternMatch<StringGraphT
         mode: PathMode::Walk,
         filter: ValueFilter::Always,
         quantifier,
+        outside: vec![],
     };
     let any = || ValueFilter::Always;
     let body = group(

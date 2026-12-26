@@ -262,6 +262,12 @@ impl Derived {
             .downcast::<T>()
             .expect("the entry for TypeId::of::<T>() holds a T")
     }
+
+    /// Keeps `value` here, in the place of any other `T`.
+    pub fn put<T: Any + Default + Send + Sync>(&self, value: T) {
+        let mut derived = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        derived.insert(TypeId::of::<T>(), Arc::new(value));
+    }
 }
 
 impl SimpleGraph {

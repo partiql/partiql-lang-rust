@@ -71,7 +71,7 @@ pub(super) fn row_to_value(
     row_to_value_within(row, shape, &mut None)
 }
 
-fn row_to_value_within(
+pub(super) fn row_to_value_within(
     row: &partiql_vm::value::RegisterReader<'_>,
     shape: &partiql_vm::value::Shape,
     room: &mut Room,

@@ -80,28 +80,47 @@ pub fn label_filter_matches<GT: GraphTypes>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FilterId(pub u32);
 
+/// The expressions of one WHERE clause, true when each of them is, tested in order.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Where {
+    pub exprs: Box<[FilterId]>,
+    /// The units of work that testing it once costs: one for each variable of the pattern that it
+    /// reads, and at least one. An element of a group costs one more.
+    pub units: usize,
+}
+
+impl Where {
+    /// A WHERE of `exprs`, which read `variables` variables of the pattern.
+    pub fn new(exprs: Box<[FilterId]>, variables: usize) -> Self {
+        Where {
+            exprs,
+            units: variables.max(1),
+        }
+    }
+}
+
 /// A plan specification for value filtering.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub enum ValueFilter {
     #[default]
     Always,
-    /// True when every expression is true, tested in order.
-    Filter(Box<[FilterId]>),
+    /// True when the WHERE is.
+    Filter(Where),
     /// The WHERE of a series of steps whose one expression only compares properties: the
     /// expression, and the comparisons it is the `AND` of. An evaluator may answer it from them
     /// ([`GraphHost::property`](crate::GraphHost::property)), without the engine that compiled
     /// it. It stands only as the filter of a [`PathPatternMatch::Concat`].
-    Compare(FilterId, Box<[Comparison]>),
+    Compare(Where, Box<[Comparison]>),
 }
 
 impl ValueFilter {
-    /// The expressions that must be true, in order.
-    pub fn exprs(&self) -> &[FilterId] {
+    /// The WHERE that must be true, if there is one.
+    pub fn condition(&self) -> Option<&Where> {
         match self {
-            ValueFilter::Always => &[],
-            ValueFilter::Filter(exprs) => exprs,
-            ValueFilter::Compare(expr, _) => std::slice::from_ref(expr),
+            ValueFilter::Always => None,
+            ValueFilter::Filter(filter) | ValueFilter::Compare(filter, _) => Some(filter),
         }
     }
 }
@@ -181,6 +200,10 @@ pub enum PathPatternMatch<GT: GraphTypes> {
     /// A selective path pattern (SQL/PGQ §10.5 SR 4): its root group, searched in order of
     /// length, and the prefix that selects from each partition of its paths (§9.8).
     Selective(SearchPrefix, PathGroup<GT>),
+    /// A selective path pattern that the query reads only through its two endpoint variables, so an
+    /// evaluator may leave out what is between them ([`crate::reach::ends_only`]). It selects the
+    /// rows of [`Self::Selective`], in the same order.
+    SelectiveEnds(SearchPrefix, PathGroup<GT>),
     /// A path pattern whose matches are read only through its two endpoint variables, by a
     /// query that removes duplicate rows anyway. The evaluator may keep one path per
     /// pair of endpoints, found by a reachability search, where that search gives the same
@@ -232,6 +255,7 @@ impl PathPatternMatch<StringGraphTypes> {
             }
             PathPatternMatch::Group(g)
             | PathPatternMatch::Selective(_, g)
+            | PathPatternMatch::SelectiveEnds(_, g)
             | PathPatternMatch::Reach(g) => group_variables(g, &mut add),
         }
     }
@@ -275,6 +299,8 @@ pub struct PathGroup<GT: GraphTypes> {
     /// The fewest and most repetitions; `None` for exactly once. No upper bound repeats
     /// without one.
     pub quantifier: Option<(u32, Option<u32>)>,
+    /// The variables declared outside the group that the WHERE reads, each one element there.
+    pub outside: Vec<BindSpec<GT>>,
 }
 
 /// How a graph pattern may bind edges (SQL/PGQ §4.7.9).
@@ -326,6 +352,9 @@ pub trait GraphPlanConvert<In: GraphTypes, Out: GraphTypes>: Debug {
             PathPatternMatch::Selective(prefix, g) => {
                 PathPatternMatch::Selective(*prefix, self.convert_group(g))
             }
+            PathPatternMatch::SelectiveEnds(prefix, g) => {
+                PathPatternMatch::SelectiveEnds(*prefix, self.convert_group(g))
+            }
             PathPatternMatch::Reach(g) => PathPatternMatch::Reach(self.convert_group(g)),
         }
     }
@@ -347,6 +376,11 @@ pub trait GraphPlanConvert<In: GraphTypes, Out: GraphTypes>: Debug {
             mode: group.mode,
             filter: group.filter.clone(),
             quantifier: group.quantifier,
+            outside: group
+                .outside
+                .iter()
+                .map(|b| self.convert_binder(b))
+                .collect(),
         }
     }
     fn convert_path_match(&self, matcher: &TripleStepMatch<In>) -> TripleStepMatch<Out> {

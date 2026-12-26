@@ -316,7 +316,17 @@ fn a_bound_node_is_reached_from_the_end_with_fewer_edges() {
                 true => "SAME(b, c)",
                 false => "SAME(a, c)",
             };
-            check_rows(&graph, pattern, &format!("{twice} WHERE {same}"));
+            // It reads every variable, so that testing it costs more than reaching the node does.
+            let reads: String = ["a", "b", "c", "d", "m", "x", "y"]
+                .iter()
+                .filter(|v| {
+                    [format!("({v}"), format!("[{v}")]
+                        .iter()
+                        .any(|declared| twice.contains(declared))
+                })
+                .map(|v| format!(" AND ELEMENT_ID({v}) <> ''"))
+                .collect();
+            check_rows(&graph, pattern, &format!("{twice} WHERE {same}{reads}"));
         }
     }
 }

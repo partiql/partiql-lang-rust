@@ -12,10 +12,6 @@ use std::ops::ControlFlow;
 /// as an [`ElemKey`], the 64 bits of its key, never as a value: expressions see an element only through its payload, or
 /// through functions that take the variable.
 pub trait GraphHost {
-    /// The number of variables the pattern declares, which every WHERE binds. Each WHERE
-    /// evaluated costs one unit of work for each, and at least one.
-    fn declared_variables(&self) -> usize;
-
     /// The most work a match may do when no query counter is set.
     fn max_graph_bindings(&self) -> usize;
 

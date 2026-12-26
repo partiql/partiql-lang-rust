@@ -11,6 +11,7 @@ use partiql_ast::visit::{Traverse, Visit, Visitor};
 use partiql_common::node::NodeId;
 use partiql_common::{MAX_GRAPH_GROUP_DEPTH, MAX_GRAPH_QUANTIFIER_BOUND};
 use std::collections::{HashMap, HashSet};
+use std::iter;
 
 /// Which syntax a graph match was written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,12 +37,32 @@ pub enum GraphElementKind {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct GraphVariable {
-    /// The name as first declared, with its case sensitivity. References find it as
-    /// [`SymbolPrimitive`] lookups do: exactly when quoted, ignoring case otherwise.
+    /// The name as first declared, which rows and messages use.
     pub name: SymbolPrimitive,
+    /// The other ways the pattern spells the name: `"X"` in `(x) -> ("X")`. [`find_graph_name`]
+    /// finds the variable by any of them.
+    pub other_spellings: Vec<SymbolPrimitive>,
     /// Whether the variable binds to nodes or to edges.
     pub kind: GraphElementKind,
 }
+
+impl GraphVariable {
+    fn spellings(&self) -> Spellings<'_> {
+        (&self.name, &self.other_spellings)
+    }
+
+    fn find_spelling(
+        &self,
+        find: impl FnMut(&&SymbolPrimitive) -> bool,
+    ) -> Option<&SymbolPrimitive> {
+        iter::once(&self.name)
+            .chain(&self.other_spellings)
+            .find(find)
+    }
+}
+
+/// The name of a graph variable as first declared, and the other ways the pattern spells it.
+type Spellings<'n> = (&'n SymbolPrimitive, &'n [SymbolPrimitive]);
 
 /// How many elements a reference to an element variable stands for (§4.7.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +86,24 @@ pub struct ElementReference {
     pub degree: Degree,
 }
 
+/// Where the planner puts a WHERE of an element pattern or a parenthesized path that reads
+/// variables declared outside it (SQL/PGQ features G041 and G051).
+///
+/// The tests of a pattern are joined by `AND`, so such a WHERE moves outward until its variables
+/// are bound (§10.4 GR 9a). It never leaves a repetition: it has to hold in each one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WherePlace {
+    /// The end of its path pattern, which declares every variable it reads.
+    Path,
+    /// The WHERE after the whole pattern, since it reads a variable of another path pattern.
+    Pattern,
+    /// The end of each repetition of the innermost quantifier around it. It also reads these
+    /// variables, by their index in [`GraphAnalysis::variables`], which are declared outside the
+    /// repetition.
+    Repetition(Vec<usize>),
+}
+
 /// The result of [`analyze_graph_match`].
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
@@ -84,6 +123,14 @@ pub struct GraphAnalysis {
     /// For a `GRAPH_TABLE`, each reference to a path variable, by the id of its `VarRef`: the
     /// index of the variable in [`Self::paths`].
     pub path_references: HashMap<NodeId, usize>,
+    /// Each WHERE of an element pattern or a parenthesized path that reads variables declared
+    /// outside it, by the id of that pattern or path.
+    pub where_places: HashMap<NodeId, WherePlace>,
+    /// For a `(g MATCH ...)`, the variables that such a WHERE may not read, by the same id: their
+    /// index in [`Self::variables`], and the message of the error. Only a subquery in the WHERE has
+    /// such a name, and only name resolution knows whether it is the variable or a name of the
+    /// subquery's own.
+    pub unreadable: HashMap<NodeId, Vec<(usize, String)>>,
     /// For each path pattern, in order: its boundary variables if it is selective (SQL/PGQ
     /// §10.5 SR 4 and 5), or `None`. Only the tests read it until something seeds from it.
     #[cfg(test)]
@@ -211,12 +258,27 @@ pub struct GraphAggregate {
 }
 
 impl GraphAnalysis {
-    /// The index in [`Self::variables`] of the variable that `name`, written in the pattern or
-    /// in a reference, names: exactly if `name` is quoted, ignoring case otherwise.
+    /// The index in [`Self::variables`] of the variable that the pattern declares as `name`.
     pub fn variable_named(&self, name: &SymbolPrimitive) -> Option<usize> {
-        self.variables
-            .iter()
-            .position(|v| refers_to(name, &v.name.value))
+        named(name, self.variables.iter().map(GraphVariable::spellings)).next()
+    }
+
+    /// Records where the WHERE at `site` goes, if it reads variables declared `outside` it.
+    fn place(&mut self, vars: &[Declared], site: &WhereSite<'_>, outside: Vec<usize>) {
+        let (Some(id), Some(path), false) = (site.id, site.path, outside.is_empty()) else {
+            return;
+        };
+        let place = match site.scopes.last() {
+            Some(scope) => WherePlace::Repetition(
+                outside
+                    .into_iter()
+                    .filter(|v| vars[*v].quantifier != Some(*scope))
+                    .collect(),
+            ),
+            None if outside.iter().all(|v| vars[*v].paths.contains(&path)) => WherePlace::Path,
+            None => WherePlace::Pattern,
+        };
+        self.where_places.insert(id, place);
     }
 }
 
@@ -230,7 +292,6 @@ pub fn analyze_graph_match(
     collector.pattern(&graph_match.pattern.node);
     let mut errors = std::mem::take(&mut collector.errors);
     let mut analysis = GraphAnalysis {
-        variables: collector.vars.iter().map(|d| d.var.clone()).collect(),
         #[cfg(test)]
         selective: collector.boundaries.clone(),
         ..GraphAnalysis::default()
@@ -248,7 +309,7 @@ pub fn analyze_graph_match(
         // §4.7.4: a path variable may only be declared once.
         if let Some(earlier) = collector.paths[..i]
             .iter()
-            .find(|e| names_clash(&path.name, &e.name))
+            .find(|e| same_name(&path.name, &e.name))
         {
             errors.push(invalid(format!(
                 "path variable `{}` is declared by path patterns {} and {}; a path variable names one path pattern, so rename one",
@@ -262,7 +323,7 @@ pub fn analyze_graph_match(
         if let Some(element) = collector
             .vars
             .iter()
-            .find(|d| names_clash(&path.name, &d.var.name))
+            .find(|d| same_name(&path.name, &d.var.name))
         {
             let kind = match element.var.kind {
                 GraphElementKind::Node => "a node variable",
@@ -274,50 +335,47 @@ pub fn analyze_graph_match(
             )));
         }
     }
-    analysis.paths = collector.paths.clone();
 
     let columns = match (form, &shape.cols) {
         (GraphForm::Match, None) => {
+            let mut element_call = None;
+            let mut aggregate = false;
             for site in &collector.wheres {
-                if let (Some(expr), Some(path)) = (site.expr, site.path) {
-                    let mut outside = OutsideRefs {
-                        collector: &collector,
-                        path,
-                        nodes: vec![],
-                        attribute_names: HashSet::new(),
-                        errors: &mut errors,
-                    };
-                    expr.visit(&mut outside);
-                }
-                if let Some(expr) = site.expr {
-                    expr.visit(&mut OwnRefs {
-                        vars: &collector.vars,
-                        site,
-                        references: &mut analysis.references,
-                        nodes: vec![],
-                        property_roots: HashSet::new(),
-                        nested: 0,
-                    });
+                let Some(expr) = site.expr else {
+                    continue;
+                };
+                let mut refs = MatchRefs {
+                    collector: &collector,
+                    site,
+                    references: &mut analysis.references,
+                    errors: &mut errors,
+                    node: None,
+                    attribute_name: None,
+                    property_root: None,
+                    nested: Nested::default(),
+                    outside: vec![],
+                    unreadable: vec![],
+                    element_call,
+                    aggregate,
+                };
+                expr.visit(&mut refs);
+                (element_call, aggregate) = (refs.element_call, refs.aggregate);
+                let (outside, unreadable) = (refs.outside, refs.unreadable);
+                analysis.place(&collector.vars, site, outside);
+                if let (Some(id), false) = (site.id, unreadable.is_empty()) {
+                    analysis.unreadable.insert(id, unreadable);
                 }
             }
-            let mut find = FindElementCall(None);
-            graph_match.pattern.visit(&mut find);
-            if let Some(func) = find.0 {
+            if let Some(func) = element_call {
                 errors.push(element_call_outside_graph_table(func));
             }
             // Its variables are payloads, with no group bindings to aggregate.
-            let mut aggregates = FindAggregate::default();
-            graph_match.pattern.visit(&mut aggregates);
-            if aggregates.found {
+            if aggregate {
                 errors.push(AstTransformError::NotYetImplemented(
                     "aggregates in a WHERE clause of (g MATCH ...); write GRAPH_TABLE (g MATCH ... COLUMNS (...))".into(),
                 ));
             }
-            return if errors.is_empty() {
-                Ok(analysis)
-            } else {
-                Err(errors)
-            };
+            return finish(analysis, collector, errors);
         }
         (GraphForm::Match, Some(_)) => {
             errors.push(invalid(
@@ -337,8 +395,11 @@ pub fn analyze_graph_match(
     for site in &collector.wheres {
         let mut check = RefCheck::new(&collector, site, &mut analysis, &mut errors);
         site.expr.visit(&mut check);
+        let outside = check.outside;
+        analysis.place(&collector.vars, site, outside);
     }
     let all = WhereSite {
+        id: None,
         expr: None,
         scopes: vec![],
         locals: Locals::All,
@@ -362,7 +423,7 @@ pub fn analyze_graph_match(
         }
     }
     for (i, name) in analysis.columns.iter().enumerate() {
-        if let Some(earlier) = analysis.columns[..i].iter().find(|n| names_clash(n, name)) {
+        if let Some(earlier) = analysis.columns[..i].iter().find(|n| same_name(n, name)) {
             let names = if earlier.value == name.value {
                 format!("`{}`", name.value)
             } else {
@@ -374,11 +435,21 @@ pub fn analyze_graph_match(
         }
     }
 
-    if errors.is_empty() {
-        Ok(analysis)
-    } else {
-        Err(errors)
+    finish(analysis, collector, errors)
+}
+
+/// `analysis` with the variables of the pattern that `collector` found, or `errors`.
+fn finish(
+    mut analysis: GraphAnalysis,
+    collector: Collector<'_>,
+    errors: Vec<AstTransformError>,
+) -> Result<GraphAnalysis, Vec<AstTransformError>> {
+    if !errors.is_empty() {
+        return Err(errors);
     }
+    analysis.variables = collector.vars.into_iter().map(|d| d.var).collect();
+    analysis.paths = collector.paths;
+    Ok(analysis)
 }
 
 fn invalid(msg: impl Into<String>) -> AstTransformError {
@@ -427,52 +498,120 @@ fn argument_kind(arg: &Expr) -> String {
     }
 }
 
-/// Finds the first graph element function or predicate in a tree.
-struct FindElementCall<'ast>(Option<&'ast ast::GraphElementFn>);
-
-impl<'ast> Visitor<'ast> for FindElementCall<'ast> {
-    fn enter_graph_element_call(&mut self, call: &'ast ast::GraphElementCall) -> Traverse {
-        self.0.get_or_insert(&call.func);
-        Traverse::Continue
-    }
-}
-
-/// Finds an aggregate outside any subquery.
+/// The subqueries and other graph matches around the AST node that a walk of a WHERE or `COLUMNS`
+/// item is at. Names there have scopes of their own.
 #[derive(Default)]
-struct FindAggregate {
-    subqueries: u32,
-    found: bool,
+struct Nested {
+    /// How many subqueries. A name there may be one of its own, which only lowering can tell.
+    queries: u32,
+    /// The element and path variables of each graph match. The innermost declaration of a name is
+    /// the one it reads (§9.9 GR 4).
+    matches: Vec<(Vec<Declared>, Vec<GraphPathVariable>)>,
 }
 
-impl<'ast> Visitor<'ast> for FindAggregate {
-    fn enter_query(&mut self, _query: &'ast ast::Query) -> Traverse {
-        self.subqueries += 1;
-        Traverse::Continue
+impl Nested {
+    fn is_empty(&self) -> bool {
+        self.queries == 0 && self.matches.is_empty()
     }
 
-    fn exit_query(&mut self, _query: &'ast ast::Query) -> Traverse {
-        self.subqueries -= 1;
-        Traverse::Continue
-    }
-
-    fn enter_call_agg(&mut self, _call_agg: &'ast ast::CallAgg) -> Traverse {
-        self.found |= self.subqueries == 0;
-        Traverse::Continue
-    }
-}
-
-/// Whether reference `name` refers to a variable declared as `declared`: exactly if the
-/// reference is quoted, else ignoring case.
-fn refers_to(name: &SymbolPrimitive, declared: &str) -> bool {
-    match name.case {
-        CaseSensitivity::CaseSensitive => name.value == declared,
-        _ => unicase::eq(name.value.as_str(), declared),
+    /// Whether `name` reads a variable of a graph match in [`Self::matches`].
+    fn hides(&self, name: &SymbolPrimitive) -> bool {
+        self.matches.iter().any(|(vars, paths)| {
+            named(name, spellings(vars).chain(path_spellings(paths)))
+                .next()
+                .is_some()
+        })
     }
 }
 
-/// Whether two column names would be found by the same lookup: exactly equal when both are
-/// quoted, equal ignoring case otherwise (SQL §5.2, SQL/PGQ §7.1 SR 2)m)).
-fn names_clash(a: &SymbolPrimitive, b: &SymbolPrimitive) -> bool {
+/// The methods of a [`Visitor`] that keep its field `nested` up to date.
+macro_rules! track_nested {
+    () => {
+        fn enter_query(&mut self, _query: &'ast ast::Query) -> Traverse {
+            self.nested.queries += 1;
+            Traverse::Continue
+        }
+
+        fn exit_query(&mut self, _query: &'ast ast::Query) -> Traverse {
+            self.nested.queries -= 1;
+            Traverse::Continue
+        }
+
+        // Not as the match is entered: the graph before `MATCH` does not see the variables.
+        fn enter_graph_pattern(&mut self, pattern: &'ast ast::GraphPattern) -> Traverse {
+            let mut collector = Collector::default();
+            collector.pattern(pattern);
+            self.nested.matches.push((collector.vars, collector.paths));
+            Traverse::Continue
+        }
+
+        fn exit_graph_match(&mut self, _graph_match: &'ast ast::GraphMatch) -> Traverse {
+            self.nested.matches.pop();
+            Traverse::Continue
+        }
+    };
+}
+
+/// Finds the graph variable that a reference to `name` reads, where `spellings` gives the
+/// spellings of each variable: a quoted name exactly, another ignoring case. The result is its
+/// position.
+///
+/// # Errors
+/// `name` finds more than one variable, as `x` does after `("x") -> ("X")`.
+pub fn find_graph_name<'n>(
+    name: &'n SymbolPrimitive,
+    spellings: impl Iterator<Item = Spellings<'n>>,
+) -> Result<Option<usize>, AstTransformError> {
+    let mut found = spellings.enumerate().filter(|(_, s)| finds(name, s));
+    let Some((at, (first, _))) = found.next() else {
+        return Ok(None);
+    };
+    match found.next() {
+        None => Ok(Some(at)),
+        Some((_, (second, _))) => Err(ambiguous_name(name, first, second)),
+    }
+}
+
+/// The positions of the variables that a reference to `name` finds.
+fn named<'n>(
+    name: &'n SymbolPrimitive,
+    spellings: impl Iterator<Item = Spellings<'n>> + 'n,
+) -> impl Iterator<Item = usize> + 'n {
+    spellings
+        .enumerate()
+        .filter(|(_, spellings)| finds(name, spellings))
+        .map(|(i, _)| i)
+}
+
+/// Whether a reference to `name` finds the variable with these spellings.
+fn finds(name: &SymbolPrimitive, (first, others): &Spellings<'_>) -> bool {
+    let is = |s: &SymbolPrimitive| match name.case {
+        CaseSensitivity::CaseSensitive => name.value == s.value,
+        _ => unicase::eq(&name.value, &s.value),
+    };
+    is(first) || others.iter().any(is)
+}
+
+/// The error for an unquoted `name` that equals the names of two different variables.
+fn ambiguous_name(
+    name: &SymbolPrimitive,
+    first: &SymbolPrimitive,
+    second: &SymbolPrimitive,
+) -> AstTransformError {
+    let (name, first, second) = (&name.value, &first.value, &second.value);
+    invalid(format!(
+        "variable `{name}` can be `\"{first}\"` or `\"{second}\"`, which are different variables: put the one you mean in quotes"
+    ))
+}
+
+/// Whether two declarations in a graph pattern, or two columns, have one name: exactly equal when
+/// both are quoted, equal ignoring case otherwise (SQL §5.2, SQL/PGQ §7.1 SR 2)m)).
+///
+/// The rule is the same in either order, so a pattern means the same however its parts are
+/// ordered (SQL/PGQ §4.7.4). An unquoted name equals every spelling, as an unquoted name finds any
+/// `FROM` alias. SQL folds an unquoted name to upper case, so there `x` is `"X"` and not `"x"`;
+/// PartiQL folds no name.
+fn same_name(a: &SymbolPrimitive, b: &SymbolPrimitive) -> bool {
     match (&a.case, &b.case) {
         (CaseSensitivity::CaseSensitive, CaseSensitivity::CaseSensitive) => a.value == b.value,
         _ => unicase::eq(a.value.as_str(), b.value.as_str()),
@@ -594,28 +733,42 @@ struct Declared {
     quantified_in: Option<usize>,
 }
 
-/// The element variables a WHERE clause may reference.
-#[derive(Debug)]
-enum Locals {
-    All,
-    /// Only these variables. A reference to another one needs the optional feature this
-    /// describes, which is not supported yet.
-    Only(Vec<usize>, NonLocal),
+/// The name of each of `paths`, for [`find_graph_name`]. A path variable is declared once.
+fn path_spellings(paths: &[GraphPathVariable]) -> impl Iterator<Item = Spellings<'_>> {
+    paths.iter().map(|p| (&p.name, &[][..]))
 }
 
-/// The WHERE clauses whose references to variables declared outside them are an optional
-/// SQL/PGQ feature.
-#[derive(Debug, Clone, Copy)]
-enum NonLocal {
-    /// The WHERE of a node or edge pattern (feature G041).
-    Element,
-    /// The WHERE of a parenthesized path pattern (feature G051).
-    Parenthesized,
+/// The spellings of each of `vars`, for [`find_graph_name`].
+fn spellings(vars: &[Declared]) -> impl Iterator<Item = Spellings<'_>> {
+    vars.iter().map(|d| d.var.spellings())
+}
+
+/// The element variables declared where a WHERE clause is written.
+#[derive(Debug)]
+enum Locals {
+    /// The clause is outside the pattern, which declares every variable.
+    All,
+    /// The variable of a node or edge pattern, if it has one.
+    Element(Option<usize>),
+    /// The variables of a parenthesized path pattern.
+    Parenthesized(Vec<usize>),
+}
+
+impl Locals {
+    fn declare(&self, variable: usize) -> bool {
+        match self {
+            Locals::All => true,
+            Locals::Element(own) => *own == Some(variable),
+            Locals::Parenthesized(own) => own.contains(&variable),
+        }
+    }
 }
 
 /// A WHERE clause inside a pattern, with the quantifiers that enclose it.
 #[derive(Debug)]
 struct WhereSite<'a> {
+    /// The node or edge pattern, or the parenthesized path, that the WHERE belongs to.
+    id: Option<NodeId>,
     expr: Option<&'a Expr>,
     scopes: Vec<u32>,
     locals: Locals,
@@ -710,11 +863,7 @@ impl<'a> Collector<'a> {
             self.selective = false;
             let boundaries = prefix.is_selective().then(|| {
                 let named = |name: Option<&SymbolPrimitive>| {
-                    name.and_then(|name| {
-                        self.vars
-                            .iter()
-                            .position(|d| refers_to(name, &d.var.name.value))
-                    })
+                    name.and_then(|name| named(name, spellings(&self.vars)).next())
                 };
                 SelectiveInfo {
                     left: named(end_vertex(&path.node.path.node, false)),
@@ -748,6 +897,7 @@ impl<'a> Collector<'a> {
         self.selective_rules(pattern);
         if let Some(expr) = &pattern.where_clause {
             self.wheres.push(WhereSite {
+                id: None,
                 expr: Some(expr),
                 scopes: vec![],
                 locals: Locals::All,
@@ -807,14 +957,44 @@ impl<'a> Collector<'a> {
         }
     }
 
+    /// The earlier variable that a declaration of `name` declares again ([`same_name`]), with this
+    /// spelling added to it.
+    ///
+    /// Names that are equal ignoring case are one variable when one of them is unquoted, and then
+    /// two different quoted ones are an error, wherever they are.
+    fn declared_as(&mut self, name: &SymbolPrimitive) -> Option<usize> {
+        let mut same = (0..self.vars.len()).filter(|v| {
+            let var = &self.vars[*v].var;
+            var.find_spelling(|s| same_name(s, name)).is_some()
+        });
+        let idx = same.next()?;
+        let other = same.next();
+        let quoted = |s: &&SymbolPrimitive| s.case == CaseSensitivity::CaseSensitive;
+        let known = &self.vars[idx].var;
+        let different = match other {
+            // `name` is unquoted, and equals two quoted names.
+            Some(other) => Some((name, &known.name, &self.vars[other].var.name)),
+            // An unquoted name equals this one and an earlier quoted one.
+            None if quoted(&name) => {
+                let unquoted = known.find_spelling(|s| !quoted(s));
+                let earlier = known.find_spelling(|s| quoted(s) && s.value != name.value);
+                unquoted.zip(earlier).map(|(u, e)| (u, e, name))
+            }
+            None => None,
+        };
+        if let Some((name, first, second)) = different {
+            let error = ambiguous_name(name, first, second);
+            self.errors.push(error);
+        }
+        let known = &mut self.vars[idx].var;
+        if known.find_spelling(|s| *s == name).is_none() {
+            known.other_spellings.push(name.clone());
+        }
+        Some(idx)
+    }
+
     fn declare(&mut self, name: &SymbolPrimitive, kind: GraphElementKind) -> usize {
-        // A later declaration finds an earlier one as a reference would, so `(x) -> (X)` is
-        // one variable.
-        let idx = match self
-            .vars
-            .iter()
-            .position(|d| refers_to(name, &d.var.name.value))
-        {
+        let idx = match self.declared_as(name) {
             Some(idx) => {
                 // §10.6 SR 21c ii: a variable declared under a quantifier binds a list, so it
                 // cannot join another declaration of it in the same path pattern.
@@ -845,6 +1025,7 @@ impl<'a> Collector<'a> {
                 self.vars.push(Declared {
                     var: GraphVariable {
                         name: name.clone(),
+                        other_spellings: vec![],
                         kind,
                     },
                     quantifier: self.scopes.last().copied(),
@@ -871,6 +1052,7 @@ impl<'a> Collector<'a> {
 
     fn element(
         &mut self,
+        id: NodeId,
         variable: &Option<SymbolPrimitive>,
         kind: GraphElementKind,
         where_clause: &'a Option<Box<Expr>>,
@@ -878,9 +1060,10 @@ impl<'a> Collector<'a> {
         let idx = variable.as_ref().map(|v| self.declare(v, kind));
         if let Some(expr) = where_clause {
             self.wheres.push(WhereSite {
+                id: Some(id),
                 expr: Some(expr),
                 scopes: self.scopes.clone(),
-                locals: Locals::Only(idx.into_iter().collect(), NonLocal::Element),
+                locals: Locals::Element(idx),
                 path: Some(self.path),
             });
         }
@@ -986,19 +1169,22 @@ impl<'a> Collector<'a> {
                 let declared = self.declaring.pop().unwrap_or_default();
                 if let Some(expr) = &sub.node.where_clause {
                     self.wheres.push(WhereSite {
+                        id: Some(sub.id),
                         expr: Some(expr),
                         scopes: self.scopes.clone(),
-                        locals: Locals::Only(declared, NonLocal::Parenthesized),
+                        locals: Locals::Parenthesized(declared),
                         path: Some(self.path),
                     });
                 }
             }
             P::Node(node) => self.element(
+                node.id,
                 &node.node.variable,
                 GraphElementKind::Node,
                 &node.node.where_clause,
             ),
             P::Edge(edge) => self.element(
+                edge.id,
                 &edge.node.variable,
                 GraphElementKind::Edge,
                 &edge.node.where_clause,
@@ -1017,7 +1203,7 @@ fn outside_reference(
     prefixes: &[Option<String>],
     site: &WhereSite<'_>,
     variable: usize,
-) -> Option<AstTransformError> {
+) -> Option<String> {
     let path = site.path?;
     let prefix = prefixes.get(path)?.as_ref()?;
     let declared = &vars[variable];
@@ -1028,164 +1214,146 @@ fn outside_reference(
         Some(p) => format!("path pattern {}", p + 1),
         None => "another path pattern".to_string(),
     };
-    Some(invalid(format!(
+    Some(format!(
         "the {prefix} path pattern {} references `{}`, which {other} declares; a path pattern with a search prefix can reference only its own variables, so move the condition to the WHERE after the whole pattern",
         path + 1,
         declared.var.name.value
-    )))
+    ))
 }
 
-/// Finds references from a WHERE inside a selective path pattern of the `(g MATCH ...)` form to
-/// variables that other path patterns declare (§10.5 SR 8). That form checks no other rule of
-/// references.
-struct OutsideRefs<'s, 'a> {
+/// The error for a WHERE that reads the list of a variable declared outside it (§4.7.5).
+fn list_from_outside(name: &str) -> String {
+    format!(
+        "variable `{name}` is declared under a quantifier outside this WHERE, so it binds a list here, and a WHERE inside the pattern can read only single elements from outside; in GRAPH_TABLE, aggregate it in the WHERE after the whole pattern, such as `MAX({name}.id)`"
+    )
+}
+
+/// Reads one WHERE of the `(g MATCH ...)` form. There a WHERE may read any variable, or a whole
+/// payload, so few of the rules of [`RefCheck`] apply:
+///
+/// - It finds the variables read that are declared outside the WHERE, and those of them that §4.7.5
+///   and §10.5 SR 8 forbid.
+/// - It records where the WHERE reads a property of a variable that its own pattern declares, and
+///   that binds one element there: an engine may test a WHERE that reads only its own elements
+///   without evaluating it.
+/// - It finds element functions and aggregates, which this form does not have.
+struct MatchRefs<'s, 'a, 'ast> {
     collector: &'s Collector<'a>,
-    path: usize,
-    /// The ids of the AST nodes entered and not yet exited.
-    nodes: Vec<NodeId>,
-    /// `VarRef`s that are attribute names in a path step (`b` in `a.b`), not variables.
-    attribute_names: HashSet<NodeId>,
-    errors: &'s mut Vec<AstTransformError>,
-}
-
-impl<'ast> Visitor<'ast> for OutsideRefs<'_, '_> {
-    fn enter_ast_node(&mut self, id: NodeId) -> Traverse {
-        self.nodes.push(id);
-        Traverse::Continue
-    }
-
-    fn exit_ast_node(&mut self, _id: NodeId) -> Traverse {
-        self.nodes.pop();
-        Traverse::Continue
-    }
-
-    fn enter_path(&mut self, path: &'ast ast::Path) -> Traverse {
-        for step in &path.steps {
-            if let PathStep::PathProject(step) = step {
-                if let Expr::VarRef(var) = &*step.index {
-                    self.attribute_names.insert(var.id);
-                }
-            }
-        }
-        Traverse::Continue
-    }
-
-    fn enter_var_ref(&mut self, var_ref: &'ast ast::VarRef) -> Traverse {
-        if self
-            .nodes
-            .last()
-            .is_some_and(|id| self.attribute_names.contains(id))
-        {
-            return Traverse::Continue;
-        }
-        let Some(variable) = self
-            .collector
-            .vars
-            .iter()
-            .position(|d| refers_to(&var_ref.name, &d.var.name.value))
-        else {
-            return Traverse::Continue;
-        };
-        let site = WhereSite {
-            expr: None,
-            scopes: vec![],
-            locals: Locals::All,
-            path: Some(self.path),
-        };
-        if let Some(error) = outside_reference(
-            &self.collector.vars,
-            &self.collector.prefixes,
-            &site,
-            variable,
-        ) {
-            self.errors.push(error);
-        }
-        Traverse::Continue
-    }
-}
-
-/// The `VarRef` at the root of `path`, when the first step of the path names a property.
-fn property_root(path: &ast::Path) -> Option<NodeId> {
-    match (&*path.root, path.steps.first()) {
-        (Expr::VarRef(root), Some(step)) if key_name(step).is_some() => Some(root.id),
-        _ => None,
-    }
-}
-
-/// Records where a WHERE of the `(g MATCH ...)` form reads a property of a variable that the
-/// pattern of the WHERE declares, and that binds one element there. In this form a WHERE may also
-/// read other variables, or a whole payload, and those references are not recorded: an engine may
-/// test a WHERE that reads only its own elements without evaluating it.
-struct OwnRefs<'s, 'a> {
-    vars: &'s [Declared],
     site: &'s WhereSite<'a>,
     references: &'s mut HashMap<NodeId, ElementReference>,
-    /// The ids of the AST nodes entered and not yet exited.
-    nodes: Vec<NodeId>,
-    /// `VarRef`s that are the root of a property reference.
-    property_roots: HashSet<NodeId>,
-    /// How many subqueries and other graph matches are around the current AST node. Their names have
-    /// scopes of their own.
-    nested: u32,
+    errors: &'s mut Vec<AstTransformError>,
+    /// The id of the AST node entered last.
+    node: Option<NodeId>,
+    /// The attribute name of the path step entered last ([`attribute_name`]).
+    attribute_name: Option<NodeId>,
+    /// The root of the path entered last ([`property_root`]).
+    property_root: Option<NodeId>,
+    nested: Nested,
+    /// The variables read that are declared outside the WHERE.
+    outside: Vec<usize>,
+    /// Those that a subquery may not read ([`GraphAnalysis::unreadable`]).
+    unreadable: Vec<(usize, String)>,
+    /// The first element function outside any other graph match, in any WHERE.
+    element_call: Option<&'ast ast::GraphElementFn>,
+    /// Whether any WHERE has an aggregate outside any subquery and other graph match.
+    aggregate: bool,
 }
 
-impl<'ast> Visitor<'ast> for OwnRefs<'_, '_> {
+impl MatchRefs<'_, '_, '_> {
+    /// Adds a reference to `variable`, which is declared outside the WHERE.
+    fn add_outside(&mut self, variable: usize) {
+        let vars = &self.collector.vars;
+        let declared = &vars[variable];
+        let is_list = self.site.degree(declared) != Degree::Singleton;
+        let error = outside_reference(vars, &self.collector.prefixes, self.site, variable)
+            .or_else(|| is_list.then(|| list_from_outside(&declared.var.name.value)));
+        match error {
+            None if self.outside.contains(&variable) => {}
+            None => self.outside.push(variable),
+            Some(error) if self.nested.queries == 0 => self.errors.push(invalid(error)),
+            Some(_) if self.unreadable.iter().any(|(v, _)| *v == variable) => {}
+            Some(error) => self.unreadable.push((variable, error)),
+        }
+    }
+}
+
+impl<'ast> Visitor<'ast> for MatchRefs<'_, '_, 'ast> {
+    track_nested!();
+
     fn enter_ast_node(&mut self, id: NodeId) -> Traverse {
-        self.nodes.push(id);
-        Traverse::Continue
-    }
-
-    fn exit_ast_node(&mut self, _id: NodeId) -> Traverse {
-        self.nodes.pop();
-        Traverse::Continue
-    }
-
-    fn enter_query(&mut self, _query: &'ast ast::Query) -> Traverse {
-        self.nested += 1;
-        Traverse::Continue
-    }
-
-    fn exit_query(&mut self, _query: &'ast ast::Query) -> Traverse {
-        self.nested -= 1;
-        Traverse::Continue
-    }
-
-    fn enter_graph_match(&mut self, _graph_match: &'ast ast::GraphMatch) -> Traverse {
-        self.nested += 1;
-        Traverse::Continue
-    }
-
-    fn exit_graph_match(&mut self, _graph_match: &'ast ast::GraphMatch) -> Traverse {
-        self.nested -= 1;
+        self.node = Some(id);
         Traverse::Continue
     }
 
     fn enter_path(&mut self, path: &'ast ast::Path) -> Traverse {
-        self.property_roots.extend(property_root(path));
+        self.property_root = property_root(path);
+        Traverse::Continue
+    }
+
+    fn enter_path_step(&mut self, step: &'ast PathStep) -> Traverse {
+        self.attribute_name = attribute_name(step);
         Traverse::Continue
     }
 
     fn enter_var_ref(&mut self, var_ref: &'ast ast::VarRef) -> Traverse {
-        let Some(&id) = self.nodes.last() else {
+        let Some(id) = self.node else {
             return Traverse::Continue;
         };
-        if self.nested > 0 || !self.property_roots.contains(&id) {
+        if self.attribute_name == Some(id) || self.nested.hides(&var_ref.name) {
             return Traverse::Continue;
         }
-        let mut named = (0..self.vars.len())
-            .filter(|v| refers_to(&var_ref.name, &self.vars[*v].var.name.value));
-        if let (Some(variable), None) = (named.next(), named.next()) {
-            let own = match &self.site.locals {
-                Locals::All => true,
-                Locals::Only(locals, _) => locals.contains(&variable),
-            };
-            let degree = self.site.degree(&self.vars[variable]);
-            if own && degree == Degree::Singleton {
+        let collector = self.collector;
+        let found = || named(&var_ref.name, spellings(&collector.vars));
+        if self.nested.queries == 0 && found().nth(1).is_some() {
+            // Lowering the name reports that it is ambiguous.
+            return Traverse::Continue;
+        }
+        for variable in found() {
+            let degree = self.site.degree(&collector.vars[variable]);
+            if !self.site.locals.declare(variable) {
+                self.add_outside(variable);
+            } else if self.nested.is_empty()
+                && self.property_root == Some(id)
+                && degree == Degree::Singleton
+            {
                 self.references
                     .insert(id, ElementReference { variable, degree });
             }
         }
         Traverse::Continue
+    }
+
+    fn enter_graph_element_call(&mut self, call: &'ast ast::GraphElementCall) -> Traverse {
+        if self.nested.matches.is_empty() {
+            self.element_call.get_or_insert(&call.func);
+        }
+        Traverse::Continue
+    }
+
+    fn enter_call_agg(&mut self, _call_agg: &'ast ast::CallAgg) -> Traverse {
+        self.aggregate |= self.nested.is_empty();
+        Traverse::Continue
+    }
+}
+
+/// The `VarRef` that is the name in a path step `.name`, which is no variable. A visitor enters it
+/// right after the step.
+fn attribute_name(step: &PathStep) -> Option<NodeId> {
+    match step {
+        PathStep::PathProject(step) => match &*step.index {
+            Expr::VarRef(var) => Some(var.id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The `VarRef` at the root of `path`, when the first step of the path names a property. A visitor
+/// enters it right after the path.
+fn property_root(path: &ast::Path) -> Option<NodeId> {
+    match (&*path.root, path.steps.first()) {
+        (Expr::VarRef(root), Some(step)) if key_name(step).is_some() => Some(root.id),
+        _ => None,
     }
 }
 
@@ -1201,12 +1369,12 @@ struct RefCheck<'s, 'a> {
     site: &'s WhereSite<'a>,
     analysis: &'s mut GraphAnalysis,
     errors: &'s mut Vec<AstTransformError>,
-    /// The ids of the AST nodes entered and not yet exited.
-    nodes: Vec<NodeId>,
-    /// `VarRef`s that are attribute names in a path step (`b` in `a.b`), not variables.
-    attribute_names: HashSet<NodeId>,
-    /// `VarRef`s that are the root of a property reference.
-    property_roots: HashSet<NodeId>,
+    /// The id of the AST node entered last.
+    node: Option<NodeId>,
+    /// The attribute name of the path step entered last ([`attribute_name`]).
+    attribute_name: Option<NodeId>,
+    /// The root of the path entered last ([`property_root`]).
+    property_root: Option<NodeId>,
     /// `VarRef`s that are arguments of an element function, with their position from 1 and
     /// the function's name.
     element_args: HashMap<NodeId, (usize, &'static str)>,
@@ -1214,10 +1382,12 @@ struct RefCheck<'s, 'a> {
     path_args: HashSet<NodeId>,
     /// `VarRef`s whose error a function call already reported.
     reported: HashSet<NodeId>,
-    subqueries: u32,
+    nested: Nested,
     /// The aggregates entered and not yet exited, outside subqueries: each with its node id and
     /// the group variables its argument references.
     aggregates: Vec<(Option<NodeId>, Vec<usize>)>,
+    /// The variables referenced that are declared outside the clause.
+    outside: Vec<usize>,
 }
 
 impl<'s, 'a> RefCheck<'s, 'a> {
@@ -1235,27 +1405,24 @@ impl<'s, 'a> RefCheck<'s, 'a> {
             site,
             analysis,
             errors,
-            nodes: vec![],
-            attribute_names: HashSet::new(),
-            property_roots: HashSet::new(),
+            node: None,
+            attribute_name: None,
+            property_root: None,
             element_args: HashMap::new(),
             path_args: HashSet::new(),
             reported: HashSet::new(),
-            subqueries: 0,
+            nested: Nested::default(),
             aggregates: vec![],
+            outside: vec![],
         }
     }
 
     fn lookup(&self, name: &SymbolPrimitive) -> Option<usize> {
-        self.vars
-            .iter()
-            .position(|d| refers_to(name, &d.var.name.value))
+        named(name, spellings(self.vars)).next()
     }
 
     fn lookup_path(&self, name: &SymbolPrimitive) -> Option<usize> {
-        self.paths
-            .iter()
-            .position(|p| refers_to(name, &p.name.value))
+        named(name, path_spellings(self.paths)).next()
     }
 
     /// Marks the variable an argument names, bare or as the root of a path such as `p.x`, as
@@ -1297,34 +1464,35 @@ impl<'s, 'a> RefCheck<'s, 'a> {
 
 impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
     fn enter_ast_node(&mut self, id: NodeId) -> Traverse {
-        self.nodes.push(id);
-        Traverse::Continue
-    }
-
-    fn exit_ast_node(&mut self, _id: NodeId) -> Traverse {
-        self.nodes.pop();
+        self.node = Some(id);
         Traverse::Continue
     }
 
     fn enter_path(&mut self, path: &'ast ast::Path) -> Traverse {
-        for step in &path.steps {
-            if let PathStep::PathProject(step) = step {
-                if let Expr::VarRef(var) = &*step.index {
-                    self.attribute_names.insert(var.id);
-                }
-            }
-        }
         // The positions where an element variable may appear: the root of a path whose first
         // step names a property. Further kinds (such as function arguments) can be added here.
-        self.property_roots.extend(property_root(path));
+        self.property_root = property_root(path);
+        Traverse::Continue
+    }
+
+    fn enter_path_step(&mut self, step: &'ast PathStep) -> Traverse {
+        self.attribute_name = attribute_name(step);
         Traverse::Continue
     }
 
     fn enter_var_ref(&mut self, var_ref: &'ast ast::VarRef) -> Traverse {
-        let Some(&id) = self.nodes.last() else {
+        let Some(id) = self.node else {
             return Traverse::Continue;
         };
-        if self.attribute_names.contains(&id) || self.reported.contains(&id) {
+        if self.attribute_name == Some(id)
+            || self.reported.contains(&id)
+            || self.nested.hides(&var_ref.name)
+        {
+            return Traverse::Continue;
+        }
+        let all = spellings(self.vars).chain(path_spellings(self.paths));
+        if let Err(error) = find_graph_name(&var_ref.name, all) {
+            self.errors.push(error);
             return Traverse::Continue;
         }
         if let Some(path) = self.lookup_path(&var_ref.name) {
@@ -1338,7 +1506,7 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
                 self.errors.push(invalid(format!(
                     "path variable `{name}` can only be used as the argument of PATH_LENGTH, such as `PATH_LENGTH({name})`"
                 )));
-            } else if self.subqueries > 0 {
+            } else if self.nested.queries > 0 {
                 self.errors.push(AstTransformError::NotYetImplemented(
                     "path variables in a subquery".into(),
                 ));
@@ -1352,32 +1520,29 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
         };
         let name = &self.vars[variable].var.name.value;
         let element_arg = self.element_args.get(&id).copied();
-        if !self.property_roots.contains(&id) && element_arg.is_none() {
+        if self.property_root != Some(id) && element_arg.is_none() {
             self.errors.push(invalid(format!(
                 "element variable `{name}` can only be used in a property reference, such as `{name}.name`, or in an element function, such as `ELEMENT_ID({name})`"
             )));
             return Traverse::Continue;
         }
-        if self.subqueries > 0 {
+        if self.nested.queries > 0 {
             self.errors.push(AstTransformError::NotYetImplemented(
                 "element variables in a subquery".into(),
             ));
             return Traverse::Continue;
         }
         if let Some(error) = outside_reference(self.vars, self.prefixes, self.site, variable) {
-            self.errors.push(error);
+            self.errors.push(invalid(error));
             return Traverse::Continue;
         }
-        if let Locals::Only(locals, non_local) = &self.site.locals {
-            if !locals.contains(&variable) {
-                let (clause, feature) = match non_local {
-                    NonLocal::Element => ("an element pattern", "G041"),
-                    NonLocal::Parenthesized => ("a parenthesized path pattern", "G051"),
-                };
-                self.errors.push(AstTransformError::NotYetImplemented(format!(
-                    "a WHERE clause of {clause} that references a variable declared outside it, here `{name}` (SQL/PGQ feature {feature}); move the condition to the WHERE after the whole pattern"
-                )));
+        if !self.site.locals.declare(variable) {
+            if self.degree(variable) == Degree::Group {
+                self.errors.push(invalid(list_from_outside(name)));
                 return Traverse::Continue;
+            }
+            if !self.outside.contains(&variable) {
+                self.outside.push(variable);
             }
         }
         let degree = self.degree(variable);
@@ -1402,8 +1567,7 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
             // §6.3 SR 2c: the list must be effectively bounded where it is aggregated. Only
             // MATCH DIFFERENT EDGES allows an unbounded quantifier outside a restrictive path
             // mode, and inside a parenthesized path its list has no bound (§10.6 SR 21e iii).
-            let parenthesized =
-                matches!(self.site.locals, Locals::Only(_, NonLocal::Parenthesized));
+            let parenthesized = matches!(self.site.locals, Locals::Parenthesized(_));
             let unbounded = self.vars[variable]
                 .scopes
                 .iter()
@@ -1422,6 +1586,10 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
     }
 
     fn enter_graph_element_call(&mut self, call: &'ast ast::GraphElementCall) -> Traverse {
+        // The analysis of the other graph match checks its calls.
+        if !self.nested.matches.is_empty() {
+            return Traverse::Continue;
+        }
         let func = call.func.name();
         // §6.10, §10.11: PATH_LENGTH takes a path variable.
         if call.func == ast::GraphElementFn::PathLength {
@@ -1490,18 +1658,10 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
         Traverse::Continue
     }
 
-    fn enter_query(&mut self, _query: &'ast ast::Query) -> Traverse {
-        self.subqueries += 1;
-        Traverse::Continue
-    }
-
-    fn exit_query(&mut self, _query: &'ast ast::Query) -> Traverse {
-        self.subqueries -= 1;
-        Traverse::Continue
-    }
+    track_nested!();
 
     fn enter_call_agg(&mut self, _call_agg: &'ast ast::CallAgg) -> Traverse {
-        if self.subqueries > 0 {
+        if !self.nested.is_empty() {
             return Traverse::Continue;
         }
         if !self.aggregates.is_empty() {
@@ -1509,13 +1669,12 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
                 "an aggregate in a graph pattern cannot contain another aggregate",
             ));
         }
-        let id = self.nodes.last().copied();
-        self.aggregates.push((id, vec![]));
+        self.aggregates.push((self.node, vec![]));
         Traverse::Continue
     }
 
     fn exit_call_agg(&mut self, _call_agg: &'ast ast::CallAgg) -> Traverse {
-        if self.subqueries > 0 {
+        if !self.nested.is_empty() {
             return Traverse::Continue;
         }
         let Some((id, group)) = self.aggregates.pop() else {
@@ -1696,11 +1855,8 @@ mod tests {
             "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS (ELEMENT_ID(x) || x AS v))",
             E2_X,
         );
-        // Locality and subqueries keep their errors.
-        fails_with(
-            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e WHERE SAME(a, e)]-> (b) COLUMNS (a.x AS x))",
-            "Not yet implemented: a WHERE clause of an element pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G041); move the condition to the WHERE after the whole pattern",
-        );
+        gt_ok("(a) -[e WHERE SAME(a, e)]-> (b)");
+        // Subqueries keep their error.
         fails_with(
             "SELECT 1 FROM GRAPH_TABLE (g MATCH (x) COLUMNS ((SELECT VALUE ELEMENT_ID(x) FROM <<1>>) AS c))",
             "Not yet implemented: element variables in a subquery",
@@ -2087,7 +2243,11 @@ mod tests {
             vec!["x"]
         );
         assert_eq!(
-            names(r#"SELECT 1 FROM GRAPH_TABLE (g MATCH (x) -> ("X") COLUMNS (x.a AS a))"#),
+            names(r#"SELECT 1 FROM GRAPH_TABLE (g MATCH (x) -> ("X") COLUMNS ("X".a AS a))"#),
+            vec!["x"]
+        );
+        assert_eq!(
+            names(r#"SELECT 1 FROM GRAPH_TABLE (g MATCH ("x") -> ("X") COLUMNS ("X".a AS a))"#),
             vec!["x", "X"]
         );
     }
@@ -2114,6 +2274,9 @@ mod tests {
         .expect("ok");
         let references: Vec<_> = own.references.values().map(|r| r.variable).collect();
         assert_eq!(references, vec![0]);
+        // The three `x` that a path starts with, also in a step of another, but not the name `.x`
+        let nested = analyze("(g MATCH (x WHERE x.a[x.b].x = x.c))", GraphForm::Match).expect("ok");
+        assert_eq!(nested.references.len(), 3);
         // The WHERE of a path reads its own variables, and `e` only inside its quantifier.
         let path = analyze(
             "(g MATCH (x) (-[e]-> () WHERE e.a = 1 AND x.a = 1){1,2} (y) WHERE y.a = 1 AND e.a = 1 AND x = 1)",
@@ -2127,13 +2290,54 @@ mod tests {
 
     #[test]
     fn non_local_predicates() {
-        fails_with(
-            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e WHERE e.x = a.x]-> (b) COLUMNS (e.x AS x))",
-            "Not yet implemented: a WHERE clause of an element pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G041); move the condition to the WHERE after the whole pattern",
-        );
-        fails_with(
-            "SELECT 1 FROM GRAPH_TABLE (g MATCH (a) ((b) -> (c) WHERE b.x = a.x) COLUMNS (b.x AS x))",
-            "Not yet implemented: a WHERE clause of a parenthesized path pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G051); move the condition to the WHERE after the whole pattern",
+        // Where the WHERE of each pattern goes, in both forms
+        for (pattern, expected) in [
+            ("(a) -[k WHERE k.x > 1]-> (b)", None),
+            ("(a) -[k WHERE k.x > a.x]-> (b)", Some(WherePlace::Path)),
+            ("(a WHERE a.x > b.x) -[k]-> (b)", Some(WherePlace::Path)),
+            (
+                "((a) -[k]-> (b) WHERE k.x > c.x) -> (c)",
+                Some(WherePlace::Path),
+            ),
+            ("(a WHERE a.x > b.x), (b)", Some(WherePlace::Pattern)),
+            // `b` joins both path patterns, so the second one declares it too
+            (
+                "(a) -> (b), (c WHERE c.x > b.x) -> (b)",
+                Some(WherePlace::Path),
+            ),
+            (
+                "((x) -> (y WHERE y.x > x.x)){1,2}",
+                Some(WherePlace::Repetition(vec![])),
+            ),
+            (
+                "(a) ((x) -> (y WHERE y.x > x.x + a.x)){1,2}",
+                Some(WherePlace::Repetition(vec![0])),
+            ),
+            (
+                "(a) -[k WHERE k.x > b.x]->{1,2} (b)",
+                Some(WherePlace::Repetition(vec![2])),
+            ),
+            (
+                "(a) ((x) -[k WHERE k.x > x.x]->{1,2} (y)){1,2} (b)",
+                Some(WherePlace::Repetition(vec![1])),
+            ),
+        ] {
+            for query in [
+                format!("SELECT 1 FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS (1 AS c))"),
+                format!("SELECT * FROM (g MATCH {pattern})"),
+            ] {
+                let form = match query.contains("COLUMNS") {
+                    true => GraphForm::GraphTable,
+                    false => GraphForm::Match,
+                };
+                let analysis = analyze(&query, form).expect(&query);
+                let places: Vec<_> = analysis.where_places.into_values().collect();
+                assert_eq!(places, Vec::from_iter(expected.clone()), "{query}");
+            }
+        }
+        in_both_forms(
+            "(a) -[e]->{1,2} () -[f WHERE f.x > e.x]-> (b)",
+            "variable `e` is declared under a quantifier outside this WHERE, so it binds a list here, and a WHERE inside the pattern can read only single elements from outside; in GRAPH_TABLE, aggregate it in the WHERE after the whole pattern, such as `MAX(e.id)`",
         );
         // The WHERE after the pattern sees every variable, and names the pattern does not
         // declare are left to name resolution.
@@ -2493,10 +2697,7 @@ mod tests {
         gt_ok("ANY SHORTEST ((a) -[e]->* (b) WHERE a.x = b.x), (b) -> (c) WHERE a.x = c.x");
         table("SELECT 1 FROM t, GRAPH_TABLE (g MATCH ANY SHORTEST (a WHERE a.x = t.x) ->* (b) COLUMNS (1 AS c))")
             .expect("an outer variable");
-        // A reference to an own variable outside the element keeps G041.
-        fails_with(
-            "SELECT 1 FROM GRAPH_TABLE (g MATCH ANY SHORTEST (a) -> (b WHERE b.x = a.x) COLUMNS (1 AS c))",
-            "Not yet implemented: a WHERE clause of an element pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G041); move the condition to the WHERE after the whole pattern",
-        );
+        // So is an own variable declared outside the element.
+        gt_ok("ANY SHORTEST (a) -> (b WHERE b.x = a.x)");
     }
 }

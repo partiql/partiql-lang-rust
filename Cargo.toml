@@ -55,5 +55,6 @@ insta.opt-level = 3
 similar.opt-level = 3
 
 [profile.bench]
-debug = true
+# Enough for a profiler to name functions and lines. Full debug info doubles the memory of each link.
+debug = "line-tables-only"
 lto = true

@@ -18,6 +18,7 @@ use partiql_value::{BindingsName, GNodeId, Value};
 use rustc_hash::FxHashMap;
 #[cfg(any(test, feature = "test-support"))]
 use std::cell::Cell;
+use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
 use unicase::UniCase;
@@ -151,13 +152,14 @@ impl Hash for SeedRead {
 }
 
 /// The nodes of one graph by the value one read gives.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SeedIndex {
     /// The kind of every value read, or `None` when every read gave NULL or MISSING.
     kind: Option<KeyKind>,
+    /// Each list is in node order, and none is empty.
     nodes: FxHashMap<SeedKey, Vec<GNodeId>>,
-    /// About how much heap memory it holds. An index never changes, so this is counted once.
-    bytes: usize,
+    /// About how much heap memory the keys and the lists hold.
+    entry_bytes: usize,
 }
 
 /// What an allocator adds to each allocation, in bytes. No graph we measured on macOS took more,
@@ -176,17 +178,65 @@ pub fn allocated_bytes(bytes: usize) -> usize {
 }
 
 impl SeedIndex {
-    fn count_bytes(&self) -> usize {
+    /// About how much heap memory it holds.
+    fn bytes(&self) -> usize {
         // A hash table has a power of two of slots, each an entry and a byte, at most 7/8 full
         let slots = (self.nodes.capacity() * 8).div_ceil(7).next_power_of_two();
-        let entries = self.nodes.iter().map(|(key, nodes)| {
-            let key = match key {
-                SeedKey::Int(_) => 0,
-                SeedKey::Str(s) => allocated_bytes(s.capacity()),
+        slots * (size_of::<(SeedKey, Vec<GNodeId>)>() + 1) + self.entry_bytes
+    }
+
+    fn bytes_of(key: &SeedKey, nodes: &Vec<GNodeId>) -> usize {
+        let key = match key {
+            SeedKey::Int(_) => 0,
+            SeedKey::Str(s) => allocated_bytes(s.capacity()),
+        };
+        key + allocated_bytes(nodes.capacity() * size_of::<GNodeId>())
+    }
+
+    /// Takes the nodes of `gone` out, where each list is in node order.
+    fn take_out(&mut self, gone: FxHashMap<SeedKey, Vec<GNodeId>>) {
+        for (key, gone) in gone {
+            let Entry::Occupied(mut entry) = self.nodes.entry(key) else {
+                continue;
             };
-            key + allocated_bytes(nodes.capacity() * size_of::<GNodeId>())
-        });
-        slots * (size_of::<(SeedKey, Vec<GNodeId>)>() + 1) + entries.sum::<usize>()
+            let mut gone = gone.into_iter().peekable();
+            let nodes = entry.get_mut();
+            nodes.retain(|node| {
+                while gone.next_if(|gone| gone.index() < node.index()).is_some() {}
+                gone.next_if_eq(node).is_none()
+            });
+            if nodes.is_empty() {
+                let (key, nodes) = entry.remove_entry();
+                self.entry_bytes -= Self::bytes_of(&key, &nodes);
+            }
+        }
+        if self.nodes.is_empty() {
+            self.kind = None;
+        }
+    }
+
+    /// Adds the nodes of `new`. False if that makes values of both kinds.
+    fn put_in(&mut self, new: FxHashMap<SeedKey, Vec<GNodeId>>) -> bool {
+        for (key, new) in new {
+            if *self.kind.get_or_insert(key.kind()) != key.kind() {
+                return false;
+            }
+            match self.nodes.entry(key) {
+                Entry::Vacant(entry) => {
+                    self.entry_bytes += Self::bytes_of(entry.key(), &new);
+                    entry.insert(new);
+                }
+                Entry::Occupied(mut entry) => {
+                    self.entry_bytes -= Self::bytes_of(entry.key(), entry.get());
+                    let nodes = entry.get_mut();
+                    nodes.extend(new);
+                    // Two sorted runs, which this merges
+                    nodes.sort_by_key(|node| node.index());
+                    self.entry_bytes += Self::bytes_of(entry.key(), entry.get());
+                }
+            }
+        }
+        true
     }
 
     /// The nodes whose read equals `key`, in node order, or `None` when the index does not
@@ -211,7 +261,7 @@ impl SeedIndex {
         let mut index = SeedIndex {
             kind: None,
             nodes: FxHashMap::default(),
-            bytes: 0,
+            entry_bytes: 0,
         };
         for node in nodes {
             match read_node(node) {
@@ -226,7 +276,8 @@ impl SeedIndex {
                 SeedValue::Missing | SeedValue::Inexact => return None,
             }
         }
-        index.bytes = index.count_bytes();
+        let entries = index.nodes.iter();
+        index.entry_bytes = entries.map(|(key, nodes)| Self::bytes_of(key, nodes)).sum();
         Some(index)
     }
 }
@@ -243,7 +294,8 @@ pub const MAX_SEED_NAME_SIZE: usize = 1024;
 /// The seed indexes of one graph value, by mode and read. They are kept with the graph value
 /// ([`SimpleGraph::derived`]), so each index is built at most once per graph value, read and
 /// mode, and every plan over the value shares it. A graph never changes, and a read is
-/// evaluated with only the head bound, so an index does not depend on the plan that built it.
+/// evaluated with only the head bound, so an index does not depend on the plan that built it. A
+/// graph made of this one can take the indexes over ([`SeedEdits`]).
 ///
 /// The first head that asks for a read over a graph gets no index and scans, and the second
 /// builds it. Building costs about one scan, so a graph that is matched once pays nothing
@@ -289,7 +341,7 @@ impl SeedIndexes {
         let slots = slots.permissive.values().chain(slots.strict.values());
         slots
             .map(|slot| match slot {
-                SeedSlot::Built(Some(index)) => index.bytes,
+                SeedSlot::Built(Some(index)) => index.bytes(),
                 SeedSlot::Built(None) | SeedSlot::Asked => 0,
             })
             .sum()
@@ -329,6 +381,126 @@ impl SeedIndexes {
             .of(strict)
             .insert(read.clone(), SeedSlot::Built(index.clone()));
         SeedAnswer::Final(index)
+    }
+}
+
+/// The indexes of a graph, on their way to a graph with some other nodes. It has those of permissive
+/// mode, in which a read depends on the node's payload alone.
+#[derive(Debug, Default)]
+pub struct SeedEdits(Vec<SeedEdit>);
+
+/// One read of [`SeedEdits`].
+#[derive(Debug)]
+struct SeedEdit {
+    read: SeedRead,
+    /// `None` if the next ask builds it: it was only asked for, or it was not exact, which can be
+    /// other now.
+    index: Option<Arc<SeedIndex>>,
+    /// The nodes to take out and then to put in, by their values.
+    gone: FxHashMap<SeedKey, Vec<GNodeId>>,
+    new: FxHashMap<SeedKey, Vec<GNodeId>>,
+}
+
+impl SeedEdit {
+    /// Makes the changes. The next ask builds an index that is not exact after them, since another
+    /// change can make it exact again.
+    fn settle(&mut self) {
+        let gone = std::mem::take(&mut self.gone);
+        let new = std::mem::take(&mut self.new);
+        if gone.is_empty() && new.is_empty() {
+            return;
+        }
+        if let Some(index) = self.index.as_mut().map(Arc::make_mut) {
+            index.take_out(gone);
+            if !index.put_in(new) {
+                self.index = None;
+            }
+        }
+    }
+}
+
+impl SeedEdits {
+    /// The indexes of `graph`. They are copied only if `graph` is still there when they change.
+    pub fn new<G: NodePayloads + ?Sized>(graph: &G) -> Self {
+        let indexes = graph.derived::<SeedIndexes>();
+        let slots = indexes.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let edit = |(read, slot): (&SeedRead, &SeedSlot)| SeedEdit {
+            read: read.clone(),
+            index: match (read, slot) {
+                (SeedRead::Property(_), SeedSlot::Built(index)) => index.clone(),
+                // An id is not in the payload
+                (SeedRead::ElementId, _) | (_, SeedSlot::Asked) => None,
+            },
+            gone: FxHashMap::default(),
+            new: FxHashMap::default(),
+        };
+        SeedEdits(slots.permissive.iter().map(edit).collect())
+    }
+
+    /// Whether there is an index to change.
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|edit| edit.index.is_none())
+    }
+
+    /// `node` is gone or changes. `value` gives what a read of a property gave there. Until
+    /// [`Self::settle`], each node comes after the ones before it.
+    pub fn take_out(&mut self, node: GNodeId, value: impl Fn(&BindingsName<'static>) -> SeedValue) {
+        for edit in self.0.iter_mut().filter(|edit| edit.index.is_some()) {
+            if let SeedRead::Property(name) = &edit.read {
+                if let SeedValue::Key(key) = value(name) {
+                    edit.gone.entry(key).or_default().push(node);
+                }
+            }
+        }
+    }
+
+    /// `node` is new, or has changed. `value` gives what a read of a property gives there. Nodes come
+    /// in order, as in [`Self::take_out`].
+    pub fn put_in(&mut self, node: GNodeId, value: impl Fn(&BindingsName<'static>) -> SeedValue) {
+        for edit in self.0.iter_mut().filter(|edit| edit.index.is_some()) {
+            if let SeedRead::Property(name) = &edit.read {
+                match value(name) {
+                    SeedValue::Key(key) => edit.new.entry(key).or_default().push(node),
+                    SeedValue::Null | SeedValue::Missing => {}
+                    SeedValue::Inexact => edit.index = None,
+                }
+            }
+        }
+    }
+
+    /// Makes the changes so far, so that other nodes can come next.
+    pub fn settle(&mut self) {
+        self.0.iter_mut().for_each(SeedEdit::settle);
+    }
+
+    /// Each node moves to `place`, which keeps their order.
+    pub fn shift(&mut self, place: impl Fn(GNodeId) -> GNodeId) {
+        self.settle();
+        let indexes = self.0.iter_mut().filter_map(|edit| edit.index.as_mut());
+        for index in indexes.map(Arc::make_mut) {
+            for node in index.nodes.values_mut().flatten() {
+                *node = place(*node);
+            }
+        }
+    }
+
+    /// The indexes of the new graph.
+    pub fn finish(mut self) -> SeedIndexes {
+        self.settle();
+        let slot = |edit: SeedEdit| {
+            let slot = match edit.index {
+                Some(index) => SeedSlot::Built(Some(index)),
+                None => SeedSlot::Asked,
+            };
+            (edit.read, slot)
+        };
+        let slots = ModeSlots {
+            permissive: self.0.into_iter().map(slot).collect(),
+            strict: FxHashMap::default(),
+        };
+        SeedIndexes {
+            slots: Mutex::new(slots),
+        }
     }
 }
 

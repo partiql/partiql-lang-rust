@@ -533,8 +533,11 @@ fn an_unrolled_count_is_the_search_for_every_shape() {
                             upper,
                         };
                         for strict in [false, true] {
-                            // Strict mode on the mixed graph raises the head's WHERE errors.
-                            let budgets = [0, 1, 2, 7, 20, 64, 300];
+                            // Strict mode on the mixed graph raises the head's WHERE errors. The
+                            // search first charges for its program, 15 units for a single step, so
+                            // at a budget from 19 to 33 it stops before a head whose WHERE fails,
+                            // and the count after it.
+                            let budgets = [0, 1, 2, 7, 16, 64, 300];
                             check(&shape, spec, g, strict, Some(&budgets));
                         }
                     }

@@ -18,7 +18,7 @@ use crate::row_codec::{serialize_bag_elements, GraphRead, GraphWrite};
 use crate::session::debug::DebugFlags;
 use crate::session::engine_error::engine_error;
 use crate::session::outcome::DebugCapture;
-use crate::session::property_graph::{self, AllRows};
+use crate::session::property_graph;
 use crate::session::suggest;
 use crate::session::GraphSettings;
 use crate::snapshot::Snapshot;
@@ -159,7 +159,7 @@ pub(super) fn build_exec_context(
         let read = Arc::new(read);
         let scans = compiled.scans_for_catalog(catalog_id);
         let entries = scans.iter().map(|(_, entry, _)| entry).collect();
-        let property_graphs = property_graph::build(&snapshot, &entries, &read, AllRows::Read)?;
+        let property_graphs = property_graph::build(&snapshot, &entries, &read)?;
         let mut heed_exec =
             HeedExecutionCatalog::new(snapshot, read).with_property_graphs(property_graphs);
         heed_exec.prepare(&scans);

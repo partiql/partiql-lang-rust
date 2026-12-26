@@ -179,24 +179,47 @@ fn a_match_form_tests_a_where_in_place() {
     }
 }
 
-/// The WHERE of an element pattern finds only its own element. Another variable is MISSING there,
-/// so the WHERE is not true, even for an element that would pass the test in its place.
+/// The WHERE of an element pattern that names another variable tests that variable, not the element
+/// it is written on.
 #[test]
 fn a_where_does_not_test_its_element_for_another() {
     let graph = graph(false);
-    for pattern in [
-        "(a) -[e:E]-> (b WHERE a.id = 4)",
-        "(a) -[e:E]-> (b:A WHERE a.id < 100)",
-        "(a) -[e:E WHERE a.w < 100]-> (b)",
-        "(\"B\") -[e:E]-> (b WHERE \"B\".id = 4)",
+    for (pattern, moved) in [
+        (
+            "(a) -[e:E]-> (b WHERE a.id = 4)",
+            "(a) -[e:E]-> (b) WHERE a.id = 4",
+        ),
+        (
+            "(a) -[e:E]-> (b:A WHERE a.id < 100)",
+            "(a) -[e:E]-> (b:A) WHERE a.id < 100",
+        ),
+        (
+            "(a) -[e:E WHERE a.w < 100]-> (b)",
+            "(a) -[e:E]-> (b) WHERE a.w < 100",
+        ),
+        (
+            "(\"A\") -[e:E]-> (b WHERE \"A\".id = 4)",
+            "(\"A\") -[e:E]-> (b) WHERE \"A\".id = 4",
+        ),
         // One part of the WHERE reads the element, and the other part does not
-        "(a WHERE a.id = 4 AND b.id = 4) -[e:E]-> (b)",
-        "(a) -[e:E]-> (b WHERE b.id = 4 AND a.id = 4)",
+        (
+            "(a WHERE a.id = 4 AND b.id < 100) -[e:E]-> (b)",
+            "(a) -[e:E]-> (b) WHERE a.id = 4 AND b.id < 100",
+        ),
+        (
+            "(a) -[e:E]-> (b WHERE b.id < 100 AND a.id = 4)",
+            "(a) -[e:E]-> (b) WHERE b.id < 100 AND a.id = 4",
+        ),
     ] {
-        let query = format!("SELECT r.b.id AS i FROM (g MATCH {pattern}) AS r");
         for vm in [false, true] {
-            let (rows, _) = run(&graph, &query, false, vm, usize::MAX);
-            assert_eq!(rows, Ok(vec![]), "vm {vm}: {pattern}");
+            let rows = |pattern: &str| {
+                let query = format!("SELECT r.b.id AS i FROM (g MATCH {pattern}) AS r");
+                run(&graph, &query, false, vm, usize::MAX)
+                    .0
+                    .expect("result")
+            };
+            assert!(!rows(pattern).is_empty(), "vm {vm}: {pattern}");
+            assert_eq!(rows(pattern), rows(moved), "vm {vm}: {pattern}");
         }
     }
 }

@@ -16,7 +16,6 @@ pub(crate) struct TestHost {
     pub(crate) limit: usize,
     pub(crate) work: Option<GraphWork>,
     pub(crate) filters: Vec<TestFilter>,
-    pub(crate) declared: usize,
     /// The answers of [`GraphHost::seed`]: a variable, a filter, and the nodes it is true for.
     pub(crate) seeds: Vec<(String, FilterId, Vec<u64>)>,
     /// Whether [`GraphHost::proven_where`] has a proof of every filter.
@@ -35,7 +34,6 @@ impl TestHost {
             limit,
             work: None,
             filters: vec![],
-            declared: 0,
             seeds: vec![],
             proven: false,
             broken_at: None,
@@ -58,10 +56,6 @@ impl Debug for TestHost {
 }
 
 impl GraphHost for TestHost {
-    fn declared_variables(&self) -> usize {
-        self.declared
-    }
-
     fn max_graph_bindings(&self) -> usize {
         self.limit
     }

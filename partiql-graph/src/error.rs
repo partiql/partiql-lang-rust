@@ -43,10 +43,6 @@ pub enum GraphError {
     #[error("{0} while reading a property")]
     StoreReadFailed(StoreError),
 
-    /// An unquoted property name matches several properties of the store.
-    #[error("property name `{name}` matches {count} properties of this graph that differ only in case; quote the name")]
-    AmbiguousProperty { name: String, count: usize },
-
     /// A property of the store has a value the engine cannot hold; the text says what it has.
     #[error("a property in this graph {0}")]
     StoreValue(String),

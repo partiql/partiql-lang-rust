@@ -8,7 +8,7 @@ use partiql_eval::eval::DEFAULT_MAX_GRAPH_BINDINGS;
 use partiql_extension_ion::Encoding;
 use partiql_logical::graph::PathPatternMatch;
 use partiql_logical::{BindingsOp, LogicalPlan, ValueExpr};
-use partiql_value::{bag, tuple, Bag, Graph, GraphBuilder, Value};
+use partiql_value::{bag, tuple, Bag, EdgeDirection, Graph, GraphBuilder, Value};
 
 mod common;
 mod vm_runner;
@@ -266,9 +266,7 @@ fn run_query_over(
 }
 
 /// Queries where each engine keeps its own answer, because of VM gaps that are not about
-/// graphs. The planner the VM needs (static name resolution) cannot place a name of a
-/// `(g MATCH ...)` row next to another FROM item, so the VM reports an ambiguous reference. A
-/// name the catalog does not have is an error in the VM and MISSING in partiql-eval. In strict
+/// graphs. A name the catalog does not have is an error in the VM and MISSING in partiql-eval. In strict
 /// mode the VM's path step on a FROM binding finds MISSING with no error.
 /// Queries where both engines fail, but the VM words the error its own way: the type error of
 /// an aggregate.
@@ -278,11 +276,6 @@ const VM_ERROR_TEXT: &[&str] = &[
 ];
 
 const VM_GAPS: &[&str] = &[
-    "SELECT e.amount AS amount FROM << {'min': 10000000} >> AS t, \
-     (g MATCH (x) -[e:Transfer WHERE e.amount >= t.\"min\"]-> (y))",
-    "SELECT x.owner AS o FROM << {'o': 'Scott'} >> AS t, (g MATCH (x:Account) WHERE x.owner = t.o)",
-    "SELECT x.owner AS owner FROM << {'o': 'Scott'} >> AS t, \
-     (g MATCH (x:Account WHERE x.owner = t.o))",
     "SELECT * FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') COLUMNS (y.name AS n)) AS r",
     "SELECT e.since AS s FROM (g MATCH (a:Account WHERE a.owner = 'Scott') -[e:isLocatedIn]-> (c))",
     "SELECT r.a FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') COLUMNS (a.owner AS o)) AS r",
@@ -600,15 +593,10 @@ fn graph_table_errors() {
             "SELECT * FROM GRAPH_TABLE (g MATCH (x) -[e]->{1,2} (y) COLUMNS (e.amount AS a)) AS r",
             "variable `e` is declared under a quantifier, so it binds a list here; use it inside an aggregate, such as `COUNT(e.id)`",
         ),
-        // G041 is not supported: an element WHERE sees only its own element.
+        // §4.7.5: a WHERE inside the pattern reads no list from outside.
         (
-            "SELECT * FROM GRAPH_TABLE (g MATCH (a) -[e WHERE e.amount > a.cap]-> (b) COLUMNS (e.amount AS a)) AS r",
-            "Not yet implemented: a WHERE clause of an element pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G041); move the condition to the WHERE after the whole pattern",
-        ),
-        // G051 is not supported: a parenthesized pattern's WHERE sees only its own variables.
-        (
-            "SELECT * FROM GRAPH_TABLE (g MATCH (a) ((b) -> (c) WHERE b.amount > a.cap) COLUMNS (b.owner AS o)) AS r",
-            "Not yet implemented: a WHERE clause of a parenthesized path pattern that references a variable declared outside it, here `a` (SQL/PGQ feature G051); move the condition to the WHERE after the whole pattern",
+            "SELECT * FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,2} (b) -[f WHERE f.amount > e.amount]-> (c) COLUMNS (a.owner AS o)) AS r",
+            "variable `e` is declared under a quantifier outside this WHERE, so it binds a list here, and a WHERE inside the pattern can read only single elements from outside; in GRAPH_TABLE, aggregate it in the WHERE after the whole pattern, such as `MAX(e.id)`",
         ),
         // Other rows clauses and EXPORT are not supported, in either form.
         (
@@ -1374,17 +1362,14 @@ fn the_graph_pattern_where_sees_every_variable() {
 }
 
 #[test]
-fn the_match_form_element_where_sees_only_its_element() {
-    // The (g MATCH ...) form runs no locality check: an element WHERE that names another path
-    // pattern's variable reads MISSING there, so nothing matches, and in Strict mode the
-    // property reference on MISSING is an error. SQL/PGQ §10.4 GR 9a would use the joined
-    // binding; the graph pattern's WHERE does that in both forms.
-    let query = "SELECT * FROM (g MATCH (a:Account WHERE a.owner = 'Scott'), (b:Account WHERE b.owner = a.owner))";
-    assert_rows(gpml_rows_absent(query), "<<  >>");
-    assert_eq!(
-        gpml_count("SELECT * FROM (g MATCH (a:Account WHERE a.owner = 'Scott'), (b:Account) WHERE b.owner = a.owner)"),
-        1
-    );
+fn an_element_where_reads_another_path_pattern() {
+    // §10.4 GR 9a: an element WHERE is tested with the joined binding.
+    for query in [
+        "SELECT * FROM (g MATCH (a:Account WHERE a.owner = 'Scott'), (b:Account WHERE b.owner = a.owner))",
+        "SELECT * FROM (g MATCH (a:Account WHERE a.owner = 'Scott'), (b:Account) WHERE b.owner = a.owner)",
+    ] {
+        assert_eq!(gpml_count(query), 1);
+    }
 }
 
 #[test]
@@ -2094,6 +2079,19 @@ fn aggregates_over_no_repetition() {
         ),
         "<<{'n': 0, 's': NULL, 'm': NULL}>>",
     );
+}
+
+#[test]
+fn an_edge_after_a_quantifier_compared_with_the_edges_under_it() {
+    let pattern = "g MATCH (a:Account) -[e:Transfer]->{1,2} (b) -[f:Transfer]-> (c)";
+    let inside = gpml_rows(&format!(
+        "SELECT r.a, r.f, r.m FROM GRAPH_TABLE ({pattern} WHERE f.amount > MAX(e.amount) COLUMNS (a.owner AS a, f.amount AS f, MAX(e.amount) AS m)) AS r"
+    ));
+    assert!(inside.contains("'f'"), "{inside}");
+    let after = gpml_rows(&format!(
+        "SELECT r.a, r.f, r.m FROM GRAPH_TABLE ({pattern} COLUMNS (a.owner AS a, f.amount AS f, MAX(e.amount) AS m)) AS r WHERE r.f > r.m"
+    ));
+    assert_eq!(inside, after);
 }
 
 #[test]
@@ -3005,4 +3003,138 @@ fn graph_pattern_where_on_one_node_in_other_shapes() {
         ),
         "<< { 'o': 'Jay' } >>",
     );
+}
+
+#[test]
+fn a_name_is_resolved_alike_next_to_a_graph_match() {
+    let graph = GraphBuilder::new()
+        .node("x", ["N"], Some(Value::from(tuple![("n", 1), ("o", 5)])))
+        .node("y", ["N"], Some(Value::from(tuple![("n", 2), ("o", 5)])))
+        .build()
+        .expect("graph");
+    let graph = Value::from(Graph::from(graph));
+    let t = "<< {'o': 1, 'x': {'n': 7}, 'k': 8} >> AS t";
+    let table = |pattern: &str, column: &str| {
+        format!("GRAPH_TABLE (g MATCH {pattern} COLUMNS ({column} AS k)) AS m")
+    };
+    for (query, expected) in [
+        // A variable of the pattern is a name of its rows, whatever `t` has.
+        (
+            format!("SELECT VALUE x.n FROM {t}, (g MATCH (x) WHERE x.n = t.o)"),
+            bag![1],
+        ),
+        (
+            format!("SELECT VALUE X.n FROM (g MATCH (x) WHERE x.n = 2), {t}"),
+            bag![2],
+        ),
+        (
+            format!("SELECT VALUE x.n FROM {t}, (g MATCH (x WHERE x.n = 2)) AS m"),
+            bag![2],
+        ),
+        // Any other name is not.
+        (
+            format!("SELECT VALUE k FROM {t}, (g MATCH (x WHERE x.n = 1))"),
+            bag![8],
+        ),
+        // The columns of a GRAPH_TABLE are the names of its rows.
+        (
+            format!(
+                "SELECT VALUE k FROM {t}, {}",
+                table("(x WHERE x.n = 1)", "x.n")
+            ),
+            bag![1],
+        ),
+        (
+            format!(
+                "SELECT VALUE o FROM {t}, {}",
+                table("(x WHERE x.n = 2)", "x.n")
+            ),
+            bag![1],
+        ),
+        // `o` is also a property of each element. A pattern reads it only as `x.o`.
+        (
+            format!(
+                "SELECT VALUE m.k FROM {t}, {}",
+                table("(x WHERE x.n = o)", "x.n")
+            ),
+            bag![1],
+        ),
+        (
+            format!(
+                "SELECT VALUE m.k FROM {t}, {}",
+                table("(x WHERE x.n = 2)", "o")
+            ),
+            bag![1],
+        ),
+        (
+            format!("SELECT VALUE x.n FROM {t}, (g MATCH (x WHERE x.n = o))"),
+            bag![1],
+        ),
+        (
+            format!(
+                "SELECT VALUE t.k FROM {t} WHERE 1 IN (SELECT VALUE m.k FROM {})",
+                table("(x WHERE x.n = o)", "x.n")
+            ),
+            bag![8],
+        ),
+        (
+            format!(
+                "SELECT VALUE x.n FROM {t}, \
+                 (g MATCH (x WHERE EXISTS ((g MATCH (y WHERE y.n = o AND x.n = y.n)))))"
+            ),
+            bag![1],
+        ),
+    ] {
+        for strict in [false, true] {
+            let rows = run_query_over(graph.clone(), mode(strict), &query);
+            assert_eq!(rows, Ok(Value::from(expected.clone())), "{query}, {strict}");
+        }
+    }
+    // partiql-eval has no RIGHT JOIN.
+    let columns = table("(x WHERE x.n = 2)", "x.n");
+    let query = format!("SELECT VALUE o FROM {t} RIGHT JOIN {columns} ON true");
+    let rows = vm_runner::run_vm(&graph, true, DEFAULT_MAX_GRAPH_BINDINGS, &query).result;
+    assert_eq!(rows, Ok(Value::from(bag![1])));
+}
+
+#[test]
+fn a_where_costs_one_unit_for_each_variable_it_reads() {
+    let graph = GraphBuilder::new()
+        .node("x", ["N"], Some(Value::from(tuple![("n", 1)])))
+        .node("y", ["N"], Some(Value::from(tuple![("n", 2)])))
+        .edge("xy", "x", "y", ["E"], None, EdgeDirection::Directed)
+        .build()
+        .expect("graph");
+    let graph = Value::from(Graph::from(graph));
+    let used = |filter: &str| {
+        let query = format!(
+            "SELECT t.k FROM << {{'k': 1}} >> AS t WHERE EXISTS \
+             ((g MATCH (a) -[e]-> (b) WHERE {filter}))"
+        );
+        let (rows, used) = run_eval(graph.clone(), mode(false), &query, usize::MAX);
+        let vm = vm_runner::run_vm(&graph, false, usize::MAX, &query);
+        assert_eq!(rows, vm.result.map(sorted).map_err(|e| vec![e]), "{query}");
+        assert!(rows.is_ok() && used == vm.used, "{query}: {rows:?}");
+        used
+    };
+    // The one path is tested once, and a WHERE that reads nothing costs a unit.
+    let rest = used("t.k = 1") - 1;
+    for (filter, units) in [
+        ("a.n = 1", 1),
+        ("A.n = t.k AND a.n < 5", 1),
+        ("a.n < b.n", 2),
+        ("CASE WHEN a.n = 1 THEN b.n = 2 ELSE e.w END", 3),
+        ("EXISTS (SELECT 1 FROM << 1, 2 >> AS v)", 1),
+        ("EXISTS (SELECT 1 FROM << 1, 2 >> AS v WHERE v = b.n)", 1),
+        (
+            "a.n IN (SELECT VALUE v FROM << 1, 2 >> AS v WHERE v < b.n)",
+            2,
+        ),
+        (
+            "a.n = (SELECT MIN(v + b.n - 2) AS m FROM << 1, 2 >> AS v)",
+            2,
+        ),
+    ] {
+        assert_eq!(used(filter) - rest, units, "{filter}");
+    }
 }

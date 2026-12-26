@@ -1051,8 +1051,6 @@ fn match_form_marks_the_reads_of_its_own_elements() {
             ),
             // A variable declared twice
             ("(a WHERE a.x = 1) -> (a)", 1),
-            // A name that two variables have
-            (r#"("A") -> ("a" WHERE a.x = 1)"#, 0),
             // The WHERE of a path or of the graph pattern
             ("(a) -> (b) WHERE a.x = 1", 1),
             ("(a) -> (b), (b) -> (c) WHERE a.x = c.x AND b = 1", 2),

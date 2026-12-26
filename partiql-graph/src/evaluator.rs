@@ -1,6 +1,8 @@
 use crate::engine::{kept_path_cost, GraphEngine, Steps, Stop};
 use crate::kernel::{CmpOp, Operable, Operand};
-use crate::result::{GraphElement, PathPatternBinding, PathPatternNodes};
+use crate::result::{
+    Bound, GraphElement, Item, PathPatternBinding, PathPatternNodes, Paths, RepetitionTest, Slot,
+};
 use partiql_logical::graph::bind_name::BindNameExt;
 
 use crate::plan::{
@@ -13,16 +15,22 @@ use crate::types::GraphTypes;
 use crate::unroll::Unrolled;
 use indexmap::{IndexMap, IndexSet};
 use partiql_value::{Bag, BindingsName, List, Tuple, Value};
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashSet};
 use smallvec::{smallvec, SmallVec};
 use std::borrow::Cow;
 use std::marker::PhantomData;
+
+mod join;
+use join::Later;
 
 type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 type FxIndexMap<K, V> = IndexMap<K, V, FxBuildHasher>;
 
 /// The plan groups the matches by a variable that its pattern does not bind.
 const UNKNOWN_GROUP: &str = "an unknown group";
+
+/// A path pattern of a graph pattern that its join leaves out.
+const NOT_MATCHED: &str = "a path pattern that was not matched";
 
 /// An evaluator for [`PathPatternMatch`]s over a graph.
 pub struct GraphEvaluator<GT: GraphTypes, G: GraphEngine<GT>> {
@@ -45,7 +53,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
 
     /// The same evaluator for a caller that reads no whole path: [`Self::visit_rows`] gives
     /// `None` for each. A path that the query reads only through its ends
-    /// ([`PathPatternMatch::Reach`]) is then not built, which saves work.
+    /// ([`PathPatternMatch::Reach`] and [`PathPatternMatch::SelectiveEnds`]) is then not built, which saves work.
     #[must_use]
     pub fn with_ends_only(mut self) -> Self {
         self.ends_only = true;
@@ -124,7 +132,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             &[(&str, GraphElement<'_, GT>)],
             &[(&str, Vec<GraphElement<'_, GT>>)],
             &[Option<usize>],
-            &[Option<&PathPatternNodes<GT>>],
+            &[Option<PathPatternNodes<'_, GT>>],
         ),
     {
         let matcher = self.graph.convert_pathpattern_match(matcher);
@@ -180,7 +188,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         }
         self.graph.set_pattern(0, 1);
         let mut count = Count::default();
-        self.eval_path_pattern(matcher, false, Some(&mut count))
+        self.eval_path_pattern(matcher, false, Some(&mut count), None)
             .ok()?;
         Some(count.rows)
     }
@@ -214,7 +222,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         };
         let done = if counts_last_level(&matcher) {
             self.graph.set_pattern(0, 1);
-            self.eval_path_pattern(matcher, false, Some(&mut count))
+            self.eval_path_pattern(matcher, false, Some(&mut count), None)
                 .map(drop)
         } else {
             let mut unbound = false;
@@ -280,7 +288,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             &[(&str, GraphElement<'_, GT>)],
             &[(&str, Vec<GraphElement<'_, GT>>)],
             &[Option<usize>],
-            &[Option<&PathPatternNodes<GT>>],
+            &[Option<PathPatternNodes<'_, GT>>],
         ),
     {
         // decode binders to tuple keys for result tuples, path pattern by path pattern
@@ -309,24 +317,33 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         // The number of edges of each path pattern's path in a row: the length of its stored
         // path, read in O(1). A path's edges were charged when it was stored.
         let mut lengths: Vec<Option<usize>> = vec![None; matches.paths.len()];
-        let mut whole: Vec<Option<&PathPatternNodes<GT>>> = vec![None; matches.paths.len()];
+        let mut whole: Vec<Option<PathPatternNodes<'_, GT>>> = vec![None; matches.paths.len()];
         if matches.paths.iter().any(|p| p.slots.is_some()) {
             // A searched path pattern binds its variables by slot, not by position.
-            let mut singles = vec![];
-            let mut groups = vec![];
+            // For each slot, whether its variable has a name, and whether an earlier slot has the
+            // same one: only then may a row have the variable already.
+            let first = |p, pos| firsts.iter().any(|(q, at, _)| (*q, *at) == (p, pos));
+            let places: Vec<Vec<(bool, bool)>> = (keys.iter().enumerate())
+                .map(|(p, keys)| {
+                    (keys.iter().enumerate())
+                        .map(|(pos, key)| (!key.is_anon(), !first(p, pos)))
+                        .collect()
+                })
+                .collect();
+            let mut bound = Bound::default();
+            let mut named: Vec<(&str, GraphElement<'_, GT>)> = vec![];
+            let mut grouped: Vec<(&str, Vec<GraphElement<'_, GT>>)> = vec![];
             for match_row in &matches.rows {
-                let mut named: Vec<(&str, GraphElement<'_, GT>)> = vec![];
-                let mut grouped: Vec<(&str, Vec<GraphElement<'_, GT>>)> = vec![];
+                named.clear();
+                grouped.clear();
                 for (p, (path, row)) in matches.paths.iter().zip(match_row).enumerate() {
                     lengths[p] = None;
                     whole[p] = None;
-                    let Some(nodes) = path.bindings.get_index(*row as usize) else {
+                    let Some(nodes) = path.bindings.get(*row as usize) else {
                         continue;
                     };
                     lengths[p] = Some(nodes.tail.len());
                     whole[p] = (!self.ends_only).then_some(nodes);
-                    singles.clear();
-                    groups.clear();
                     // Sorting the path's names into variables reads each one: charged first.
                     self.graph.set_pattern(p, matches.paths.len());
                     let reading = nodes
@@ -336,28 +353,28 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     if self.graph.charge(reading).is_err() {
                         return Err(Stop);
                     }
-                    if let Err(what) = path.bound(nodes, &mut singles, &mut groups) {
+                    if let Err(what) = path.bind(nodes, &mut bound) {
                         let _ = self.graph.invalid_plan(what);
                         return Err(Stop);
                     }
-                    for (index, element) in singles.drain(..) {
+                    for (index, element) in bound.singles.drain(..) {
                         let name = keys[p][index].as_str();
-                        if !name.is_anon() && named.iter().all(|(n, _)| *n != name) {
+                        let (is_named, again) = places[p][index];
+                        if is_named && !(again && named.iter().any(|(n, _)| *n == name)) {
                             named.push((name, element));
                         }
                     }
                     // Each list of a group variable is read once per row, to aggregate it or
                     // list its payloads, so it costs its length.
-                    let entries = groups
-                        .iter()
-                        .fold(0usize, |n, (_, e)| n.saturating_add(e.len()));
+                    let entries =
+                        (bound.groups.iter()).fold(0usize, |n, (_, e)| n.saturating_add(e.len()));
                     if entries > 0 {
                         self.graph.set_pattern(p, matches.paths.len());
                         if self.graph.charge(entries).is_err() {
                             return Err(Stop);
                         }
                     }
-                    for (index, elements) in groups.drain(..) {
+                    for (index, elements) in bound.groups.drain(..) {
                         grouped.push((keys[p][index].as_str(), elements));
                     }
                 }
@@ -369,6 +386,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             return Ok(());
         }
         let mut elements: Vec<Vec<GraphElement<'_, GT>>> = vec![vec![]; matches.paths.len()];
+        let mut named: Vec<(&str, GraphElement<'_, GT>)> = vec![];
         for match_row in &matches.rows {
             for (p, ((path, row), elements)) in matches
                 .paths
@@ -380,17 +398,19 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 elements.clear();
                 lengths[p] = None;
                 whole[p] = None;
-                if let Some(nodes) = path.bindings.get_index(*row as usize) {
+                if let Some(nodes) = path.bindings.get(*row as usize) {
                     debug_assert_eq!(keys[p].len(), nodes.len());
                     elements.extend(nodes.iter());
                     lengths[p] = Some(nodes.tail.len());
                     whole[p] = (!self.ends_only).then_some(nodes);
                 }
             }
-            let named: Vec<(&str, GraphElement<'_, GT>)> = firsts
-                .iter()
-                .filter_map(|(p, pos, name)| elements[*p].get(*pos).map(|e| (*name, e.clone())))
-                .collect();
+            named.clear();
+            named.extend(
+                firsts.iter().filter_map(|(p, pos, name)| {
+                    elements[*p].get(*pos).map(|e| (*name, e.clone()))
+                }),
+            );
             row(&named, &[], &lengths, &whole);
         }
         Ok(())
@@ -408,7 +428,10 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             PathPatternMatch::Graph(g) => self.eval_graph_pattern(g),
             other => {
                 self.graph.set_pattern(0, 1);
-                let path = self.eval_path_pattern(other, false, None)?;
+                let path = self.eval_path_pattern(other, false, None, None)?;
+                if path.waiting.is_some() {
+                    return Err(self.graph.invalid_plan(UNKNOWN_VARIABLE));
+                }
                 let rows = (0..path.bindings.len())
                     .map(|i| Ok(smallvec![self.row_index(i)?]))
                     .collect::<Result<_, Stop>>()?;
@@ -420,9 +443,8 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         }
     }
 
-    /// Matches each path pattern of `g` on its own, then joins them on the variables they
-    /// share with a hash join, or crosses them when they share none (SQL/PGQ §4.7.6, §10.4
-    /// GR 6 and 7). Then the match mode and the graph pattern's WHERE reduce the rows.
+    /// Matches each path pattern of `g` and joins them on the variables they share, or crosses
+    /// them when they share none (SQL/PGQ §4.7.6, §10.4 GR 6 and 7). Then the match mode and the graph pattern's WHERE reduce the rows.
     fn eval_graph_pattern(&self, g: GraphPatternMatch<GT>) -> Result<Matches<GT>, Stop> {
         let GraphPatternMatch {
             patterns,
@@ -437,111 +459,42 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         // variable (§10.5 SR 5, NOTE 127). Selection is per partition, so the joined rows are the same.
         let mut slots: Vec<Option<PathPatternBinding<GT>>> = vec![None; count];
         let mut selective = vec![];
+        // The path patterns that the join matches when it reaches them.
+        let deferred = join::deferred(&patterns, &join);
+        let mut later: Vec<Option<Later<GT>>> = vec![];
+        later.resize_with(count, || None);
         for (i, pattern) in patterns.into_iter().enumerate() {
-            if let PathPatternMatch::Selective(prefix, group) = pattern {
-                selective.push((i, prefix, group));
+            if deferred[i] {
+                self.graph.set_pattern(i, count);
+                later[i] = Some(self.defer(pattern)?);
                 continue;
             }
-            self.graph.set_pattern(i, count);
-            slots[i] = Some(self.eval_path_pattern(pattern, different_edges, None)?);
+            let (prefix, group, ends_only) = match pattern {
+                PathPatternMatch::Selective(prefix, group) => (prefix, group, false),
+                PathPatternMatch::SelectiveEnds(prefix, group) => (prefix, group, self.ends_only),
+                pattern => {
+                    self.graph.set_pattern(i, count);
+                    slots[i] =
+                        Some(self.eval_path_pattern(pattern, different_edges, None, None)?);
+                    continue;
+                }
+            };
+            selective.push((i, prefix, group, ends_only));
         }
-        for (i, prefix, group) in selective {
+        for (i, prefix, group, ends_only) in selective {
             self.graph.set_pattern(i, count);
-            let seeds = self.boundary_seeds(&slots, &group)?;
-            slots[i] = Some(self.eval_selective(prefix, group, different_edges, seeds)?);
+            let heads = self.boundary_heads(&slots, &group)?;
+            slots[i] =
+                Some(self.eval_selective(prefix, group, different_edges, heads, ends_only)?);
         }
+        let mut rows = self.join_patterns(&join, &mut slots, later, different_edges)?;
         let paths: Vec<PathPatternBinding<GT>> = slots
             .into_iter()
             .map(|p| p.ok_or(()))
             .collect::<Result<_, ()>>()
-            .map_err(|_| {
-                self.graph
-                    .invalid_plan("a path pattern that was not matched")
-            })?;
+            .map_err(|_| self.graph.invalid_plan(NOT_MATCHED))?;
 
-        // A row holds, for each path pattern in written order, the index of its path.
-        let unset = u32::MAX;
-        let mut rows: Vec<MatchRow> = vec![];
-        for (n, step) in join.iter().enumerate() {
-            self.graph.set_pattern(step.pattern, count);
-            let added = &paths[step.pattern];
-            let size = self.row_index(added.bindings.len())?;
-            if n == 0 {
-                rows = (0..size)
-                    .map(|i| {
-                        let mut row: MatchRow = smallvec![unset; count];
-                        row[step.pattern] = i;
-                        row
-                    })
-                    .collect();
-                continue;
-            }
-            let mut joined = vec![];
-            if step.keys.is_empty() {
-                // No shared variable: the cross product, checked against the budget before
-                // it is built.
-                self.graph
-                    .reserve_product(rows.len(), (size as usize).saturating_mul(count))?;
-                for row in &rows {
-                    for i in 0..size {
-                        self.graph.charge(count)?;
-                        let mut row = row.clone();
-                        row[step.pattern] = i;
-                        joined.push(row);
-                    }
-                }
-            } else {
-                // Finding a key's elements reads each path up to the key's position.
-                let insert_cost = step
-                    .keys
-                    .iter()
-                    .fold(0usize, |c, k| c.saturating_add(k.added).saturating_add(1));
-                let probe_cost = step.keys.iter().fold(0usize, |c, k| {
-                    c.saturating_add(k.joined.1).saturating_add(1)
-                });
-                let mut table: FxHashMap<JoinKeyValue<'_, GT>, SmallVec<[u32; 1]>> =
-                    FxHashMap::default();
-                for (i, path) in added.bindings.iter().enumerate() {
-                    self.graph.charge(insert_cost)?;
-                    self.graph.count_join_row_built();
-                    let key = step
-                        .keys
-                        .iter()
-                        .map(|k| added.first_element(path, k.added))
-                        .collect::<Option<JoinKeyValue<'_, GT>>>();
-                    if let Some(key) = key {
-                        table.entry(key).or_default().push(self.row_index(i)?);
-                    }
-                }
-                for row in &rows {
-                    self.graph.charge(probe_cost)?;
-                    self.graph.count_join_row_probed();
-                    let key = step
-                        .keys
-                        .iter()
-                        .map(|k| {
-                            let (pattern, position) = k.joined;
-                            paths[pattern]
-                                .bindings
-                                .get_index(row[pattern] as usize)
-                                .and_then(|p| paths[pattern].first_element(p, position))
-                        })
-                        .collect::<Option<JoinKeyValue<'_, GT>>>();
-                    let Some(matched) = key.as_ref().and_then(|k| table.get(k)) else {
-                        continue;
-                    };
-                    for i in matched {
-                        self.graph.charge(count)?;
-                        let mut row = row.clone();
-                        row[step.pattern] = *i;
-                        joined.push(row);
-                    }
-                }
-            }
-            rows = joined;
-        }
-
-        let path_of = |row: &MatchRow, p: usize| paths[p].bindings.get_index(row[p] as usize);
+        let path_of = |row: &MatchRow, p: usize| paths[p].bindings.get(row[p] as usize);
         if match_mode == MatchMode::DifferentEdges {
             // §10.4 GR 4 and 8: no edge is bound at two positions, among every edge of the
             // match: named, anonymous and the elements of group variables. Each edge read costs
@@ -569,10 +522,12 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 return Err(Stop);
             }
         }
+        for p in 0..count {
+            self.test_waiting(&paths, p, &mut rows)?;
+        }
         if let ValueFilter::Filter(_) = filter {
             // §10.4 GR 9b: the graph pattern's WHERE sees every variable of the match.
-            let mut singles_at = vec![];
-            let mut groups_at = vec![];
+            let mut bound = Bound::default();
             let mut stopped = false;
             rows.retain(|row| {
                 let mut singles: Vec<(&BindSpec<GT>, GraphElement<'_, GT>)> = vec![];
@@ -581,8 +536,6 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     let Some(path) = path_of(row, p) else {
                         continue;
                     };
-                    singles_at.clear();
-                    groups_at.clear();
                     let reading = path
                         .names
                         .len()
@@ -591,13 +544,23 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                         stopped = true;
                         return false;
                     }
-                    if let Err(what) = binding.bound(path, &mut singles_at, &mut groups_at) {
+                    if let Err(what) = binding.bind(path, &mut bound) {
                         let _ = self.graph.invalid_plan(what);
                         stopped = true;
                         return false;
                     }
-                    singles.extend(singles_at.drain(..).map(|(i, e)| (&binding.binders[i], e)));
-                    groups.extend(groups_at.drain(..).map(|(i, e)| (&binding.binders[i], e)));
+                    singles.extend(
+                        bound
+                            .singles
+                            .drain(..)
+                            .map(|(i, e)| (&binding.binders[i], e)),
+                    );
+                    groups.extend(
+                        bound
+                            .groups
+                            .drain(..)
+                            .map(|(i, e)| (&binding.binders[i], e)),
+                    );
                 }
                 self.graph.filter_bound(&singles, &groups, &filter)
             });
@@ -608,19 +571,79 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         Ok(Matches { paths, rows })
     }
 
+    /// Keeps the rows where the WHERE clauses inside path pattern `p` that read variables of
+    /// other path patterns hold ([`WaitingTests`]).
+    fn test_waiting(
+        &self,
+        paths: &[PathPatternBinding<GT>],
+        p: usize,
+        rows: &mut Vec<MatchRow>,
+    ) -> Result<(), Stop> {
+        let own = &paths[p];
+        let Some(waiting) = &own.waiting else {
+            return Ok(());
+        };
+        // Where each variable of another path pattern is bound: the path pattern and its slot.
+        let mut foreign: Vec<Vec<(&BindSpec<GT>, usize, usize)>> = vec![];
+        for (_, binders) in &waiting.wheres {
+            let mut found = vec![];
+            for binder in binders {
+                let at = paths.iter().enumerate().find_map(|(q, path)| {
+                    let at = path.binders.iter().position(|b| b == binder)?;
+                    let single = path.slots.as_ref().is_none_or(|s| !s.group[at]);
+                    (q != p && single).then_some((binder, q, at))
+                });
+                found.push(at.ok_or_else(|| self.graph.invalid_plan(UNKNOWN_VARIABLE))?);
+            }
+            foreign.push(found);
+        }
+        let holds = |row: &MatchRow, test: &RepetitionTest<GT>| {
+            let own = |slot: &Slot| &own.binders[usize::from(*slot)];
+            let outside = foreign[test.group].iter().filter_map(|(binder, q, at)| {
+                let path = paths[*q].bindings.get(row[*q] as usize)?;
+                Some((*binder, paths[*q].first_element(path, *at)?))
+            });
+            let singles: Vec<_> = (test.singles.iter())
+                .map(|(slot, item)| (own(slot), item.element()))
+                .chain(outside)
+                .collect();
+            let groups: Vec<_> = (test.groups.iter())
+                .map(|(slot, items)| (own(slot), items.iter().map(Item::element).collect()))
+                .collect();
+            let (filter, _) = &waiting.wheres[test.group];
+            self.graph.filter_bound(&singles, &groups, filter)
+        };
+        let mut stopped = false;
+        rows.retain(|row| {
+            let ways = &waiting.ways[row[p] as usize];
+            let tests = ways.iter().fold(1usize, |n, w| n.saturating_add(w.len()));
+            stopped = stopped || self.graph.charge(tests).is_err();
+            !stopped && ways.iter().any(|way| way.iter().all(|t| holds(row, t)))
+        });
+        match stopped {
+            true => Err(Stop),
+            false => Ok(()),
+        }
+    }
+
     /// The bindings of a path pattern: a node, or a series of steps.
     ///
     /// With `count`, `matcher` is a series ([`counts_last_level`]), whose last level is counted
     /// into `count` as [`Self::eval_series`] counts it, and the binding has no paths.
+    ///
+    /// With `heads`, distinct nodes that match the first node pattern, only the paths from those
+    /// nodes are matched, in the order of `heads`.
     fn eval_path_pattern(
         &self,
         matcher: PathPatternMatch<GT>,
         different_edges: bool,
         count: Option<&mut Count<'_, GT>>,
+        heads: Option<Vec<GT::NodeId>>,
     ) -> Result<PathPatternBinding<GT>, Stop> {
         match matcher {
             PathPatternMatch::Group(_)
             | PathPatternMatch::Selective(..)
+            | PathPatternMatch::SelectiveEnds(..)
             | PathPatternMatch::Reach(_)
             | PathPatternMatch::Node(_)
                 if count.is_some() =>
@@ -633,36 +656,35 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 let program = PathProgram::compile(&group, &self.graph)
                     .map_err(|what| self.graph.invalid_plan(what))?;
                 self.graph.charge(program.size())?;
-                Search::new(&program, &self.graph, different_edges).run()
+                Search::new(&program, &self.graph, different_edges).run(heads)
             }
             PathPatternMatch::Reach(group) => {
                 let program = PathProgram::compile(&group, &self.graph)
                     .map_err(|what| self.graph.invalid_plan(what))?;
                 self.graph.charge(program.size())?;
-                Search::new(&program, &self.graph, different_edges).run_reach(self.ends_only)
+                Search::new(&program, &self.graph, different_edges).run_reach(self.ends_only, heads)
             }
             PathPatternMatch::Selective(prefix, group) => {
-                self.eval_selective(prefix, group, different_edges, None)
+                self.eval_selective(prefix, group, different_edges, heads, false)
+            }
+            PathPatternMatch::SelectiveEnds(prefix, group) => {
+                self.eval_selective(prefix, group, different_edges, heads, self.ends_only)
             }
             PathPatternMatch::Node(n) => {
-                let binding = self.graph.heads(&n)?;
+                let mut bindings = Paths::new(0);
+                for head in self.heads(&n, heads)? {
+                    bindings.end_path(head);
+                }
                 Ok(PathPatternBinding {
                     slots: None,
+                    waiting: None,
                     binders: vec![n.binder],
-                    bindings: binding
-                        .into_iter()
-                        .map(|head| PathPatternNodes {
-                            head,
-                            tail: vec![],
-                            names: vec![],
-                            firsts: vec![],
-                        })
-                        .collect(),
+                    bindings,
                 })
             }
             PathPatternMatch::Match(m) => {
                 let mode = m.path_mode;
-                self.eval_series(vec![m], vec![], mode, count)
+                self.eval_series(vec![m], vec![], mode, count, heads)
             }
             PathPatternMatch::Concat(parts, filter, path_mode) => {
                 // Each part is a series of steps that starts where the one before it ends;
@@ -671,7 +693,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 let mut filters = vec![filter];
                 flatten_series(parts, &mut steps, &mut filters)
                     .map_err(|what| self.graph.invalid_plan(what))?;
-                self.eval_series(steps, filters, path_mode, count)
+                self.eval_series(steps, filters, path_mode, count, heads)
             }
             // Planning rejects a graph pattern nested in another (see `plan.rs`), so only a
             // hand-built eval plan reaches this.
@@ -681,25 +703,36 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         }
     }
 
-    /// The paths a selective path pattern selects (SQL/PGQ §9.8), from `seeds` when given.
+    /// The nodes that match `head`: `found` when they are known, or else those of the graph.
+    fn heads(
+        &self,
+        head: &NodeMatch<GT>,
+        found: Option<Vec<GT::NodeId>>,
+    ) -> Result<Vec<GT::NodeId>, Stop> {
+        found.map_or_else(|| self.graph.heads(head), Ok)
+    }
+
+    /// The paths a selective path pattern selects (SQL/PGQ §9.8), from `heads` when given. With
+    /// `ends_only`, what is between the ends of a path may be left out.
     fn eval_selective(
         &self,
         prefix: SearchPrefix,
         group: PathGroup<GT>,
         different_edges: bool,
-        seeds: Option<Vec<GT::NodeId>>,
+        heads: Option<Vec<GT::NodeId>>,
+        ends_only: bool,
     ) -> Result<PathPatternBinding<GT>, Stop> {
         let program = PathProgram::compile(&group, &self.graph)
             .map_err(|what| self.graph.invalid_plan(what))?;
         self.graph.charge(program.size())?;
-        Search::new(&program, &self.graph, different_edges).run_selective(prefix, seeds)
+        Search::new(&program, &self.graph, different_edges).run_selective(prefix, heads, ends_only)
     }
 
     /// The sources of a selective path pattern whose first node binds a variable that a path
-    /// pattern already matched binds too: that pattern's distinct vertices for it, in the
-    /// order they first appear. `None` when there is no such pattern, so every node is a
+    /// pattern already matched binds too: those of that pattern's distinct vertices for it that
+    /// match the node, in the order they first appear. `None` when there is no such pattern, so every node is a
     /// source. Reading each path costs one unit.
-    fn boundary_seeds(
+    fn boundary_heads(
         &self,
         matched: &[Option<PathPatternBinding<GT>>],
         group: &PathGroup<GT>,
@@ -717,19 +750,25 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             };
             self.graph.charge(binding.bindings.len())?;
             let mut seeds: FxIndexSet<&GT::NodeId> = FxIndexSet::default();
-            for path in &binding.bindings {
+            for path in binding.bindings.iter() {
                 if let Some(GraphElement::Node(node)) = binding.first_element(path, index) {
                     seeds.insert(node);
                 }
             }
-            return Ok(Some(seeds.into_iter().cloned().collect()));
+            let mut heads = Vec::with_capacity(seeds.len());
+            for seed in seeds {
+                if self.graph.check_node(first, seed)? {
+                    heads.push(seed.clone());
+                }
+            }
+            return Ok(Some(heads));
         }
         Ok(None)
     }
 
     /// Matches a path of `steps`, each starting at the node the one before it ends at. The
-    /// path starts at every node that matches the first step's left-hand node, and each step
-    /// extends every path so far from its last node, through the graph's adjacency index.
+    /// path starts at every node that matches the first step's left-hand node, or at `heads` when
+    /// given, and each step extends every path so far from its last node, through the graph's adjacency index.
     /// `filters` then apply to each whole path.
     ///
     /// With `count`, the paths of the last level are counted into it, not kept, and the
@@ -746,12 +785,14 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         filters: Vec<ValueFilter>,
         path_mode: PathMode,
         mut count: Option<&mut Count<'_, GT>>,
+        heads: Option<Vec<GT::NodeId>>,
     ) -> Result<PathPatternBinding<GT>, Stop> {
         let Some(first) = steps.first() else {
             return Ok(PathPatternBinding {
                 binders: vec![],
-                bindings: Default::default(),
+                bindings: Paths::new(0),
                 slots: None,
+                waiting: None,
             });
         };
         let head = NodeMatch {
@@ -803,23 +844,18 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     self.add_count(count, None, found?)?;
                     return Ok(PathPatternBinding {
                         binders,
-                        bindings: Default::default(),
+                        bindings: Paths::new(0),
                         slots: None,
+                        waiting: None,
                     });
                 }
             }
         }
 
         let heads = self
-            .graph
-            .heads(&head)?
+            .heads(&head, heads)?
             .into_iter()
-            .map(|head| PathPatternNodes {
-                head,
-                tail: vec![],
-                names: vec![],
-                firsts: vec![],
-            })
+            .map(|head| OpenPath { head, tail: vec![] })
             .collect();
         let series = Series {
             steps: &steps,
@@ -831,6 +867,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             binders,
             bindings,
             slots: None,
+            waiting: None,
         })
     }
 
@@ -851,12 +888,12 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     fn extend_series(
         &self,
         series: &Series<'_, GT>,
-        heads: Vec<PathPatternNodes<GT>>,
+        heads: Vec<OpenPath<GT>>,
         binders: &[BindSpec<GT>],
         filters: &[ValueFilter],
         grouped: Option<usize>,
         mut count: Option<&mut Count<'_, GT>>,
-    ) -> Result<FxIndexSet<PathPatternNodes<GT>>, Stop> {
+    ) -> Result<Paths<GT>, Stop> {
         let (steps, last_step) = (series.steps, series.steps.len() - 1);
         let last_where = steps.iter().rposition(|step| !step.has_no_where());
         let start = last_where.map_or(0, |k| k + 1).min(last_step);
@@ -865,7 +902,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         for (k, step) in steps.iter().enumerate().take(start) {
             let mut extended = vec![];
             for path in &paths {
-                let from = path.nodes().last().unwrap_or(&path.head);
+                let from = path.view().last();
                 for (e, n) in self.graph.expand(from, step)? {
                     if !series.extends(path, k, &e, &n) {
                         continue;
@@ -902,7 +939,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
 
         // The paths found, when they are not counted, and the whole paths that wait for a WHERE
         // that is evaluated: all of them, or those from the first whose test may record an error.
-        let (mut kept, mut waiting) = (vec![], vec![]);
+        let (mut kept, mut waiting) = (Paths::new(0), Paths::new(0));
         // The whole paths tested in place.
         let mut tested = 0usize;
         // The steps found at each step of the path being followed, and the next one to take.
@@ -925,14 +962,14 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     arrived = false;
                     found.clear();
                     *next = 0;
-                    let from = path.nodes().last().unwrap_or(&path.head);
+                    let from = path.view().last();
                     let counted = match factored && k == last_step {
                         true => self.graph.count_steps(from, &steps[k]).transpose()?,
                         false => None,
                     };
                     match (counted, count.as_deref_mut(), series.target(&path, k)) {
                         (Some(steps), Some(count), _) => {
-                            let element = grouped.and_then(|p| path.element(p));
+                            let element = grouped.and_then(|p| path.view().element(p));
                             self.add_count(count, element, steps)?;
                         }
                         (_, count, Some(to)) => {
@@ -975,16 +1012,16 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 }
                 if k == last_step {
                     if untested || unsure.is_some() || !waiting.is_empty() {
-                        waiting.push(path.clone());
+                        waiting.push(&path.head, &path.tail);
                     } else {
                         tested += 1;
                         match (pass, count.as_deref_mut()) {
                             (false, _) => {}
                             (true, Some(count)) => {
-                                let element = grouped.and_then(|p| path.element(p));
+                                let element = grouped.and_then(|p| path.view().element(p));
                                 self.add_count(count, element, 1)?;
                             }
-                            (true, None) => kept.push(path.clone()),
+                            (true, None) => kept.push(&path.head, &path.tail),
                         }
                     }
                 }
@@ -993,36 +1030,50 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             }
         }
 
-        if test.is_some() {
-            self.graph.charge_where(tested)?;
+        if let ([only], true) = (wheres.as_slice(), test.is_some()) {
+            self.graph.charge_where(only, tested)?;
         }
-        // `expand` returns each step once, so a series yields distinct paths, which is what lets
-        // `count` count them without a set. This checks it only for the paths kept. Tests
-        // compare counted and built rows over self-loops, parallel edges and edges with two
-        // labels.
-        let distinct = |paths: Vec<PathPatternNodes<GT>>| {
-            let found = paths.len();
-            let set: FxIndexSet<_> = paths.into_iter().collect();
-            debug_assert_eq!(set.len(), found, "a series yielded a path twice");
-            set
-        };
-        let mut waiting = distinct(waiting);
+        // `expand` returns each step once, so a series yields distinct paths, and neither the count
+        // nor the binding needs a set. Tests compare counted and built rows over self-loops,
+        // parallel edges and edges with two labels.
+        debug_assert!(
+            kept.iter()
+                .chain(waiting.iter())
+                .collect::<FxHashSet<_>>()
+                .len()
+                == kept.len() + waiting.len(),
+            "a series yielded a path twice"
+        );
         for filter in wheres {
             waiting = self.graph.filter_path_nodes(binders, filter, waiting);
         }
         let Some(count) = count else {
-            if kept.is_empty() {
-                return Ok(waiting);
-            }
-            let mut kept = distinct(kept);
-            kept.extend(waiting);
+            kept.append(waiting);
             return Ok(kept);
         };
-        for path in &waiting {
+        for path in waiting.iter() {
             let element = grouped.and_then(|p| path.element(p));
             self.add_count(count, element, 1)?;
         }
-        Ok(Default::default())
+        Ok(Paths::new(0))
+    }
+}
+
+/// A path that a series of steps is extending.
+#[derive(Debug, Clone)]
+struct OpenPath<GT: GraphTypes> {
+    head: GT::NodeId,
+    tail: Vec<(GT::EdgeId, GT::NodeId)>,
+}
+
+impl<GT: GraphTypes> OpenPath<GT> {
+    fn view(&self) -> PathPatternNodes<'_, GT> {
+        PathPatternNodes {
+            head: &self.head,
+            tail: &self.tail,
+            names: &[],
+            firsts: &[],
+        }
     }
 }
 
@@ -1038,15 +1089,9 @@ impl<GT: GraphTypes> Series<'_, GT> {
     /// Whether `path`, of `k` steps, and the step `(e, n)` that step `k` found are a path: each
     /// variable binds one element, and the path mode holds.
     #[inline]
-    fn extends(
-        &self,
-        path: &PathPatternNodes<GT>,
-        k: usize,
-        e: &GT::EdgeId,
-        n: &GT::NodeId,
-    ) -> bool {
+    fn extends(&self, path: &OpenPath<GT>, k: usize, e: &GT::EdgeId, n: &GT::NodeId) -> bool {
         let same = |position: usize, element: GraphElement<'_, GT>| match self.earlier[position] {
-            Some(p) => path.element(p) == Some(element),
+            Some(p) => path.view().element(p) == Some(element),
             None => true,
         };
         if !same(2 * k + 1, GraphElement::Edge(e)) || !same(2 * k + 2, GraphElement::Node(n)) {
@@ -1057,10 +1102,10 @@ impl<GT: GraphTypes> Series<'_, GT> {
             // No repeated edges.
             PathMode::Trail => path.tail.iter().all(|(pe, _)| pe != e),
             // No repeated nodes.
-            PathMode::Acyclic => !path.nodes().any(|pn| pn == n),
+            PathMode::Acyclic => !path.view().nodes().any(|pn| pn == n),
             // No repeated nodes, except that the last may be the first.
             PathMode::Simple => {
-                !path.nodes().any(|pn| pn == n)
+                !path.view().nodes().any(|pn| pn == n)
                     || (k == self.steps.len() - 1
                         && path.head == *n
                         && !path.tail.iter().any(|(_, tn)| tn == n))
@@ -1069,8 +1114,9 @@ impl<GT: GraphTypes> Series<'_, GT> {
     }
 
     /// The node that step `k` must reach from `path`, of `k` steps, when its variable is bound.
-    fn target<'p>(&self, path: &'p PathPatternNodes<GT>, k: usize) -> Option<&'p GT::NodeId> {
-        match path.element(self.earlier[2 * k + 2]?)? {
+    fn target<'p>(&self, path: &'p OpenPath<GT>, k: usize) -> Option<&'p GT::NodeId> {
+        let earlier = self.earlier[2 * k + 2]?;
+        match path.view().element(earlier)? {
             GraphElement::Node(n) => Some(n),
             GraphElement::Edge(_) => None,
         }
@@ -1138,12 +1184,14 @@ impl<'f> PathTest<'f> {
     fn answer<GT: GraphTypes, G: GraphEngine<GT>>(
         &self,
         graph: &G,
-        path: &PathPatternNodes<GT>,
+        path: &OpenPath<GT>,
     ) -> Option<bool> {
         let mut pass = true;
         for (left, op, right) in &self.all {
             let read = |side: &TestSide<'f>| match side {
-                TestSide::At(position, key) => graph.property(&path.element(*position)?, key),
+                TestSide::At(position, key) => {
+                    graph.property(&path.view().element(*position)?, key)
+                }
                 TestSide::Literal(lit) => Some(*lit),
             };
             pass &= op.compare(read(left)?, read(right)?)?;
@@ -1222,6 +1270,10 @@ enum GroupElement<GT: GraphTypes> {
     Edge(GT::EdgeId),
 }
 
+/// What is wrong with a plan whose WHERE reads a variable that no path pattern binds to one
+/// element.
+const UNKNOWN_VARIABLE: &str = "a WHERE that reads a variable no path pattern binds";
+
 /// The paths of each path pattern of a graph pattern, and its matches as rows of path indexes.
 struct Matches<GT: GraphTypes> {
     paths: Vec<PathPatternBinding<GT>>,
@@ -1284,6 +1336,7 @@ fn flatten_series<GT: GraphTypes>(
             PathPatternMatch::Graph(_) => return Err("a graph pattern inside a path pattern"),
             PathPatternMatch::Group(_)
             | PathPatternMatch::Selective(..)
+            | PathPatternMatch::SelectiveEnds(..)
             | PathPatternMatch::Reach(_) => return Err("a group inside a path of steps"),
         }
     }
@@ -1303,7 +1356,7 @@ pub(crate) mod count_tests {
     use super::*;
     use crate::engine::{GROUP_COUNT_COST, TWO_STEP_COUNT_COST};
     use crate::plan::{
-        DirectionFilter, EdgeFilter, LabelFilter, NodeFilter, TripleFilter, TripleStepFilter,
+        DirectionFilter, EdgeFilter, LabelFilter, NodeFilter, TripleFilter, TripleStepFilter, Where,
     };
     use crate::simple_graph::engine::SimpleGraphEngine;
     use crate::test_host::TestHost;
@@ -1924,7 +1977,7 @@ pub(crate) mod count_tests {
         let mut host = TestHost::new(50_000);
         let never = host.add(Box::new(|_, _| false));
         let mut last = step(("h", "e", "t"), None, None);
-        last.spec.triple.e.filter = ValueFilter::Filter(Box::new([never]));
+        last.spec.triple.e.filter = ValueFilter::Filter(Where::new(Box::new([never]), 1));
         let matcher = path(vec![step(("s", "d", "h"), Some("Src"), None), last]);
         let (rows, stats, error) = run_with_host(g.build().expect("graph"), matcher, &host);
         assert_eq!(rows, None);
@@ -2154,6 +2207,7 @@ mod search_count_tests {
             mode,
             filter: ValueFilter::Always,
             quantifier,
+            outside: vec![],
         }
     }
 
