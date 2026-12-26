@@ -378,8 +378,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
-- *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): each key of `GROUP BY t.a, u.a` keeps its own value. They all had the value of the last one. A bare `a` that is the name of several keys is none of them (`AstTransformError::AmbiguousGroupKey` with static resolution).
-- *BREAKING* partiql-vm (EXPERIMENTAL): after `GROUP BY u.b`, a column `t.b` that is no key is an error. It was the value of `u.b`.
+- *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): each key of `GROUP BY t.a, u.a` keeps its own value. They all had the value of the last one. A bare `a` that is the name of several keys is none of them (`AstTransformError::AmbiguousGroupKey` with static resolution) ([#1047](https://github.com/partiql/partiql-lang-rust/pull/1047)).
+- *BREAKING* partiql-vm (EXPERIMENTAL): after `GROUP BY u.b`, a column `t.b` that is no key is an error. It was the value of `u.b` ([#1047](https://github.com/partiql/partiql-lang-rust/pull/1047)).
 - *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): a `SELECT` subquery as a `GROUP BY` key is its single value, not a bag of rows ([#1023](https://github.com/partiql/partiql-lang-rust/pull/1023)).
 - partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): `GROUP BY x` groups by the aliased expression of `SELECT e AS x` when the query is not valid SQL without the alias ([#1023](https://github.com/partiql/partiql-lang-rust/pull/1023)).
 - *BREAKING* partiql-eval: a name that differs from a FROM variable only in case, such as `t` with `AS T`, reads the variable before an attribute of another FROM item, as in partiql-vm. It read the attribute, also in queries without a graph ([#1045](https://github.com/partiql/partiql-lang-rust/pull/1045)).
