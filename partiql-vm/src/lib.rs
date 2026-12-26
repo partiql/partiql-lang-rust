@@ -16,6 +16,7 @@ mod graph_match;
 mod groups;
 mod hash_join;
 mod hash_table;
+mod join_plan;
 mod json;
 mod lower_ir;
 mod overlaps;

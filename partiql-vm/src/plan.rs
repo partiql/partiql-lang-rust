@@ -11,7 +11,7 @@ use crate::compare::eqg_key;
 use crate::error::{EngineError, Result};
 use crate::expr::{Coercion, Inst, Program, TopRows};
 use crate::groups::Stepping;
-use crate::hash_join::{HashJoin, RowBatch};
+use crate::hash_join::{HashJoin, RowBatch, Use};
 use crate::hash_table::{HashTable, KeyForm};
 use crate::json::SiteScratch;
 use crate::row_join::RowJoin;
@@ -20,6 +20,7 @@ use crate::source::RegisterWriter;
 use crate::source::{BorrowedSource, DataSourceImpl, InlineDataSource, ScanLayout};
 use crate::value::{value_ref_to_owned, variant, RegisterReader, Shape, ValueOwned, ValueRef};
 use graph_run::{as_static, GraphFrame};
+use join_run::KeyGuard;
 use partiql_graph::GraphWork;
 use std::rc::Rc;
 
@@ -456,6 +457,10 @@ pub struct PartiQLVM {
     joins: Vec<HashJoin>,
     batches: Vec<RowBatch>,
     row_joins: Vec<RowJoin>,
+    /// Set while a loop that fills a table evaluates a key. A key runs no other loop, so one is enough.
+    key_guard: Option<KeyGuard>,
+    /// Whether a pass over a source raised no error, once it has run.
+    source_checks: Vec<Option<bool>>,
     /// The most bytes one join's table or one batch may keep.
     join_share: usize,
     /// Whether each cursor's data source is open, so closing is idempotent.
@@ -563,6 +568,8 @@ impl PartiQLVM {
             joins: Vec::new(),
             batches: Vec::new(),
             row_joins: Vec::new(),
+            key_guard: None,
+            source_checks: Vec::new(),
             join_share,
             source_open: Vec::new(),
             positions: Vec::new(),
@@ -660,6 +667,7 @@ impl PartiQLVM {
         self.row_joins.clear();
         self.row_joins
             .resize_with(code.row_joins.len(), RowJoin::default);
+        self.source_checks = vec![None; code.source_checks.len()];
     }
 
     /// Forget which sources are open.
@@ -676,6 +684,7 @@ impl PartiQLVM {
             })
             .collect();
         self.scratch_floors.clear();
+        self.key_guard = None;
         self.json_today = None;
     }
 
@@ -833,17 +842,21 @@ impl<'vm> QueryIterator<'vm> {
         // a register may still refer to memory that the panic left freed.
         self.vm.halted = true;
         // SAFETY: as above; the loop and the graph routines it runs reborrow this one slice.
-        let exit = self.dispatch(unsafe { &mut *registers }, false)?;
-        let error = match exit {
-            Ok(Exit::Row) => {
-                self.vm.halted = false;
-                let slots = &self.vm.registers[..self.vm.slot_count];
-                return Some(Ok(RegisterReader::new(slots)));
+        let error = loop {
+            match self.dispatch(unsafe { &mut *registers }, false)? {
+                Ok(Exit::Row) => {
+                    self.vm.halted = false;
+                    let slots = &self.vm.registers[..self.vm.slot_count];
+                    return Some(Ok(RegisterReader::new(slots)));
+                }
+                Ok(Exit::Yield | Exit::BatchEnd) => {
+                    break EngineError::IllegalState(
+                        "a routine's end outside the routine".to_string(),
+                    )
+                }
+                Err(_) if self.recover() => {}
+                Err(e) => break e,
             }
-            Ok(Exit::Yield | Exit::BatchEnd) => {
-                EngineError::IllegalState("a routine's end outside the routine".to_string())
-            }
-            Err(e) => e,
         };
         // An error stops the query, which is still halted: the instruction that failed wrote no result, so reading on
         // would use the previous row's, and could give a row that a refused comparison should have blocked
@@ -945,9 +958,23 @@ impl<'vm> QueryIterator<'vm> {
         Ok(())
     }
 
+    /// Run a routine from the current IP until its `GraphYield`, `BatchYield` or `BatchEnd`.
+    pub(super) fn dispatch_nested(
+        &mut self,
+        regs: &mut [ValueRef<'static>],
+    ) -> Option<Result<Exit>> {
+        loop {
+            let exit = self.dispatch(regs, true);
+            if !matches!(exit, Some(Err(_))) || !self.recover() {
+                return exit;
+            }
+        }
+    }
+
     /// Run the bytecode from the current IP until `EmitRow` or `Halt`, or, in a `nested` run
-    /// of a routine, until its `GraphYield`, `BatchYield` or `BatchEnd`. A nested run must not emit a row.
-    pub(super) fn dispatch(
+    /// of a routine, until its end. A nested run must not emit a row. After an error, [`Self::recover`] says whether to
+    /// call it again.
+    fn dispatch(
         &mut self,
         registers: &mut [ValueRef<'static>],
         nested: bool,
@@ -1206,10 +1233,25 @@ impl<'vm> QueryIterator<'vm> {
                 Inst::GraphYield if nested => return Some(Ok(Exit::Yield)),
 
                 // === Hash Join Instructions ===
+                Inst::RowJoinKey { join, target } => {
+                    let (join, target) = (*join, *target);
+                    match self.vm.row_joins[join as usize].running {
+                        Use::Rows => self.vm.ip = target as usize,
+                        Use::Fill => self.vm.key_guard = Some(KeyGuard { join, target }),
+                        Use::Build | Use::Mark => {}
+                    }
+                }
+                Inst::RowJoinPass { join, target } => {
+                    if let Some(exit) = self.row_join_pass(as_static(regs), *join, *target) {
+                        return Some(exit);
+                    }
+                }
+
                 // Not inline, as `sorter_insert` is not: they take registers from this loop
                 Inst::JoinProbe { .. }
                 | Inst::JumpIfJoining { .. }
-                | Inst::RowJoinPass { .. }
+                | Inst::RowJoinEnd { .. }
+                | Inst::RowJoinFill { .. }
                 | Inst::BatchNext { .. }
                 | Inst::BatchYield { .. }
                     if self.pass_row(inst, as_static(regs)) => {}
@@ -1219,7 +1261,7 @@ impl<'vm> QueryIterator<'vm> {
                 | Inst::JoinRow { .. }
                 | Inst::RowJoinStart { .. }
                 | Inst::RowJoinNext { .. }
-                | Inst::RowJoinKeep { .. }
+                | Inst::RowJoinClean { .. }
                 | Inst::BatchReset { .. }
                 | Inst::BatchNext { .. }
                 | Inst::BatchYield { .. }

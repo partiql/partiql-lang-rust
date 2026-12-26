@@ -22,6 +22,7 @@ use crate::plan::copy_static;
 use crate::row_join::RowJoinSite;
 use crate::value::{GraphHandle, TupleField, TupleRef, ValueRef};
 use rustc_hash::FxHashMap;
+use std::collections::hash_map::Entry;
 use std::mem;
 
 /// What a kept key costs beside the bytes it points to: its value, its link and mark, its slot in the
@@ -61,6 +62,8 @@ pub(crate) struct JoinCode {
     pub(crate) joins: Vec<JoinSite>,
     pub(crate) batches: Vec<BatchSite>,
     pub(crate) row_joins: Vec<RowJoinSite>,
+    /// The passes over a source that evaluate conditions for `row_joins` of the sources before it.
+    pub(crate) source_checks: Vec<u32>,
 }
 
 /// Values that a join compares with `=`: one of the outer row, evaluated by `outer`, and one of the
@@ -139,18 +142,21 @@ pub(crate) enum Use {
     Rows,
     /// Puts them in the table.
     Build,
+    /// Puts them in the table, and gives its rows: for the join of a FROM clause.
+    Fill,
     /// Marks the keys of the table that they equal.
     Mark,
 }
 
 /// What an outer row asks a join.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) enum Question<K> {
     /// Which of these keys the inner side has.
     Keys(K),
     /// Nothing: its key equals no inner key.
     Never,
     /// It can't be told, as evaluating it failed: the subquery runs for the row.
+    #[default]
     Unknown,
 }
 
@@ -403,7 +409,7 @@ impl HashJoin {
         match self.running {
             Use::Build => self.full = self.table.insert(key, room, scratch)?.is_none(),
             Use::Mark => self.table.mark(key, scratch)?,
-            Use::Rows => {}
+            Use::Rows | Use::Fill => {}
         }
         Ok(())
     }
@@ -430,18 +436,35 @@ pub(crate) struct KeyTable {
     hasher: EqgHasher,
     /// The last key added with each hash.
     last: FxHashMap<u64, u32>,
-    keys: Vec<Entry>,
+    keys: Vec<Kept>,
     /// The bytes the keys use.
     used: usize,
 }
 
 #[derive(Debug)]
-struct Entry {
+struct Kept {
     /// A value in the table's arena.
     key: ValueRef<'static>,
     /// The key added before it with the same hash.
     previous: Option<u32>,
     marked: bool,
+}
+
+/// The position of `key` among those with its hash, from the one at `next` on.
+fn find_from(
+    keys: &[Kept],
+    mut next: Option<u32>,
+    key: ValueRef<'_>,
+    scratch: &Arena,
+) -> Result<Option<u32>> {
+    while let Some(at) = next {
+        let kept = &keys[at as usize];
+        if let ValueRef::Bool(true) = compare::eq(kept.key, key, scratch)? {
+            return Ok(Some(at));
+        }
+        next = kept.previous;
+    }
+    Ok(None)
 }
 
 impl KeyTable {
@@ -464,8 +487,12 @@ impl KeyTable {
         room: usize,
         scratch: &Arena,
     ) -> Result<Option<u32>> {
-        let hash = self.hasher.hash(&key);
-        if let Some(at) = self.find_hashed(hash, key, scratch)? {
+        let last = self.last.entry(self.hasher.hash(&key));
+        let previous = match &last {
+            Entry::Occupied(last) => Some(*last.get()),
+            Entry::Vacant(_) => None,
+        };
+        if let Some(at) = find_from(&self.keys, previous, key, scratch)? {
             return Ok(Some(at));
         }
         let used = self.used.saturating_add(KEY_COST + pointed_size(&key));
@@ -476,9 +503,10 @@ impl KeyTable {
             return Ok(None);
         }
         self.used = used;
-        self.keys.push(Entry {
+        last.insert_entry(at);
+        self.keys.push(Kept {
             key: copy_static(key, &self.arena),
-            previous: self.last.insert(hash, at),
+            previous,
             marked: false,
         });
         Ok(Some(at))
@@ -486,19 +514,8 @@ impl KeyTable {
 
     /// The position of `key`.
     pub(crate) fn find(&self, key: ValueRef<'_>, scratch: &Arena) -> Result<Option<u32>> {
-        self.find_hashed(self.hasher.hash(&key), key, scratch)
-    }
-
-    fn find_hashed(&self, hash: u64, key: ValueRef<'_>, scratch: &Arena) -> Result<Option<u32>> {
-        let mut next = self.last.get(&hash).copied();
-        while let Some(at) = next {
-            let entry = &self.keys[at as usize];
-            if let ValueRef::Bool(true) = compare::eq(entry.key, key, scratch)? {
-                return Ok(Some(at));
-            }
-            next = entry.previous;
-        }
-        Ok(None)
+        let last = self.last.get(&self.hasher.hash(&key)).copied();
+        find_from(&self.keys, last, key, scratch)
     }
 
     fn mark(&mut self, key: ValueRef<'_>, scratch: &Arena) -> Result<()> {
