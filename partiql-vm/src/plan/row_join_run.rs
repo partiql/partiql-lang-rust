@@ -5,7 +5,7 @@
 
 use super::graph_run::to_static;
 use super::join_run::Ran;
-use super::QueryIterator;
+use super::{PartiQLVM, QueryIterator};
 use crate::compare::eqg_key;
 use crate::hash_join::{equals_nothing, is_absent, Question, State, Use};
 use crate::row_join::{RowJoinSite, Wanted};
@@ -23,7 +23,40 @@ impl QueryIterator<'_> {
     pub(super) fn row_join_start(&mut self, regs: &mut [ValueRef<'static>], join: u16) -> bool {
         let compiled = Arc::clone(&self.vm.compiled);
         let site = &compiled.program.joins.row_joins[join as usize];
-        let j = join as usize;
+        let is_found = self.find_candidates(regs, join as usize, site);
+        if let Some(clean) = &site.clean {
+            let mark = self.vm.banks[1].mark();
+            let is_clean = is_found || !matches!(self.wanted(regs, site), Question::Unknown);
+            self.vm.banks[1].rewind(mark);
+            regs[clean.kept as usize] = ValueRef::Bool(is_clean);
+            regs[clean.slot as usize] = ValueRef::Bool(is_clean);
+        }
+        is_found
+    }
+
+    /// `RowJoinClean`.
+    pub(super) fn row_join_clean(&mut self, regs: &mut [ValueRef<'static>], join: u16) {
+        let compiled = Arc::clone(&self.vm.compiled);
+        let clean = compiled.program.joins.row_joins[join as usize]
+            .clean
+            .as_ref();
+        let Some((clean, checks)) = clean.and_then(|clean| Some((clean, clean.other_checks?)))
+        else {
+            return;
+        };
+        let mark = self.vm.banks[1].mark();
+        let is_clean = matches!(regs[clean.kept as usize], ValueRef::Bool(true))
+            && self.call_routine(regs, checks).is_ok();
+        self.vm.banks[1].rewind(mark);
+        regs[clean.slot as usize] = ValueRef::Bool(is_clean);
+    }
+
+    fn find_candidates(
+        &mut self,
+        regs: &mut [ValueRef<'static>],
+        j: usize,
+        site: &RowJoinSite,
+    ) -> bool {
         let mark = self.vm.banks[1].mark();
         loop {
             match self.vm.row_joins[j].state {
@@ -39,8 +72,8 @@ impl QueryIterator<'_> {
                     self.vm.row_joins[j].forget_rows();
                     self.vm.row_joins[j].state = match self.run_other(regs, j, site, Use::Build) {
                         Ran::Whole => State::Table,
-                        Ran::Full => State::Batch,
-                        Ran::Failed => State::PerRow,
+                        Ran::Full if self.later_rows_are_clean(regs, j, site) => State::Batch,
+                        Ran::Full | Ran::Failed => State::PerRow,
                     };
                     if self.vm.row_joins[j].state != State::Table {
                         self.vm.row_joins[j].forget_rows();
@@ -50,6 +83,16 @@ impl QueryIterator<'_> {
                     let wanted = self.wanted(regs, site);
                     let started = self.vm.row_joins[j].start(wanted, mark, &self.vm.banks[1]);
                     self.vm.banks[1].rewind(mark);
+                    if started
+                        && !site.later.is_empty()
+                        && !self.vm.row_joins[j].later_is_clean
+                        && self.vm.row_joins[j].leaves_out()
+                        && !self.later_rows_are_clean(regs, j, site)
+                    {
+                        self.vm.row_joins[j].forget_rows();
+                        self.vm.row_joins[j].state = State::PerRow;
+                        return false;
+                    }
                     return started;
                 }
                 State::Batch => {
@@ -118,12 +161,38 @@ impl QueryIterator<'_> {
         }
     }
 
+    /// Whether the conditions in front of the equality that read a later source raise no error for any of its rows.
+    fn later_rows_are_clean(
+        &mut self,
+        regs: &mut [ValueRef<'static>],
+        j: usize,
+        site: &RowJoinSite,
+    ) -> bool {
+        let compiled = Arc::clone(&self.vm.compiled);
+        let is_clean = site.later.iter().all(|&source| {
+            let source = source as usize;
+            self.vm.source_checks[source].unwrap_or_else(|| {
+                let entry = compiled.program.joins.source_checks[source];
+                let is_clean = matches!(self.run_apart(regs, entry, |_| false), Ran::Whole);
+                self.vm.source_checks[source] = Some(is_clean);
+                is_clean
+            })
+        });
+        self.vm.row_joins[j].later_is_clean = is_clean;
+        is_clean
+    }
+
     /// What the kept side's row in `regs` looks for.
     fn wanted(
         &mut self,
         regs: &mut [ValueRef<'static>],
         site: &RowJoinSite,
     ) -> Question<Wanted<ValueRef<'static>>> {
+        if let Some(slot) = site.after {
+            if !matches!(regs[slot as usize], ValueRef::Bool(true)) {
+                return Question::Unknown;
+            }
+        }
         let key = self.call_routine(regs, site.key);
         match key.and_then(|key| eqg_key(key, &self.vm.banks[1])) {
             Ok(key) if equals_nothing(&key) && !site.nulls_go_on => Question::Never,
@@ -143,49 +212,80 @@ impl QueryIterator<'_> {
     ) -> Ran {
         self.vm.row_joins[j].running = running;
         self.vm.row_joins[j].full = false;
-        // The pass's scans must not free what the kept side's row reads
+        let ran = self.run_apart(regs, site.entry, |vm| vm.row_joins[j].full);
+        self.vm.row_joins[j].running = Use::Rows;
+        ran
+    }
+
+    /// Run the pass at `entry`, whose scans must not free what the kept side's row reads.
+    fn run_apart(
+        &mut self,
+        regs: &mut [ValueRef<'static>],
+        entry: u32,
+        is_full: impl FnOnce(&PartiQLVM) -> bool,
+    ) -> Ran {
         let floor = self.vm.banks[1].mark();
         self.vm.scratch_floors.push(floor);
-        let ran = self.run_or_undo(regs, site.entry, |vm| vm.row_joins[j].full);
+        let ran = self.run_or_undo(regs, entry, is_full);
         self.vm.scratch_floors.pop();
         self.vm.banks[1].rewind(floor);
-        self.vm.row_joins[j].running = Use::Rows;
         ran
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::lower_ir::MOST_WHERE_CONDITIONS;
     use crate::plan::absent_fields::compile;
     use crate::{EvaluationMode, ExecutionContext, ExecutionResult, PartiQLVM};
 
-    /// The joins of a WHERE look at a limited number of conditions in all. Those past it are nested loops, whose
-    /// code does not repeat the conditions.
+    /// The plan holds each condition of a WHERE a fixed number of times, however many joins it has.
     #[test]
-    fn many_sources_and_conditions_share_a_limit() {
-        const SOURCES: usize = 60;
-        const CONDITIONS: usize = 4_000;
-        let sources: String = (0..SOURCES)
-            .map(|i| format!("<<{{'k': {i}}}>> AS s{i}, "))
-            .collect();
-        let equalities: String = (1..SOURCES)
-            .map(|i| format!(" AND s{}.k = s{i}.k", i - 1))
-            .collect();
-        let query = |conditions: usize| {
-            let first = vec!["s0.k < 5"; conditions].join(" AND ");
-            let from = sources.trim_end_matches(", ");
-            format!("SELECT 1 AS x FROM {from} WHERE {first}{equalities}")
+    fn a_plan_grows_by_sources_plus_conditions() {
+        const SOURCES: usize = 40;
+        const CONDITIONS: usize = 1_000;
+        let query = |sources: usize, conditions: usize, reversed: bool| {
+            let from: Vec<_> = (0..sources)
+                .map(|i| format!("<<{{'k': {i}}}>> AS s{i}"))
+                .collect();
+            let mut equalities: Vec<_> = (1..sources)
+                .map(|i| format!("s{}.k = s{i}.k", i - 1))
+                .collect();
+            if reversed {
+                equalities.reverse();
+            }
+            let conditions = (0..conditions).map(|i| format!("s{}.k < 5", i % sources));
+            let all: Vec<_> = conditions.chain(equalities).collect();
+            format!(
+                "SELECT 1 AS x FROM {} WHERE {}",
+                from.join(", "),
+                all.join(" AND ")
+            )
         };
-        let joins = |query: &str| {
-            let (compiled, _) = compile(query, EvaluationMode::Permissive);
-            compiled.program.joins.row_joins.len()
-        };
-        assert_eq!(joins(&query(1)), SOURCES - 1);
-        assert_eq!(
-            joins(&query(CONDITIONS)),
-            MOST_WHERE_CONDITIONS / CONDITIONS
-        );
+        for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
+            for reversed in [false, true] {
+                let size = |sources, conditions| {
+                    let (compiled, _) = compile(&query(sources, conditions, reversed), mode);
+                    assert_eq!(compiled.program.joins.row_joins.len(), sources - 1);
+                    compiled.program.insts.len()
+                };
+                let per_condition = |sources| {
+                    (size(sources, 2 * CONDITIONS) - size(sources, CONDITIONS)) / CONDITIONS
+                };
+                let few = per_condition(2);
+                assert!(
+                    per_condition(SOURCES) <= 2 * few,
+                    "{mode:?}, {reversed}, {few}"
+                );
+                let per_source = |sources: usize| {
+                    (size(2 * sources, CONDITIONS) - size(sources, CONDITIONS)) / sources
+                };
+                let few = per_source(SOURCES / 4);
+                assert!(
+                    per_source(SOURCES) <= 2 * few,
+                    "{mode:?}, {reversed}, {few}"
+                );
+            }
+        }
     }
 
     /// A join that has no more numbers for its rows reads the other side again, also with no memory limit.

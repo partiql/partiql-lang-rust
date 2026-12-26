@@ -61,6 +61,8 @@ pub(crate) struct JoinCode {
     pub(crate) joins: Vec<JoinSite>,
     pub(crate) batches: Vec<BatchSite>,
     pub(crate) row_joins: Vec<RowJoinSite>,
+    /// The passes over a source that evaluate conditions for `row_joins` of the sources before it.
+    pub(crate) source_checks: Vec<u32>,
 }
 
 /// Values that a join compares with `=`: one of the outer row, evaluated by `outer`, and one of the

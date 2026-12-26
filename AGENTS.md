@@ -131,7 +131,7 @@ The VM lives in `partiql-vm/src/`:
 - `expr.rs` — Defines `Inst` (typed register-machine instructions) and `Expr` (expression tree for fallback).
 - `plan.rs` — `CompiledPlan` struct holding the program, scan metadata, cursor info, constants.
 - `hash_join.rs`, `plan/join_run.rs` — `EXISTS` and `IN` as hash joins: the kept keys and rows, and how the VM runs them.
-- `row_join.rs`, `plan/row_join_run.rs` — the same for the joins of a FROM clause.
+- `join_plan.rs`, `row_join.rs`, `plan/row_join_run.rs` — the same for the joins of a FROM clause: which joins, by which conditions, and how they run.
 - `arena.rs` — Slot-based register arena for VM execution.
 - `value/` — `ValueRef`, `ValueOwned`, `Shape` (row schema known at compile time).
 - `source/` — Data source abstraction (`DataSourceImpl`, `RegisterWriter`, `ScanLayout`).

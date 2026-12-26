@@ -880,6 +880,12 @@ pub enum Inst {
     RowJoinKeep {
         join: u16,
     },
+    /// In the nested loop of `join`: evaluate its conditions on the other side's row for its [`Clean`] register.
+    ///
+    /// [`Clean`]: crate::row_join::Clean
+    RowJoinClean {
+        join: u16,
+    },
     /// Start `batch` again, and the joins that read its rows.
     BatchReset {
         batch: u16,
@@ -2316,6 +2322,7 @@ impl Program {
             | Inst::RowJoinNext { .. }
             | Inst::RowJoinPass { .. }
             | Inst::RowJoinKeep { .. }
+            | Inst::RowJoinClean { .. }
             | Inst::BatchReset { .. }
             | Inst::BatchNext { .. }
             | Inst::BatchYield { .. }

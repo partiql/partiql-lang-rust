@@ -728,13 +728,17 @@ certificates found in the OS's store`: install one (`ca-certificates`) or set
 `SSL_CERT_FILE`. They are loaded once per process.
 
 A `LEFT`, `INNER`, `RIGHT` or `FULL JOIN` whose `ON` is an equality between its two sides, or an
-`AND` with one, is a hash join, and reads each side a few times. So is `FROM t, s WHERE t.a = s.a`.
-With more sources, write the equalities in the order of the `FROM`: `FROM t, s, u WHERE t.a = s.a
-AND s.b = u.b`. An equality counts only if every source after its two sources is a table of the
-database or a literal of constants, not a path such as `t.arr` or a subquery. The right side must not
-refer to the left one, and a condition before the equality must not read both sides or have a
-subquery. Every other join is a nested loop, which reads its inner side once per outer row and can
-take very long on large tables.
+`AND` with one, is a hash join, and reads each side a few times. So is `FROM t, s WHERE t.a = s.a`,
+also with more sources, such as `FROM t, s, u WHERE t.a = s.a AND s.b = u.b`. Every other join is a
+nested loop, which reads its inner side once per outer row and can take very long on large tables. An
+equality does not count if:
+
+- its right side refers to the left one, as in `FROM t, t.arr AS a`;
+- a source after its two sources is not a table of the database or a literal of constants;
+- a condition in front of it has a subquery, or computes a value from both sides or from a later
+  source and another one, such as `t.a + s.a > 3`. In strict mode, `t.a < s.a` is such a condition too.
+
+If a condition in front of it raises an error for some row, the join can be a nested loop as well.
 
 `stdin()`, `exec()` and `curl()` read their source only once, and replay its bytes for a later
 read: `exec()` and `curl()` within the statement, `stdin()` for the whole process. They keep up

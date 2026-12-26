@@ -35,7 +35,7 @@ use crate::lower_ir::{
     ScanLoop, SetOp, SetOpKind, Sort, Subquery, SubqueryBody, SubqueryJoin,
 };
 use crate::plan::{CompiledPlan, EvaluationMode};
-use crate::row_join::RowJoinSite;
+use crate::row_join::{Clean, RowJoinSite};
 use crate::value::ValueOwned;
 use partiql_logical::{BindingsOp, LogicalPlan};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -270,6 +270,13 @@ impl Asm {
         for join in &mut self.b.joins.row_joins {
             entry(&mut join.key);
             join.entry = exported[join.entry as usize];
+            let clean = join.clean.as_mut();
+            if let Some(checks) = clean.and_then(|clean| clean.other_checks.as_mut()) {
+                entry(checks);
+            }
+        }
+        for check in &mut self.b.joins.source_checks {
+            *check = exported[*check as usize];
         }
         for batch in &mut self.b.joins.batches {
             batch.entry = exported[batch.entry as usize];
@@ -325,6 +332,7 @@ struct Emitter<'q> {
     /// The hash joins and batches emitted so far, by their ids.
     joins: Vec<Option<JoinSite>>,
     row_joins: Vec<Option<RowJoinSite>>,
+    source_checks: Vec<Option<u32>>,
     batches: Vec<Option<BatchSite>>,
 }
 
@@ -347,6 +355,7 @@ impl<'q> Emitter<'q> {
             emitted_from: query.subqueries.len(),
             joins: vec![None; query.joins],
             row_joins: vec![None; query.row_joins],
+            source_checks: vec![None; query.source_checks],
             batches: vec![None; query.batches],
         }
     }
@@ -381,9 +390,11 @@ impl<'q> Emitter<'q> {
             || EngineError::IllegalState("a hash join that was not emitted".to_string());
         let joins = self.joins.into_iter().collect::<Option<_>>();
         let row_joins = self.row_joins.into_iter().collect::<Option<_>>();
+        let source_checks = self.source_checks.into_iter().collect::<Option<_>>();
         let batches = self.batches.into_iter().collect::<Option<_>>();
         self.asm.b.joins.joins = joins.ok_or_else(not_emitted)?;
         self.asm.b.joins.row_joins = row_joins.ok_or_else(not_emitted)?;
+        self.asm.b.joins.source_checks = source_checks.ok_or_else(not_emitted)?;
         self.asm.b.joins.batches = batches.ok_or_else(not_emitted)?;
         Ok(self.asm.finish())
     }
@@ -730,6 +741,14 @@ impl<'q> Emitter<'q> {
     ///         if ON: <row>
     /// ```
     fn emit_inner_join(&mut self, join: &'q Join, row: Row<'_, 'q>) -> Result<()> {
+        if let Some(check) = &join.right_check {
+            let entry = self.emit_graph_routine(&mut |e| {
+                e.emit_op(&join.right, &mut |e| {
+                    e.emit_checks(&check.checks, check.reg)
+                })
+            })?;
+            self.source_checks[check.id as usize] = Some(entry);
+        }
         if join.hash.is_some() {
             let sub = self.emit_subroutine(join.ret, row)?;
             return self.emit_op(&join.left, &mut |e| {
@@ -875,6 +894,12 @@ impl<'q> Emitter<'q> {
         let Some(plan) = plan else {
             return self.emit_op(other, &mut |e| e.emit_if(on, row));
         };
+        // The nested loop finds out for each row what the lookup proves for all
+        let clean_row = |e: &mut Self| {
+            if plan.kept_clean.is_some() {
+                e.asm.push(Inst::RowJoinClean { join: plan.id });
+            }
+        };
         let (join, target) = (plan.id, 0);
         let (head, nested, done) = (self.asm.label(), self.asm.label(), self.asm.label());
         self.asm
@@ -891,6 +916,7 @@ impl<'q> Emitter<'q> {
             self.emit_op(other, &mut |e| {
                 let (keep, next) = (e.asm.label(), e.asm.label());
                 e.asm.push_to(Inst::RowJoinPass { join, target }, keep);
+                clean_row(e);
                 e.emit_if(on, row)?;
                 e.asm.bind(next);
                 let caller = e.asm.begin_routine(keep);
@@ -905,7 +931,10 @@ impl<'q> Emitter<'q> {
             self.asm.bind(end);
             self.asm.push(Inst::GraphYield);
         } else {
-            self.emit_op(other, &mut |e| e.emit_if(on, row))?;
+            self.emit_op(other, &mut |e| {
+                clean_row(e);
+                e.emit_if(on, row)
+            })?;
             let caller = self.asm.begin_routine(pass);
             self.emit_op(other, &mut |e| e.emit_keep(plan))?;
             self.asm.push(Inst::GraphYield);
@@ -930,6 +959,23 @@ impl<'q> Emitter<'q> {
             entry: self.emit_graph_routine(&mut |e| e.emit_join_side(&plan.kept))?,
             result: plan.kept.reg,
         };
+        let other = &plan.other;
+        let clean = match (plan.clean, plan.kept_clean) {
+            (Some(slot), Some(kept)) => Some(Clean {
+                kept,
+                slot,
+                other_checks: Some(Routine {
+                    entry: self
+                        .emit_graph_routine(&mut |e| e.emit_checks(&other.checks, other.reg))?,
+                    result: other.reg,
+                }),
+            }),
+            (slot, _) => slot.map(|slot| Clean {
+                kept: slot,
+                slot,
+                other_checks: None,
+            }),
+        };
         self.row_joins[plan.id as usize] = Some(RowJoinSite {
             entry: self.asm.export(pass)?,
             key,
@@ -937,16 +983,24 @@ impl<'q> Emitter<'q> {
             regs: plan.other_regs.clone(),
             batch: plan.batch,
             nulls_go_on: plan.nulls_go_on,
+            clean,
+            after: plan.after,
+            later: plan.later.clone(),
         });
         Ok(())
     }
 
     fn emit_join_side(&mut self, side: &'q JoinSide) -> Result<()> {
-        // The checks run only for their errors, and the key overwrites their values in `side.reg`.
-        for check in &side.checks {
-            self.emit_expr(check, side.reg)?;
-        }
+        self.emit_checks(&side.checks, side.reg)?;
         self.emit_expr(&side.key, side.reg)
+    }
+
+    /// Evaluate `checks`, which are for their errors only, into `reg`.
+    fn emit_checks(&mut self, checks: &'q [Expr], reg: SlotId) -> Result<()> {
+        for check in checks {
+            self.emit_expr(check, reg)?;
+        }
+        Ok(())
     }
 
     /// `row`, unless `cond` is given and fails.
@@ -1913,6 +1967,7 @@ mod tests {
             hash_tables: 0,
             joins: 0,
             row_joins: 0,
+            source_checks: 0,
             batches: 0,
         };
         let mut emitter = Emitter::new(&query, EvaluationMode::Permissive);

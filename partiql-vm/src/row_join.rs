@@ -54,6 +54,25 @@ pub(crate) struct RowJoinSite {
     pub(crate) batch: u16,
     /// The ON has conditions after the equality, which a NULL key does not skip.
     pub(crate) nulls_go_on: bool,
+    /// For a later join that takes over the conditions of this one.
+    pub(crate) clean: Option<Clean>,
+    /// The [`Clean::slot`] of the join whose conditions this one takes over.
+    pub(crate) after: Option<SlotId>,
+    /// The passes over later sources that must raise no error. They run when the join first leaves out a pair, for
+    /// which a nested loop would read those sources too.
+    pub(crate) later: Vec<u16>,
+}
+
+/// Whether the conditions in front of a join's equality raise no error for a row that it gives. A row for which one
+/// does runs the nested loop of the next join, so that the WHERE meets all its rows.
+#[derive(Debug, Clone)]
+pub(crate) struct Clean {
+    /// The register that says it of the kept side's row.
+    pub(crate) kept: SlotId,
+    /// The register that says it of the joined row. It is `kept` without `other_checks`.
+    pub(crate) slot: SlotId,
+    /// Evaluates the conditions that read only the other side's row.
+    pub(crate) other_checks: Option<Routine>,
 }
 
 /// What the kept side's row looks for.
@@ -87,6 +106,10 @@ pub(crate) struct RowJoin {
     keys: KeyTable,
     /// Rows of the other side.
     rows: Rows,
+    /// How many rows of the other side a run has read.
+    read: usize,
+    /// The passes of [`RowJoinSite::later`] raised no error.
+    pub(crate) later_is_clean: bool,
     /// By the position of a key: the rows of the other side that have it, or while the state is
     /// [`State::Batch`] those of the batch.
     by_key: Lists,
@@ -106,6 +129,7 @@ impl RowJoin {
     pub(crate) fn restart(&mut self) {
         self.forget_rows();
         self.state = State::First;
+        self.later_is_clean = false;
         self.most = None;
     }
 
@@ -113,6 +137,7 @@ impl RowJoin {
     pub(crate) fn forget_rows(&mut self) {
         self.keys.clear();
         self.rows.clear();
+        self.read = 0;
         self.by_key.clear();
         self.nulls.clear();
         self.matches.clear();
@@ -138,6 +163,7 @@ impl RowJoin {
     ) -> Result<()> {
         let key = compare::eqg_key(regs[site.other_key as usize], scratch)?;
         let is_null = is_absent(&key);
+        self.read += 1;
         if equals_nothing(&key) && !site.nulls_go_on {
             return Ok(());
         }
@@ -287,6 +313,21 @@ impl RowJoin {
         };
         self.left.scratch = mark;
         true
+    }
+
+    /// Whether the table has a row of the other side that is no candidate for the row that `start` was called for.
+    pub(crate) fn leaves_out(&self) -> bool {
+        let mut count = if self.left.every {
+            self.rows.len()
+        } else {
+            self.nulls.len() - self.left.next
+        };
+        let mut next = self.left.link;
+        while let Some(link) = next {
+            count += 1;
+            next = self.by_key.links[link as usize].after;
+        }
+        count < self.read
     }
 
     /// Put the next candidate in `regs`, if there is one. They come in the order of the other side.

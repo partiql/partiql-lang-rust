@@ -449,6 +449,8 @@ pub struct PartiQLVM {
     joins: Vec<HashJoin>,
     batches: Vec<RowBatch>,
     row_joins: Vec<RowJoin>,
+    /// Whether a pass over a source raised no error, once it has run.
+    source_checks: Vec<Option<bool>>,
     /// The most bytes one join's table or one batch may keep.
     join_share: usize,
     /// Whether each cursor's data source is open, so closing is idempotent.
@@ -556,6 +558,7 @@ impl PartiQLVM {
             joins: Vec::new(),
             batches: Vec::new(),
             row_joins: Vec::new(),
+            source_checks: Vec::new(),
             join_share,
             source_open: Vec::new(),
             positions: Vec::new(),
@@ -653,6 +656,7 @@ impl PartiQLVM {
         self.row_joins.clear();
         self.row_joins
             .resize_with(code.row_joins.len(), RowJoin::default);
+        self.source_checks = vec![None; code.source_checks.len()];
     }
 
     /// Forget which sources are open.
@@ -1201,6 +1205,7 @@ impl<'vm> QueryIterator<'vm> {
                 | Inst::RowJoinStart { .. }
                 | Inst::RowJoinNext { .. }
                 | Inst::RowJoinKeep { .. }
+                | Inst::RowJoinClean { .. }
                 | Inst::BatchReset { .. }
                 | Inst::BatchNext { .. }
                 | Inst::BatchYield { .. }

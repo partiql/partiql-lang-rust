@@ -17,6 +17,7 @@ use crate::expr::{
 };
 use crate::field_resolver::{CompileContext, ExprFieldExtractor};
 use crate::graph_match::{SeedHint, VarRead};
+use crate::join_plan::{plan_joins, Condition, JoinKeys, JoinPlan, Side};
 use crate::plan::{
     CursorInfo, EvaluationMode, ObjectId, ScanId, ScanMetadata, SortKeys, SortOrder,
     SorterMetadata, TableFnScanMetadata,
@@ -75,6 +76,8 @@ pub(crate) struct Query {
     pub(crate) joins: usize,
     /// How many joins of FROM clauses are hash joins.
     pub(crate) row_joins: usize,
+    /// How many passes over a source evaluate conditions for them.
+    pub(crate) source_checks: usize,
     pub(crate) batches: usize,
 }
 
@@ -166,6 +169,23 @@ pub(crate) struct RowJoinPlan {
     /// The registers of the other side's rows.
     pub(crate) other_regs: Vec<SlotId>,
     pub(crate) nulls_go_on: bool,
+    /// Set for each of its rows if a later join takes over its conditions: whether they, and those that it takes
+    /// over, raised no error.
+    pub(crate) clean: Option<SlotId>,
+    /// The same of the kept side's row alone, if there are conditions on the other side.
+    pub(crate) kept_clean: Option<SlotId>,
+    /// The `clean` of the join whose conditions it takes over.
+    pub(crate) after: Option<SlotId>,
+    /// The [`SourceCheck`]s that must raise no error.
+    pub(crate) later: Vec<u16>,
+}
+
+/// Conditions of a WHERE that read only one source, evaluated in a pass over it for a join of the sources before it.
+pub(crate) struct SourceCheck {
+    pub(crate) id: u16,
+    pub(crate) checks: Vec<Expr>,
+    /// The register that each is evaluated into.
+    pub(crate) reg: SlotId,
 }
 
 impl RowJoinPlan {
@@ -181,14 +201,15 @@ impl RowJoinPlan {
     }
 }
 
-/// Whether `join` is a hash join by an equality in the WHERE: without an ON, `lower_from_join` takes one from there only.
+/// Whether `join` is a hash join by an equality in the WHERE: without an ON, there is no other.
 fn is_joined_by_filter(join: &Join) -> bool {
     join.on.is_none() && join.hash.is_some()
 }
 
 /// One side of a [`RowJoinPlan`].
 pub(crate) struct JoinSide {
-    /// The conditions before the equality that read only this side: they may raise an error.
+    /// The conditions before the equality that read only this side, and no earlier join evaluates: they may raise
+    /// an error.
     pub(crate) checks: Vec<Expr>,
     pub(crate) key: Expr,
     /// The register that each is evaluated into, the key last.
@@ -337,6 +358,8 @@ pub(crate) struct Join {
     pub(crate) hash: Option<RowJoinPlan>,
     /// A FULL JOIN with `hash` runs as a LEFT JOIN by `hash`, then looks each right row up by this.
     pub(crate) back: Option<RowJoinPlan>,
+    /// The conditions to evaluate for each row of `right`, for a join in `left`.
+    pub(crate) right_check: Option<SourceCheck>,
     pub(crate) left: Op,
     pub(crate) right: Op,
     pub(crate) on: Option<Cond>,
@@ -551,8 +574,8 @@ pub(crate) fn lower(
         inner_read: Cell::new(false),
         slots_read: RefCell::default(),
         joins: 0,
-        where_conditions_left: MOST_WHERE_CONDITIONS,
         row_joins: 0,
+        source_checks: 0,
         batches: 0,
         batch_joins: None,
         reach_scans: vec![graph_reach::reach_scans(plan, false)],
@@ -597,6 +620,7 @@ pub(crate) fn lower(
         hash_tables: lowerer.hash_tables as usize,
         joins: lowerer.joins as usize,
         row_joins: lowerer.row_joins as usize,
+        source_checks: lowerer.source_checks as usize,
         batches: lowerer.batches as usize,
     })
 }
@@ -721,9 +745,8 @@ struct Lowerer<'a> {
     /// The registers that names resolved to, in the order they were read.
     slots_read: RefCell<Vec<SlotId>>,
     joins: u16,
-    /// How many more conditions of a WHERE the joins may look at.
-    where_conditions_left: usize,
     row_joins: u16,
+    source_checks: u16,
     batches: u16,
     /// While an expression that runs once per row of an operator is lowered: the hash joins it
     /// has so far. The operator's input then becomes a [`Batch`].
@@ -841,18 +864,11 @@ impl Layout<'_> {
     }
 }
 
-/// How many conditions of its WHEREs a query's joins look at, in all. Each join keeps the conditions before its
-/// equality, for their errors, so without a limit the work and the plan grow with the number of sources times the
-/// number of conditions. The joins past it are nested loops.
-pub(crate) const MOST_WHERE_CONDITIONS: usize = 16_384;
-
 /// The WHERE of a FROM clause, in which the joins without an ON look for an equality.
 struct FromFilter<'p> {
     condition: &'p ValueExpr,
     /// The names of the whole FROM clause.
     names: &'p ResolverKind,
-    /// The registers of all its rows.
-    regs: Vec<SlotId>,
 }
 
 struct ScanSlots<'p> {
@@ -996,7 +1012,6 @@ impl<'a> Lowerer<'a> {
         let filter = filter.map(|condition| FromFilter {
             condition,
             names: &resolver,
-            regs: layout.registers(),
         });
         let op = self.lower_from(&layout, &mut vec![], filter.as_ref())?;
         Ok(Lowered::new(op, resolver, None))
@@ -1580,12 +1595,11 @@ impl<'a> Lowerer<'a> {
         left: &mut Vec<PipelineSlotResolver>,
         filter: Option<&FromFilter<'_>>,
     ) -> Result<Op> {
+        if let (Some(filter), JoinType::Inner, None) = (filter, join.kind, join.on) {
+            return self.lower_comma_joins(join, left, filter);
+        }
         let before = left.len();
-        let filter = filter.filter(|_| join.kind == JoinType::Inner && join.on.is_none());
-        // Without a pair of the left side's rows, the right side is not read. The first row of the left side makes
-        // all its pairs, so an error of reading a table still shows. A computed source can fail on a later pair only.
-        let left_filter = filter.filter(|_| self.is_table(&join.right));
-        let left_op = self.lower_from(&join.left, left, left_filter)?;
+        let left_op = self.lower_from(&join.left, left, None)?;
         let read_before = self.slots_read.borrow().len();
         let right_op = match join.kind {
             // Only a right side nested in the left one may read it. RIGHT and FULL JOIN
@@ -1599,7 +1613,7 @@ impl<'a> Lowerer<'a> {
             }
             JoinType::Inner | JoinType::Left => self.lower_from(&join.right, left, None)?,
         };
-        self.lower_join_over(join, (left_op, right_op), read_before, left, filter)
+        self.lower_join_over(join, (left_op, right_op), read_before, left)
     }
 
     /// Lower `join`, whose sides are lowered. The right one's code starts at `read_before` in
@@ -1612,7 +1626,6 @@ impl<'a> Lowerer<'a> {
         (left_op, right_op): (Op, Op),
         read_before: usize,
         left: &[PipelineSlotResolver],
-        filter: Option<&FromFilter<'_>>,
     ) -> Result<Op> {
         let resolver = scope_of(left.to_vec());
         // The left side's registers were assigned before the right side's
@@ -1623,21 +1636,12 @@ impl<'a> Lowerer<'a> {
             .on
             .map(|on| self.lower_cond(on, &resolver))
             .transpose()?;
-        let hash = match (join.on, filter) {
-            _ if is_lateral => None,
-            (Some(on), _) => self.row_join(join, join.kind, on, &resolver, &[])?,
-            (None, Some(filter)) => {
-                // Only a join whose left side starts the FROM clause gets a filter
-                let own = left_regs.len() + join.right.registers().len();
-                let later = &filter.regs[own..];
-                self.row_join(join, join.kind, filter.condition, filter.names, later)?
-            }
-            (None, None) => None,
-        };
-        let back = match (join.kind, join.on, &hash) {
-            (JoinType::Full, Some(on), Some(_)) => {
-                self.row_join(join, JoinType::Right, on, &resolver, &[])?
-            }
+        let on_keys = join.on.filter(|_| !is_lateral);
+        let mut plan =
+            |kind| on_keys.map_or(Ok(None), |on| self.row_join(join, kind, on, &resolver));
+        let hash = plan(join.kind)?;
+        let back = match (join.kind, &hash) {
+            (JoinType::Full, Some(_)) => plan(JoinType::Right)?,
             _ => None,
         };
         let (keeps_left, keeps_right) = match join.kind {
@@ -1656,6 +1660,7 @@ impl<'a> Lowerer<'a> {
             kind: join.kind,
             hash,
             back,
+            right_check: None,
             left: left_op,
             right: right_op,
             on,
@@ -1674,25 +1679,149 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// How the join of `join` runs as a hash join, if it can, as a join of `kind` whose ON is `on`: an equality
-    /// between its two sides or an `AND` with one. Each condition before the equality reads one side at most, and
-    /// none reads the registers `later`, which have no row yet. For a join without an ON, `on` is the WHERE.
+    /// Lower `join` and the joins to its left that have no ON either, for each of which `filter` may have an
+    /// equality (`FROM a, b, c WHERE a.x = b.x AND b.y = c.y`). They are lowered in a loop.
     ///
-    /// A condition on a later source is not skipped to find an equality behind it: with the pairs left out, an
-    /// error that it raises would be too.
+    /// Without a pair of the rows before it, a source is not read. The first row of a join makes all its pairs, so an
+    /// error of reading a table still shows. A computed source can fail on a later pair only, so the joins before it
+    /// are left as they are.
+    #[inline(never)]
+    fn lower_comma_joins(
+        &mut self,
+        join: &JoinLayout<'_>,
+        left: &mut Vec<PipelineSlotResolver>,
+        filter: &FromFilter<'_>,
+    ) -> Result<Op> {
+        let mut joins = vec![join];
+        let mut last = join;
+        while let (true, Layout::Join(next)) = (self.is_table(&last.right), &last.left) {
+            if next.kind != JoinType::Inner || next.on.is_some() {
+                break;
+            }
+            joins.push(next);
+            last = next;
+        }
+        joins.reverse();
+
+        let mut op = self.lower_from(&last.left, left, None)?;
+        let mut regs = last.left.registers();
+        let mut sources: FxHashMap<SlotId, usize> = regs.iter().map(|&reg| (reg, 0)).collect();
+        let (mut rights, mut may_join) = (vec![], vec![false]);
+        for (i, join) in joins.into_iter().enumerate() {
+            let before = self.slots_read.borrow().len();
+            let right = self.lower_from(&join.right, left, None)?;
+            let read = self.slots_read.borrow();
+            let is_lateral = read[before..].iter().any(|reg| sources.contains_key(reg));
+            may_join.push(!is_lateral);
+            let right_regs = join.right.registers();
+            sources.extend(right_regs.iter().map(|&reg| (reg, i + 1)));
+            rights.push((right, right_regs));
+        }
+
+        let plan = self.plan_joins(filter.condition, filter.names, &sources, &may_join)?;
+        let mut checks = vec![];
+        for conditions in plan.sources {
+            checks.push(match conditions.is_empty() {
+                true => None,
+                false => Some(SourceCheck {
+                    id: next_join_id(&mut self.source_checks)?,
+                    checks: conditions,
+                    reg: self.alloc_reg()?,
+                }),
+            });
+        }
+        let mut clean: Vec<Option<SlotId>> = vec![None; plan.joins.len()];
+        for level in plan.joins.iter().flatten().filter_map(|join| join.after) {
+            if clean[level].is_none() {
+                clean[level] = Some(self.alloc_reg()?);
+            }
+        }
+        let steps = rights.into_iter().zip(plan.joins.into_iter().skip(1));
+        for (i, ((right, right_regs), keys)) in steps.enumerate() {
+            let mut hash = None;
+            if let Some(keys) = keys {
+                let later = keys
+                    .later
+                    .iter()
+                    .filter_map(|&source| checks[source].as_ref());
+                let later = later.map(|check| check.id).collect();
+                let after = keys.after.and_then(|level| clean[level]);
+                let mut plan = self.row_join_plan(keys, right_regs.clone())?;
+                (plan.clean, plan.after, plan.later) = (clean[i + 1], after, later);
+                if plan.clean.is_some() && !plan.other.checks.is_empty() {
+                    plan.kept_clean = Some(self.alloc_reg()?);
+                }
+                op = plan.kept_side(op, regs.clone());
+                hash = Some(plan);
+            }
+            regs.extend(right_regs);
+            regs.extend(clean[i + 1]);
+            op = Op::Join(Box::new(Join {
+                kind: JoinType::Inner,
+                hash,
+                back: None,
+                right_check: checks[i + 1].take(),
+                left: op,
+                right,
+                on: None,
+                matched: self.alloc_reg()?,
+                ret: self.alloc_reg()?,
+            }));
+        }
+        Ok(op)
+    }
+
+    /// How the join of `join` runs as a hash join, if it can, as a join of `kind` whose ON is `on`.
     fn row_join(
         &mut self,
         join: &JoinLayout<'_>,
         kind: JoinType,
         on: &ValueExpr,
         names: &ResolverKind,
-        later: &[SlotId],
     ) -> Result<Option<RowJoinPlan>> {
         let (left, right) = (join.left.registers(), join.right.registers());
         let (kept, other) = match kind {
             JoinType::Right => (right, left),
             JoinType::Inner | JoinType::Left | JoinType::Full => (left, right),
         };
+        let sources = kept.iter().map(|&reg| (reg, 0));
+        let sources = sources.chain(other.iter().map(|&reg| (reg, 1))).collect();
+        let mut plan = self.plan_joins(on, names, &sources, &[false, true])?;
+        let keys = plan.joins.pop().flatten();
+        keys.map(|keys| self.row_join_plan(keys, other)).transpose()
+    }
+
+    /// The hash join that finds its pairs by `keys`. The rows of its other side are in `other_regs`.
+    fn row_join_plan(&mut self, keys: JoinKeys, other_regs: Vec<SlotId>) -> Result<RowJoinPlan> {
+        let mut side = |side: Side| -> Result<JoinSide> {
+            Ok(JoinSide {
+                checks: side.checks,
+                key: side.key,
+                reg: self.alloc_reg()?,
+            })
+        };
+        Ok(RowJoinPlan {
+            kept: side(keys.kept)?,
+            other: side(keys.other)?,
+            id: next_join_id(&mut self.row_joins)?,
+            batch: next_join_id(&mut self.batches)?,
+            other_regs,
+            nulls_go_on: keys.nulls_go_on,
+            clean: None,
+            kept_clean: None,
+            after: None,
+            later: vec![],
+        })
+    }
+
+    /// Plan the joins of a FROM clause by `on`, an ON or a WHERE. `sources` has the source of each register.
+    fn plan_joins(
+        &mut self,
+        on: &ValueExpr,
+        names: &ResolverKind,
+        sources: &FxHashMap<SlotId, usize>,
+        may_join: &[bool],
+    ) -> Result<JoinPlan> {
         let mut conditions = vec![];
         let mut rest = on;
         while let ValueExpr::BinaryExpr(BinaryOp::And, left, right) = rest {
@@ -1701,79 +1830,62 @@ impl<'a> Lowerer<'a> {
         }
         conditions.push(rest);
         conditions.reverse();
-        // `AND` refuses a value that is no boolean, whatever its other side is
-        if !conditions.iter().all(|c| c.is_boolean_or_unknown()) {
-            return Ok(None);
-        }
-
-        let (mut kept_checks, mut other_checks) = (vec![], vec![]);
         let count = conditions.len();
-        for (i, condition) in conditions.into_iter().enumerate() {
-            if join.on.is_none() {
-                let Some(conditions_left) = self.where_conditions_left.checked_sub(1) else {
-                    return Ok(None);
+        let mut lowered = vec![];
+        // `AND` refuses a value that is no boolean, whatever its other side is
+        if conditions.iter().all(|c| c.is_boolean_or_unknown()) {
+            for condition in conditions {
+                // What comes after a condition that cannot be evaluated apart is of no use
+                let Some(condition) = self.lower_condition(condition, names, sources)? else {
+                    break;
                 };
-                self.where_conditions_left = conditions_left;
-            }
-            if let ValueExpr::BinaryExpr(BinaryOp::Eq, a, b) = condition {
-                let a = self.lower_one_side(a, names, &kept, &other, later)?;
-                let b = self.lower_one_side(b, names, &kept, &other, later)?;
-                let keys = match (a, b) {
-                    (Some((a, true, false)), Some((b, false, true))) => Some((a, b)),
-                    (Some((a, false, true)), Some((b, true, false))) => Some((b, a)),
-                    _ => None,
-                };
-                if let Some((kept_key, other_key)) = keys {
-                    return Ok(Some(RowJoinPlan {
-                        id: next_join_id(&mut self.row_joins)?,
-                        batch: next_join_id(&mut self.batches)?,
-                        kept: JoinSide {
-                            checks: kept_checks,
-                            key: kept_key,
-                            reg: self.alloc_reg()?,
-                        },
-                        other: JoinSide {
-                            checks: other_checks,
-                            key: other_key,
-                            reg: self.alloc_reg()?,
-                        },
-                        other_regs: other,
-                        nulls_go_on: i + 1 < count,
-                    }));
-                }
-            }
-            match self.lower_one_side(condition, names, &kept, &other, later)? {
-                Some((check, _, false)) => kept_checks.push(check),
-                Some((check, false, true)) => other_checks.push(check),
-                _ => return Ok(None),
+                lowered.push(condition);
             }
         }
-        Ok(None)
+        Ok(plan_joins(&lowered, count, may_join))
     }
 
-    /// `expr`, a part of an ON, lowered by itself, and whether it reads the rows in the registers `kept`, and
-    /// in `other`. `None` if it reads the value of a query, or a register in `later`.
-    fn lower_one_side(
+    /// `expr`, a condition of an ON or a WHERE, lowered by itself. `None` if it reads the value of a query.
+    fn lower_condition(
         &mut self,
         expr: &ValueExpr,
         names: &ResolverKind,
-        kept: &[SlotId],
-        other: &[SlotId],
-        later: &[SlotId],
-    ) -> Result<Option<(Expr, bool, bool)>> {
+        sources: &FxHashMap<SlotId, usize>,
+    ) -> Result<Option<Condition>> {
         let mut refs = ExprRefs::default();
         expr_refs(expr, &mut refs);
         if !refs.is_empty() {
             return Ok(None);
         }
-        let before = self.slots_read.borrow().len();
-        let (expr, ..) = self.join_side(expr, names)?;
-        let slots = self.slots_read.borrow();
-        let reads = |regs: &[SlotId]| slots[before..].iter().any(|slot| regs.contains(slot));
-        if reads(later) {
-            return Ok(None);
+        let is_strict = self.mode == EvaluationMode::Strict;
+        let mut lower = |expr: &ValueExpr| -> Result<_> {
+            let before = self.slots_read.borrow().len();
+            let (expr, ..) = self.join_side(expr, names)?;
+            let slots = self.slots_read.borrow();
+            let read = || slots[before..].iter().filter_map(|slot| sources.get(slot));
+            let reads = read().min().zip(read().max());
+            Ok((expr, reads.map(|(&first, &last)| first..=last)))
+        };
+        let (lowered, reads) = lower(expr)?;
+        let mut reads = vec![reads];
+        if let ValueExpr::BinaryExpr(op, a, b) = expr {
+            let is_apart = match op {
+                BinaryOp::Eq | BinaryOp::Neq => true,
+                // Two values that have no order are an error in strict mode
+                BinaryOp::Lt | BinaryOp::Lteq | BinaryOp::Gt | BinaryOp::Gteq => !is_strict,
+                _ => false,
+            };
+            if is_apart {
+                let sides = vec![lower(a)?.1, lower(b)?.1];
+                if sides.iter().all(Option::is_some) {
+                    reads = sides;
+                }
+            }
         }
-        Ok(Some((expr, reads(kept), reads(other))))
+        Ok(Some(Condition {
+            expr: lowered,
+            reads,
+        }))
     }
 
     fn lower_open(

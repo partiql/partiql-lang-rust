@@ -139,6 +139,7 @@ impl QueryIterator<'_> {
                     return Some(Ok(Exit::Yield));
                 }
             }
+            Inst::RowJoinClean { join } => self.row_join_clean(regs, join),
             Inst::BatchReset { batch } => self.batch_reset(batch),
             Inst::BatchNext { batch, target } => match self.batch_next(regs, batch) {
                 Ok(true) => {}
@@ -409,6 +410,9 @@ impl QueryIterator<'_> {
         }
         if let Some(join) = site.row_join {
             self.vm.row_joins[join as usize].restart();
+            for &source in &compiled.program.joins.row_joins[join as usize].later {
+                self.vm.source_checks[source as usize] = None;
+            }
         }
     }
 

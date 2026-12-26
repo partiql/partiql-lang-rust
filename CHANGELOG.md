@@ -8,8 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- partiql-vm (EXPERIMENTAL): `FULL JOIN` with an equality in the `ON` uses a hash join, as the other joins do ([#1040](https://github.com/partiql/partiql-lang-rust/pull/1040)).
-- partiql-vm (EXPERIMENTAL): `FROM t, s WHERE t.a = s.a` uses a hash join, as `JOIN ... ON` does ([#1037](https://github.com/partiql/partiql-lang-rust/pull/1037)).
+- partiql-vm (EXPERIMENTAL): `FROM t, s WHERE t.a = s.a`, and `FULL JOIN` with an equality in the `ON`, use a hash join, as the other joins do ([#1037](https://github.com/partiql/partiql-lang-rust/pull/1037)).
 - partiql-graph, partiql-vm (EXPERIMENTAL): `EXISTS`, `NOT EXISTS` and `IN` over a graph match run the match once. An `EXISTS` that reads only one of its elements reads each element once. Results are unchanged, and the work charged can drop ([#1038](https://github.com/partiql/partiql-lang-rust/pull/1038)).
 - partiql-graph (EXPERIMENTAL): a query that reads only the two ends of its paths, such as `COUNT(DISTINCT b.id)`, no longer rebuilds each path. `used()` drops ([#1039](https://github.com/partiql/partiql-lang-rust/pull/1039)).
 - *BREAKING* partiql-vm (EXPERIMENTAL): a NULL and a MISSING are one value for `DISTINCT`, `GROUP BY` and set operations, and inside a list or bag for `=`, `<=` and the like: `[NULL] = [MISSING]` is true ([#1031](https://github.com/partiql/partiql-lang-rust/pull/1031)).
