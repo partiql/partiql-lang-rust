@@ -126,6 +126,11 @@ pub struct GraphAnalysis {
     /// Each WHERE of an element pattern or a parenthesized path that reads variables declared
     /// outside it, by the id of that pattern or path.
     pub where_places: HashMap<NodeId, WherePlace>,
+    /// For a `(g MATCH ...)`, the variables that such a WHERE may not read, by the same id: their
+    /// index in [`Self::variables`], and the message of the error. Only a subquery in the WHERE has
+    /// such a name, and only name resolution knows whether it is the variable or a name of the
+    /// subquery's own.
+    pub unreadable: HashMap<NodeId, Vec<(usize, String)>>,
     /// For each path pattern, in order: its boundary variables if it is selective (SQL/PGQ
     /// §10.5 SR 4 and 5), or `None`. Only the tests read it until something seeds from it.
     #[cfg(test)]
@@ -344,11 +349,15 @@ pub fn analyze_graph_match(
                         attribute_names: HashSet::new(),
                         nested: 0,
                         outside: vec![],
+                        unreadable: vec![],
                         errors: &mut errors,
                     };
                     expr.visit(&mut refs);
-                    let outside = refs.outside;
+                    let (outside, unreadable) = (refs.outside, refs.unreadable);
                     analysis.place(&collector.vars, site, outside);
+                    if let (Some(id), false) = (site.id, unreadable.is_empty()) {
+                        analysis.unreadable.insert(id, unreadable);
+                    }
                 }
                 if let Some(expr) = site.expr {
                     expr.visit(&mut OwnRefs {
@@ -1176,7 +1185,7 @@ fn outside_reference(
     prefixes: &[Option<String>],
     site: &WhereSite<'_>,
     variable: usize,
-) -> Option<AstTransformError> {
+) -> Option<String> {
     let path = site.path?;
     let prefix = prefixes.get(path)?.as_ref()?;
     let declared = &vars[variable];
@@ -1187,18 +1196,18 @@ fn outside_reference(
         Some(p) => format!("path pattern {}", p + 1),
         None => "another path pattern".to_string(),
     };
-    Some(invalid(format!(
+    Some(format!(
         "the {prefix} path pattern {} references `{}`, which {other} declares; a path pattern with a search prefix can reference only its own variables, so move the condition to the WHERE after the whole pattern",
         path + 1,
         declared.var.name.value
-    )))
+    ))
 }
 
 /// The error for a WHERE that reads the list of a variable declared outside it (§4.7.5).
-fn list_from_outside(name: &str) -> AstTransformError {
-    invalid(format!(
+fn list_from_outside(name: &str) -> String {
+    format!(
         "variable `{name}` is declared under a quantifier outside this WHERE, so it binds a list here, and a WHERE inside the pattern can read only single elements from outside; move the condition to the WHERE after the whole pattern"
-    ))
+    )
 }
 
 /// Finds the references from a WHERE inside the pattern of the `(g MATCH ...)` form to variables
@@ -1216,6 +1225,8 @@ struct OutsideRefs<'s, 'a> {
     nested: u32,
     /// The variables found.
     outside: Vec<usize>,
+    /// Those that a subquery may not read ([`GraphAnalysis::unreadable`]).
+    unreadable: Vec<(usize, String)>,
     errors: &'s mut Vec<AstTransformError>,
 }
 
@@ -1271,15 +1282,15 @@ impl<'ast> Visitor<'ast> for OutsideRefs<'_, '_> {
             }
             let declared = &vars[variable];
             let prefixes = &self.collector.prefixes;
-            if let Some(error) = outside_reference(vars, prefixes, self.site, variable) {
-                self.errors.push(error);
-            } else if self.site.degree(declared) == Degree::Singleton {
-                if !self.outside.contains(&variable) {
-                    self.outside.push(variable);
-                }
-            } else if self.nested == 0 {
-                self.errors
-                    .push(list_from_outside(&declared.var.name.value));
+            let is_list = self.site.degree(declared) != Degree::Singleton;
+            let error = outside_reference(vars, prefixes, self.site, variable)
+                .or_else(|| is_list.then(|| list_from_outside(&declared.var.name.value)));
+            match error {
+                None if self.outside.contains(&variable) => {}
+                None => self.outside.push(variable),
+                Some(error) if self.nested == 0 => self.errors.push(invalid(error)),
+                Some(_) if self.unreadable.iter().any(|(v, _)| *v == variable) => {}
+                Some(error) => self.unreadable.push((variable, error)),
             }
         }
         Traverse::Continue
@@ -1547,12 +1558,12 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
             return Traverse::Continue;
         }
         if let Some(error) = outside_reference(self.vars, self.prefixes, self.site, variable) {
-            self.errors.push(error);
+            self.errors.push(invalid(error));
             return Traverse::Continue;
         }
         if !self.site.locals.declare(variable) {
             if self.degree(variable) == Degree::Group {
-                self.errors.push(list_from_outside(name));
+                self.errors.push(invalid(list_from_outside(name)));
                 return Traverse::Continue;
             }
             if !self.outside.contains(&variable) {

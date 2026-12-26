@@ -1171,8 +1171,8 @@ SELECT r.b FROM GRAPH_TABLE (g MATCH ANY (a WHERE a.name = 'Alice') -[:Knows]->+
 
 When a query reads only the first and last node of each path it selects, as this one does, the search
 does not build the paths, and the work drops. The rows, their order and the errors stay the same. A
-path variable, a variable between the two nodes, `ALL SHORTEST` or `DIFFERENT EDGES` keeps the whole
-paths.
+path variable, a variable between the two nodes, `ALL SHORTEST`, `DIFFERENT EDGES`, or `ANY k` or
+`SHORTEST k` with a `k` above 1 keeps the whole paths.
 
 The planner runs the same search for a query that reads only the first and last node of a path and
 removes duplicate rows anyway. Its results, errors and MISSING values are those of matching

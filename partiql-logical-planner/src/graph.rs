@@ -27,7 +27,8 @@ fn nyi(msg: &str) -> AstTransformError {
     AstTransformError::NotYetImplemented(msg.to_string())
 }
 
-/// Plans a graph `MATCH`; `lower_expr` lowers the predicates in the pattern.
+/// Plans a graph `MATCH`; `lower_expr` lowers the predicates in the pattern. It also takes the
+/// variables that the predicate may not read ([`GraphAnalysis::unreadable`]).
 pub(crate) struct GraphToLogical<'a, F> {
     id_generator: FreshBinder,
     lower_expr: F,
@@ -50,7 +51,7 @@ struct Moved {
 
 impl<'a, F> GraphToLogical<'a, F>
 where
-    F: FnMut(&ast::Expr) -> Result<ValueExpr>,
+    F: FnMut(&ast::Expr, &[(usize, String)]) -> Result<ValueExpr>,
 {
     /// `analysis` is the shared analysis of the match; each declaration of a variable is
     /// planned under the name it was first declared with.
@@ -72,9 +73,13 @@ where
         }
     }
 
-    fn filter(&mut self, expr: Option<&ast::Expr>) -> Result<ValueFilter> {
+    fn filter(
+        &mut self,
+        expr: Option<&ast::Expr>,
+        unreadable: &[(usize, String)],
+    ) -> Result<ValueFilter> {
         Ok(match expr {
-            Some(expr) => ValueFilter::Filter(vec![(self.lower_expr)(expr)?]),
+            Some(expr) => ValueFilter::Filter(vec![(self.lower_expr)(expr, unreadable)?]),
             None => ValueFilter::Always,
         })
     }
@@ -82,7 +87,8 @@ where
     /// The WHERE of the part of the pattern with node id `id`, to test as that part is matched.
     /// One that has to wait for a variable declared outside the part goes to [`Self::moved`].
     fn part_filter(&mut self, id: NodeId, expr: Option<&ast::Expr>) -> Result<ValueFilter> {
-        let filter = self.filter(expr)?;
+        let unreadable = self.analysis.unreadable.get(&id);
+        let filter = self.filter(expr, unreadable.map_or(&[], Vec::as_slice))?;
         let place = match self.analysis.where_places.get(&id) {
             None => return Ok(filter),
             Some(WherePlace::Path) => &mut self.moved.path,
@@ -238,7 +244,7 @@ impl<'a> Normalize<'a> {
 
 impl<F> GraphToLogical<'_, F>
 where
-    F: FnMut(&ast::Expr) -> Result<ValueExpr>,
+    F: FnMut(&ast::Expr, &[(usize, String)]) -> Result<ValueExpr>,
 {
     pub(crate) fn plan_graph_match(
         mut self,
@@ -280,7 +286,7 @@ where
             // path's own. A selective one keeps it outside the search, since it runs after
             // selection (§4.7.6).
             if !prefix.is_selective() {
-                let filter = self.filter(pattern.where_clause.as_deref())?;
+                let filter = self.filter(pattern.where_clause.as_deref(), &[])?;
                 return self.plan_path_pattern(path, prefix, filter);
             }
         }
@@ -293,7 +299,7 @@ where
             patterns.push(self.plan_path_pattern(path, prefix, ValueFilter::Always)?);
         }
         let filter =
-            take(&mut self.moved.pattern).and(self.filter(pattern.where_clause.as_deref())?);
+            take(&mut self.moved.pattern).and(self.filter(pattern.where_clause.as_deref(), &[])?);
         Ok(PathPatternMatch::Graph(GraphPatternMatch::new(
             patterns, filter, match_mode,
         )))

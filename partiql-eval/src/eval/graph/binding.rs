@@ -6,8 +6,8 @@ use partiql_graph::store_read::StoreReader;
 use partiql_graph_store::Elem;
 use partiql_value::datum::{RefFieldView, RefTupleView, TupleDatum};
 use partiql_value::{
-    BindingsName, ElemKey, GElemBinding, GPathBinding, GraphVarIndex, MatchedGraph, SimpleGraph,
-    Value,
+    BindingsName, ElemKey, GElemBinding, GPathBinding, GraphVarIndex, List, MatchedGraph,
+    SimpleGraph, Value,
 };
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -142,6 +142,24 @@ impl<'g, 'o: 'g> MatchBindings<'g, 'o> {
         }
     }
 
+    /// The value that `name`, which has this binding, reads as.
+    fn value(&self, name: &str, binding: &VarBinding<'g>) -> Cow<'g, Value> {
+        let payload = |element: &ElemKey| self.graph.payload(name, *element);
+        match binding {
+            VarBinding::One(element) => payload(element).unwrap_or(Cow::Owned(Value::Missing)),
+            // A path is never a value, and the analysis pass lets no name reach it.
+            VarBinding::Unbound | VarBinding::Path(_) => Cow::Owned(Value::Missing),
+            // A group variable reads as the list of its payloads, MISSING for an element with
+            // no payload, as a singleton variable reads. In GRAPH_TABLE the analysis pass allows
+            // it only inside an aggregate, which reads it through `graph_group` instead.
+            VarBinding::Group(elements) => Cow::Owned(Value::from(
+                (elements.iter())
+                    .map(|e| payload(e).map_or(Value::Missing, Cow::into_owned))
+                    .collect::<List>(),
+            )),
+        }
+    }
+
     /// Binds the `var`th declared variable, a path variable, to a path of `edges` edges. An
     /// index past the declared variables binds nothing; planning checks every index.
     pub(crate) fn bind_path(&mut self, var: usize, edges: usize) {
@@ -162,10 +180,7 @@ impl Debug for MatchBindings<'_, '_> {
 
 impl TupleDatum for MatchBindings<'_, '_> {
     fn len(&self) -> usize {
-        self.vars
-            .iter()
-            .filter(|(name, binding)| matches!(binding, VarBinding::One(element) if self.graph.payload(name, *element).is_some()))
-            .count()
+        self.vars.len()
     }
 }
 
@@ -180,28 +195,7 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
     fn get_val(&self, k: &BindingsName<'_>) -> Option<Cow<'x, Value>> {
         let matcher = k.matcher();
         match self.vars.iter().find(|(n, _)| matcher.matches(n)) {
-            Some((name, VarBinding::One(element))) => Some(
-                self.graph
-                    .payload(name, *element)
-                    .unwrap_or(Cow::Owned(Value::Missing)),
-            ),
-            // A path is never a value, and the analysis pass lets no name reach it.
-            Some((_, VarBinding::Unbound | VarBinding::Path(_))) => {
-                Some(Cow::Owned(Value::Missing))
-            }
-            // A group variable reads as the list of its payloads, MISSING for an element with
-            // no payload, as a singleton variable reads. In GRAPH_TABLE the analysis pass allows
-            // it only inside an aggregate, which reads it through `graph_group` instead.
-            Some((name, VarBinding::Group(elements))) => Some(Cow::Owned(Value::from(
-                elements
-                    .iter()
-                    .map(|e| {
-                        self.graph
-                            .payload(name, *e)
-                            .map_or(Value::Missing, Cow::into_owned)
-                    })
-                    .collect::<partiql_value::List>(),
-            ))),
+            Some((name, binding)) => Some(self.value(name, binding)),
             None => self.outer.get_val(k),
         }
     }
@@ -220,24 +214,14 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
         Some(self.graph.binding(name, elem))
     }
 
-    /// The bound variables and their payloads. The enclosing row's fields are not listed: an
-    /// expression reaches them only by name, through [`Self::get_val`].
+    /// Every variable and its value, which is what a subquery reads. One with no value is MISSING, so
+    /// it still hides an outer name. The enclosing row's fields are not listed: an expression reaches
+    /// them only by name, through [`Self::get_val`].
     fn tuple_fields_iter(&'x self) -> Box<dyn Iterator<Item = RefFieldView<'x, Value>> + 'x> {
-        Box::new(
-            self.vars
-                .iter()
-                .filter_map(|(name, binding)| match binding {
-                    VarBinding::One(element) => {
-                        self.graph
-                            .payload(name, *element)
-                            .map(|payload| RefFieldView {
-                                name: Some(*name),
-                                value: payload,
-                            })
-                    }
-                    VarBinding::Unbound | VarBinding::Group(_) | VarBinding::Path(_) => None,
-                }),
-        )
+        Box::new(self.vars.iter().map(|(name, binding)| RefFieldView {
+            name: Some(*name),
+            value: self.value(name, binding),
+        }))
     }
 
     /// The elements the `var`th declared variable binds as a group, in path order.
@@ -294,7 +278,7 @@ mod tests {
         BindingsName::CaseInsensitive(Cow::Owned(n.to_string()))
     }
 
-    /// A path variable is never a value: it reads as MISSING, is no element and no field, and
+    /// A path variable is never a value: it reads as MISSING, is no element, and
     /// gives its edge count only through `graph_path`.
     #[test]
     fn a_path_binding_is_reached_only_through_graph_path() {
@@ -316,9 +300,9 @@ mod tests {
         );
         assert!(mb.graph_path(GraphVarIndex(0)).is_none());
         assert!(mb.graph_path(GraphVarIndex(2)).is_none());
-        let fields: Vec<_> = mb.tuple_fields_iter().filter_map(|f| f.name).collect();
-        assert_eq!(fields, vec!["x"]);
-        assert_eq!(mb.len(), 1);
+        // A subquery reads it as MISSING too, not an outer variable with its name.
+        let field = mb.tuple_fields_iter().find(|f| f.name == Some("p"));
+        assert_eq!(field.expect("p").value.into_owned(), Value::Missing);
     }
 
     /// A group variable reads as the list of its payloads, MISSING for an element with none or

@@ -773,8 +773,10 @@ impl Lowerer<'_> {
                 self.graph_path_vars.insert(*id, (name, elements + path));
             }
         }
-        let pattern = GraphToLogical::new(&analysis, |expr: &Expr| {
-            self.lower_expr(expr, Cx::new(&pattern_scope, Clause::Graph))
+        let pattern = GraphToLogical::new(&analysis, |expr: &Expr, unreadable: &[_]| {
+            let refusing = pattern_scope.refusing(unreadable);
+            let scope = refusing.as_ref().unwrap_or(&pattern_scope);
+            self.lower_expr(expr, Cx::new(scope, Clause::Graph))
         })
         .plan_graph_match(graph_match)?;
 
