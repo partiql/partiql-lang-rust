@@ -25,13 +25,20 @@ impl QueryIterator<'_> {
         let site = &compiled.program.joins.row_joins[join as usize];
         let is_found = self.find_candidates(regs, join as usize, site);
         if let Some(clean) = &site.clean {
-            let mark = self.vm.banks[1].mark();
-            let is_clean = is_found || !matches!(self.wanted(regs, site), Question::Unknown);
-            self.vm.banks[1].rewind(mark);
+            let is_clean = is_found || self.is_clean(regs, site);
             regs[clean.kept as usize] = ValueRef::Bool(is_clean);
             regs[clean.slot as usize] = ValueRef::Bool(is_clean);
         }
         is_found
+    }
+
+    /// Whether the conditions on the kept side's row raise no error, for a row that runs the nested loop.
+    #[inline(never)]
+    fn is_clean(&mut self, regs: &mut [ValueRef<'static>], site: &RowJoinSite) -> bool {
+        let mark = self.vm.banks[1].mark();
+        let is_clean = !matches!(self.wanted(regs, site), Question::Unknown);
+        self.vm.banks[1].rewind(mark);
+        is_clean
     }
 
     /// `RowJoinClean`.
@@ -83,12 +90,7 @@ impl QueryIterator<'_> {
                     let wanted = self.wanted(regs, site);
                     let started = self.vm.row_joins[j].start(wanted, mark, &self.vm.banks[1]);
                     self.vm.banks[1].rewind(mark);
-                    if started
-                        && !site.later.is_empty()
-                        && !self.vm.row_joins[j].later_is_clean
-                        && self.vm.row_joins[j].leaves_out()
-                        && !self.later_rows_are_clean(regs, j, site)
-                    {
+                    if !site.later.is_empty() && started && !self.may_leave_out(regs, j, site) {
                         self.vm.row_joins[j].forget_rows();
                         self.vm.row_joins[j].state = State::PerRow;
                         return false;
@@ -161,6 +163,18 @@ impl QueryIterator<'_> {
         }
     }
 
+    /// Whether the row that `start` was called for has every row as a candidate, or may leave out the others.
+    #[inline(never)]
+    fn may_leave_out(
+        &mut self,
+        regs: &mut [ValueRef<'static>],
+        j: usize,
+        site: &RowJoinSite,
+    ) -> bool {
+        let join = &self.vm.row_joins[j];
+        join.later_is_clean || !join.leaves_out() || self.later_rows_are_clean(regs, j, site)
+    }
+
     /// Whether the conditions in front of the equality that read a later source raise no error for any of its rows.
     fn later_rows_are_clean(
         &mut self,
@@ -183,6 +197,7 @@ impl QueryIterator<'_> {
     }
 
     /// What the kept side's row in `regs` looks for.
+    #[inline(always)]
     fn wanted(
         &mut self,
         regs: &mut [ValueRef<'static>],
