@@ -1250,7 +1250,7 @@ mod tests {
     }
 
     /// Whether the graph is built here depends on how many rows its tables have. One that is kept
-    /// needs no build, nor does one that only has more rows.
+    /// needs no build, nor does one whose rows this session changed.
     #[test]
     fn a_large_graph_is_not_built_after_a_write() {
         let dir = tempfile::tempdir().unwrap();
@@ -1268,12 +1268,12 @@ mod tests {
         };
         assert_eq!(graph.topology().node_count(), 5);
         run(&session, "UPDATE n SET id = 'f' WHERE id = 'e'");
-        assert!(matches!(now(8), GraphNow::Changed));
-        run(&session, "SELECT r.a FROM (g MATCH (a)) AS r");
-        assert!(matches!(now(0), GraphNow::Ready(_)), "the query kept it");
-        // Three edges and two nodes go, one of them with no edge left
+        assert!(matches!(now(0), GraphNow::Ready(_)), "a changed row");
+        // Three edges and two nodes go, one of them with no edge left. The session does not know
+        // what another one did
+        let other = PqliteSession::open(&dir.path().join("g.pqlite"), DebugFlags::default());
         run(
-            &session,
+            &other.unwrap(),
             "DELETE FROM e AS x WHERE x.id > 1; DELETE FROM n AS x WHERE x.id > 'c'",
         );
         assert!(matches!(now(3), GraphNow::Changed));
