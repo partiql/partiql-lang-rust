@@ -1,7 +1,9 @@
 //! Which rows are duplicates, for `DISTINCT`, `GROUP BY` and the set operators.
 
 use partiql_value::{Bag, List, Tuple, Value};
+use rustc_hash::FxHashMap;
 use std::borrow::{Borrow, Cow};
+use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
 
 /// A value that is equal to another when the two are duplicates: as `==` has it, but a NULL and a MISSING are one
@@ -43,6 +45,20 @@ impl<V: Borrow<Value>> Hash for Row<V> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.key().hash(state);
     }
+}
+
+/// The rows without duplicates, in order. The first of each is kept, and only that one is copied.
+pub(crate) fn distinct(rows: impl IntoIterator<Item = Value>) -> impl Iterator<Item = Value> {
+    let mut seen = FxHashMap::default();
+    rows.into_iter()
+        .filter_map(move |row| match seen.entry(Row::new(row)) {
+            Entry::Occupied(_) => None,
+            Entry::Vacant(new) => {
+                let row = new.key().value.clone();
+                new.insert(());
+                Some(row)
+            }
+        })
 }
 
 /// `value` with each MISSING in it made NULL, and the attributes that are MISSING left out.

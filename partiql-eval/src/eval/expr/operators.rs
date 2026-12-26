@@ -276,7 +276,11 @@ impl<const STRICT: bool> ArgChecker for MathArgChecker<STRICT> {
         typ: &PartiqlShape,
         arg: Cow<'a, Value>,
     ) -> ArgCheckControlFlow<Value, Cow<'a, Value>> {
-        match arg.borrow() {
+        match arg.as_ref() {
+            // Most operands, so before the check of the type
+            Value::Integer(_) | Value::Real(_) | Value::Decimal(_) => {
+                ArgCheckControlFlow::Continue(arg)
+            }
             // The other operand decides
             Value::DateTime(_) | Value::Interval(_) => ArgCheckControlFlow::Continue(arg),
             _ => DefaultArgChecker::<STRICT, PropagateMissing<true>>::arg_check(typ, arg),

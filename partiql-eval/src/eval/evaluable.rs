@@ -1,5 +1,5 @@
 use crate::error::EvaluationError;
-use crate::eval::duplicates::{without_missing, Row};
+use crate::eval::duplicates::{distinct, without_missing, Row};
 use crate::eval::expr::{
     attribute_name, json_array_elements, refuse_json, value_type_name, CountRows, EvalExpr,
     RowCount,
@@ -1746,9 +1746,7 @@ impl Evaluable for EvalDistinct {
         if refuse_json_rows(input_value.iter(), ctx) {
             return Missing;
         }
-        let values = input_value
-            .into_iter()
-            .unique_by(|row| Row::new(row.clone()));
+        let values = distinct(input_value);
         match ordered {
             true => Value::from(values.collect::<List>()),
             false => Value::from(values.collect::<Bag>()),
@@ -1891,9 +1889,7 @@ impl Evaluable for EvalOuterUnion {
                 if refuse_json_rows(rows.iter(), ctx) {
                     return Missing;
                 }
-                rows.into_iter()
-                    .unique_by(|row| Row::new(row.clone()))
-                    .collect_vec()
+                distinct(rows).collect_vec()
             }
         };
         Value::from(Bag::from(vals))

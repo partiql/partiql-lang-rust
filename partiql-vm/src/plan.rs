@@ -791,6 +791,15 @@ pub struct QueryIterator<'vm> {
     vm: &'vm mut PartiQLVM,
 }
 
+/// A field of a NULL row is NULL.
+///
+/// Not inlined, as few rows are NULL, and the instruction loop is slower the bigger its body is.
+#[cold]
+#[inline(never)]
+fn null_fields(window: &mut [ValueRef<'_>]) {
+    window.fill(ValueRef::Null);
+}
+
 impl<'vm> QueryIterator<'vm> {
     fn new(vm: &'vm mut PartiQLVM) -> Self {
         QueryIterator { vm }
@@ -1025,9 +1034,8 @@ impl<'vm> QueryIterator<'vm> {
                         self.vm.ip = *eof_target as usize;
                         continue;
                     }
-                    // A field of a NULL row is NULL
                     if null_row {
-                        window.fill(ValueRef::Null);
+                        null_fields(window);
                     }
                     let position = &mut self.vm.positions[c];
                     position.row += 1;

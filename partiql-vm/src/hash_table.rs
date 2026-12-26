@@ -18,6 +18,17 @@ pub(crate) enum KeyForm {
     Attributes,
 }
 
+impl KeyForm {
+    /// Whether two keys are one. A match and not a function pointer, so that the comparison is inlined.
+    #[inline]
+    fn same(self, a: &[ValueRef<'_>], b: &[ValueRef<'_>]) -> bool {
+        match self {
+            KeyForm::Values => eqg_rows(a, b),
+            KeyForm::Attributes => eqg_attributes(a, b),
+        }
+    }
+}
+
 /// A multiset of keys (rows of `eqg` keys, as `compare::eqg_key` makes them), told apart by
 /// `eqg`: the duplicate elimination and counting of DISTINCT, DISTINCT aggregates and the set
 /// operators. A key is copied into the table's bank the first time it is added, and lives
@@ -41,18 +52,11 @@ impl HashTable {
         }
     }
 
+    #[inline]
     fn hash(&self, key: &[ValueRef<'_>]) -> u64 {
         match self.form {
             KeyForm::Values => self.hasher.hash_row(key),
             KeyForm::Attributes => self.hasher.hash_attributes(key),
-        }
-    }
-
-    /// What tells two keys apart.
-    fn same(&self) -> fn(&[ValueRef<'_>], &[ValueRef<'_>]) -> bool {
-        match self.form {
-            KeyForm::Values => eqg_rows,
-            KeyForm::Attributes => eqg_attributes,
         }
     }
 
@@ -74,9 +78,9 @@ impl HashTable {
         key: &[ValueRef<'_>],
         copy: impl FnOnce() -> Vec<ValueRef<'static>>,
     ) -> bool {
-        let (hash, same) = (self.hash(key), self.same());
+        let (hash, form) = (self.hash(key), self.form);
         let entries = self.entries.entry(hash).or_default();
-        match entries.iter_mut().find(|e| same(&e.key, key)) {
+        match entries.iter_mut().find(|e| form.same(&e.key, key)) {
             Some(entry) => {
                 entry.count += 1;
                 false
@@ -97,9 +101,9 @@ impl HashTable {
         key: &[ValueRef<'_>],
         copy: impl FnOnce() -> Vec<ValueRef<'static>>,
     ) -> bool {
-        let (hash, same) = (self.hash(key), self.same());
+        let (hash, form) = (self.hash(key), self.form);
         let entries = self.entries.entry(hash).or_default();
-        if entries.iter().any(|e| same(&e.key, key)) {
+        if entries.iter().any(|e| form.same(&e.key, key)) {
             return false;
         }
         entries.push(Entry {
@@ -111,13 +115,13 @@ impl HashTable {
 
     /// Count `key` once less, if the table holds it. Returns whether it did.
     pub fn take(&mut self, key: &[ValueRef<'_>]) -> bool {
-        let (hash, same) = (self.hash(key), self.same());
+        let (hash, form) = (self.hash(key), self.form);
         let Some(entries) = self.entries.get_mut(&hash) else {
             return false;
         };
         match entries
             .iter_mut()
-            .find(|e| e.count > 0 && same(&e.key, key))
+            .find(|e| e.count > 0 && form.same(&e.key, key))
         {
             Some(entry) => {
                 entry.count -= 1;
