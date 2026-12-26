@@ -77,8 +77,9 @@ SELECT r.reached FROM GRAPH_TABLE (friends
   COLUMNS (b.name AS reached)) AS r ORDER BY r.reached;
 ```
 
-To see the graph in the browser, with what each query matched lit up, enter `.graph`. See
-[Graph page](#graph-page).
+To see the graph in the browser, with what each query matched lit up, enter `.graph`.
+[Explore a graph with pqlite](PQLITE-GRAPH.md) is a five-minute tour of it, and [Graph page](#graph-page)
+has the details.
 
 Add a row, then leave. The next `pqlite open friends.pqlite` has all of it:
 
