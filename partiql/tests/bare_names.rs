@@ -1,0 +1,169 @@
+//! What a bare name is, on both engines. In a FROM, a name is a table, else a variable, else an attribute
+//! of a row of this or an enclosing query. Anywhere else a variable comes before a table (PartiQL specification,
+//! section 10).
+
+use partiql_catalog::catalog::PartiqlCatalog;
+use partiql_eval::env::basic::MapBindings;
+use partiql_eval::plan::EvaluationMode;
+use partiql_value::{bag, tuple, Value};
+
+mod common;
+mod vm_runner;
+
+/// The result of `query` on each engine, or `None` for an error. The table `g` has the row `{'a': 1}`.
+fn run(query: &str, strict: bool) -> [Option<Value>; 2] {
+    let mode = match strict {
+        true => EvaluationMode::Strict,
+        false => EvaluationMode::Permissive,
+    };
+    let g: Value = bag![tuple![("a", 1)]].into();
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let parsed = common::parse(query).expect("parse");
+    let logical = common::lower(&catalog, &parsed).expect("lower");
+    let plan = common::compile(mode, &catalog, logical).expect("compile");
+    let mut bindings = MapBindings::default();
+    bindings.insert("g", g.clone());
+    let eval = common::evaluate(plan, bindings).ok().map(|e| e.result);
+    [
+        eval,
+        vm_runner::run_vm(&g, strict, 1_000, query).result.ok(),
+    ]
+}
+
+/// `query` gives the value of `expected` on both engines, in both modes.
+#[track_caller]
+fn is(query: &str, expected: &str) {
+    for strict in [false, true] {
+        let [value, _] = run(expected, strict);
+        assert!(value.is_some(), "{expected}");
+        for (engine, result) in ["partiql-eval", "partiql-vm"]
+            .iter()
+            .zip(run(query, strict))
+        {
+            let (result, value) = (format!("{result:?}"), format!("{value:?}"));
+            assert_eq!(result, value, "{engine}, strict {strict}: {query}");
+        }
+    }
+}
+
+/// `query` gives the value of `expected` on both engines, and is an error in strict mode.
+#[track_caller]
+fn is_absent(query: &str, expected: &str) {
+    let [value, _] = run(expected, false);
+    let results = run(query, false);
+    assert_eq!(
+        format!("{results:?}"),
+        format!("{:?}", [&value, &value]),
+        "{query}"
+    );
+    assert_eq!(run(query, true), [None, None], "strict: {query}");
+}
+
+#[test]
+fn a_from_reads_an_attribute_of_an_earlier_item() {
+    let from = "FROM <<{'k': [1, 2]}>> AS m";
+    for (query, expected) in [
+        ("SELECT VALUE x {}, k AS x", "<<1, 2>>"),
+        ("SELECT VALUE x {}, K AS x", "<<1, 2>>"),
+        ("SELECT VALUE x {}, @k AS x", "<<1, 2>>"),
+        ("SELECT VALUE i {}, k AS x AT i", "<<0, 1>>"),
+        ("SELECT VALUE x {}, <<k>> AS x", "<<[1, 2]>>"),
+        ("SELECT VALUE x {} LEFT JOIN k AS x ON x = 2", "<<2>>"),
+        (
+            "SELECT VALUE x {}, (SELECT VALUE y FROM k AS y) AS x",
+            "<<1, 2>>",
+        ),
+    ] {
+        is(&query.replace("{}", from), expected);
+    }
+    is(
+        "SELECT VALUE x FROM <<{'k': {'j': [1, 2]}}>> AS m, k.j AS x",
+        "<<1, 2>>",
+    );
+    is_absent(
+        "SELECT VALUE x FROM <<{'b': 1}>> AS m, k AS x",
+        "<<MISSING>>",
+    );
+    is_absent(
+        "SELECT VALUE x FROM <<{'K': [1, 2]}>> AS m, \"k\" AS x",
+        "<<MISSING>>",
+    );
+}
+
+#[test]
+fn a_from_in_a_subquery_reads_an_attribute_of_an_outer_row() {
+    let from = "FROM <<{'k': [1, 2], 'b': 1}, {'k': [], 'b': 2}>> AS m";
+    for (query, expected) in [
+        (
+            "SELECT VALUE (SELECT VALUE x FROM k AS x) {}",
+            "<<<<1, 2>>, <<>>>>",
+        ),
+        (
+            "SELECT VALUE (SELECT VALUE y FROM <<k>> AS x, x AS y) {}",
+            "<<<<1, 2>>, <<>>>>",
+        ),
+        (
+            "SELECT VALUE m.b {} WHERE EXISTS(SELECT 1 FROM k AS x)",
+            "<<1>>",
+        ),
+        (
+            "SELECT VALUE m.b {} WHERE 2 IN (SELECT VALUE x FROM k AS x)",
+            "<<1>>",
+        ),
+        (
+            "SELECT VALUE m.b {} WHERE (SELECT COUNT(*) FROM k) = 2",
+            "<<1>>",
+        ),
+        (
+            "SELECT VALUE m.b {} ORDER BY (SELECT COUNT(*) FROM k)",
+            "[2, 1]",
+        ),
+        ("SELECT VALUE SUM((SELECT COUNT(*) FROM k)) {}", "<<2>>"),
+        (
+            "SELECT VALUE COUNT(*) {} GROUP BY (SELECT COUNT(*) FROM k) AS c",
+            "<<1, 1>>",
+        ),
+        (
+            "SELECT VALUE (SELECT COUNT(*) FROM k) {} GROUP BY k HAVING EXISTS(SELECT 1 FROM k)",
+            "<<2>>",
+        ),
+    ] {
+        is(&query.replace("{}", from), expected);
+    }
+    is(
+        "SELECT VALUE (SELECT VALUE x FROM k.j AS x) FROM <<{'k': {'j': [1, 2]}}>> AS m",
+        "<<<<1, 2>>>>",
+    );
+}
+
+#[test]
+fn a_from_reads_a_table_or_a_variable_before_an_attribute() {
+    let g = "<<{'a': 1}>>";
+    is("SELECT VALUE x FROM <<{'g': [1, 2]}>> AS m, g AS x", g);
+    is(
+        "SELECT VALUE (SELECT VALUE x FROM g AS x) FROM <<{'g': [1, 2]}>> AS m",
+        "<<<<{'a': 1}>>>>",
+    );
+    is(
+        "SELECT VALUE (SELECT VALUE x FROM k AS x) FROM <<{'k': [3]}>> AS m, <<[1, 2]>> AS k",
+        "<<<<1, 2>>>>",
+    );
+    is(
+        "SELECT VALUE (SELECT VALUE x FROM k AS x) FROM <<{'k': [[1, 2]]}>> AS m, k",
+        "<<<<1, 2>>>>",
+    );
+}
+
+/// After GROUP BY, a row has only the keys.
+#[test]
+fn a_from_reads_no_attribute_of_a_grouped_row() {
+    let from = "FROM <<{'k': [1, 2], 'b': 1}>> AS m GROUP BY m.b AS b";
+    is_absent(
+        &format!("SELECT VALUE (SELECT VALUE x FROM k AS x) {from}"),
+        "<<<<MISSING>>>>",
+    );
+    is(
+        &format!("SELECT VALUE (SELECT COUNT(*) FROM g) {from}"),
+        "<<1>>",
+    );
+}

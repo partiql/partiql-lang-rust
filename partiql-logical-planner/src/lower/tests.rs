@@ -918,10 +918,15 @@ fn test_static_lateral_from_item_sees_preceding_binding() {
 }
 
 #[test]
-fn test_static_unqualified_from_source_is_global_not_lateral_attribute() {
-    // `FROM t1, t2` is a join of two tables, not `t1.t2`.
+fn test_static_unqualified_from_source_is_a_table_before_an_attribute() {
+    // `FROM t1, t2` is a join of two tables. It is `t1.t2` only if there is no table `t2`, which the
+    // catalog of this test does not say.
     let plan = lower_static("SELECT u.x FROM table1 t, table2 u").expect("lower");
-    assert_eq!(scan_expr(&plan, "u"), &global("table2"));
+    let table_first = vec![global("table2"), attr("t", "table2")];
+    assert_eq!(
+        scan_expr(&plan, "u"),
+        &ValueExpr::DynamicLookup(Box::new(table_first))
+    );
 }
 
 #[test]

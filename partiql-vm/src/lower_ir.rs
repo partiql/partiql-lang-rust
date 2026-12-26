@@ -2815,6 +2815,11 @@ impl<'a> Lowerer<'a> {
                 };
                 self.resolve_catalog_table(&db_ref)
             }
+            // A table if there is one, else what the planner puts after it
+            ValueExpr::DynamicLookup(lookups) => match lookups.first().and_then(global_ref) {
+                Some(db_ref) => self.resolve_catalog_table(&db_ref),
+                None => Err(EngineError::InvalidPlan("a scan of a variable".to_string())),
+            },
             _ => Err(EngineError::InvalidPlan(
                 "unsupported scan expression type".to_string(),
             )),

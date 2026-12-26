@@ -283,6 +283,15 @@ impl<'p> Scope<'p> {
         })
     }
 
+    /// The variable `name`, unless several keys have the name. The first name of a path is a FROM
+    /// variable before a key: after `GROUP BY a.b, a.c`, `a.b` is a key.
+    fn variable(&self, name: &SymbolPrimitive, path_root: bool) -> Result<Option<Source>> {
+        let binding = self.binding(name)?;
+        let is_key = |b: &Source| matches!(b, Source::Binding { kind, .. } if kind.is_grouped());
+        let is_none = |b: &Source| (!path_root || is_key(b)) && self.names_several_keys(name);
+        Ok(binding.filter(|b| !is_none(b)))
+    }
+
     /// The innermost visible binding named `name`; an error if `name` finds several variables of a
     /// graph pattern, or one that may not be read here.
     fn binding(&self, name: &SymbolPrimitive) -> Result<Option<Source>> {
@@ -307,6 +316,17 @@ impl<'p> Scope<'p> {
             }
         }
         Ok(None)
+    }
+
+    /// Whether `source` is in the rows of its query level here: after GROUP BY, only what it binds is.
+    fn is_readable(&self, source: &Source) -> bool {
+        let level = source.level();
+        let is_level = |scope: &&Scope<'p>| Some(scope.level()) == level && scope.keys.is_some();
+        self.levels().find(is_level).is_none_or(|grouped| {
+            matches!(source, Source::Binding { name, .. } if grouped.bindings.iter().any(|b| {
+                matches!(b.kind, BindingKind::GroupKey | BindingKind::GroupAs) && b.is_named(name)
+            }))
+        })
     }
 
     /// The FROM variables that can own the attribute `name` ([`attribute_owners`]), and their query
@@ -613,8 +633,9 @@ impl Lowerer<'_> {
     ///
     /// Order (spec section 10; partiql-lang-kotlin's `TypeEnv`): an unqualified name in a FROM
     /// source is a table first, then a visible binding; anywhere else (or with `@`) a visible
-    /// binding comes first. Failing both, outside FROM it is an attribute of the FROM variables of
-    /// the innermost query that has any.
+    /// binding comes first. Failing both, it is an attribute of the FROM variables of the innermost
+    /// query that has any. A FROM may read a table that the catalog does not have, so a name there
+    /// that is no table and no variable is [`Source::Unknown`]; [`Self::if_no_table`] is the rest.
     pub(super) fn source(&self, var: &VarRef, cx: &Cx<'_>) -> Result<Source> {
         let name = &var.name;
         let table_first = match var.qualifier {
@@ -635,18 +656,12 @@ impl Lowerer<'_> {
         if table_first && is_table || is_unknown_table {
             return Ok(Source::Table(name.clone()));
         }
-        let is_column = cx.scope.names_several_keys(name);
-        match cx.scope.binding(name)? {
-            // After `GROUP BY a.b, a.c`, the `a` of `a.b` is the FROM variable
-            Some(Source::Binding { kind, .. })
-                if is_column && (!cx.path_root || kind.is_grouped()) => {}
-            Some(binding) => return Ok(binding),
-            None => {}
+        if let Some(binding) = cx.scope.variable(name, cx.path_root)? {
+            return Ok(binding);
         }
         if is_table {
             return Ok(Source::Table(name.clone()));
         }
-        // `FROM t1, t2` joins two tables; it never means `t1.t2`.
         if cx.clause != Clause::From {
             if let Some(attribute) = cx.scope.implicit_attr(name) {
                 return Ok(attribute);
@@ -662,6 +677,33 @@ impl Lowerer<'_> {
             self.unknown_tables.borrow_mut().push(binding);
         }
         Ok(Source::Unknown)
+    }
+
+    /// What `name`, a name in a FROM that the catalog does not have, is if there is no such table: a
+    /// variable, or an attribute, as the `k` of `FROM t AS m, k`. A row that is grouped has neither.
+    fn if_no_table(
+        &self,
+        name: &SymbolPrimitive,
+        source: &Source,
+        cx: &Cx<'_>,
+    ) -> Result<Option<Source>> {
+        let unknown = match source {
+            Source::Unknown => true,
+            Source::Table(_) => {
+                let binding = symprim_to_binding(name)?;
+                self.unknown_tables.borrow().contains(&binding)
+            }
+            _ => false,
+        };
+        // An element table reads only tables
+        if !unknown || cx.clause != Clause::From || self.position != Position::Query {
+            return Ok(None);
+        }
+        let other = match cx.scope.variable(name, cx.path_root)? {
+            Some(binding) => Some(binding),
+            None => cx.scope.implicit_attr(name),
+        };
+        Ok(other.filter(|other| cx.scope.is_readable(other)))
     }
 
     /// The table named `name`: a global if the catalog does not have it.
@@ -702,8 +744,26 @@ impl Lowerer<'_> {
     }
 
     /// [`VarRefResolution::Static`]: `name`, which is `source`, as a single local `VarRef`, `Path` or
-    /// `DBRef`, or as a global if nothing has the name.
+    /// `DBRef`, or as a global if nothing has the name. In a FROM, a table that the catalog does not
+    /// have may not be there, so a [`ValueExpr::DynamicLookup`] has the table and what comes after it.
     fn resolve_static(
+        &self,
+        name: &SymbolPrimitive,
+        source: &Source,
+        cx: &Cx<'_>,
+    ) -> Result<ValueExpr> {
+        let lowered = self.resolve_static_source(name, source, cx)?;
+        Ok(match self.if_no_table(name, source, cx)? {
+            // Which variable has the attribute is not known, so only the table is left
+            None | Some(Source::Attribute { from: None, .. }) => lowered,
+            Some(other) => {
+                let other = self.resolve_static_source(name, &other, cx)?;
+                ValueExpr::DynamicLookup(Box::new(vec![lowered, other]))
+            }
+        })
+    }
+
+    fn resolve_static_source(
         &self,
         name: &SymbolPrimitive,
         source: &Source,
@@ -791,7 +851,9 @@ impl Lowerer<'_> {
         } else {
             let mut owners = attribute_owners(name, bindings);
             let mut kind = VarRefType::Local;
-            if owners.is_empty() && matches!(source, Source::Attribute { .. }) {
+            let other = self.if_no_table(name, source, cx)?;
+            let read = other.as_ref().unwrap_or(source);
+            if owners.is_empty() && matches!(read, Source::Attribute { .. }) {
                 // The level of `source` is an enclosing query's, since nothing here can have it
                 owners = cx
                     .scope
