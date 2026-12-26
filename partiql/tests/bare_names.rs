@@ -5,18 +5,22 @@
 use partiql_catalog::catalog::PartiqlCatalog;
 use partiql_eval::env::basic::MapBindings;
 use partiql_eval::plan::EvaluationMode;
-use partiql_value::{bag, tuple, Value};
+use partiql_value::{bag, tuple, Graph, GraphBuilder, Value};
 
 mod common;
 mod vm_runner;
 
 /// The result of `query` on each engine, or `None` for an error. The table `g` has the row `{'a': 1}`.
 fn run(query: &str, strict: bool) -> [Option<Value>; 2] {
+    run_over(&bag![tuple![("a", 1)]].into(), query, strict)
+}
+
+/// [`run`], where `g` is another value.
+fn run_over(g: &Value, query: &str, strict: bool) -> [Option<Value>; 2] {
     let mode = match strict {
         true => EvaluationMode::Strict,
         false => EvaluationMode::Permissive,
     };
-    let g: Value = bag![tuple![("a", 1)]].into();
     let catalog = PartiqlCatalog::default().to_shared_catalog();
     let parsed = common::parse(query).expect("parse");
     let logical = common::lower(&catalog, &parsed).expect("lower");
@@ -24,10 +28,7 @@ fn run(query: &str, strict: bool) -> [Option<Value>; 2] {
     let mut bindings = MapBindings::default();
     bindings.insert("g", g.clone());
     let eval = common::evaluate(plan, bindings).ok().map(|e| e.result);
-    [
-        eval,
-        vm_runner::run_vm(&g, strict, 1_000, query).result.ok(),
-    ]
+    [eval, vm_runner::run_vm(g, strict, 1_000, query).result.ok()]
 }
 
 /// `query` gives the value of `expected` on both engines, in both modes.
@@ -422,6 +423,76 @@ fn two_variables_with_one_name_keep_their_values() {
         assert_eq!(
             run(query, strict),
             [run("<<[1, 2]>>", strict)[0].clone(), None]
+        );
+    }
+}
+
+/// The row has the second of them by a generated name, which a subquery reads too. A subquery over rows
+/// that may have the attribute reads it only from them, whatever the names outside are.
+#[test]
+fn a_subquery_reads_an_attribute_of_two_variables_with_one_name() {
+    for (from, attribute) in [
+        ("[{'k': 1}] AS e, [{'j': [2]}] AS e", "j"),
+        ("[{'k': 1}] AS a, [{'j': [2]}] AS b", "j"),
+        ("[5] AS a AT x, [{'j': [2]}] AS b AT x", "j"),
+    ] {
+        let query = format!("SELECT VALUE (SELECT VALUE x FROM {attribute} AS x) FROM {from}");
+        for strict in [false, true] {
+            let [eval, vm] = run(&query, strict);
+            assert_eq!(eval, run("<<<<2>>>>", strict)[0], "{query}");
+            // partiql-vm reads no attribute that several items may have, so this is a table
+            let absent = (!strict).then(|| run("<<<<MISSING>>>>", false)[0].clone());
+            assert_eq!(vm, absent.flatten(), "{query}");
+        }
+        is_absent(
+            &format!("SELECT VALUE (SELECT VALUE {attribute} FROM [0] AS y) FROM {from}"),
+            "<<<<MISSING>>>>",
+        );
+    }
+    // Both engines know which columns a GRAPH_TABLE has, so the one that has `j` is read
+    let graph = GraphBuilder::new().node("n", ["N"], Some(tuple![("id", 7)].into()));
+    let graph = Value::from(Graph::from(graph.build().expect("graph")));
+    let table = |column| format!("GRAPH_TABLE (g MATCH (a) COLUMNS (a.id AS {column}))");
+    let from = format!("{} AS e, {} AS e", table("k"), table("j"));
+    let inner = table("z");
+    for (query, expected) in [
+        (format!("SELECT VALUE [k, j] FROM {from}"), "<<[7, 7]>>"),
+        (
+            format!("SELECT VALUE (SELECT VALUE [k, j] FROM {inner} AS y) FROM {from}"),
+            "<<<<[7, 7]>>>>",
+        ),
+        (
+            format!("SELECT VALUE (SELECT VALUE (SELECT VALUE j FROM {inner} AS w) FROM {inner} AS y) FROM {from}"),
+            "<<<<<<7>>>>>>",
+        ),
+    ] {
+        for strict in [false, true] {
+            let expected = run(expected, strict)[0].clone();
+            let results = run_over(&graph, &query, strict);
+            assert_eq!(results, [expected.clone(), expected], "{query}, strict {strict}");
+        }
+    }
+}
+
+#[test]
+fn the_error_for_a_name_of_two_variables_has_both() {
+    for (query, name, candidates) in [
+        (
+            "SELECT VALUE e FROM <<1>> AS e, <<2>> AS e",
+            "e",
+            ["AS e", "AS e"],
+        ),
+        (
+            "SELECT VALUE e FROM <<1>> AS \"E\", <<2>> AS b AT e",
+            "e",
+            ["AS \"E\"", "AT e"],
+        ),
+    ] {
+        assert_eq!(
+            vm_runner::run_vm(&Value::Missing, false, 1_000, query).result,
+            Err(format!(
+                "Ambiguous reference `{name}`: it could be any of the FROM variables {candidates:?}"
+            ))
         );
     }
 }

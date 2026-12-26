@@ -38,7 +38,7 @@ use partiql_graph::reach as graph_reach;
 use partiql_graph::store_read::StoreReads;
 use partiql_graph::string_graph::StringGraphTypes;
 use partiql_logical::{
-    BagOp, BagOperator, BinaryOp, BindingsOp, CallName, DBRef, ExprQuery, GroupBy,
+    BagOp, BagOperator, BinaryOp, BindingsOp, CallName, DBRef, ExprQuery, GroupAsName, GroupBy,
     Join as LogicalJoin, JoinKind, LogicalPlan, OpId, OrderBy, PathComponent, Pattern,
     Project as LogicalProject, Scan, SetQuantifier, SortSpecNullOrder, SortSpecOrder, SubQueryExpr,
     ValueExpr, VarRefType, ROW_POSITION,
@@ -2949,10 +2949,10 @@ fn unbound_object_id() -> ObjectId {
 /// GROUP AS's tuple of an input row: each FROM variable's value, named by the variable.
 ///
 /// `names` has the variables whose name in the input is another one.
-fn group_as_row(resolver: &ResolverKind, names: &[(String, String)]) -> Result<Expr> {
+fn group_as_row(resolver: &ResolverKind, names: &[GroupAsName]) -> Result<Expr> {
     let name = |row_name: &String| {
-        let other = names.iter().find(|(name, _)| name == row_name);
-        let name = other.map_or(row_name, |(_, name)| name);
+        let renamed = names.iter().find(|renamed| renamed.row_name == *row_name);
+        let name = renamed.map_or(row_name, |renamed| &renamed.name);
         Expr::Literal(ValueOwned::String(name.clone()))
     };
     let bindings = match resolver {

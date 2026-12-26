@@ -396,7 +396,7 @@ impl EvalExpr for EvalDynamicLookup {
                     name => format!("{name:?}"),
                 };
                 ctx.add_error(EvaluationError::IllegalState(format!(
-                    "`{name}` is no variable, no table and no attribute"
+                    "no variable, table or attribute named `{name}`"
                 )));
             }
         }

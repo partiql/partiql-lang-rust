@@ -9,7 +9,8 @@
 use partiql_ast::ast::{CaseSensitivity, Expr, ScopeQualifier, SymbolPrimitive, VarRef};
 use partiql_ast_passes::error::AstTransformError;
 use partiql_ast_passes::graph::find_graph_name;
-use partiql_logical::{Lit, ValueExpr, VarRefType};
+use partiql_common::pretty::ToPretty;
+use partiql_logical::{GroupAsName, Lit, ValueExpr, VarRefType};
 use partiql_value::BindingsName;
 use std::rc::Rc;
 
@@ -261,10 +262,15 @@ impl<'p> Scope<'p> {
         self.bindings.extend_from_slice(&other.bindings[from..]);
     }
 
-    /// The name in a row and the name of each variable whose name is not the one in a row.
-    pub fn renamed_variables(&self) -> Vec<(String, String)> {
-        let row_name = |b: &Rc<Binding>| Some((b.row_name.clone()?, b.name.value.clone()));
-        self.bindings.iter().filter_map(row_name).collect()
+    /// The variables whose name in a row is not their own.
+    pub fn renamed_variables(&self) -> Vec<GroupAsName> {
+        let renamed = |b: &Rc<Binding>| {
+            Some(GroupAsName {
+                row_name: b.row_name.clone()?,
+                name: b.name.value.clone(),
+            })
+        };
+        self.bindings.iter().filter_map(renamed).collect()
     }
 
     pub fn len(&self) -> usize {
@@ -351,6 +357,26 @@ impl<'p> Scope<'p> {
         }
     }
 
+    /// The error for a name of several FROM variables.
+    fn ambiguous_variable(&self, name: &SymbolPrimitive) -> AstTransformError {
+        let scope = self.levels().find(|scope| scope.has(name));
+        let bindings = scope.map_or(&[][..], |scope| &scope.bindings);
+        let is_named = |b: &Binding| b.is_named(name);
+        let written = |b: &Rc<Binding>| {
+            let keyword = match b.kind {
+                BindingKind::FromAs => "AS",
+                BindingKind::FromAt => "AT",
+                _ => return None,
+            };
+            let name = b.name.to_pretty_string(80).unwrap_or_default();
+            is_named(b).then(|| format!("{keyword} {name}"))
+        };
+        AstTransformError::AmbiguousVariable {
+            name: name.value.clone(),
+            candidates: bindings.iter().filter_map(written).collect(),
+        }
+    }
+
     /// Whether `name` is the name of several variables of the innermost query that has it, and so of
     /// none of them ([`Self::variable`]).
     fn names_several(&self, name: &SymbolPrimitive) -> bool {
@@ -394,10 +420,15 @@ impl<'p> Scope<'p> {
 
     /// The variable `name` of the innermost query that has the name. If several variables there have it,
     /// as `e` after `AS "E", ... AS e`, `x` after `AS x AT x` and `a` after `GROUP BY t.a, u.a`, it is
-    /// none of them, and no variable of an enclosing query, as in partiql-lang-kotlin's
-    /// `Scope.matchRoot`. SQL refuses two range variables of one name (part 2, 7.5), so no value is
-    /// the right one: MISSING, or an error in strict mode, does not hide the mistake. An error if
-    /// `name` finds several variables of a graph pattern, or one that may not be read here.
+    /// none of them, and no variable of an enclosing query. A name of several FROM variables can still
+    /// be a table or an attribute ([`Lowerer::source`]).
+    ///
+    /// That is what partiql-lang-kotlin does (`Scope.matchRoot`). In the PartiQL specification the
+    /// later FROM variable hides the other, so `x` after `AS x AT x` would be the position. SQL refuses
+    /// two range variables of one name (SQL:2023 part 2, 7.5). A value would hide what SQL takes for a
+    /// mistake, and MISSING, or an error in strict mode, does not.
+    ///
+    /// An error if `name` finds several variables of a graph pattern, or one that may not be read here.
     fn variable(&self, name: &SymbolPrimitive, path_root: bool) -> Result<Option<Source>> {
         for scope in self.levels() {
             let at = match scope.graph {
@@ -898,7 +929,7 @@ impl Lowerer<'_> {
             Source::Attribute { from: None, .. }
                 if cx.scope.names_several(name) && !cx.scope.is_inside(source, name) =>
             {
-                Err(AstTransformError::AmbiguousVariable(name.value.clone()))
+                Err(cx.scope.ambiguous_variable(name))
             }
             Source::Attribute { from: None, .. } => Err(cx.scope.ambiguous(name)),
             Source::PropertyGraph => {

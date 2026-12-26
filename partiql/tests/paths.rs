@@ -163,7 +163,7 @@ fn an_unqualified_name_is_still_looked_up() {
     assert_eq!(permissive(query), literal("<< {} >>"));
     assert_strict_path_error(
         query,
-        "Illegal State: `b` is no variable, no table and no attribute",
+        "Illegal State: no variable, table or attribute named `b`",
     );
     let query = "SELECT VALUE [v] FROM << MISSING >> AS v";
     assert_eq!(permissive(query), strict(query));

@@ -1104,7 +1104,7 @@ struct GroupBy {
     /// The SELECT items that a key names, by index, each with the name of that key.
     items: Vec<(usize, String)>,
     group_as_alias: Option<String>,
-    group_as_names: Vec<(String, String)>,
+    group_as_names: Vec<logical::GroupAsName>,
 }
 
 impl GroupBy {

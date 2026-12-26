@@ -7,6 +7,7 @@ use crate::eval::expr::{
 use crate::eval::{EvalContext, EvalPlan, SubqueryContext};
 use itertools::Itertools;
 use partiql_json::{feature, JsonError};
+use partiql_logical::GroupAsName;
 use partiql_value::Value::{Boolean, Missing, Null};
 use partiql_value::{
     bag, list, tuple, Bag, BindingsName, List, NullSortedValue, Tuple, Value, ValueIntoIterator,
@@ -1002,8 +1003,9 @@ pub(crate) struct EvalGroupBy {
     pub(crate) aggs: Vec<AggregateExpression>,
     pub(crate) distinct_aggs: Vec<AggregateExpression>,
     pub(crate) group_as_alias: Option<String>,
-    /// The names that a row of `GROUP AS` has another name for, and those names.
-    pub(crate) group_as_names: Vec<(String, String)>,
+    /// The names in a row of the input of the variables that a row of `GROUP AS` has another name for,
+    /// each with that name.
+    pub(crate) group_as_names: FxHashMap<String, String>,
     /// How many input rows a row stands for, when a graph match gives one row for many. Each of
     /// `aggs` takes its input that many times.
     pub(crate) weight: Option<Box<dyn EvalExpr>>,
@@ -1033,7 +1035,7 @@ impl EvalGroupBy {
         aggs: Vec<AggregateExpression>,
         distinct_aggs: Vec<AggregateExpression>,
         group_as_alias: Option<String>,
-        group_as_names: Vec<(String, String)>,
+        group_as_names: Vec<GroupAsName>,
     ) -> Self {
         Self {
             strategy,
@@ -1042,7 +1044,10 @@ impl EvalGroupBy {
             aggs,
             distinct_aggs,
             group_as_alias,
-            group_as_names,
+            group_as_names: group_as_names
+                .into_iter()
+                .map(|renamed| (renamed.row_name, renamed.name))
+                .collect(),
             weight: None,
         }
     }
@@ -1055,10 +1060,7 @@ impl EvalGroupBy {
 
     /// The name in a row of `GROUP AS` of the variable that is `name` in a row of the input.
     fn group_as_name(&self, name: String) -> String {
-        let mut names = self.group_as_names.iter();
-        names
-            .find(|(row_name, _)| *row_name == name)
-            .map_or(name, |(_, name)| name.clone())
+        self.group_as_names.get(&name).cloned().unwrap_or(name)
     }
 
     #[inline]

@@ -30,8 +30,12 @@ pub enum AstTransformError {
     },
 
     /// Indicates a name of more than one `FROM` variable.
-    #[error("unresolved variable `{0}`: more than one FROM variable has that name")]
-    AmbiguousVariable(String),
+    #[error("Ambiguous reference `{name}`: it could be any of the FROM variables {candidates:?}")]
+    AmbiguousVariable {
+        name: String,
+        /// The variables that have the name, such as `AS e` and `AT e`.
+        candidates: Vec<String>,
+    },
 
     /// Indicates that AST lowering has not yet been implemented for this feature.
     #[error("Not yet implemented: {0}")]
