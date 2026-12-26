@@ -10,7 +10,7 @@ pqlite is EXPERIMENTAL. [The pqlite user guide](PQLITE.md) has every command and
 
 ## 1. Install
 
-```
+```sh
 cargo install --git https://github.com/partiql/partiql-lang-rust.git partiql-tools --bin pqlite
 ```
 
@@ -50,7 +50,7 @@ END
 pqlite graph lineage.pqlite
 ```
 
-This starts the pqlite prompt and opens a page in your browser. Put the two side by side. The page is
+This makes the database file if it is new, starts the pqlite prompt and opens a page in your browser. Put the two side by side. The page is
 empty until there is a graph.
 
 If no browser opens, open the address that pqlite prints. It looks like
@@ -88,32 +88,34 @@ read them, and `read()` also takes JSON and Ion files.
 
 After each query, the page lights up what the query matched.
 
-One step: which tables does `raw_orders` feed directly?
+One step: which tables does `raw_orders` feed directly? The answer is `orders_clean`.
 
 ```sql
 SELECT r.name FROM GRAPH_TABLE (lineage
   MATCH (a:DataTable WHERE a.name = 'raw_orders')-[:readBy]->()-[:writes]->(b)
-  COLUMNS (b.name AS name)) AS r;
+  COLUMNS (b.name AS name)) AS r ORDER BY r.name;
 ```
 
 Every step: what does it reach in the end? The `+` repeats the part in parentheses, and `ANY` keeps
-one path to each table.
+one path to each table. The answer is `daily_sales`, `exec_dashboard` and `orders_clean`.
 
 ```sql
 SELECT r.name, r.team FROM GRAPH_TABLE (lineage
   MATCH ANY (a:DataTable WHERE a.name = 'raw_orders')(-[:readBy]->()-[:writes]->)+(b)
-  COLUMNS (b.name AS name, b.team AS team)) AS r;
+  COLUMNS (b.name AS name, b.team AS team)) AS r ORDER BY r.name;
 ```
 
-The other way: what does `exec_dashboard` depend on? The arrows turn around.
+The other way: what does `exec_dashboard` depend on? The arrows turn around. The answer is
+`daily_sales`, `orders_clean` and `raw_orders`.
 
 ```sql
 SELECT r.name FROM GRAPH_TABLE (lineage
   MATCH ANY (a:DataTable WHERE a.name = 'exec_dashboard')(<-[:writes]-()<-[:readBy]-)+(b)
-  COLUMNS (b.name AS name)) AS r;
+  COLUMNS (b.name AS name)) AS r ORDER BY r.name;
 ```
 
 A graph query is a table in `FROM`, so the rest is plain PartiQL. Which teams should hear about it?
+Finance has one affected table, and sales has two.
 
 ```sql
 SELECT r.team, COUNT(*) AS affected FROM GRAPH_TABLE (lineage
@@ -124,7 +126,8 @@ GROUP BY r.team ORDER BY r.team;
 
 ## 6. Change the data
 
-Change the tables, and the page draws the new graph. There is no reload step.
+Change the tables, and the page draws the new graph by itself. With very large tables you may have to
+enter `.graph` to see it. [Graph page](PQLITE.md#graph-page) says when.
 
 Add a table and a job. Two nodes appear:
 
@@ -145,7 +148,8 @@ Let the job read the clean table. One arrow moves:
 UPDATE flows SET source = 'orders_clean' WHERE id = 4;
 ```
 
-Delete it all again. The arrows go first, because an arrow needs both of its ends:
+Delete it all again, the arrows first. If a node goes while an arrow still names it, the next graph
+query fails until the arrow is gone too.
 
 ```sql
 DELETE FROM flows WHERE id = 4;
@@ -153,8 +157,8 @@ DELETE FROM jobs WHERE name = 'watch_refunds';
 DELETE FROM data_tables WHERE name = 'refund_alerts';
 ```
 
-pqlite keeps the graph in memory. After a change, it updates that graph from the changed rows. It
-does not read the other rows again.
+pqlite keeps the graph in memory. After a change, it usually updates that graph from only the
+rows that changed.
 [Property graphs over tables](PQLITE.md#property-graphs-over-tables) lists the cases where it builds
 the whole graph again.
 
@@ -174,12 +178,14 @@ secret token, so don't share it.
 ## Use your own data
 
 1. Load a file: `CREATE TABLE t AS (SELECT * FROM read('my.csv'));`
-2. Choose the node tables. Each needs a `KEY`, a column whose value is different in every row.
-3. Choose the edge tables. Each needs a `KEY` too, and one column that holds the key of each end.
+2. Choose the node tables. Each needs a `KEY`: one or more columns that are never empty, and that
+   together differ in every row.
+3. Choose the edge tables. Each needs a `KEY` too, and for each end the columns that hold that node's
+   key.
 4. Run `CREATE PROPERTY GRAPH`, then `.graph`.
 
 If an edge names a node that does not exist, the query fails and says which row.
-[The guide](PQLITE.md#property-graphs-over-tables) shows how to leave such rows out.
+[Property graphs over tables](PQLITE.md#property-graphs-over-tables) shows how to leave such rows out.
 
 ## Read on
 
