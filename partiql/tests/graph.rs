@@ -266,9 +266,7 @@ fn run_query_over(
 }
 
 /// Queries where each engine keeps its own answer, because of VM gaps that are not about
-/// graphs. The planner the VM needs (static name resolution) cannot place a name of a
-/// `(g MATCH ...)` row next to another FROM item, so the VM reports an ambiguous reference. A
-/// name the catalog does not have is an error in the VM and MISSING in partiql-eval. In strict
+/// graphs. A name the catalog does not have is an error in the VM and MISSING in partiql-eval. In strict
 /// mode the VM's path step on a FROM binding finds MISSING with no error.
 /// Queries where both engines fail, but the VM words the error its own way: the type error of
 /// an aggregate.
@@ -278,11 +276,6 @@ const VM_ERROR_TEXT: &[&str] = &[
 ];
 
 const VM_GAPS: &[&str] = &[
-    "SELECT e.amount AS amount FROM << {'min': 10000000} >> AS t, \
-     (g MATCH (x) -[e:Transfer WHERE e.amount >= t.\"min\"]-> (y))",
-    "SELECT x.owner AS o FROM << {'o': 'Scott'} >> AS t, (g MATCH (x:Account) WHERE x.owner = t.o)",
-    "SELECT x.owner AS owner FROM << {'o': 'Scott'} >> AS t, \
-     (g MATCH (x:Account WHERE x.owner = t.o))",
     "SELECT * FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') COLUMNS (y.name AS n)) AS r",
     "SELECT e.since AS s FROM (g MATCH (a:Account WHERE a.owner = 'Scott') -[e:isLocatedIn]-> (c))",
     "SELECT r.a FROM GRAPH_TABLE (g MATCH (a:Account WHERE a.owner = 'Scott') COLUMNS (a.owner AS o)) AS r",
@@ -2995,4 +2988,96 @@ fn graph_pattern_where_on_one_node_in_other_shapes() {
         ),
         "<< { 'o': 'Jay' } >>",
     );
+}
+
+#[test]
+fn a_name_is_resolved_alike_next_to_a_graph_match() {
+    let graph = GraphBuilder::new()
+        .node("x", ["N"], Some(Value::from(tuple![("n", 1), ("o", 5)])))
+        .node("y", ["N"], Some(Value::from(tuple![("n", 2), ("o", 5)])))
+        .build()
+        .expect("graph");
+    let graph = Value::from(Graph::from(graph));
+    let t = "<< {'o': 1, 'x': {'n': 7}, 'k': 8} >> AS t";
+    let table = |pattern: &str, column: &str| {
+        format!("GRAPH_TABLE (g MATCH {pattern} COLUMNS ({column} AS k)) AS m")
+    };
+    for (query, expected) in [
+        // A variable of the pattern is a name of its rows, whatever `t` has.
+        (
+            format!("SELECT VALUE x.n FROM {t}, (g MATCH (x) WHERE x.n = t.o)"),
+            bag![1],
+        ),
+        (
+            format!("SELECT VALUE X.n FROM (g MATCH (x) WHERE x.n = 2), {t}"),
+            bag![2],
+        ),
+        (
+            format!("SELECT VALUE x.n FROM {t}, (g MATCH (x WHERE x.n = 2)) AS m"),
+            bag![2],
+        ),
+        // Any other name is not.
+        (
+            format!("SELECT VALUE k FROM {t}, (g MATCH (x WHERE x.n = 1))"),
+            bag![8],
+        ),
+        // The columns of a GRAPH_TABLE are the names of its rows.
+        (
+            format!(
+                "SELECT VALUE k FROM {t}, {}",
+                table("(x WHERE x.n = 1)", "x.n")
+            ),
+            bag![1],
+        ),
+        (
+            format!(
+                "SELECT VALUE o FROM {t}, {}",
+                table("(x WHERE x.n = 2)", "x.n")
+            ),
+            bag![1],
+        ),
+        // `o` is also a property of each element. A pattern reads it only as `x.o`.
+        (
+            format!(
+                "SELECT VALUE m.k FROM {t}, {}",
+                table("(x WHERE x.n = o)", "x.n")
+            ),
+            bag![1],
+        ),
+        (
+            format!(
+                "SELECT VALUE m.k FROM {t}, {}",
+                table("(x WHERE x.n = 2)", "o")
+            ),
+            bag![1],
+        ),
+        (
+            format!("SELECT VALUE x.n FROM {t}, (g MATCH (x WHERE x.n = o))"),
+            bag![1],
+        ),
+        (
+            format!(
+                "SELECT VALUE t.k FROM {t} WHERE 1 IN (SELECT VALUE m.k FROM {})",
+                table("(x WHERE x.n = o)", "x.n")
+            ),
+            bag![8],
+        ),
+        (
+            format!(
+                "SELECT VALUE x.n FROM {t}, \
+                 (g MATCH (x WHERE EXISTS ((g MATCH (y WHERE y.n = o AND x.n = y.n)))))"
+            ),
+            bag![1],
+        ),
+    ] {
+        for strict in [false, true] {
+            let rows = run_query_over(graph.clone(), mode(strict), &query);
+            assert_eq!(rows, Ok(Value::from(expected.clone())), "{query}, {strict}");
+        }
+    }
+    // partiql-eval has no RIGHT JOIN.
+    let columns = table("(x WHERE x.n = 2)", "x.n");
+    let query = format!("SELECT VALUE o FROM {t} RIGHT JOIN {columns} ON true");
+    let rows = vm_runner::run_vm(&graph, true, DEFAULT_MAX_GRAPH_BINDINGS, &query).result;
+    assert_eq!(rows, Ok(Value::from(bag![1])));
 }

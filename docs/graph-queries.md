@@ -347,13 +347,10 @@ The bytecode engine, `partiql-vm`, runs the same queries with the same matcher, 
 the same rows and spends the same graph work, except in an `EXISTS`, `IN` or join that it runs
 as a hash join (see [the budget](#the-work-budget)). Register the graph as a catalog object that is
 a single value, and set the budget with `ExecutionContext::with_max_graph_bindings`. pqlite
-runs graph queries this way. Three gaps of the VM that are not about graphs remain:
+runs graph queries this way. Two gaps of the VM that are not about graphs remain:
 
 - Its general path step reads an absent field as MISSING in `Strict` mode, so a query that
   reads a missing field of a `FROM` row can differ there.
-- The static name resolution it needs cannot place a name of a `(g MATCH ...)` row next to
-  another `FROM` item, as in `FROM t, (g MATCH (x) WHERE x.owner = t.o)`. The VM reports an
-  ambiguous reference.
 - A name that neither the pattern nor the catalog declares is an error in the VM, and MISSING
   in partiql-eval.
 
@@ -561,7 +558,9 @@ A `WHERE` inside the pattern can read only single elements from outside it. A va
 under a quantifier elsewhere is a list there, and is an error. A path pattern with a
 [search prefix](#search-prefixes) can read only its own variables.
 
-A `WHERE` can read an earlier `FROM` item, so a `GRAPH_TABLE` can run once per row:
+A `WHERE` can read an earlier `FROM` item. A name in a pattern that no variable has, such as `k`, is a
+column of such an item, also when an element has a property `k`: write `x.k` for the property. So a
+`GRAPH_TABLE` can run once per row:
 
 ```sql
 SELECT t.who, r.knows
