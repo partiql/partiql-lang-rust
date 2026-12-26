@@ -414,7 +414,7 @@ fn errors_go_to_on_error_in_both_modes() {
         r#"JSON_VALUE('{"n": 3000000000}', 'lax $.n' RETURNING INT)"#.to_string(),
         r#"JSON_VALUE('{"n": 1e400}', 'lax $.n')"#.to_string(),
         "JSON_VALUE('{}', 'lax $j' PASSING '[1e400]' FORMAT JSON AS j)".to_string(),
-        r#"JSON_VALUE('{"d": "2024-01-31"}', 'lax $.d' RETURNING DATE)"#.to_string(),
+        r#"JSON_VALUE('{"d": "2024-02-30"}', 'lax $.d' RETURNING DATE)"#.to_string(),
         format!("JSON_QUERY({p}, 'lax $.items[*].price')"),
         format!("JSON_QUERY({p}, 'lax $.customer' RETURNING VARCHAR(5))"),
     ] {
@@ -922,6 +922,10 @@ mod parity {
             "'10:20:30'",
             "'10:20:30.25'",
             "'2024-01-31 10:20:30'",
+            "' 2024-01-31T10:20:30Z '",
+            "'2024-01-31 23:20:30.123456789-05:30'",
+            "'10:20:30.123456789+18:00'",
+            "'0000-01-01 00:00:00+18:00'",
         ];
         let types = [
             "STRING",
@@ -935,19 +939,22 @@ mod parity {
             "DATE",
             "TIME",
             "TIMESTAMP",
+            "TIMESTAMP WITH TIME ZONE",
         ];
         let mut differences = vec![];
         for literal in literals {
             let json = literal.replace('\'', "\"");
             for ty in types {
-                let returning = agree(&format!("JSON_VALUE('{json}', 'strict $' RETURNING {ty})"));
-                for (name, cast) in [
+                let returning = format!("JSON_VALUE('{json}', 'strict $' RETURNING {ty})");
+                for (name, returning, cast) in [
                     (
                         "partiql-eval",
+                        legacy(&returning, false, None),
                         legacy(&format!("CAST({literal} AS {ty})"), false, None),
                     ),
                     (
                         "partiql-vm",
+                        vm(&returning, false, None),
                         vm(&format!("CAST({literal} AS {ty})"), false, None),
                     ),
                 ] {
@@ -957,10 +964,9 @@ mod parity {
                     } else {
                         cast
                     };
-                    if cast != returning[0] {
+                    if cast != returning {
                         differences.push(format!(
-                            "{name} {literal} AS {ty}: RETURNING {}, CAST {cast}",
-                            returning[0]
+                            "{name} {literal} AS {ty}: RETURNING {returning}, CAST {cast}"
                         ));
                     }
                 }

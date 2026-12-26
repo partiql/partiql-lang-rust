@@ -51,6 +51,7 @@ impl TypeSatisfier for Static {
                                 Value::String(_),
                             )
                             | (Static::DateTime, Value::DateTime(_))
+                            | (Static::Interval(_), Value::Interval(_))
                     )
                 }
                 // An Ion value inside a collection, as the value it holds

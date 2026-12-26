@@ -205,6 +205,14 @@ mod tests {
                 time(Some(5), Some(30)),
             ),
             (
+                "$time::{hour: 23, minute: 59, second: 0., timezone_hour: 25, timezone_minute: 59}",
+                DateTime::from_hms_nano_tz(23, 59, 0, 0, Some(25), Some(59)),
+            ),
+            (
+                "$time::{hour: 23, minute: 59, second: 0., timezone_hour: -25, timezone_minute: -59}",
+                DateTime::from_hms_nano_tz(23, 59, 0, 0, Some(-25), Some(-59)),
+            ),
+            (
                 "$timestamp::{year: 2025, month: 1, day: 2, hour: 3, minute: 4, second: 5.06, offset: null}",
                 timestamp(None),
             ),
@@ -293,7 +301,15 @@ mod tests {
                 "tz_hour outside of range",
             ),
             (
+                "$time::{hour: 1, minute: 0, second: 0., timezone_hour: -26}",
+                "tz_hour outside of range",
+            ),
+            (
                 "$time::{hour: 1, minute: 0, second: 0., timezone_minute: 60}",
+                "tz_minute outside of range",
+            ),
+            (
+                "$time::{hour: 1, minute: 0, second: 0., timezone_minute: -60}",
                 "tz_minute outside of range",
             ),
             (

@@ -57,49 +57,17 @@ fn is_scalar(v: &Value) -> bool {
 }
 
 /// An order of scalars: of two values that are not both lists, both bags or both tuples.
-/// `kind` is the kind of the collection being sorted, for an order that depends on it.
 pub(crate) trait Order {
-    fn values(&self, kind: Kind, l: &Value, r: &Value) -> Ordering;
+    fn values(&self, l: &Value, r: &Value) -> Ordering;
 
-    fn nodes(&self, kind: Kind, l: &Node<'_>, r: &Node<'_>) -> Ordering {
-        self.values(kind, l.value(), r.value())
+    fn nodes(&self, l: &Node<'_>, r: &Node<'_>) -> Ordering {
+        self.values(l.value(), r.value())
     }
 }
 
-/// One order for bags and tuples.
 impl<F: Fn(&Value, &Value) -> Ordering> Order for F {
-    fn values(&self, _: Kind, l: &Value, r: &Value) -> Ordering {
+    fn values(&self, l: &Value, r: &Value) -> Ordering {
         self(l, r)
-    }
-}
-
-/// One order for bags and another for tuples.
-pub(crate) struct ByKind<B, T> {
-    bag: B,
-    tuple: T,
-}
-
-impl<B, T> Order for ByKind<B, T>
-where
-    B: Fn(&Value, &Value) -> Ordering,
-    T: Fn(&Value, &Value) -> Ordering,
-{
-    fn values(&self, kind: Kind, l: &Value, r: &Value) -> Ordering {
-        match kind {
-            Kind::Tuple => (self.tuple)(l, r),
-            Kind::Bag | Kind::List | Kind::Scalar | Kind::Variant => (self.bag)(l, r),
-        }
-    }
-}
-
-type ValueOrder = fn(&Value, &Value) -> Ordering;
-
-/// The orders `eqg` sorted in before: a bag with `NullSortedValue<false>`, and a tuple's
-/// attributes with `Value`'s `Ord`.
-pub(crate) fn eqg_canon() -> ByKind<ValueOrder, ValueOrder> {
-    ByKind {
-        bag: null_sorted_leaf::<false>,
-        tuple: Value::cmp,
     }
 }
 
@@ -107,11 +75,11 @@ pub(crate) fn eqg_canon() -> ByKind<ValueOrder, ValueOrder> {
 pub(crate) struct CanonicalOrder;
 
 impl Order for CanonicalOrder {
-    fn values(&self, _: Kind, l: &Value, r: &Value) -> Ordering {
+    fn values(&self, l: &Value, r: &Value) -> Ordering {
         canonical::value_cmp(l, r)
     }
 
-    fn nodes(&self, _: Kind, l: &Node<'_>, r: &Node<'_>) -> Ordering {
+    fn nodes(&self, l: &Node<'_>, r: &Node<'_>) -> Ordering {
         // A lowered variant against a node of another kind. Its value may be the one it was
         // lowered to in place, so order it by kind: after every kind ranked before variants,
         // but before a variant that failed to lower, as `canonical::variant_cmp` has it, and
@@ -326,8 +294,7 @@ impl<'a> Forest<'a> {
             }
             let mut children = std::mem::take(&mut self.nodes[idx].children);
             children.sort_by(|(ln, l), (rn, r)| {
-                ln.cmp(rn)
-                    .then_with(|| node_cmp(self, *l, self, *r, canon, kind))
+                ln.cmp(rn).then_with(|| node_cmp(self, *l, self, *r, canon))
             });
             self.nodes[idx].children = children;
         }
@@ -335,7 +302,7 @@ impl<'a> Forest<'a> {
 
     /// Compares the roots of two forests, scalars with `leaf`.
     fn cmp<F: Order>(&self, other: &Forest<'_>, leaf: &F) -> Ordering {
-        node_cmp(self, 0, other, 0, leaf, Kind::Scalar)
+        node_cmp(self, 0, other, 0, leaf)
     }
 
     /// Hashes the root's children as `canonical::value_hash` would: a scalar as its canonical
@@ -406,21 +373,14 @@ fn push_children<'a>(pending: &mut Vec<Pending<'a>>, idx: usize, v: &'a Value) {
 
 /// Compares node `l` of `lf` with node `r` of `rf`. Two lists, bags, tuples or lowered
 /// variants compare their sorted children in order, a tuple's names before each value, and a
-/// prefix first; any other pair compares with `leaf`. `kind` is passed on to `leaf`.
-fn node_cmp<F: Order>(
-    lf: &Forest<'_>,
-    l: usize,
-    rf: &Forest<'_>,
-    r: usize,
-    leaf: &F,
-    kind: Kind,
-) -> Ordering {
+/// prefix first; any other pair compares with `leaf`.
+fn node_cmp<F: Order>(lf: &Forest<'_>, l: usize, rf: &Forest<'_>, r: usize, leaf: &F) -> Ordering {
     let start = |l: usize, r: usize| -> Option<Ordering> {
         let (ln, rn) = (&lf.nodes[l], &rf.nodes[r]);
         if ln.kind != Kind::Scalar && ln.kind == rn.kind {
             None
         } else {
-            Some(leaf.nodes(kind, ln, rn))
+            Some(leaf.nodes(ln, rn))
         }
     };
     if let Some(ord) = start(l, r) {
@@ -460,7 +420,7 @@ fn elem_cmp<F: Order, C: Order>(a: &Value, b: &Value, leaf: &F, canon: &C) -> Or
     if !is_scalar(a) && kind(a) == kind(b) {
         Forest::of_value(a, canon, None).cmp(&Forest::of_value(b, canon, None), leaf)
     } else {
-        leaf.values(Kind::Scalar, a, b)
+        leaf.values(a, b)
     }
 }
 
@@ -477,7 +437,7 @@ fn seq_cmp<'v, F: Order>(
             (Some(_), None) => return Ordering::Greater,
             (None, Some(_)) => return Ordering::Less,
             (Some((ln, lv)), Some((rn, rv))) => {
-                match ln.cmp(rn).then_with(|| leaf.values(Kind::Scalar, lv, rv)) {
+                match ln.cmp(rn).then_with(|| leaf.values(lv, rv)) {
                     Ordering::Equal => continue,
                     ord => return ord,
                 }
@@ -488,12 +448,11 @@ fn seq_cmp<'v, F: Order>(
 
 /// Sorted (name, value) pairs of scalars.
 fn sorted_scalars<'v, C: Order>(
-    kind: Kind,
     items: impl Iterator<Item = (&'v str, &'v Value)>,
     canon: &C,
 ) -> Vec<(&'v str, &'v Value)> {
     let mut items: Vec<_> = items.collect();
-    items.sort_by(|(ln, lv), (rn, rv)| ln.cmp(rn).then_with(|| canon.values(kind, lv, rv)));
+    items.sort_by(|(ln, lv), (rn, rv)| ln.cmp(rn).then_with(|| canon.values(lv, rv)));
     items
 }
 
@@ -533,11 +492,7 @@ where
     I: Iterator<Item = (&'v str, &'v Value)> + Clone,
 {
     if l.clone().all(|(_, v)| is_scalar(v)) && r.clone().all(|(_, v)| is_scalar(v)) {
-        seq_cmp(
-            sorted_scalars(root, l, canon),
-            sorted_scalars(root, r, canon),
-            leaf,
-        )
+        seq_cmp(sorted_scalars(l, canon), sorted_scalars(r, canon), leaf)
     } else {
         Forest::of_root(root, l, canon, None).cmp(&Forest::of_root(root, r, canon, None), leaf)
     }
@@ -623,15 +578,17 @@ mod tests {
 
     // The recursive algorithms this module replaces, kept to check that results are unchanged.
 
-    fn ref_sorted(items: &[&Value]) -> Vec<Value> {
-        let mut items: Vec<Value> = items.iter().map(|v| (*v).clone()).collect();
-        items.sort_by(ref_ord);
+    type ValueOrder = fn(&Value, &Value) -> Ordering;
+
+    fn ref_sorted(items: &Bag, canon: ValueOrder) -> Vec<Value> {
+        let mut items: Vec<Value> = items.iter().cloned().collect();
+        items.sort_by(canon);
         items
     }
 
-    fn ref_pairs(t: &Tuple) -> Vec<(String, Value)> {
+    fn ref_pairs(t: &Tuple, canon: ValueOrder) -> Vec<(String, Value)> {
         let mut ps: Vec<_> = t.pairs().map(|(k, v)| (k.clone(), v.clone())).collect();
-        ps.sort_by(|(lk, lv), (rk, rv)| lk.cmp(rk).then_with(|| ref_ord(lv, rv)));
+        ps.sort_by(|(lk, lv), (rk, rv)| lk.cmp(rk).then_with(|| canon(lv, rv)));
         ps
     }
 
@@ -665,6 +622,7 @@ mod tests {
         b: &Value,
         cmp: &dyn Fn(&Value, &Value) -> Ordering,
         leaf: &dyn Fn(&Value, &Value) -> Ordering,
+        canon: ValueOrder,
     ) -> Ordering {
         match (a, b) {
             (Value::List(l), Value::List(r)) => {
@@ -672,22 +630,28 @@ mod tests {
                 let r: Vec<_> = r.iter().cloned().collect();
                 ref_seq(&l, &r, cmp)
             }
-            (Value::Bag(l), Value::Bag(r)) => ref_seq(
-                &ref_sorted(&l.iter().collect::<Vec<_>>()),
-                &ref_sorted(&r.iter().collect::<Vec<_>>()),
-                cmp,
-            ),
-            (Value::Tuple(l), Value::Tuple(r)) => ref_pair_seq(&ref_pairs(l), &ref_pairs(r), cmp),
+            (Value::Bag(l), Value::Bag(r)) => {
+                ref_seq(&ref_sorted(l, canon), &ref_sorted(r, canon), cmp)
+            }
+            (Value::Tuple(l), Value::Tuple(r)) => {
+                ref_pair_seq(&ref_pairs(l, canon), &ref_pairs(r, canon), cmp)
+            }
             _ => leaf(a, b),
         }
     }
 
     fn ref_ord(a: &Value, b: &Value) -> Ordering {
-        ref_structural(a, b, &ref_ord, &Value::cmp)
+        ref_structural(a, b, &ref_ord, &Value::cmp, ref_ord)
     }
 
     fn ref_nsv<const NF: bool>(a: &Value, b: &Value) -> Ordering {
-        ref_structural(a, b, &ref_nsv::<NF>, &null_sorted_leaf::<NF>)
+        ref_structural(
+            a,
+            b,
+            &ref_nsv::<NF>,
+            &null_sorted_leaf::<NF>,
+            ref_nsv::<true>,
+        )
     }
 
     fn ref_eqg<const NAN_EQUAL: bool>(a: &Value, b: &Value) -> bool {
@@ -702,13 +666,13 @@ mod tests {
             (Value::Bag(l), Value::Bag(r)) => {
                 let sort = |b: &Bag| {
                     let mut items: Vec<Value> = b.iter().cloned().collect();
-                    items.sort_by(ref_nsv::<false>);
+                    items.sort_by(ref_ord);
                     items
                 };
                 same(&sort(l), &sort(r))
             }
             (Value::Tuple(l), Value::Tuple(r)) => {
-                let (l, r) = (ref_pairs(l), ref_pairs(r));
+                let (l, r) = (ref_pairs(l, ref_ord), ref_pairs(r, ref_ord));
                 l.len() == r.len()
                     && l.iter()
                         .zip(&r)
@@ -933,7 +897,7 @@ mod tests {
         // The digest main gave before nested variants kept their own nodes. This guards only
         // against changing these hashes by accident: the library promises no hash output, so
         // update the digest when hashing changes on purpose.
-        assert_eq!(state.finish(), 0x4ab9_302e_5639_df2c);
+        assert_eq!(state.finish(), 0x42e3_78c5_85c3_5c48);
     }
 
     #[test]

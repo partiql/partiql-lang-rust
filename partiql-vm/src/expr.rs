@@ -1,6 +1,7 @@
 use crate::arena::{Arena, SlotId};
 use crate::cast;
 use crate::compare;
+use crate::datetime_math;
 use crate::error::{count_u16, EngineError, Result};
 use crate::graph_match::{GraphCallCode, GraphCode, GraphFunc};
 use crate::hash_join::JoinCode;
@@ -1240,6 +1241,7 @@ impl Program {
         fn_i64: fn(u16, u16, u16) -> Inst,
         fn_f64: fn(u16, u16, u16) -> Inst,
         fn_decimal: fn(u16, u16, u16) -> Inst,
+        not_numbers: fn(ValueRef<'a>, ValueRef<'a>, bool) -> Result<ValueRef<'a>>,
         arena: &'a Arena,
         regs: &mut [ValueRef<'a>],
         udf: Option<&dyn UdfRegistry>,
@@ -1322,8 +1324,7 @@ impl Program {
                     _ => self.eval_inst(&fn_decimal(dst, lhs, rhs_cast), arena, regs, udf)?,
                 }
             }
-            // As in the tree-walking evaluator: a type mismatch, which is MISSING, or an error in strict mode
-            (_, _) => regs[dst as usize] = arithmetic_mismatch(&[av, bv], self.strict)?,
+            (_, _) => regs[dst as usize] = not_numbers(av, bv, self.strict)?,
         }
         Ok(())
     }
@@ -1547,6 +1548,7 @@ impl Program {
                     Inst::new_add_i64,
                     Inst::new_add_f64,
                     Inst::new_add_decimal,
+                    datetime_math::add,
                     arena,
                     regs,
                     udf,
@@ -1583,6 +1585,7 @@ impl Program {
                     Inst::new_sub_i64,
                     Inst::new_sub_f64,
                     Inst::new_sub_decimal,
+                    datetime_math::subtract,
                     arena,
                     regs,
                     udf,
@@ -1619,6 +1622,7 @@ impl Program {
                     Inst::new_mod_i64,
                     Inst::new_mod_f64,
                     Inst::new_mod_decimal,
+                    numbers_only,
                     arena,
                     regs,
                     udf,
@@ -1656,6 +1660,7 @@ impl Program {
                     Inst::new_mul_i64,
                     Inst::new_mul_f64,
                     Inst::new_mul_decimal,
+                    numbers_only,
                     arena,
                     regs,
                     udf,
@@ -1693,6 +1698,7 @@ impl Program {
                     Inst::new_div_i64,
                     Inst::new_div_f64,
                     Inst::new_div_decimal,
+                    numbers_only,
                     arena,
                     regs,
                     udf,
@@ -3827,7 +3833,7 @@ pub(crate) fn lit_to_value(lit: &Lit) -> Result<ValueOwned> {
 /// A datetime literal's value in the VM's microseconds, its fraction of a second rounded to
 /// as many digits as it has (at most 6); `None` for one the VM can't hold (an offset with
 /// seconds).
-fn datetime_value(value: &partiql_value::DateTime) -> Option<ValueOwned> {
+pub(crate) fn datetime_value(value: &partiql_value::DateTime) -> Option<ValueOwned> {
     use crate::value::{Date, Offset, Time, Timestamp, MAX_PRECISION};
     use partiql_value::DateTime as D;
     // The digits a fraction of `nanos` has, written without trailing zeros.
@@ -4056,9 +4062,13 @@ fn arithmetic<T>(result: Option<T>) -> Result<T> {
 }
 
 /// The result of arithmetic on `operands`, one of which is not a number: MISSING, or an error in
-/// strict mode, as in the tree-walking evaluator. A datetime or an INTERVAL is an error in both
-/// modes: PartiQL defines arithmetic on them, which the VM doesn't have, so MISSING would be wrong.
-fn arithmetic_mismatch<'a>(operands: &[ValueRef<'_>], strict: bool) -> Result<ValueRef<'a>> {
+/// strict mode, as in the tree-walking evaluator. For `*`, `/` and `%`, a datetime or an INTERVAL is an error in
+/// both modes: SQL has `*` and `/` of an interval and a number, and the VM doesn't, so MISSING would be wrong.
+/// `+` and `-` over them are in [`datetime_math`], which gives MISSING for a pair that SQL has no result for.
+pub(crate) fn arithmetic_mismatch<'a>(
+    operands: &[ValueRef<'_>],
+    strict: bool,
+) -> Result<ValueRef<'a>> {
     if !strict && !operands.iter().any(is_datetime_or_interval) {
         return Ok(ValueRef::Missing);
     }
@@ -4067,6 +4077,11 @@ fn arithmetic_mismatch<'a>(operands: &[ValueRef<'_>], strict: bool) -> Result<Va
         "arithmetic takes numbers, not {}",
         types.join(" and ")
     )))
+}
+
+/// [`arithmetic_mismatch`] of two operands, for an operator that takes numbers only.
+fn numbers_only<'a>(a: ValueRef<'a>, b: ValueRef<'a>, strict: bool) -> Result<ValueRef<'a>> {
+    arithmetic_mismatch(&[a, b], strict)
 }
 
 /// The result of arithmetic on two operands, one of which is NULL or MISSING: unknown, MISSING

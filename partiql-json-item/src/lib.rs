@@ -94,6 +94,7 @@
 #![forbid(unsafe_code)]
 
 mod builder;
+mod datetime_text;
 mod display;
 mod eq;
 mod error;
@@ -107,6 +108,7 @@ mod view;
 mod walk;
 
 pub use builder::JsonBuilder;
+pub use datetime_text::{parse_date, parse_time, parse_timestamp, TextForm};
 pub use error::{BuildError, TapeError};
 pub use item::{ItemElements, ItemMembers, JsonItem};
 pub use scalar::{ClockDate, JsonDate, JsonDecimal, JsonKind, JsonScalar, JsonTime};
