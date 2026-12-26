@@ -13,7 +13,7 @@ use crate::eval::expr::{
     EvalGraphMatch, EvalIsTypeExpr, EvalJsonOp, EvalJsonParse, EvalLikeMatch,
     EvalLikeNonStringNonLiteralMatch, EvalListExpr, EvalLitExpr, EvalOpBinary, EvalOpUnary,
     EvalOverlapsExpr, EvalPath, EvalPathLength, EvalSearchedCaseExpr, EvalStringFn, EvalTrimFn,
-    EvalTupleExpr, EvalVarRef, JsonOpKind,
+    EvalTupleExpr, EvalVarRef, JsonOpKind, LookupCandidate,
 };
 use crate::eval::graph::kernel::KernelHint;
 use crate::eval::graph::plan::FilterId;
@@ -297,7 +297,11 @@ impl<'c> EvaluatorPlanner<'c> {
             },
             Err(error) => GraphCountSource::Expr(error),
         };
-        Some(Box::new(eval::evaluable::EvalGraphCount { source, names }))
+        Some(Box::new(eval::evaluable::EvalGraphCount {
+            source,
+            names,
+            strict: STRICT,
+        }))
     }
 
     fn get_eval_node<const STRICT: bool>(&mut self, be: &BindingsOp) -> Box<dyn Evaluable> {
@@ -351,20 +355,21 @@ impl<'c> EvaluatorPlanner<'c> {
             BindingsOp::Distinct => Box::new(eval::evaluable::EvalDistinct::new()),
             BindingsOp::Sink => Box::new(eval::evaluable::EvalSink {}),
             BindingsOp::Pivot(logical::Pivot { key, value }) => {
-                Box::new(eval::evaluable::EvalPivot::new(
-                    self.plan_value::<{ STRICT }>(key),
-                    self.plan_value::<{ STRICT }>(value),
-                ))
+                Box::new(eval::evaluable::EvalPivot {
+                    key: self.plan_value::<{ STRICT }>(key),
+                    value: self.plan_value::<{ STRICT }>(value),
+                    strict: STRICT,
+                })
             }
             BindingsOp::Unpivot(logical::Unpivot {
                 expr,
                 as_key,
                 at_key,
-            }) => Box::new(eval::evaluable::EvalUnpivot::new(
-                self.plan_value::<{ STRICT }>(expr),
-                as_key,
-                at_key.clone(),
-            )),
+            }) => {
+                let expr = self.plan_value::<{ STRICT }>(expr);
+                let unpivot = eval::evaluable::EvalUnpivot::new(expr, as_key, at_key.clone());
+                Box::new(unpivot.with_strict(STRICT))
+            }
             BindingsOp::Join(logical::Join {
                 kind,
                 left,
@@ -758,10 +763,10 @@ impl<'c> EvaluatorPlanner<'c> {
 
     fn plan_path<const STRICT: bool>(
         &mut self,
-        expr: &ValueExpr,
+        base: &ValueExpr,
         components: &[PathComponent],
     ) -> Box<dyn EvalExpr> {
-        let expr = self.plan_value::<{ STRICT }>(expr);
+        let expr = self.plan_value::<{ STRICT }>(base);
         let mut planned_components = Vec::with_capacity(components.len());
         for c in components {
             planned_components.push(match c {
@@ -1043,9 +1048,15 @@ impl<'c> EvaluatorPlanner<'c> {
         // MISSING, as `v` in `SELECT VALUE v FROM << MISSING >> AS v`.
         let lookups = candidates
             .iter()
-            .map(|candidate| match candidate {
-                ValueExpr::DBRef(db_ref) => self.plan_table_candidate(db_ref),
-                candidate => self.plan_value::<false>(candidate),
+            .map(|candidate| LookupCandidate {
+                value: match candidate {
+                    ValueExpr::DBRef(db_ref) => self.plan_table_candidate(db_ref),
+                    candidate => self.plan_value::<false>(candidate),
+                },
+                base: match candidate {
+                    ValueExpr::Path(base, _) => Some(self.plan_value::<false>(base)),
+                    _ => None,
+                },
             })
             .collect();
         Box::new(EvalDynamicLookup { lookups })

@@ -1,6 +1,5 @@
 //! `DISTINCT`, `GROUP BY` and the set operators over tuples, bags and lists tell values apart
-//! with `eqg`: equal numbers of any type are one value, and a nested NULL is not a nested
-//! MISSING.
+//! with `eqg`: equal numbers of any type are one value. `null_and_missing.rs` has NULL and MISSING.
 
 use partiql_eval::plan::EvaluationMode;
 use partiql_value::Value;
@@ -85,19 +84,6 @@ fn top_level_numbers_still_compare_by_type() {
     assert_rows("SELECT DISTINCT VALUE x FROM <<1, 1e0>> x", 2);
     assert_rows(
         "SELECT t.a AS a, COUNT(*) AS c FROM <<{'a': 1}, {'a': 1e0}>> t GROUP BY t.a",
-        2,
-    );
-}
-
-#[test]
-fn nested_null_and_missing_stay_apart() {
-    assert_rows(
-        "SELECT DISTINCT VALUE t.l FROM \
-         <<{'l': [NULL]}, {'l': [MISSING]}, {'l': [NULL]}, {'l': [MISSING]}>> t",
-        2,
-    );
-    assert_rows(
-        "SELECT DISTINCT VALUE t.l FROM <<{'l': <<NULL>>}, {'l': <<MISSING>>}>> t",
         2,
     );
 }

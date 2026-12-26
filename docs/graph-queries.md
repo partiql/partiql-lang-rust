@@ -44,7 +44,7 @@ edge has:
   no payload or a payload that is not a tuple, the element has no properties. A property the
   element does not have is `MISSING` in `Permissive` mode. In `Strict` mode it is an error, as
   any PartiQL path step that finds no value is, even under `IS MISSING`. A `NULL` payload is the
-  exception: every property of it is `MISSING`, with no error in either mode.
+  exception: every property of it is `NULL`, with no error in either mode.
 
 An edge also has two end nodes. It is directed, from a source to a destination, or undirected.
 
@@ -347,12 +347,8 @@ The bytecode engine, `partiql-vm`, runs the same queries with the same matcher, 
 the same rows and spends the same graph work, except in an `EXISTS`, `IN` or join that it runs
 as a hash join (see [the budget](#the-work-budget)). Register the graph as a catalog object that is
 a single value, and set the budget with `ExecutionContext::with_max_graph_bindings`. pqlite
-runs graph queries this way. Two gaps of the VM that are not about graphs remain:
-
-- Its general path step reads an absent field as MISSING in `Strict` mode, so a query that
-  reads a missing field of a `FROM` row can differ there.
-- A name that neither the pattern nor the catalog declares is an error in the VM, and MISSING
-  in partiql-eval.
+runs graph queries this way. One gap of the VM that is not about graphs remains: a name that neither
+the pattern nor the catalog declares is an error in the VM, and MISSING in partiql-eval.
 
 A first query lists the people:
 

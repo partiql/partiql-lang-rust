@@ -225,7 +225,7 @@ fn a_field_absent_from_a_row_is_missing() {
         ),
         (
             "SELECT x.a, y.s, y.l FROM {} x LEFT JOIN {} y ON y.a = x.a + 1",
-            r#"$bag::[{a: 1}, {a: 2, s: "third"}, {a: 3}, {a: 4}]"#.to_string(),
+            r#"$bag::[{a: 1}, {a: 2, s: "third"}, {a: 3}, {a: 4, s: null, l: null}]"#.to_string(),
         ),
     ];
     for (query, rows) in &cases {

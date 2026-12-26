@@ -47,9 +47,9 @@
     ["l1", "r1b"],
     ["l1b", "r1"],
     ["l1b", "r1b"],
-    ["lnull", $missing::null],
-    ["lmiss", $missing::null],
-    ["l5", $missing::null]
+    ["lnull", null],
+    ["lmiss", null],
+    ["l5", null]
   ]
 }
 
@@ -64,9 +64,9 @@
     ["l1b", "r1"],
     ["l1", "r1b"],
     ["l1b", "r1b"],
-    [$missing::null, "rnull"],
-    [$missing::null, "rmiss"],
-    [$missing::null, "r6"]
+    [null, "rnull"],
+    [null, "rmiss"],
+    [null, "r6"]
   ]
 }
 
@@ -81,12 +81,12 @@
     ["l1", "r1b"],
     ["l1b", "r1"],
     ["l1b", "r1b"],
-    ["lnull", $missing::null],
-    ["lmiss", $missing::null],
-    ["l5", $missing::null],
-    [$missing::null, "rnull"],
-    [$missing::null, "rmiss"],
-    [$missing::null, "r6"]
+    ["lnull", null],
+    ["lmiss", null],
+    ["l5", null],
+    [null, "rnull"],
+    [null, "rmiss"],
+    [null, "r6"]
   ]
 }
 
@@ -199,9 +199,9 @@
     ["l1", "r1b", "r1b"],
     ["l1b", "r1", "r1"],
     ["l1b", "r1b", "r1b"],
-    ["lnull", $missing::null, $missing::null],
-    ["lmiss", $missing::null, $missing::null],
-    ["l5", $missing::null, $missing::null]
+    ["lnull", null, null],
+    ["lmiss", null, null],
+    ["l5", null, null]
   ]
 }
 
@@ -213,16 +213,16 @@
     FULL JOIN (r LEFT JOIN << {'z': 'r6'} >> z ON z.z = r.w) ON l.k = r.k
   ''',
   expect: $bag::[
-    ["l1", "r1", $missing::null],
-    ["l1", "r1b", $missing::null],
-    ["l1b", "r1", $missing::null],
-    ["l1b", "r1b", $missing::null],
-    ["lnull", $missing::null, $missing::null],
-    ["lmiss", $missing::null, $missing::null],
-    ["l5", $missing::null, $missing::null],
-    [$missing::null, "rnull", $missing::null],
-    [$missing::null, "rmiss", $missing::null],
-    [$missing::null, "r6", "r6"]
+    ["l1", "r1", null],
+    ["l1", "r1b", null],
+    ["l1b", "r1", null],
+    ["l1b", "r1b", null],
+    ["lnull", null, null],
+    ["lmiss", null, null],
+    ["l5", null, null],
+    [null, "rnull", null],
+    [null, "rmiss", null],
+    [null, "r6", "r6"]
   ]
 }
 
@@ -234,7 +234,7 @@
     RIGHT JOIN r ON l.k = r.k
     LIMIT 5
   ''',
-  expect: $bag::["l1", "l1b", "l1", "l1b", $missing::null]
+  expect: $bag::["l1", "l1b", "l1", "l1b", null]
 }
 
 // LIMIT that stops inside FULL JOIN's second pass (the unmatched right rows)
@@ -245,7 +245,7 @@
     FULL JOIN r ON l.k = r.k
     LIMIT 8
   ''',
-  expect: $bag::["l1", "l1", "l1b", "l1b", "lnull", "lmiss", "l5", $missing::null]
+  expect: $bag::["l1", "l1", "l1b", "l1b", "lnull", "lmiss", "l5", null]
 }
 
 // SELECT * with either side padded
@@ -274,9 +274,9 @@
   ''',
   expect: $bag::[
     ["l1", "r1", 1, "r1", 0],
-    ["l1", "r1b", 1, $missing::null, 0],
+    ["l1", "r1b", 1, null, 0],
     ["l1b", "r1", 1, "r1", 0],
-    ["l1b", "r1b", 1, $missing::null, 0]
+    ["l1b", "r1b", 1, null, 0]
   ]
 }
 

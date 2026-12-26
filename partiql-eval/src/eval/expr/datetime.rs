@@ -1,6 +1,8 @@
-use crate::eval::expr::{BindError, BindEvalExpr, EvalExpr};
+use crate::error::EvaluationError;
+use crate::eval::expr::{value_type_name, BindError, BindEvalExpr, EvalExpr};
 
 use partiql_types::{type_datetime, PartiqlNoIdShapeBuilder};
+use partiql_value::datum::Datum;
 use partiql_value::Value::Missing;
 use partiql_value::{DateTime, Value};
 
@@ -45,12 +47,22 @@ impl BindEvalExpr for EvalExtractFn {
         let mut bld = PartiqlNoIdShapeBuilder::default();
 
         let create = |f: fn(&DateTime) -> Value| {
-            UnaryValueExpr::create_typed::<{ STRICT }, _>(
+            UnaryValueExpr::create_typed_with_ctx::<{ STRICT }, _>(
                 [type_datetime!(bld)],
                 args,
-                move |value| match value {
-                    Value::DateTime(dt) => f(dt.as_ref()),
-                    _ => Missing,
+                move |value, ctx| {
+                    let part = match value {
+                        Value::DateTime(dt) => f(dt.as_ref()),
+                        _ => Missing,
+                    };
+                    // A field the value does not have, such as the year of a time
+                    if STRICT && part.is_missing() && !ctx.has_errors() {
+                        ctx.add_error(EvaluationError::IllegalState(format!(
+                            "EXTRACT of a field that a value of type `{}` does not have",
+                            value_type_name(value)
+                        )));
+                    }
+                    part
                 },
             )
         };

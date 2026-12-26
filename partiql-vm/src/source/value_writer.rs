@@ -52,9 +52,8 @@ impl<'w, 'a> RegisterWriter<'w, 'a> {
     }
 
     /// Say that the row is NULL. A source that loads fields by name (`ScanSourceType::FieldPath`) calls it for
-    /// such a row, and writes MISSING to its fields. In strict mode, a step on NULL is MISSING, while a step on a row
-    /// that lacks the field is an error, so the two must be told apart.
-    /// partiql-lang-kotlin gives NULL for a step on NULL.
+    /// such a row, and need not write its fields: the VM then reads each as NULL, as a key step on NULL is
+    /// (SQL:2023 part 2, 6.16 GR 2). A field that a row lacks is MISSING, or an error in strict mode.
     pub fn mark_null_row(&mut self) {
         self.null_row = true;
     }

@@ -568,7 +568,7 @@ mod tests {
             Value::from(bag!["a", "b", 11]),
             Value::from(false),
         );
-        eval_bin_op(BinaryOp::In, Value::from(1), Value::from(1), Null);
+        eval_bin_op(BinaryOp::In, Value::from(1), Value::from(1), Missing);
         for absent in [Null, Missing] {
             eval_bin_op(
                 BinaryOp::In,

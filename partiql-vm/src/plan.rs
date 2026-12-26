@@ -12,7 +12,7 @@ use crate::error::{EngineError, Result};
 use crate::expr::{Coercion, Inst, Program, TopRows};
 use crate::groups::Stepping;
 use crate::hash_join::{HashJoin, RowBatch};
-use crate::hash_table::HashTable;
+use crate::hash_table::{HashTable, KeyForm};
 use crate::json::SiteScratch;
 use crate::row_join::RowJoin;
 use crate::sorter::Sorter;
@@ -155,9 +155,9 @@ pub struct CompiledPlan {
     /// Sorter metadata for GROUP BY and ORDER BY. Index = sorter_id. Each entry describes
     /// how the key fields order the records.
     pub(crate) sorter_metadata: Vec<SorterMetadata>,
-    /// How many hash tables the program uses, for DISTINCT and the set operators. Index =
+    /// The keys of each hash table the program uses, for DISTINCT and the set operators. Index =
     /// the `table` of the hash table instructions.
-    pub(crate) hash_tables: usize,
+    pub(crate) hash_tables: Vec<KeyForm>,
     /// Strict mode: a value an operation can't take is an error, rather than MISSING.
     pub(crate) mode: EvaluationMode,
 }
@@ -201,7 +201,7 @@ impl Clone for CompiledPlan {
             expr_scan_ids: self.expr_scan_ids.clone(),
             table_fn_scans: self.table_fn_scans.clone(),
             sorter_metadata: self.sorter_metadata.clone(),
-            hash_tables: self.hash_tables,
+            hash_tables: self.hash_tables.clone(),
             mode: self.mode,
         }
     }
@@ -351,7 +351,7 @@ impl Default for CompiledPlan {
             expr_scan_ids: Vec::new(),
             table_fn_scans: HashMap::new(),
             sorter_metadata: Vec::new(),
-            hash_tables: 0,
+            hash_tables: vec![],
             mode: EvaluationMode::Permissive,
         }
     }
@@ -535,9 +535,9 @@ impl PartiQLVM {
             banks.push(Arena::new(16384));
             sorters.push(Some(Sorter::new(bank_id, meta.keys.clone())));
         }
-        let mut hash_tables = Vec::with_capacity(compiled.hash_tables);
-        for _ in 0..compiled.hash_tables {
-            hash_tables.push(HashTable::new(banks.len()));
+        let mut hash_tables = Vec::with_capacity(compiled.hash_tables.len());
+        for &form in &compiled.hash_tables {
+            hash_tables.push(HashTable::new(banks.len(), form));
             banks.push(Arena::new(16384));
         }
         let graph_banks = banks.len();
@@ -798,6 +798,15 @@ pub struct QueryIterator<'vm> {
     vm: &'vm mut PartiQLVM,
 }
 
+/// A field of a NULL row is NULL.
+///
+/// Not inlined, as few rows are NULL, and the instruction loop is slower the bigger its body is.
+#[cold]
+#[inline(never)]
+fn null_fields(window: &mut [ValueRef<'_>]) {
+    window.fill(ValueRef::Null);
+}
+
 impl<'vm> QueryIterator<'vm> {
     fn new(vm: &'vm mut PartiQLVM) -> Self {
         QueryIterator { vm }
@@ -1031,6 +1040,9 @@ impl<'vm> QueryIterator<'vm> {
                     if !has_row {
                         self.vm.ip = *eof_target as usize;
                         continue;
+                    }
+                    if null_row {
+                        null_fields(window);
                     }
                     let position = &mut self.vm.positions[c];
                     position.row += 1;

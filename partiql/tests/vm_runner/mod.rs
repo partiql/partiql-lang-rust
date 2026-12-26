@@ -7,7 +7,7 @@
 
 use indexmap::IndexSet;
 use partiql_catalog::catalog::{MutableCatalog, PartiqlCatalog, TypeEnvEntry};
-use partiql_common::catalog::EntryId;
+use partiql_common::catalog::{CatalogId, EntryId};
 use partiql_logical_planner::{LogicalPlanner, VarRefResolution};
 use partiql_types::{PartiqlShapeBuilder, StructConstraint, StructType};
 use partiql_value::SimpleGraph;
@@ -20,8 +20,8 @@ use partiql_vm::value::{
     GraphHandle, RegisterReader, RowShape, Shape, ValueType, ValueView, VmGraph,
 };
 use partiql_vm::{
-    CompilationCatalog, CompilationContext, EngineError, EvaluationMode, ExecutionCatalog,
-    ExecutionContext, ExecutionResult, PartiQLVM, PlanCompiler,
+    CompilationCatalog, CompilationContext, CompiledPlan, EngineError, EvaluationMode,
+    ExecutionCatalog, ExecutionContext, ExecutionResult, PartiQLVM, PlanCompiler,
 };
 use std::cell::RefCell;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -59,41 +59,9 @@ pub fn run_vm_rows(
 ) -> (Result<Shape, String>, usize) {
     let fail = |e: String| (Err(e), 0);
 
-    let mut catalog = PartiqlCatalog::default();
-    let mut shapes = PartiqlShapeBuilder::default();
-    let data_type = shapes.new_struct(StructType::new(IndexSet::from([StructConstraint::Open(
-        true,
-    )])));
-    catalog
-        .add_type_entry(TypeEnvEntry::new("g", &[], data_type))
-        .expect("add g");
-    let catalog = catalog.to_shared_catalog();
-    let parsed = match partiql_parser::Parser::default().parse(query) {
-        Ok(parsed) => parsed,
-        Err(e) => return fail(e.errors[0].to_string()),
-    };
-    let planner = LogicalPlanner::with_var_resolution(&catalog, VarRefResolution::Static);
-    let logical = match planner.lower(&parsed) {
-        Ok(logical) => logical,
-        Err(e) => return fail(e.errors[0].to_string()),
-    };
-
-    let mut context = CompilationContext::new();
-    let collection = matches!(graph, Value::List(_) | Value::Bag(_));
-    let catalog_id = context.add_catalog(
-        "default",
-        Arc::new(GraphCatalog {
-            collection,
-            ordered: matches!(graph, Value::List(_)),
-        }),
-    );
-    let mode = match strict {
-        true => EvaluationMode::Strict,
-        false => EvaluationMode::Permissive,
-    };
-    let compiled = match PlanCompiler::new(&context, mode).compile(&logical) {
+    let (compiled, catalog_id) = match compile(graph, strict, query) {
         Ok(compiled) => compiled,
-        Err(e) => return fail(e.to_string()),
+        Err(e) => return fail(e),
     };
     let rows = match graph {
         Value::List(l) => l.iter().cloned().collect(),
@@ -139,6 +107,54 @@ pub fn run_vm_rows(
         None => Ok(shape),
     };
     (result, vm.graph_work_used())
+}
+
+/// "error", for a query without `g` that fails on the VM. Checks that the VM runs the query, or refuses it because strict
+/// mode does: the VM finds some of those errors as it compiles, as in `FROM NULL`.
+#[track_caller]
+pub fn error_of_run(strict: bool, query: &str) -> String {
+    if let Err(e) = compile(&Value::Missing, strict, query) {
+        assert!(e.starts_with("strict mode violation"), "{query}: {e}");
+    }
+    "error".to_string()
+}
+
+/// `query` as the VM runs it, and the catalog that has `g`. An error is one that the query has before it runs.
+fn compile(graph: &Value, strict: bool, query: &str) -> Result<(CompiledPlan, CatalogId), String> {
+    let mut catalog = PartiqlCatalog::default();
+    let mut shapes = PartiqlShapeBuilder::default();
+    let data_type = shapes.new_struct(StructType::new(IndexSet::from([StructConstraint::Open(
+        true,
+    )])));
+    catalog
+        .add_type_entry(TypeEnvEntry::new("g", &[], data_type))
+        .expect("add g");
+    let catalog = catalog.to_shared_catalog();
+    let parsed = partiql_parser::Parser::default()
+        .parse(query)
+        .map_err(|e| e.errors[0].to_string())?;
+    let planner = LogicalPlanner::with_var_resolution(&catalog, VarRefResolution::Static);
+    let logical = planner
+        .lower(&parsed)
+        .map_err(|e| e.errors[0].to_string())?;
+
+    let mut context = CompilationContext::new();
+    let collection = matches!(graph, Value::List(_) | Value::Bag(_));
+    let catalog_id = context.add_catalog(
+        "default",
+        Arc::new(GraphCatalog {
+            collection,
+            ordered: matches!(graph, Value::List(_)),
+        }),
+    );
+    let mode = match strict {
+        true => EvaluationMode::Strict,
+        false => EvaluationMode::Permissive,
+    };
+    let compiled = PlanCompiler::new(&context, mode)
+        .compile(&logical)
+        .map_err(|e| e.to_string())?;
+    Ok((compiled, catalog_id))
 }
 
 /// Runs `query` on the VM, then `eval` (its run on `partiql-eval`), and checks that the VM

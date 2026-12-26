@@ -34,8 +34,8 @@ use crate::graph_ddl::quoted;
 impl Lowerer<'_> {
     /// Lowers `expr`, resolving its names in `cx`.
     ///
-    /// `cx.coerce` says whether the position expects a single value; each operator sets it for
-    /// its operands, and it decides whether a SQL `SELECT` subquery is coerced to a scalar.
+    /// A SQL `SELECT` subquery is coerced to its single value (spec section 9.1). Where the position takes
+    /// a collection, [`Self::lower_collection`] lowers the expression instead.
     pub(super) fn lower_expr(&mut self, expr: &Expr, cx: Cx<'_>) -> Result<ValueExpr> {
         self.check_property_expr(expr)?;
         let reads = self.read_count();
@@ -50,34 +50,31 @@ impl Lowerer<'_> {
                 None => self.resolve_var(&var.node, &cx),
             },
             Expr::BinOp(bin_op) => self.lower_bin_op(&bin_op.node, cx),
-            Expr::UniOp(uni_op) => self.lower_uni_op(&uni_op.node, cx.coerce(true)),
-            Expr::Like(like) => self.lower_like(&like.node, cx.coerce(true)),
-            Expr::Between(between) => self.lower_between(&between.node, cx.coerce(true)),
-            // Each side is a period, a collection of two values, not a single value.
-            Expr::Overlaps(overlaps) => self.lower_overlaps(&overlaps.node, cx.coerce(false)),
-            // The left side is a single value. The right side is a collection.
+            Expr::UniOp(uni_op) => self.lower_uni_op(&uni_op.node, cx),
+            Expr::Like(like) => self.lower_like(&like.node, cx),
+            Expr::Between(between) => self.lower_between(&between.node, cx),
+            Expr::Overlaps(overlaps) => self.lower_overlaps(&overlaps.node, cx),
             Expr::In(in_expr) => self.lower_in(&in_expr.node, cx),
-            Expr::Case(case) => self.lower_case(&case.node, cx.coerce(false)),
-            Expr::Struct(tuple) => self.lower_struct(&tuple.node, cx.coerce(false)),
+            Expr::Case(case) => self.lower_case(&case.node, cx),
+            Expr::Struct(tuple) => self.lower_struct(&tuple.node, cx),
             Expr::Bag(bag) => self
-                .lower_exprs(&bag.node.values, cx.coerce(false))
+                .lower_exprs(&bag.node.values, cx)
                 .map(|elements| ValueExpr::BagExpr(BagExpr { elements })),
             Expr::List(list) => self
-                .lower_exprs(&list.node.values, cx.coerce(false))
+                .lower_exprs(&list.node.values, cx)
                 .map(|elements| ValueExpr::ListExpr(ListExpr { elements })),
-            Expr::Path(path) => self.lower_path(&path.node, cx.coerce(false)),
-            Expr::Call(call) => self.lower_call(&call.node, cx.coerce(false)),
+            Expr::Path(path) => self.lower_path(&path.node, cx),
+            Expr::Call(call) => self.lower_call(&call.node, cx),
             Expr::CallAgg(call) => match self.graph_aggregates.get(&call.id).cloned() {
                 Some((name, index)) => self.lower_graph_aggregate(&call.node, name, index, cx),
-                None => self.lower_call_agg(&call.node, cx.coerce(false)),
+                None => self.lower_call_agg(&call.node, cx),
             },
             Expr::GraphMatch(graph_match) => {
                 self.lower_graph_match(&graph_match.node, cx, GraphForm::Match)
             }
             Expr::GraphElementCall(call) => self.lower_graph_element_call(&call.node),
             Expr::Query(query) => self.lower_query_expr(&query.node, cx),
-            // As for `IS NULL`, the operand is not coerced.
-            Expr::IsType(is_type) => self.lower_is_type(&is_type.node, cx.coerce(false)),
+            Expr::IsType(is_type) => self.lower_is_type(&is_type.node, cx),
             Expr::Json(json) => self.lower_json(&json.node, cx),
             Expr::Error => Err(AstTransformError::IllegalState(
                 "error node in expression".into(),
@@ -129,8 +126,8 @@ impl Lowerer<'_> {
     }
 
     fn lower_in(&mut self, in_expr: &In, cx: Cx<'_>) -> Result<ValueExpr> {
-        let lhs = self.lower_expr(&in_expr.lhs, cx.coerce(true))?;
-        let mut rhs = self.lower_expr(&in_expr.rhs, cx.coerce(false))?;
+        let lhs = self.lower_expr(&in_expr.lhs, cx)?;
+        let mut rhs = self.lower_collection(&in_expr.rhs, cx)?;
         if let (Expr::Query(query), ValueExpr::SubQueryExpr(subquery)) = (&*in_expr.rhs, &mut rhs) {
             // `OUTER UNION` and the like combine whole rows, so `IN` compares those
             if is_sql_select(&query.node) && !project_values(&mut subquery.plan) {
@@ -157,15 +154,33 @@ impl Lowerer<'_> {
         Ok(ValueExpr::TupleExpr(TupleExpr { attrs, values }))
     }
 
-    fn lower_query_expr(&mut self, query: &Query, cx: Cx<'_>) -> Result<ValueExpr> {
+    /// Lowers `expr` where a collection is expected: a FROM item, the right side of `IN`, the operand of
+    /// `EXISTS`, or a whole query. A subquery there is its rows.
+    pub(super) fn lower_collection(&mut self, expr: &Expr, cx: Cx<'_>) -> Result<ValueExpr> {
+        match expr {
+            Expr::Query(query) => {
+                self.check_property_expr(expr)?;
+                self.lower_subquery_in(&query.node, cx)
+            }
+            _ => self.lower_expr(expr, cx),
+        }
+    }
+
+    fn lower_subquery_in(&mut self, query: &Query, cx: Cx<'_>) -> Result<ValueExpr> {
         let outer = self.in_aggregate_clause;
         self.in_aggregate_clause |= cx.aggregate_scope.is_some();
         let subquery = self.lower_subquery(query, cx.scope);
         self.in_aggregate_clause = outer;
-        let subquery = subquery?;
-        // In a single-value position a SQL `SELECT` is coerced to its single value (spec section
-        // 9.1); `SELECT VALUE` builds a collection.
-        Ok(if cx.coerce && is_sql_select(query) {
+        subquery
+    }
+
+    /// Lowers a subquery that is an operand or an element. `SELECT VALUE` builds a collection, which stays one.
+    ///
+    /// TODO: compared with an array literal, as in `[7] = (SELECT v.n FROM t AS v)`, a SQL `SELECT` is the array of
+    /// its rows' values (spec section 9.1). It is a single value here.
+    fn lower_query_expr(&mut self, query: &Query, cx: Cx<'_>) -> Result<ValueExpr> {
+        let subquery = self.lower_subquery_in(query, cx)?;
+        Ok(if is_sql_select(query) {
             ValueExpr::Call(logical::CallExpr {
                 name: logical::CallName::CollToScalar,
                 arguments: vec![subquery],
@@ -215,11 +230,8 @@ impl Lowerer<'_> {
             chain.push(&lhs.node);
             first = &lhs.node.lhs;
         }
-        // Operands are single-value contexts, except for the `IS` type predicate.
-        let coerce = |op: &BinOp| op.kind != BinOpKind::Is;
-        let innermost = chain.last().is_none_or(|op| coerce(op));
         let reads = self.read_count();
-        let mut lhs = self.lower_expr(first, cx.coerce(innermost))?;
+        let mut lhs = self.lower_expr(first, cx)?;
         // The operators before the last can be a GROUP BY key, as `a + b` in `a + b + c`. Only those with as many
         // operators as a key are compared with the keys, as to compare each takes quadratic time.
         let operators = |expr: &ValueExpr| expr.operator_chain().1.len();
@@ -242,7 +254,7 @@ impl Lowerer<'_> {
                     is_type,
                 });
             } else {
-                let rhs = self.lower_expr(&op.rhs, cx.coerce(coerce(op)))?;
+                let rhs = self.lower_expr(&op.rhs, cx)?;
                 lhs = bin_op_expr(&op.kind, lhs, rhs)?;
             }
             let is_chain = matches!(lhs, ValueExpr::BinaryExpr(..));
@@ -406,6 +418,20 @@ impl Lowerer<'_> {
             };
             steps.push(step);
         }
+        // A key step on a NULL value is NULL, but a step on the literal NULL is MISSING, in both modes. The
+        // conformance tests pin that: `(NULL).a IS MISSING` in permissive and in strict mode, and
+        // `(NULL)[0] IS MISSING` in permissive mode (primitives/path.ion). A step after it is a step on MISSING, an
+        // error in strict mode, as in partiql-lang-kotlin.
+        if !steps.is_empty()
+            && matches!(&root, ValueExpr::Lit(lit) if matches!(**lit, logical::Lit::Null))
+        {
+            let missing = ValueExpr::Lit(Box::new(logical::Lit::Missing));
+            steps.remove(0);
+            return Ok(match steps.is_empty() {
+                true => missing,
+                false => ValueExpr::Path(Box::new(missing), steps),
+            });
+        }
         if let (true, ValueExpr::Path(_, first)) = (joined, &mut root) {
             first.append(&mut steps);
             return Ok(root);
@@ -493,8 +519,16 @@ impl Lowerer<'_> {
                 )));
             return Ok(ValueExpr::Lit(Box::new(logical::Lit::Missing)));
         }
-        // Call arguments may be collections (`EXISTS`, `CARDINALITY`), so are not coerced.
-        let args = self.lower_call_args(&call.args, cx)?;
+        let args = match call.args.as_slice() {
+            // Its operand is a table subquery (SQL:2023 part 2, 8.10)
+            [ast::AstNode {
+                node: CallArg::Positional(expr),
+                ..
+            }] if name == "exists" => {
+                vec![CallArgument::Positional(self.lower_collection(expr, cx)?)]
+            }
+            args => self.lower_call_args(args, cx)?,
+        };
         // The planner's own functions are deterministic. One the catalog adds may not be, and a
         // table function may read a file or run a command, so a stored definition calls neither
         // (§9.12 SR 9)b)ii)7)).
@@ -527,8 +561,7 @@ impl Lowerer<'_> {
     /// implemented, after lowering the operand (so that its errors are reported too), and
     /// lowering goes on, to report further errors.
     fn lower_cast(&mut self, operand: &Expr, target: &CallArg, cx: Cx<'_>) -> Result<ValueExpr> {
-        // As a scalar position, a SQL `SELECT` subquery operand is coerced to its single value.
-        let expr = self.lower_expr(operand, cx.coerce(true))?;
+        let expr = self.lower_expr(operand, cx)?;
         Ok(self.cast_to(expr, target))
     }
 

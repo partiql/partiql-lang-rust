@@ -205,7 +205,7 @@
     ["a1", "b1"],
     ["a1", "b1b"],
     ["a2", "b2"],
-    [$missing::null, "b4"]
+    [null, "b4"]
   ]
 }
 
@@ -219,8 +219,8 @@
     ["a1", "b1"],
     ["a1", "b1b"],
     ["a2", "b2"],
-    ["a3", $missing::null],
-    [$missing::null, "b4"]
+    ["a3", null],
+    [null, "b4"]
   ]
 }
 
@@ -256,7 +256,7 @@
   ''',
   expect: $bag::[
     ["a2", "b2", "b2"],
-    [$missing::null, $missing::null, "b4"]
+    [null, null, "b4"]
   ]
 }
 
@@ -285,12 +285,12 @@
     ["a1", "b1", "b1"],
     ["a1", "b1b", "b1b"],
     ["a2", "b2", "b2"],
-    ["a3", $missing::null, $missing::null],
-    [$missing::null, "b4", "b4"]
+    ["a3", null, null],
+    [null, "b4", "b4"]
   ]
 }
 
-// Projected fields of a padded side are MISSING, as for a whole row (NULL.field)
+// Projected fields of a padded side are NULL, as for a whole row (NULL.field)
 {
   sql: '''
     SELECT VALUE [t.a, u.b]
@@ -300,7 +300,7 @@
   expect: $bag::[
     [0, 0],
     [1, 1],
-    [$missing::null, 2]
+    [null, 2]
   ]
 }
 

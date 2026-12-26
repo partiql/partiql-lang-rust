@@ -5,7 +5,7 @@ use crate::value::ValueRef;
 use std::mem::replace;
 
 /// The most distinct sort keys of dropped records to note, or as many as the records held if those are more. Past it,
-/// every later record is kept.
+/// every later record is kept. Only the keys that were sorted count, so about twice as many can be noted.
 const MAX_DROPPED: usize = 1 << 14;
 /// How many keys to add before they are sorted and each kept once.
 const MAX_UNSORTED: usize = 1 << 12;
@@ -18,7 +18,8 @@ const TIMES_KEPT: usize = 16;
 ///
 /// A sort of every record refuses to compare a sort key of type JSON. A later record may have one and tie with a
 /// dropped record on the keys before it, so the keys of the dropped records are noted. When the keys before the last
-/// are mostly unique, those are too many, and every record is kept.
+/// are mostly unique, those are too many, and every record is kept. After a record with a sort key of type JSON every
+/// record is kept too, so that a comparison with it is refused as in the sort of every record.
 ///
 /// This limits the records, not the strings and collections in them: those stay in the sorter's bank until it is reset,
 /// also when their record is dropped. A row that is dropped before it is inserted copies nothing there.

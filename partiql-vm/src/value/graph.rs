@@ -442,11 +442,10 @@ impl ElemField<'_> {
         match self {
             ElemField::Value(ValueOwned::I64(i)) => SeedValue::Key(SeedKey::Int(*i)),
             ElemField::Value(ValueOwned::String(s)) => SeedValue::Key(SeedKey::Str(s.clone())),
-            ElemField::Value(ValueOwned::Null) => SeedValue::Null,
+            // A step on NULL is NULL
+            ElemField::Value(ValueOwned::Null) | ElemField::Null => SeedValue::Null,
             ElemField::Value(ValueOwned::Missing) => SeedValue::Missing,
             ElemField::Value(_) => SeedValue::Inexact,
-            // A step on NULL finds MISSING with no error
-            ElemField::Null => SeedValue::Missing,
             // A step that finds no value is an error in strict mode
             ElemField::NoPayload | ElemField::NotStruct | ElemField::Absent if strict => {
                 SeedValue::Inexact

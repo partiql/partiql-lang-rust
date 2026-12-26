@@ -822,8 +822,7 @@ fn graph_table_reads_earlier_from_items() {
 
 #[test]
 fn graph_table_null_property_and_payload() {
-    // A NULL property stays NULL. A NULL payload has no properties, so they are MISSING, a
-    // deliberate deviation from the NULL of SQL/PGQ §6.5 GR 2)b)i).
+    // A NULL property stays NULL. A property of a NULL payload is NULL, as a key step on NULL is.
     let graph = Value::from(Graph::from(
         GraphBuilder::new()
             .node(
@@ -842,7 +841,10 @@ fn graph_table_null_property_and_payload() {
             "SELECT * FROM GRAPH_TABLE (g MATCH (x:A) COLUMNS (x.p AS p, x.q AS q)) AS r",
         )
         .expect("query");
-        assert_rows(rows.to_string(), "<< { 'p': NULL, 'q': 1 }, {  } >>");
+        assert_rows(
+            rows.to_string(),
+            "<< { 'p': NULL, 'q': 1 }, { 'p': NULL, 'q': NULL } >>",
+        );
     }
 }
 
