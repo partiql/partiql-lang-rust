@@ -7,8 +7,10 @@ use super::graph_run::to_static;
 use super::join_run::Ran;
 use super::{PartiQLVM, QueryIterator};
 use crate::compare::eqg_key;
+use crate::error::Result;
+use crate::graph_match::Routine;
 use crate::hash_join::{equals_nothing, is_absent, Question, State, Use};
-use crate::row_join::{RowJoinSite, Wanted};
+use crate::row_join::{RowJoinSite, SideKey, Wanted};
 use crate::value::ValueRef;
 use std::sync::Arc;
 
@@ -58,6 +60,37 @@ impl QueryIterator<'_> {
         regs[clean.slot as usize] = ValueRef::Bool(is_clean);
     }
 
+    /// `RowJoinPass`, in a loop that keeps the other side's rows: keep the one in `regs`, and jump to `next` if the
+    /// loop does nothing else. If it gives false, the row has no room, and the loop stops.
+    pub(super) fn row_join_pass(
+        &mut self,
+        regs: &mut [ValueRef<'static>],
+        join: u16,
+        next: u32,
+    ) -> Result<bool> {
+        let compiled = Arc::clone(&self.vm.compiled);
+        let site = &compiled.program.joins.row_joins[join as usize];
+        let room = self.vm.join_share;
+        let mark = self.vm.banks[1].mark();
+        let key = self.side_key(regs, site.other_key);
+        let join = &mut self.vm.row_joins[join as usize];
+        let kept = key.and_then(|_| join.keep_other(site, regs, room, &self.vm.banks[1]));
+        self.vm.banks[1].rewind(mark);
+        if join.running != Use::Fill {
+            kept?;
+            self.vm.ip = next as usize;
+            return Ok(!join.full);
+        }
+        // The loop goes on for its own rows. It raises the error where that belongs
+        if kept.is_err() {
+            join.give_up();
+        } else if join.full {
+            join.running = Use::Rows;
+            join.forget_rows();
+        }
+        Ok(true)
+    }
+
     fn find_candidates(
         &mut self,
         regs: &mut [ValueRef<'static>],
@@ -75,24 +108,32 @@ impl QueryIterator<'_> {
                 State::Build if self.vm.batches[site.batch as usize].has_few() => {
                     self.vm.row_joins[j].state = State::PerRow;
                 }
-                State::Build => {
-                    self.vm.row_joins[j].forget_rows();
-                    self.vm.row_joins[j].state = match self.run_other(regs, j, site, Use::Build) {
-                        Ran::Whole => State::Table,
-                        Ran::Full if self.later_rows_are_clean(regs, j, site) => State::Batch,
-                        Ran::Full | Ran::Failed => State::PerRow,
+                // A row before this one started to fill the table
+                State::Build if self.vm.row_joins[j].full => {
+                    self.vm.row_joins[j].state = match self.later_rows_are_clean(regs, j, site) {
+                        true => State::Batch,
+                        false => State::PerRow,
                     };
-                    if self.vm.row_joins[j].state != State::Table {
-                        self.vm.row_joins[j].forget_rows();
+                }
+                State::Build if self.vm.row_joins[j].running == Use::Fill => {
+                    // Its loop stopped early, as this row's may. So a run of its own reads the other side
+                    self.vm.row_joins[j].forget_rows();
+                    match self.run_other(regs, j, site, Use::Build) {
+                        Ran::Whole => self.vm.row_joins[j].state = State::Table,
+                        Ran::Full => self.vm.row_joins[j].forget_rows(),
+                        Ran::Failed => self.vm.row_joins[j].give_up(),
                     }
+                }
+                State::Build => {
+                    self.vm.row_joins[j].running = Use::Fill;
+                    return false;
                 }
                 State::Table => {
                     let wanted = self.wanted(regs, site);
                     let started = self.vm.row_joins[j].start(wanted, mark, &self.vm.banks[1]);
                     self.vm.banks[1].rewind(mark);
                     if !site.later.is_empty() && started && !self.may_leave_out(regs, j, site) {
-                        self.vm.row_joins[j].forget_rows();
-                        self.vm.row_joins[j].state = State::PerRow;
+                        self.vm.row_joins[j].give_up();
                         return false;
                     }
                     return started;
@@ -155,10 +196,7 @@ impl QueryIterator<'_> {
                 }
                 // The candidates of one row alone don't fit, and need not: they are used one by one
                 Ran::Full => return self.vm.row_joins[j].give_up_first(),
-                Ran::Failed => {
-                    self.vm.row_joins[j].state = State::PerRow;
-                    return self.vm.row_joins[j].forget_rows();
-                }
+                Ran::Failed => return self.vm.row_joins[j].give_up(),
             }
         }
     }
@@ -196,6 +234,19 @@ impl QueryIterator<'_> {
         is_clean
     }
 
+    /// The key of a row in `regs`.
+    #[inline(always)]
+    fn side_key(
+        &mut self,
+        regs: &mut [ValueRef<'static>],
+        SideKey { entry, reg }: SideKey,
+    ) -> Result<ValueRef<'static>> {
+        match entry {
+            Some(entry) => self.call_routine(regs, Routine { entry, result: reg }),
+            None => Ok(regs[reg as usize]),
+        }
+    }
+
     /// What the kept side's row in `regs` looks for.
     #[inline(always)]
     fn wanted(
@@ -208,7 +259,7 @@ impl QueryIterator<'_> {
                 return Question::Unknown;
             }
         }
-        let key = self.call_routine(regs, site.key);
+        let key = self.side_key(regs, site.kept_key);
         match key.and_then(|key| eqg_key(key, &self.vm.banks[1])) {
             Ok(key) if equals_nothing(&key) && !site.nulls_go_on => Question::Never,
             Ok(key) if is_absent(&key) => Question::Keys(Wanted::Every),

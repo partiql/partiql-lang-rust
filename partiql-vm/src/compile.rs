@@ -35,7 +35,7 @@ use crate::lower_ir::{
     ScanLoop, SetOp, SetOpKind, Sort, Subquery, SubqueryBody, SubqueryJoin,
 };
 use crate::plan::{CompiledPlan, EvaluationMode};
-use crate::row_join::{Clean, RowJoinSite};
+use crate::row_join::{Clean, RowJoinSite, SideKey};
 use crate::value::ValueOwned;
 use partiql_logical::{BindingsOp, LogicalPlan};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -242,6 +242,8 @@ impl Asm {
                 | Inst::BatchNext { target: t, .. }
                 | Inst::RowJoinStart { target: t, .. }
                 | Inst::RowJoinPass { target: t, .. }
+                | Inst::RowJoinEnd { target: t, .. }
+                | Inst::RowJoinFill { target: t, .. }
                 | Inst::RowJoinNext { target: t, .. }
                 | Inst::SorterNext { target: t, .. }
                 | Inst::SorterGroupAccums { target: t, .. } => *t = addr,
@@ -268,7 +270,9 @@ impl Asm {
             join.stop = exported[join.stop as usize];
         }
         for join in &mut self.b.joins.row_joins {
-            entry(&mut join.key);
+            for key in [&mut join.kept_key, &mut join.other_key] {
+                key.entry = key.entry.map(|entry| exported[entry as usize]);
+            }
             join.entry = exported[join.entry as usize];
             let clean = join.clean.as_mut();
             if let Some(checks) = clean.and_then(|clean| clean.other_checks.as_mut()) {
@@ -863,26 +867,20 @@ impl<'q> Emitter<'q> {
     ///   head:  RowJoinNext→done
     ///          if ON: <row>
     ///          Jump head]
-    /// nested: for o in OTHER:
+    /// nested: [RowJoinFill→KEEPING]
+    ///         for o in OTHER:
     ///             if ON: <row>
     ///   done:
     ///
-    ///   PASS: [for o in OTHER: <key>; RowJoinKeep
-    ///          GraphYield]
+    /// KEEPING: [for o in OTHER:
+    ///              RowJoinPass→next
+    ///              if ON: <row>
+    ///    next:
+    ///           RowJoinEnd→done
+    ///           GraphYield]
     /// ```
-    /// If `other` has a hash join too, the two loops over it are one, or code would double with each level of
-    /// nesting:
-    /// ```text
-    ///   PASS:
-    /// nested: for o in OTHER:
-    ///             RowJoinPass→keep
-    ///             if ON: <row>
-    ///   next:
-    ///         RowJoinPass→end; Jump done
-    ///    end: GraphYield
-    ///
-    ///   keep: <key>; RowJoinKeep; Jump next
-    /// ```
+    /// If `other` has a hash join too, `KEEPING` is also the nested loop, or code would double with each level of
+    /// nesting.
     fn emit_candidates(
         &mut self,
         join: &'q Join,
@@ -894,12 +892,6 @@ impl<'q> Emitter<'q> {
         let Some(plan) = plan else {
             return self.emit_op(other, &mut |e| e.emit_if(on, row));
         };
-        // The nested loop finds out for each row what the lookup proves for all
-        let clean_row = |e: &mut Self| {
-            if plan.kept_clean.is_some() {
-                e.asm.push(Inst::RowJoinClean { join: plan.id });
-            }
-        };
         let (join, target) = (plan.id, 0);
         let (head, nested, done) = (self.asm.label(), self.asm.label(), self.asm.label());
         self.asm
@@ -909,56 +901,44 @@ impl<'q> Emitter<'q> {
         self.emit_if(on, row)?;
         self.asm.jump(head);
 
+        // The nested loop finds out for each row what the lookup proves for all
+        let mut join_row = |e: &mut Self| {
+            if plan.kept_clean.is_some() {
+                e.asm.push(Inst::RowJoinClean { join });
+            }
+            e.emit_if(on, row)
+        };
         self.asm.bind(nested);
-        let pass = self.asm.label();
-        if has_hash_join(other) {
-            self.asm.bind(pass);
-            self.emit_op(other, &mut |e| {
-                let (keep, next) = (e.asm.label(), e.asm.label());
-                e.asm.push_to(Inst::RowJoinPass { join, target }, keep);
-                clean_row(e);
-                e.emit_if(on, row)?;
-                e.asm.bind(next);
-                let caller = e.asm.begin_routine(keep);
-                e.emit_keep(plan)?;
-                e.asm.jump(next);
-                e.asm.resume(caller);
-                Ok(())
-            })?;
-            let end = self.asm.label();
-            self.asm.push_to(Inst::RowJoinPass { join, target }, end);
-            self.asm.jump(done);
-            self.asm.bind(end);
-            self.asm.push(Inst::GraphYield);
-        } else {
-            self.emit_op(other, &mut |e| {
-                clean_row(e);
-                e.emit_if(on, row)
-            })?;
-            let caller = self.asm.begin_routine(pass);
-            self.emit_op(other, &mut |e| e.emit_keep(plan))?;
-            self.asm.push(Inst::GraphYield);
+        let (keeping, caller) = match has_hash_join(other) {
+            true => (nested, None),
+            false => {
+                let keeping = self.asm.label();
+                self.asm
+                    .push_to(Inst::RowJoinFill { join, target }, keeping);
+                self.emit_op(other, &mut join_row)?;
+                (keeping, Some(self.asm.begin_routine(keeping)))
+            }
+        };
+        self.emit_op(other, &mut |e| {
+            let next = e.asm.label();
+            e.asm.push_to(Inst::RowJoinPass { join, target }, next);
+            join_row(e)?;
+            e.asm.bind(next);
+            Ok(())
+        })?;
+        self.asm.push_to(Inst::RowJoinEnd { join, target }, done);
+        self.asm.push(Inst::GraphYield);
+        if let Some(caller) = caller {
             self.asm.resume(caller);
         }
         self.asm.bind(done);
-        self.emit_row_join_site(plan, pass)
+        self.emit_row_join_site(plan, keeping)
     }
 
-    /// Keep the current row of the other side of `plan`.
-    fn emit_keep(&mut self, plan: &'q RowJoinPlan) -> Result<()> {
-        self.emit_join_side(&plan.other)?;
-        self.asm.push(Inst::RowJoinKeep { join: plan.id });
-        Ok(())
-    }
-
-    /// The site of a hash join of a FROM clause, whose pass over the other side starts at `pass`. A FULL JOIN
-    /// around it emits it twice, for the same state. The last one counts, which is right for both: they are the
-    /// same code, and one ends before the other starts.
-    fn emit_row_join_site(&mut self, plan: &'q RowJoinPlan, pass: Label) -> Result<()> {
-        let key = Routine {
-            entry: self.emit_graph_routine(&mut |e| e.emit_join_side(&plan.kept))?,
-            result: plan.kept.reg,
-        };
+    /// The site of a hash join of a FROM clause, whose loop that keeps the other side's rows starts at `keeping`. A
+    /// FULL JOIN around it emits it twice, for the same state. The last one counts, which is right for both: a run
+    /// of that loop for the join alone gives no row, and one of the two ends before the other starts.
+    fn emit_row_join_site(&mut self, plan: &'q RowJoinPlan, keeping: Label) -> Result<()> {
         let other = &plan.other;
         let clean = match (plan.clean, plan.kept_clean) {
             (Some(slot), Some(kept)) => Some(Clean {
@@ -977,9 +957,9 @@ impl<'q> Emitter<'q> {
             }),
         };
         self.row_joins[plan.id as usize] = Some(RowJoinSite {
-            entry: self.asm.export(pass)?,
-            key,
-            other_key: plan.other.reg,
+            entry: self.asm.export(keeping)?,
+            kept_key: self.emit_side_key(&plan.kept)?,
+            other_key: self.emit_side_key(other)?,
             regs: plan.other_regs.clone(),
             batch: plan.batch,
             nulls_go_on: plan.nulls_go_on,
@@ -990,9 +970,22 @@ impl<'q> Emitter<'q> {
         Ok(())
     }
 
-    fn emit_join_side(&mut self, side: &'q JoinSide) -> Result<()> {
-        self.emit_checks(&side.checks, side.reg)?;
-        self.emit_expr(&side.key, side.reg)
+    fn emit_side_key(&mut self, side: &'q JoinSide) -> Result<SideKey> {
+        let reg = side.reg;
+        if let (Expr::SlotRef(reg), [], false) = (&side.key, &*side.checks, self.asm.b.strict) {
+            return Ok(SideKey {
+                entry: None,
+                reg: *reg,
+            });
+        }
+        let entry = self.emit_graph_routine(&mut |e| {
+            e.emit_checks(&side.checks, reg)?;
+            e.emit_expr(&side.key, reg)
+        })?;
+        Ok(SideKey {
+            entry: Some(entry),
+            reg,
+        })
     }
 
     /// Evaluate `checks`, which are for their errors only, into `reg`.

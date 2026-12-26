@@ -141,6 +141,8 @@ pub(crate) enum Use {
     Rows,
     /// Puts them in the table.
     Build,
+    /// Puts them in the table, and gives its rows: for the join of a FROM clause.
+    Fill,
     /// Marks the keys of the table that they equal.
     Mark,
 }
@@ -405,7 +407,7 @@ impl HashJoin {
         match self.running {
             Use::Build => self.full = self.table.insert(key, room, scratch)?.is_none(),
             Use::Mark => self.table.mark(key, scratch)?,
-            Use::Rows => {}
+            Use::Rows | Use::Fill => {}
         }
         Ok(())
     }

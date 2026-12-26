@@ -1,10 +1,12 @@
 //! Hash joins of a FROM clause: what a join with an equality in its ON keeps, so that it reads one
 //! side a few times rather than once per row of the other. `plan::row_join_run` runs them.
 //!
-//! The *kept* side gives the outer loop, and the *other* side is read for each of its rows. A join first
-//! keeps the other side's rows by their keys. Once they pass its share of the memory limit, a
-//! [`RowBatch`](crate::hash_join::RowBatch) keeps rows of the kept side instead, and one run of the other
-//! side finds the matches of all of them.
+//! The *kept* side gives the outer loop, and the *other* side is read for each of its rows. The first row runs
+//! the nested loop. So does the second, and that loop keeps the other side's rows by their keys as it reads
+//! them, so a query that stops there has read none of them twice. If the loop stops before its end, as a FULL
+//! JOIN's does at a match, the next row reads the other side for the table. Once the rows pass the join's share
+//! of the memory limit, a [`RowBatch`](crate::hash_join::RowBatch) keeps rows of the kept side instead, and one
+//! run of the other side finds the matches of all of them.
 //!
 //! A *candidate* is a row of the other side for which the join evaluates the whole ON. The keys only leave
 //! out rows for which the ON is not true and raises no error, so the rows, their order and the errors are
@@ -41,13 +43,11 @@ fn next_number(count: usize) -> u32 {
 /// One join of a FROM clause.
 #[derive(Debug, Clone)]
 pub(crate) struct RowJoinSite {
-    /// The loop over the other side, with a `RowJoinKeep` for each row.
+    /// The loop over the other side with a `RowJoinPass` for each row.
     pub(crate) entry: u32,
-    /// Evaluates the key of the kept side's row. The conditions before the equality that read only that row run first,
-    /// for their errors alone.
-    pub(crate) key: Routine,
-    /// The register of the other side's key.
-    pub(crate) other_key: SlotId,
+    /// The key of the kept side's row, and that of the other side's.
+    pub(crate) kept_key: SideKey,
+    pub(crate) other_key: SideKey,
     /// The registers of a row of the other side.
     pub(crate) regs: Vec<SlotId>,
     /// The batch that gives the kept side's rows.
@@ -61,6 +61,15 @@ pub(crate) struct RowJoinSite {
     /// The passes over later sources that must raise no error. They run when the join first leaves out a pair, for
     /// which a nested loop would read those sources too.
     pub(crate) later: Vec<u16>,
+}
+
+/// The key of a side's row.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SideKey {
+    /// Evaluates it into `reg`. The conditions before the equality that read only this side run first, for their errors
+    /// alone. A key that is a column has nothing to evaluate, but in strict mode its row may not have it.
+    pub(crate) entry: Option<u32>,
+    pub(crate) reg: SlotId,
 }
 
 /// Whether the conditions in front of a join's equality raise no error for a row that it gives. A row for which one
@@ -129,8 +138,18 @@ impl RowJoin {
     pub(crate) fn restart(&mut self) {
         self.forget_rows();
         self.state = State::First;
+        // The loop that filled the table may have stopped early
+        self.running = Use::Rows;
+        self.full = false;
         self.later_is_clean = false;
         self.most = None;
+    }
+
+    /// All rows run the nested loop from here on.
+    pub(crate) fn give_up(&mut self) {
+        self.forget_rows();
+        self.state = State::PerRow;
+        self.running = Use::Rows;
     }
 
     /// Forget all rows and keys.
@@ -161,7 +180,7 @@ impl RowJoin {
         room: usize,
         scratch: &Arena,
     ) -> Result<()> {
-        let key = compare::eqg_key(regs[site.other_key as usize], scratch)?;
+        let key = compare::eqg_key(regs[site.other_key.reg as usize], scratch)?;
         let is_null = is_absent(&key);
         self.read += 1;
         if equals_nothing(&key) && !site.nulls_go_on {
@@ -174,7 +193,7 @@ impl RowJoin {
         let row = next_number(self.rows.len());
         match self.running {
             Use::Rows => return Ok(()),
-            Use::Build => {
+            Use::Build | Use::Fill => {
                 if is_null {
                     self.nulls.push(row);
                 } else {
@@ -222,6 +241,15 @@ impl RowJoin {
         }
         self.full = !self.rows.push(regs, &site.regs, room) || self.used() > room;
         Ok(())
+    }
+
+    /// The loop over the other side is at its end: whether it also joined the rows.
+    pub(crate) fn end_loop(&mut self) -> bool {
+        if self.running == Use::Fill {
+            self.running = Use::Rows;
+            self.state = State::Table;
+        }
+        self.running == Use::Rows
     }
 
     /// Have the next run look for what row `first + asked.len()` of the batch wants. Whether it fits.

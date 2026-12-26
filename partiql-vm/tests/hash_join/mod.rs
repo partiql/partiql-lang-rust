@@ -2,7 +2,7 @@
 //! the subquery of an `EXISTS` never reaches, a COALESCE around that of an `IN`, and two NOTs around the ON of
 //! a join prevent one.
 
-use super::{parse_ion, read_rows, start_vm};
+use super::{parse_ion, read_rows, start_vm, ROWS_READ};
 use partiql_value::Value;
 use partiql_vm::{EvaluationMode, ExecutionContext, PartiQLVM, DEFAULT_MAX_JOIN_MEMORY};
 
@@ -456,9 +456,6 @@ fn errors_are_the_same() {
     );
 }
 
-/// The conditions after the keys fail on an inner row that a run for a batch of outer rows need not read to
-/// find the matches: one with no outer row's key, next to an outer key that is NULL or MISSING, and one whose
-/// key has a match already.
 /// A join reads rows ahead, of which only some raised an error in an earlier join.
 #[test]
 fn a_row_read_ahead_keeps_its_error() {
@@ -540,6 +537,13 @@ fn conditions_in_any_order_are_the_same() {
         for mode in MODES {
             let (expected, _, is_join) = run(&unjoined(&query), &[], &Settings::new(mode, 1));
             assert!(!is_join);
+            // The same with a LIMIT that ends it at some row, or before its error
+            let limited = format!("{query} LIMIT {}", 1 + rng.below(expected.rows.len() + 1));
+            let plain = run(&unjoined(&limited), &[], &Settings::new(mode, 1)).0;
+            for limit in [DEFAULT_MAX_JOIN_MEMORY, 1_000, 1] {
+                let (actual, ..) = run(&self::joined(&limited), &[], &Settings::new(mode, limit));
+                assert_eq!(actual, plain, "round {round}, {mode:?}, {limit}: {limited}");
+            }
             failed += usize::from(expected.error.is_some());
             gave_rows += usize::from(expected.rows.len() > 1);
             let (_, plan) = start_vm(&self::joined(&query), &[], mode, ExecutionContext::new());
@@ -560,6 +564,80 @@ fn conditions_in_any_order_are_the_same() {
     );
 }
 
+/// A join that stops early, at any of its rows, gives the same, and reads no row twice before a nested loop would.
+#[test]
+fn a_join_that_stops_early_is_the_same() {
+    /// The rows of the kept side that a join reads ahead, of each of the two sides that a FULL JOIN keeps.
+    const AHEAD: usize = 2 * 5;
+    let rows = |n: usize, key: fn(usize) -> &'static str| {
+        let rows: Vec<_> = (0..n)
+            .map(|id| format!("{{id: {id}, k: {}}}", key(id)))
+            .collect();
+        format!("[{}]", rows.join(", "))
+    };
+    /// About how many LIMITs each query gets.
+    const LIMITED: usize = 30;
+    const KEPT: usize = 8;
+    const OTHER: usize = 9;
+    let t = rows(KEPT, |id| ["1", "1", "2", "null", "5"][id % 5]);
+    let r = rows(OTHER, |id| ["1", "2", "1", "3"][id % 4]);
+    let o = rows(KEPT * OTHER, |_| "1");
+    let tables = [("t", &*t), ("r", &*r), ("o", &*o)];
+    for from in [
+        "FROM t, r WHERE <on>t.k = r.k<no>",
+        "FROM t, r WHERE <on>t.k = r.k AND r.id >= 0<no>",
+        "FROM t, r, r AS s WHERE <on>r.id <> s.k AND t.k = r.k<no>",
+        "FROM t, r, r AS s WHERE <on>r.k = s.k AND t.k = r.k<no>",
+        "FROM t JOIN r ON <on>t.k = r.k<no>",
+        "FROM t LEFT JOIN r ON <on>t.k = r.k<no>",
+        "FROM r RIGHT JOIN t ON <on>t.k = r.k<no>",
+        "FROM t FULL JOIN r ON <on>t.k = r.k<no>",
+        "FROM t LEFT JOIN (r JOIN r AS s ON <on>r.k = s.k<no>) ON <on>t.k = r.k<no>",
+    ] {
+        let query = format!("SELECT VALUE [t.id, r.id] {from}");
+        let read = |query: &str| {
+            let before = ROWS_READ.get();
+            run(query, &tables, &Settings::new(MODES[0], LIMITS[0]));
+            // `run` runs it twice
+            (ROWS_READ.get() - before) / 2
+        };
+        let all = assert_same(&query, &tables)[0].rows.len();
+        assert!(all > 2 * OTHER, "{all}");
+        assert!(read(&joined(&query)) < read(&unjoined(&query)), "{query}");
+        for limit in (1..=all).step_by(1 + all / LIMITED) {
+            let query = format!("{query} LIMIT {limit}");
+            assert_same(&query, &tables);
+            let (now, nested) = (read(&joined(&query)), read(&unjoined(&query)));
+            // The second half of a FULL JOIN reads `t` at most once more
+            let more = if from.contains("FULL") { KEPT } else { 0 };
+            assert!(
+                now <= nested + AHEAD + more,
+                "{now} rows, a nested loop {nested}: {query}"
+            );
+        }
+        // One that starts again after it stopped early
+        let (from, and) = match from.contains("WHERE") {
+            true => (
+                from.replace(NO, ""),
+                format!(" AND t.id * {OTHER} + r.id > o.id<no>"),
+            ),
+            false => (
+                from.to_string(),
+                format!(" WHERE t.id * {OTHER} + r.id > o.id"),
+            ),
+        };
+        for query in [
+            format!("SELECT VALUE o.id FROM o WHERE EXISTS (SELECT 1 {from}{and}<end>)"),
+            format!("SELECT VALUE (SELECT VALUE [t.id, r.id] {from}{and} LIMIT {OTHER}) FROM o"),
+        ] {
+            assert_same(&query, &tables);
+        }
+    }
+}
+
+/// The conditions after the keys fail on an inner row that a run for a batch of outer rows need not read to
+/// find the matches: one with no outer row's key, next to an outer key that is NULL or MISSING, and one whose
+/// key has a match already.
 #[test]
 fn an_error_after_the_keys_is_the_same() {
     let query =

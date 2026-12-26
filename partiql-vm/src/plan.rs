@@ -11,7 +11,7 @@ use crate::compare::eqg_key;
 use crate::error::{EngineError, Result};
 use crate::expr::{Coercion, Inst, Program, TopRows};
 use crate::groups::Stepping;
-use crate::hash_join::{HashJoin, RowBatch};
+use crate::hash_join::{HashJoin, RowBatch, Use};
 use crate::hash_table::HashTable;
 use crate::json::SiteScratch;
 use crate::row_join::RowJoin;
@@ -1191,10 +1191,15 @@ impl<'vm> QueryIterator<'vm> {
                 Inst::GraphYield if nested => return Some(Ok(Exit::Yield)),
 
                 // === Hash Join Instructions ===
+                // Each row of a nested loop runs this one
+                Inst::RowJoinPass { join, .. }
+                    if self.vm.row_joins[*join as usize].running == Use::Rows => {}
+
                 // Not inline, as `sorter_insert` is not: they take registers from this loop
                 Inst::JoinProbe { .. }
                 | Inst::JumpIfJoining { .. }
-                | Inst::RowJoinPass { .. }
+                | Inst::RowJoinEnd { .. }
+                | Inst::RowJoinFill { .. }
                 | Inst::BatchNext { .. }
                 | Inst::BatchYield { .. }
                     if self.pass_row(inst, as_static(regs)) => {}
@@ -1204,7 +1209,7 @@ impl<'vm> QueryIterator<'vm> {
                 | Inst::JoinRow { .. }
                 | Inst::RowJoinStart { .. }
                 | Inst::RowJoinNext { .. }
-                | Inst::RowJoinKeep { .. }
+                | Inst::RowJoinPass { .. }
                 | Inst::RowJoinClean { .. }
                 | Inst::BatchReset { .. }
                 | Inst::BatchNext { .. }

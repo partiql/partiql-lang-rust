@@ -59,8 +59,14 @@ impl QueryIterator<'_> {
                 }
                 true
             }
-            Inst::RowJoinPass { join, target } => {
-                if vm.row_joins[join as usize].running != Use::Rows {
+            Inst::RowJoinFill { join, target } => {
+                if vm.row_joins[join as usize].running == Use::Fill {
+                    vm.ip = target as usize;
+                }
+                true
+            }
+            Inst::RowJoinEnd { join, target } => {
+                if vm.row_joins[join as usize].end_loop() {
                     vm.ip = target as usize;
                 }
                 true
@@ -127,18 +133,11 @@ impl QueryIterator<'_> {
                     None => vm.ip = target as usize,
                 }
             }
-            Inst::RowJoinKeep { join } => {
-                let (join, site) = (
-                    &mut vm.row_joins[join as usize],
-                    &sites.row_joins[join as usize],
-                );
-                if let Err(e) = join.keep_other(site, regs, room, &vm.banks[1]) {
-                    return Some(Err(e));
-                }
-                if join.full {
-                    return Some(Ok(Exit::Yield));
-                }
-            }
+            Inst::RowJoinPass { join, target } => match self.row_join_pass(regs, join, target) {
+                Ok(true) => {}
+                Ok(false) => return Some(Ok(Exit::Yield)),
+                Err(e) => return Some(Err(e)),
+            },
             Inst::RowJoinClean { join } => self.row_join_clean(regs, join),
             Inst::BatchReset { batch } => self.batch_reset(batch),
             Inst::BatchNext { batch, target } => match self.batch_next(regs, batch) {
