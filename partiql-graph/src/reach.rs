@@ -32,6 +32,7 @@ use partiql_logical::{
 };
 use partiql_value::BindingsName;
 use rustc_hash::FxHashSet;
+use smallvec::{smallvec, SmallVec};
 use unicase::UniCase;
 
 /// The scans of `plan` whose graph match may run as reachability: a `GRAPH_TABLE` or a
@@ -145,7 +146,10 @@ pub fn endpoints_only(graph_match: &GraphMatchExpr) -> bool {
         &[head.binder.0.as_str()]
     };
     if let ValueFilter::Filter(tests) = &head.spec.filter {
-        if !tests.iter().all(|t| reads_only(t, variables, head_reads)) {
+        if !tests
+            .iter()
+            .all(|t| reads_only(t, variables, &|v| head_reads.contains(&v)))
+        {
             return false;
         }
     }
@@ -153,7 +157,7 @@ pub fn endpoints_only(graph_match: &GraphMatchExpr) -> bool {
         GraphMatchOutput::Payloads => graph_match.paths.is_empty() && between.is_empty(),
         GraphMatchOutput::Columns(columns) => columns
             .iter()
-            .all(|c| reads_only(&c.expr, variables, &ends)),
+            .all(|c| reads_only(&c.expr, variables, &|v| ends.contains(&v))),
         _ => false,
     }
 }
@@ -161,7 +165,7 @@ pub fn endpoints_only(graph_match: &GraphMatchExpr) -> bool {
 /// The named variables of a path pattern.
 struct Endpoints<'a> {
     /// Those of its first and last nodes.
-    ends: Vec<&'a str>,
+    ends: SmallVec<[&'a str; 2]>,
     /// Those of the elements between them.
     between: Vec<&'a str>,
 }
@@ -177,15 +181,19 @@ fn endpoints(root: &PathGroup) -> Option<Endpoints<'_>> {
     }
     let mut named: Vec<&str> = vec![];
     named_binders(root, &mut named);
-    let ends: Vec<&str> = [&head.binder, &tail.binder]
+    let ends: SmallVec<[&str; 2]> = [&head.binder, &tail.binder]
         .into_iter()
         .filter(|b| !b.is_anon())
         .map(|b| b.0.as_str())
         .collect();
     let once = |end: &&str| named.iter().filter(|n| *n == end).count() == 1;
-    ends.iter().all(once).then(|| Endpoints {
-        between: named.into_iter().filter(|n| !ends.contains(n)).collect(),
+    if !ends.iter().all(once) {
+        return None;
+    }
+    named.retain(|n| !ends.contains(n));
+    Some(Endpoints {
         ends,
+        between: named,
     })
 }
 
@@ -242,12 +250,7 @@ fn selective_ends_only(graph_match: &GraphMatchExpr, i: usize) -> bool {
         return false;
     }
     let variables = &graph_match.variables;
-    let read: Vec<&str> = variables
-        .iter()
-        .map(String::as_str)
-        .filter(|v| !between.contains(v))
-        .collect();
-    let reads_ends = |e: &ValueExpr| reads_only(e, variables, &read);
+    let reads_ends = |e: &ValueExpr| reads_only(e, variables, &|v| !between.contains(&v));
     let filtered = match &graph.filter {
         ValueFilter::Always => true,
         ValueFilter::Filter(tests) => tests.iter().all(reads_ends),
@@ -314,22 +317,19 @@ fn named_binders<'a>(group: &'a PathGroup, named: &mut Vec<&'a str>) {
     }
 }
 
-/// Whether `expr` reads no variable of the match but those of `allowed`, and nothing that
+/// Whether `expr` reads no variable of the match but those that are `allowed`, and nothing that
 /// needs the whole path or a group: no path function, no group aggregate, no subquery. A name
 /// that is not a variable of the match is read from outside it, which is the same for every
 /// row. Any expression this pass does not know reads too much.
-fn reads_only(expr: &ValueExpr, variables: &[String], allowed: &[&str]) -> bool {
+fn reads_only(expr: &ValueExpr, variables: &[String], allowed: &dyn Fn(&str) -> bool) -> bool {
     match expr {
         ValueExpr::VarRef(name, _) => variables
             .iter()
             .filter(|v| names(name, v))
-            .all(|v| allowed.contains(&v.as_str())),
+            .all(|v| allowed(v)),
         ValueExpr::GraphElementCall(call) => {
             call.func != logical::GraphElementFn::PathLength
-                && call
-                    .args
-                    .iter()
-                    .all(|arg| allowed.contains(&arg.name.as_str()))
+                && call.args.iter().all(|arg| allowed(&arg.name))
         }
         _ => children(expr)
             .is_some_and(|all| all.into_iter().all(|e| reads_only(e, variables, allowed))),
@@ -339,7 +339,7 @@ fn reads_only(expr: &ValueExpr, variables: &[String], allowed: &[&str]) -> bool 
 /// How many variables of a match the expressions of one WHERE clause may read, of `variables`, its
 /// element variables, and its path variables. A subquery's own name counts when it is also a
 /// variable's.
-pub(crate) fn variables_read(exprs: &[ValueExpr], variables: &[&str]) -> usize {
+pub(crate) fn variables_read(exprs: &[ValueExpr], variables: &[&BindSpec]) -> usize {
     let mut read = VariablesRead {
         variables,
         found: vec![],
@@ -351,7 +351,7 @@ pub(crate) fn variables_read(exprs: &[ValueExpr], variables: &[&str]) -> usize {
 }
 
 struct VariablesRead<'a> {
-    variables: &'a [&'a str],
+    variables: &'a [&'a BindSpec],
     found: Vec<&'a str>,
 }
 
@@ -368,8 +368,8 @@ impl<'a> VariablesRead<'a> {
         match expr {
             ValueExpr::VarRef(name, _) => {
                 let variables = self.variables;
-                for variable in variables.iter().filter(|v| names(name, v)) {
-                    self.add(variable);
+                for variable in variables.iter().filter(|v| names(name, &v.0)) {
+                    self.add(&variable.0);
                 }
                 true
             }
@@ -420,11 +420,11 @@ impl<'a> VariablesRead<'a> {
 /// The expressions directly inside `expr`, or all the operands of a chain such as `a + b + c`, so
 /// that a long chain takes no more stack than a short one. `None` for a kind of expression this
 /// crate does not look into, such as a subquery.
-pub(crate) fn children(expr: &ValueExpr) -> Option<Vec<&ValueExpr>> {
+pub(crate) fn children(expr: &ValueExpr) -> Option<SmallVec<[&ValueExpr; 3]>> {
     Some(match expr {
-        ValueExpr::Lit(_) => vec![],
+        ValueExpr::Lit(_) => smallvec![],
         ValueExpr::Path(base, steps) => {
-            let mut all = vec![base.as_ref()];
+            let mut all: SmallVec<[&ValueExpr; 3]> = smallvec![base.as_ref()];
             for step in steps {
                 match step {
                     PathComponent::Key(_) | PathComponent::Index(_) => {}
@@ -434,7 +434,7 @@ pub(crate) fn children(expr: &ValueExpr) -> Option<Vec<&ValueExpr>> {
             }
             all
         }
-        ValueExpr::UnExpr(_, e) => vec![e],
+        ValueExpr::UnExpr(_, e) => smallvec![e.as_ref()],
         ValueExpr::BinaryExpr(..) => {
             let (first, chain) = expr.operator_chain();
             std::iter::once(first)
@@ -445,11 +445,11 @@ pub(crate) fn children(expr: &ValueExpr) -> Option<Vec<&ValueExpr>> {
         ValueExpr::TupleExpr(t) => t.attrs.iter().chain(&t.values).collect(),
         ValueExpr::ListExpr(l) => l.elements.iter().collect(),
         ValueExpr::BagExpr(b) => b.elements.iter().collect(),
-        ValueExpr::BetweenExpr(b) => vec![&b.value, &b.from, &b.to],
-        ValueExpr::OverlapsExpr(o) => vec![&o.lhs, &o.rhs],
+        ValueExpr::BetweenExpr(b) => smallvec![&*b.value, &*b.from, &*b.to],
+        ValueExpr::OverlapsExpr(o) => smallvec![&*o.lhs, &*o.rhs],
         ValueExpr::PatternMatchExpr(m) => match &m.pattern {
-            Pattern::Like(_) => vec![&m.value],
-            Pattern::LikeNonStringNonLiteral(p) => vec![&m.value, &p.pattern, &p.escape],
+            Pattern::Like(_) => smallvec![&*m.value],
+            Pattern::LikeNonStringNonLiteral(p) => smallvec![&*m.value, &*p.pattern, &*p.escape],
             _ => return None,
         },
         ValueExpr::SimpleCase(c) => std::iter::once(c.expr.as_ref())
@@ -462,9 +462,9 @@ pub(crate) fn children(expr: &ValueExpr) -> Option<Vec<&ValueExpr>> {
             .flat_map(|(w, t)| [w.as_ref(), t.as_ref()])
             .chain(c.default.as_deref())
             .collect(),
-        ValueExpr::IsTypeExpr(e) => vec![&e.expr],
-        ValueExpr::CastExpr(e) => vec![&e.expr],
-        ValueExpr::NullIfExpr(e) => vec![&e.lhs, &e.rhs],
+        ValueExpr::IsTypeExpr(e) => smallvec![&*e.expr],
+        ValueExpr::CastExpr(e) => smallvec![&*e.expr],
+        ValueExpr::NullIfExpr(e) => smallvec![&*e.lhs, &*e.rhs],
         ValueExpr::CoalesceExpr(e) => e.elements.iter().collect(),
         ValueExpr::Call(call) => call.arguments.iter().collect(),
         _ => return None,

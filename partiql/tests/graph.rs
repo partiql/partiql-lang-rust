@@ -596,7 +596,7 @@ fn graph_table_errors() {
         // §4.7.5: a WHERE inside the pattern reads no list from outside.
         (
             "SELECT * FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,2} (b) -[f WHERE f.amount > e.amount]-> (c) COLUMNS (a.owner AS o)) AS r",
-            "variable `e` is declared under a quantifier outside this WHERE, so it binds a list here, and a WHERE inside the pattern can read only single elements from outside; move the condition to the WHERE after the whole pattern",
+            "variable `e` is declared under a quantifier outside this WHERE, so it binds a list here, and a WHERE inside the pattern can read only single elements from outside; in GRAPH_TABLE, aggregate it in the WHERE after the whole pattern, such as `MAX(e.id)`",
         ),
         // Other rows clauses and EXPORT are not supported, in either form.
         (
@@ -2079,6 +2079,19 @@ fn aggregates_over_no_repetition() {
         ),
         "<<{'n': 0, 's': NULL, 'm': NULL}>>",
     );
+}
+
+#[test]
+fn an_edge_after_a_quantifier_compared_with_the_edges_under_it() {
+    let pattern = "g MATCH (a:Account) -[e:Transfer]->{1,2} (b) -[f:Transfer]-> (c)";
+    let inside = gpml_rows(&format!(
+        "SELECT r.a, r.f, r.m FROM GRAPH_TABLE ({pattern} WHERE f.amount > MAX(e.amount) COLUMNS (a.owner AS a, f.amount AS f, MAX(e.amount) AS m)) AS r"
+    ));
+    assert!(inside.contains("'f'"), "{inside}");
+    let after = gpml_rows(&format!(
+        "SELECT r.a, r.f, r.m FROM GRAPH_TABLE ({pattern} COLUMNS (a.owner AS a, f.amount AS f, MAX(e.amount) AS m)) AS r WHERE r.f > r.m"
+    ));
+    assert_eq!(inside, after);
 }
 
 #[test]

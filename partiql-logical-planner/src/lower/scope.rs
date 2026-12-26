@@ -116,7 +116,8 @@ fn attribute_owners<'s>(
 #[derive(Debug, Default)]
 pub(super) struct Scope<'p> {
     parent: Option<&'p Scope<'p>>,
-    bindings: Vec<Binding>,
+    /// Shared with the copies of this scope ([`Self::prefix`]).
+    bindings: Vec<Rc<Binding>>,
     /// The scope of a graph pattern's variables. It is part of its parent's query level.
     graph: bool,
     /// The bindings that may not be read here, by their index, and the error of a name that is one.
@@ -164,7 +165,7 @@ impl<'p> Scope<'p> {
     pub fn query_level_bindings(&self) -> Vec<&Binding> {
         let mut bindings = vec![];
         for level in self.levels() {
-            bindings.extend(&level.bindings);
+            bindings.extend(level.bindings.iter().map(Rc::as_ref));
             if !level.graph {
                 break;
             }
@@ -184,13 +185,13 @@ impl<'p> Scope<'p> {
     }
 
     pub fn bind(&mut self, name: SymbolPrimitive, generated: bool, kind: BindingKind) {
-        self.bindings.push(Binding {
+        self.bindings.push(Rc::new(Binding {
             name,
             generated,
             kind,
             other_spellings: vec![],
             attributes: None,
-        });
+        }));
     }
 
     /// Binds a FROM item, whose rows have only `attributes` when lowering knows them.
@@ -200,13 +201,13 @@ impl<'p> Scope<'p> {
         generated: bool,
         attributes: Option<Vec<String>>,
     ) {
-        self.bindings.push(Binding {
+        self.bindings.push(Rc::new(Binding {
             name,
             generated,
             kind: BindingKind::FromAs,
             other_spellings: vec![],
             attributes,
-        });
+        }));
     }
 
     /// Binds a variable of a graph pattern, which the pattern also spells as `other_spellings`.
@@ -216,13 +217,13 @@ impl<'p> Scope<'p> {
         other_spellings: &[SymbolPrimitive],
         kind: BindingKind,
     ) {
-        self.bindings.push(Binding {
+        self.bindings.push(Rc::new(Binding {
             name: name.clone(),
             generated: false,
             kind,
             other_spellings: other_spellings.to_vec(),
             attributes: None,
-        });
+        }));
     }
 
     /// Adds the bindings of `other` from index `from` on.
@@ -292,7 +293,7 @@ impl<'p> Scope<'p> {
     /// level: the innermost that has any. GROUP BY keys and `AT` names are not candidates.
     fn owners_of(&self, name: &SymbolPrimitive) -> Option<(usize, Vec<&Binding>)> {
         self.levels().find_map(|scope| {
-            let from = scope.bindings.iter();
+            let from = scope.bindings.iter().map(Rc::as_ref);
             let from = from.filter(|b| b.kind == BindingKind::FromAs);
             let owners = attribute_owners(name, from);
             (!owners.is_empty()).then(|| (scope.level(), owners))

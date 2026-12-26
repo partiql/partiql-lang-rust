@@ -292,7 +292,6 @@ pub fn analyze_graph_match(
     collector.pattern(&graph_match.pattern.node);
     let mut errors = std::mem::take(&mut collector.errors);
     let mut analysis = GraphAnalysis {
-        variables: collector.vars.iter().map(|d| d.var.clone()).collect(),
         #[cfg(test)]
         selective: collector.boundaries.clone(),
         ..GraphAnalysis::default()
@@ -336,60 +335,47 @@ pub fn analyze_graph_match(
             )));
         }
     }
-    analysis.paths = collector.paths.clone();
 
     let columns = match (form, &shape.cols) {
         (GraphForm::Match, None) => {
+            let mut element_call = None;
+            let mut aggregate = false;
             for site in &collector.wheres {
-                if let (Some(expr), Some(_)) = (site.expr, site.path) {
-                    let mut refs = OutsideRefs {
-                        collector: &collector,
-                        site,
-                        nodes: vec![],
-                        attribute_names: HashSet::new(),
-                        nested: Nested::default(),
-                        outside: vec![],
-                        unreadable: vec![],
-                        errors: &mut errors,
-                    };
-                    expr.visit(&mut refs);
-                    let (outside, unreadable) = (refs.outside, refs.unreadable);
-                    analysis.place(&collector.vars, site, outside);
-                    if let (Some(id), false) = (site.id, unreadable.is_empty()) {
-                        analysis.unreadable.insert(id, unreadable);
-                    }
-                }
-                if let Some(expr) = site.expr {
-                    expr.visit(&mut OwnRefs {
-                        vars: &collector.vars,
-                        site,
-                        references: &mut analysis.references,
-                        nodes: vec![],
-                        property_roots: HashSet::new(),
-                        nested: Nested::default(),
-                    });
+                let Some(expr) = site.expr else {
+                    continue;
+                };
+                let mut refs = MatchRefs {
+                    collector: &collector,
+                    site,
+                    references: &mut analysis.references,
+                    errors: &mut errors,
+                    node: None,
+                    attribute_name: None,
+                    property_root: None,
+                    nested: Nested::default(),
+                    outside: vec![],
+                    unreadable: vec![],
+                    element_call,
+                    aggregate,
+                };
+                expr.visit(&mut refs);
+                (element_call, aggregate) = (refs.element_call, refs.aggregate);
+                let (outside, unreadable) = (refs.outside, refs.unreadable);
+                analysis.place(&collector.vars, site, outside);
+                if let (Some(id), false) = (site.id, unreadable.is_empty()) {
+                    analysis.unreadable.insert(id, unreadable);
                 }
             }
-            let mut find = FindElementCall::default();
-            // Its variables are payloads, with no group bindings to aggregate.
-            let mut aggregates = FindAggregate::default();
-            for expr in collector.wheres.iter().filter_map(|site| site.expr) {
-                expr.visit(&mut find);
-                expr.visit(&mut aggregates);
-            }
-            if let Some(func) = find.found {
+            if let Some(func) = element_call {
                 errors.push(element_call_outside_graph_table(func));
             }
-            if aggregates.found {
+            // Its variables are payloads, with no group bindings to aggregate.
+            if aggregate {
                 errors.push(AstTransformError::NotYetImplemented(
                     "aggregates in a WHERE clause of (g MATCH ...); write GRAPH_TABLE (g MATCH ... COLUMNS (...))".into(),
                 ));
             }
-            return if errors.is_empty() {
-                Ok(analysis)
-            } else {
-                Err(errors)
-            };
+            return finish(analysis, collector, errors);
         }
         (GraphForm::Match, Some(_)) => {
             errors.push(invalid(
@@ -449,11 +435,21 @@ pub fn analyze_graph_match(
         }
     }
 
-    if errors.is_empty() {
-        Ok(analysis)
-    } else {
-        Err(errors)
+    finish(analysis, collector, errors)
+}
+
+/// `analysis` with the variables of the pattern that `collector` found, or `errors`.
+fn finish(
+    mut analysis: GraphAnalysis,
+    collector: Collector<'_>,
+    errors: Vec<AstTransformError>,
+) -> Result<GraphAnalysis, Vec<AstTransformError>> {
+    if !errors.is_empty() {
+        return Err(errors);
     }
+    analysis.variables = collector.vars.into_iter().map(|d| d.var).collect();
+    analysis.paths = collector.paths;
+    Ok(analysis)
 }
 
 fn invalid(msg: impl Into<String>) -> AstTransformError {
@@ -554,40 +550,6 @@ macro_rules! track_nested {
             Traverse::Continue
         }
     };
-}
-
-/// Finds the first graph element function or predicate outside any other graph match.
-#[derive(Default)]
-struct FindElementCall<'ast> {
-    nested: Nested,
-    found: Option<&'ast ast::GraphElementFn>,
-}
-
-impl<'ast> Visitor<'ast> for FindElementCall<'ast> {
-    track_nested!();
-
-    fn enter_graph_element_call(&mut self, call: &'ast ast::GraphElementCall) -> Traverse {
-        if self.nested.matches.is_empty() {
-            self.found.get_or_insert(&call.func);
-        }
-        Traverse::Continue
-    }
-}
-
-/// Finds an aggregate outside any subquery and other graph match.
-#[derive(Default)]
-struct FindAggregate {
-    nested: Nested,
-    found: bool,
-}
-
-impl<'ast> Visitor<'ast> for FindAggregate {
-    track_nested!();
-
-    fn enter_call_agg(&mut self, _call_agg: &'ast ast::CallAgg) -> Traverse {
-        self.found |= self.nested.is_empty();
-        Traverse::Continue
-    }
 }
 
 /// Finds the graph variable that a reference to `name` reads, where `spellings` gives the
@@ -1262,146 +1224,136 @@ fn outside_reference(
 /// The error for a WHERE that reads the list of a variable declared outside it (§4.7.5).
 fn list_from_outside(name: &str) -> String {
     format!(
-        "variable `{name}` is declared under a quantifier outside this WHERE, so it binds a list here, and a WHERE inside the pattern can read only single elements from outside; move the condition to the WHERE after the whole pattern"
+        "variable `{name}` is declared under a quantifier outside this WHERE, so it binds a list here, and a WHERE inside the pattern can read only single elements from outside; in GRAPH_TABLE, aggregate it in the WHERE after the whole pattern, such as `MAX({name}.id)`"
     )
 }
 
-/// Finds the references from a WHERE inside the pattern of the `(g MATCH ...)` form to variables
-/// declared outside it, and those of them that §4.7.5 and §10.5 SR 8 forbid. That form checks no
-/// other rule of references.
-struct OutsideRefs<'s, 'a> {
+/// Reads one WHERE of the `(g MATCH ...)` form. There a WHERE may read any variable, or a whole
+/// payload, so few of the rules of [`RefCheck`] apply:
+///
+/// - It finds the variables read that are declared outside the WHERE, and those of them that §4.7.5
+///   and §10.5 SR 8 forbid.
+/// - It records where the WHERE reads a property of a variable that its own pattern declares, and
+///   that binds one element there: an engine may test a WHERE that reads only its own elements
+///   without evaluating it.
+/// - It finds element functions and aggregates, which this form does not have.
+struct MatchRefs<'s, 'a, 'ast> {
     collector: &'s Collector<'a>,
     site: &'s WhereSite<'a>,
-    /// The ids of the AST nodes entered and not yet exited.
-    nodes: Vec<NodeId>,
-    /// `VarRef`s that are attribute names in a path step (`b` in `a.b`), not variables.
-    attribute_names: HashSet<NodeId>,
+    references: &'s mut HashMap<NodeId, ElementReference>,
+    errors: &'s mut Vec<AstTransformError>,
+    /// The id of the AST node entered last.
+    node: Option<NodeId>,
+    /// The attribute name of the path step entered last ([`attribute_name`]).
+    attribute_name: Option<NodeId>,
+    /// The root of the path entered last ([`property_root`]).
+    property_root: Option<NodeId>,
     nested: Nested,
-    /// The variables found.
+    /// The variables read that are declared outside the WHERE.
     outside: Vec<usize>,
     /// Those that a subquery may not read ([`GraphAnalysis::unreadable`]).
     unreadable: Vec<(usize, String)>,
-    errors: &'s mut Vec<AstTransformError>,
+    /// The first element function outside any other graph match, in any WHERE.
+    element_call: Option<&'ast ast::GraphElementFn>,
+    /// Whether any WHERE has an aggregate outside any subquery and other graph match.
+    aggregate: bool,
 }
 
-impl<'ast> Visitor<'ast> for OutsideRefs<'_, '_> {
+impl MatchRefs<'_, '_, '_> {
+    /// Adds a reference to `variable`, which is declared outside the WHERE.
+    fn add_outside(&mut self, variable: usize) {
+        let vars = &self.collector.vars;
+        let declared = &vars[variable];
+        let is_list = self.site.degree(declared) != Degree::Singleton;
+        let error = outside_reference(vars, &self.collector.prefixes, self.site, variable)
+            .or_else(|| is_list.then(|| list_from_outside(&declared.var.name.value)));
+        match error {
+            None if self.outside.contains(&variable) => {}
+            None => self.outside.push(variable),
+            Some(error) if self.nested.queries == 0 => self.errors.push(invalid(error)),
+            Some(_) if self.unreadable.iter().any(|(v, _)| *v == variable) => {}
+            Some(error) => self.unreadable.push((variable, error)),
+        }
+    }
+}
+
+impl<'ast> Visitor<'ast> for MatchRefs<'_, '_, 'ast> {
     track_nested!();
 
     fn enter_ast_node(&mut self, id: NodeId) -> Traverse {
-        self.nodes.push(id);
-        Traverse::Continue
-    }
-
-    fn exit_ast_node(&mut self, _id: NodeId) -> Traverse {
-        self.nodes.pop();
+        self.node = Some(id);
         Traverse::Continue
     }
 
     fn enter_path(&mut self, path: &'ast ast::Path) -> Traverse {
-        for step in &path.steps {
-            if let PathStep::PathProject(step) = step {
-                if let Expr::VarRef(var) = &*step.index {
-                    self.attribute_names.insert(var.id);
-                }
-            }
-        }
+        self.property_root = property_root(path);
+        Traverse::Continue
+    }
+
+    fn enter_path_step(&mut self, step: &'ast PathStep) -> Traverse {
+        self.attribute_name = attribute_name(step);
         Traverse::Continue
     }
 
     fn enter_var_ref(&mut self, var_ref: &'ast ast::VarRef) -> Traverse {
-        if self
-            .nodes
-            .last()
-            .is_some_and(|id| self.attribute_names.contains(id))
-            || self.nested.hides(&var_ref.name)
-        {
+        let Some(id) = self.node else {
+            return Traverse::Continue;
+        };
+        if self.attribute_name == Some(id) || self.nested.hides(&var_ref.name) {
             return Traverse::Continue;
         }
-        let vars = &self.collector.vars;
-        let found = || named(&var_ref.name, spellings(vars));
+        let collector = self.collector;
+        let found = || named(&var_ref.name, spellings(&collector.vars));
         if self.nested.queries == 0 && found().nth(1).is_some() {
             // Lowering the name reports that it is ambiguous.
             return Traverse::Continue;
         }
         for variable in found() {
-            if self.site.locals.declare(variable) {
-                continue;
-            }
-            let declared = &vars[variable];
-            let prefixes = &self.collector.prefixes;
-            let is_list = self.site.degree(declared) != Degree::Singleton;
-            let error = outside_reference(vars, prefixes, self.site, variable)
-                .or_else(|| is_list.then(|| list_from_outside(&declared.var.name.value)));
-            match error {
-                None if self.outside.contains(&variable) => {}
-                None => self.outside.push(variable),
-                Some(error) if self.nested.queries == 0 => self.errors.push(invalid(error)),
-                Some(_) if self.unreadable.iter().any(|(v, _)| *v == variable) => {}
-                Some(error) => self.unreadable.push((variable, error)),
-            }
-        }
-        Traverse::Continue
-    }
-}
-
-/// The `VarRef` at the root of `path`, when the first step of the path names a property.
-fn property_root(path: &ast::Path) -> Option<NodeId> {
-    match (&*path.root, path.steps.first()) {
-        (Expr::VarRef(root), Some(step)) if key_name(step).is_some() => Some(root.id),
-        _ => None,
-    }
-}
-
-/// Records where a WHERE of the `(g MATCH ...)` form reads a property of a variable that the
-/// pattern of the WHERE declares, and that binds one element there. In this form a WHERE may also
-/// read other variables, or a whole payload, and those references are not recorded: an engine may
-/// test a WHERE that reads only its own elements without evaluating it.
-struct OwnRefs<'s, 'a> {
-    vars: &'s [Declared],
-    site: &'s WhereSite<'a>,
-    references: &'s mut HashMap<NodeId, ElementReference>,
-    /// The ids of the AST nodes entered and not yet exited.
-    nodes: Vec<NodeId>,
-    /// `VarRef`s that are the root of a property reference.
-    property_roots: HashSet<NodeId>,
-    nested: Nested,
-}
-
-impl<'ast> Visitor<'ast> for OwnRefs<'_, '_> {
-    fn enter_ast_node(&mut self, id: NodeId) -> Traverse {
-        self.nodes.push(id);
-        Traverse::Continue
-    }
-
-    fn exit_ast_node(&mut self, _id: NodeId) -> Traverse {
-        self.nodes.pop();
-        Traverse::Continue
-    }
-
-    track_nested!();
-
-    fn enter_path(&mut self, path: &'ast ast::Path) -> Traverse {
-        self.property_roots.extend(property_root(path));
-        Traverse::Continue
-    }
-
-    fn enter_var_ref(&mut self, var_ref: &'ast ast::VarRef) -> Traverse {
-        let Some(&id) = self.nodes.last() else {
-            return Traverse::Continue;
-        };
-        if !self.nested.is_empty() || !self.property_roots.contains(&id) {
-            return Traverse::Continue;
-        }
-        // Lowering a name that finds two variables is an error.
-        if let Ok(Some(variable)) = find_graph_name(&var_ref.name, spellings(self.vars)) {
-            let own = self.site.locals.declare(variable);
-            let degree = self.site.degree(&self.vars[variable]);
-            if own && degree == Degree::Singleton {
+            let degree = self.site.degree(&collector.vars[variable]);
+            if !self.site.locals.declare(variable) {
+                self.add_outside(variable);
+            } else if self.nested.is_empty()
+                && self.property_root == Some(id)
+                && degree == Degree::Singleton
+            {
                 self.references
                     .insert(id, ElementReference { variable, degree });
             }
         }
         Traverse::Continue
+    }
+
+    fn enter_graph_element_call(&mut self, call: &'ast ast::GraphElementCall) -> Traverse {
+        if self.nested.matches.is_empty() {
+            self.element_call.get_or_insert(&call.func);
+        }
+        Traverse::Continue
+    }
+
+    fn enter_call_agg(&mut self, _call_agg: &'ast ast::CallAgg) -> Traverse {
+        self.aggregate |= self.nested.is_empty();
+        Traverse::Continue
+    }
+}
+
+/// The `VarRef` that is the name in a path step `.name`, which is no variable. A visitor enters it
+/// right after the step.
+fn attribute_name(step: &PathStep) -> Option<NodeId> {
+    match step {
+        PathStep::PathProject(step) => match &*step.index {
+            Expr::VarRef(var) => Some(var.id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The `VarRef` at the root of `path`, when the first step of the path names a property. A visitor
+/// enters it right after the path.
+fn property_root(path: &ast::Path) -> Option<NodeId> {
+    match (&*path.root, path.steps.first()) {
+        (Expr::VarRef(root), Some(step)) if key_name(step).is_some() => Some(root.id),
+        _ => None,
     }
 }
 
@@ -1417,12 +1369,12 @@ struct RefCheck<'s, 'a> {
     site: &'s WhereSite<'a>,
     analysis: &'s mut GraphAnalysis,
     errors: &'s mut Vec<AstTransformError>,
-    /// The ids of the AST nodes entered and not yet exited.
-    nodes: Vec<NodeId>,
-    /// `VarRef`s that are attribute names in a path step (`b` in `a.b`), not variables.
-    attribute_names: HashSet<NodeId>,
-    /// `VarRef`s that are the root of a property reference.
-    property_roots: HashSet<NodeId>,
+    /// The id of the AST node entered last.
+    node: Option<NodeId>,
+    /// The attribute name of the path step entered last ([`attribute_name`]).
+    attribute_name: Option<NodeId>,
+    /// The root of the path entered last ([`property_root`]).
+    property_root: Option<NodeId>,
     /// `VarRef`s that are arguments of an element function, with their position from 1 and
     /// the function's name.
     element_args: HashMap<NodeId, (usize, &'static str)>,
@@ -1453,9 +1405,9 @@ impl<'s, 'a> RefCheck<'s, 'a> {
             site,
             analysis,
             errors,
-            nodes: vec![],
-            attribute_names: HashSet::new(),
-            property_roots: HashSet::new(),
+            node: None,
+            attribute_name: None,
+            property_root: None,
             element_args: HashMap::new(),
             path_args: HashSet::new(),
             reported: HashSet::new(),
@@ -1512,34 +1464,27 @@ impl<'s, 'a> RefCheck<'s, 'a> {
 
 impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
     fn enter_ast_node(&mut self, id: NodeId) -> Traverse {
-        self.nodes.push(id);
-        Traverse::Continue
-    }
-
-    fn exit_ast_node(&mut self, _id: NodeId) -> Traverse {
-        self.nodes.pop();
+        self.node = Some(id);
         Traverse::Continue
     }
 
     fn enter_path(&mut self, path: &'ast ast::Path) -> Traverse {
-        for step in &path.steps {
-            if let PathStep::PathProject(step) = step {
-                if let Expr::VarRef(var) = &*step.index {
-                    self.attribute_names.insert(var.id);
-                }
-            }
-        }
         // The positions where an element variable may appear: the root of a path whose first
         // step names a property. Further kinds (such as function arguments) can be added here.
-        self.property_roots.extend(property_root(path));
+        self.property_root = property_root(path);
+        Traverse::Continue
+    }
+
+    fn enter_path_step(&mut self, step: &'ast PathStep) -> Traverse {
+        self.attribute_name = attribute_name(step);
         Traverse::Continue
     }
 
     fn enter_var_ref(&mut self, var_ref: &'ast ast::VarRef) -> Traverse {
-        let Some(&id) = self.nodes.last() else {
+        let Some(id) = self.node else {
             return Traverse::Continue;
         };
-        if self.attribute_names.contains(&id)
+        if self.attribute_name == Some(id)
             || self.reported.contains(&id)
             || self.nested.hides(&var_ref.name)
         {
@@ -1575,7 +1520,7 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
         };
         let name = &self.vars[variable].var.name.value;
         let element_arg = self.element_args.get(&id).copied();
-        if !self.property_roots.contains(&id) && element_arg.is_none() {
+        if self.property_root != Some(id) && element_arg.is_none() {
             self.errors.push(invalid(format!(
                 "element variable `{name}` can only be used in a property reference, such as `{name}.name`, or in an element function, such as `ELEMENT_ID({name})`"
             )));
@@ -1724,8 +1669,7 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
                 "an aggregate in a graph pattern cannot contain another aggregate",
             ));
         }
-        let id = self.nodes.last().copied();
-        self.aggregates.push((id, vec![]));
+        self.aggregates.push((self.node, vec![]));
         Traverse::Continue
     }
 
@@ -2330,6 +2274,9 @@ mod tests {
         .expect("ok");
         let references: Vec<_> = own.references.values().map(|r| r.variable).collect();
         assert_eq!(references, vec![0]);
+        // The three `x` that a path starts with, also in a step of another, but not the name `.x`
+        let nested = analyze("(g MATCH (x WHERE x.a[x.b].x = x.c))", GraphForm::Match).expect("ok");
+        assert_eq!(nested.references.len(), 3);
         // The WHERE of a path reads its own variables, and `e` only inside its quantifier.
         let path = analyze(
             "(g MATCH (x) (-[e]-> () WHERE e.a = 1 AND x.a = 1){1,2} (y) WHERE y.a = 1 AND e.a = 1 AND x = 1)",
@@ -2390,7 +2337,7 @@ mod tests {
         }
         in_both_forms(
             "(a) -[e]->{1,2} () -[f WHERE f.x > e.x]-> (b)",
-            "variable `e` is declared under a quantifier outside this WHERE, so it binds a list here, and a WHERE inside the pattern can read only single elements from outside; move the condition to the WHERE after the whole pattern",
+            "variable `e` is declared under a quantifier outside this WHERE, so it binds a list here, and a WHERE inside the pattern can read only single elements from outside; in GRAPH_TABLE, aggregate it in the WHERE after the whole pattern, such as `MAX(e.id)`",
         );
         // The WHERE after the pattern sees every variable, and names the pattern does not
         // declare are left to name resolution.

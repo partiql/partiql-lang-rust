@@ -26,8 +26,8 @@ use std::hash::{Hash, Hasher};
 mod msbfs;
 
 /// Whether a selective path pattern, or a path pattern read only through its endpoints, may
-/// take the multi-source search, and a join may extend a path pattern from bound nodes: always, unless a test has set the switch of
-/// [`crate::testing`] to the general search.
+/// take the multi-source search: always, unless a test has set the switch of [`crate::testing`] to
+/// the general search.
 fn fast_path_allowed() -> bool {
     #[cfg(feature = "test-support")]
     {

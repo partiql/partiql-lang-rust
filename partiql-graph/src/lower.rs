@@ -63,14 +63,12 @@ pub fn lower_pattern(
     wheres: &mut impl WhereLowering,
 ) -> Result<physical::PathPatternMatch<StringGraphTypes>, LowerError> {
     check_groups(pattern)?;
-    let mut variables = vec![];
-    for binder in pattern.binders() {
-        let name = binder.0.as_str();
-        if !binder.is_anon() && !variables.contains(&name) {
-            variables.push(name);
-        }
+    Lowering {
+        wheres,
+        pattern,
+        variables: None,
     }
-    Lowering { wheres, variables }.path_pattern_match(pattern)
+    .path_pattern_match(pattern)
 }
 
 fn invalid_path(what: &str) -> LowerError {
@@ -136,8 +134,19 @@ fn nyi(what: &str) -> LowerError {
 
 struct Lowering<'w, 'p, W> {
     wheres: &'w mut W,
-    /// The element variables of the pattern.
-    variables: Vec<&'p str>,
+    /// The whole pattern.
+    pattern: &'p logical::graph::PathPatternMatch,
+    /// The element variables of the pattern, once a WHERE needs them.
+    variables: Option<Vec<&'p logical::graph::BindSpec>>,
+}
+
+/// The element variables of `pattern`, each once, in no order.
+fn element_variables(pattern: &logical::graph::PathPatternMatch) -> Vec<&logical::graph::BindSpec> {
+    let mut variables = pattern.binders();
+    variables.retain(|b| !b.is_anon());
+    variables.sort_unstable_by_key(|b| &b.0);
+    variables.dedup();
+    variables
 }
 
 impl<W: WhereLowering> Lowering<'_, '_, W> {
@@ -195,7 +204,11 @@ impl<W: WhereLowering> Lowering<'_, '_, W> {
         Ok(match pattern {
             logical::graph::ValueFilter::Always => ValueFilter::Always,
             logical::graph::ValueFilter::Filter(exprs) => {
-                let read = variables_read(exprs, &self.variables);
+                let pattern = self.pattern;
+                let variables = self
+                    .variables
+                    .get_or_insert_with(|| element_variables(pattern));
+                let read = variables_read(exprs, variables);
                 ValueFilter::Filter(Where::new(self.wheres.lower_where(exprs, site)?, read))
             }
             _ => return Err(nyi("graph value filter")),

@@ -796,17 +796,15 @@ impl Lowerer<'_> {
             }
             _ => GraphMatchOutput::Payloads,
         };
-        let variables = analysis
-            .variables
-            .iter()
-            .map(|v| v.name.value.clone())
-            .chain(analysis.paths.iter().map(|p| p.name.value.clone()))
-            .collect();
         let paths = analysis
             .paths
             .iter()
             .enumerate()
             .map(|(i, p)| GraphPathVariable::new(elements + i, p.pattern))
+            .collect();
+        let variables = analysis.variables.into_iter().map(|v| v.name.value);
+        let variables = variables
+            .chain(analysis.paths.into_iter().map(|p| p.name.value))
             .collect();
         Ok(ValueExpr::GraphMatch(Box::new(
             GraphMatchExpr::new(value, pattern, output)
