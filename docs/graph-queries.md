@@ -11,7 +11,8 @@ FROM GRAPH_TABLE (g MATCH (a:Person) -[:Knows]-> (b:Person)
 ```
 
 To try them at a prompt, use [`pqlite`](../partiql-tools/PQLITE.md#two-minute-start), which makes a
-graph from tables. From Rust, they run on `partiql-eval` and on `partiql-vm` (EXPERIMENTAL). This page
+graph from tables. [Explore a graph with pqlite](../partiql-tools/PQLITE-GRAPH.md) shows them in the
+browser. From Rust, they run on `partiql-eval` and on `partiql-vm` (EXPERIMENTAL). This page
 describes the `main` branch: `GRAPH_TABLE` evaluation and the APIs shown here are listed under
 Unreleased in the [CHANGELOG](../CHANGELOG.md), and the 0.15 crates do not have them.
 

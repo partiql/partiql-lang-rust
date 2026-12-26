@@ -2380,6 +2380,68 @@ fn the_two_minute_start_runs() {
     }
 }
 
+/// The commands of the graph guide, as they are in the guide, give the answers that it names. After
+/// each statement of its section on changes the graph has the nodes and edges that the text says.
+#[cfg(unix)]
+#[test]
+fn the_graph_guide_runs() {
+    let guide = include_str!("../PQLITE-GRAPH.md");
+    let blocks = |kind: &str| -> Vec<&str> {
+        let parts = guide.split(kind).skip(1);
+        parts.map(|b| b.split_once("```").unwrap().0).collect()
+    };
+    let files = blocks("```sh\n")[1];
+    let entries = blocks("```sql\n");
+    let [create, one_step, all, back, teams, nodes, edge, update, delete] = entries.as_slice()
+    else {
+        panic!("{entries:?}");
+    };
+    let count = "SELECT n.n AS vs, e.n AS es FROM \
+        (SELECT COUNT(*) AS n FROM GRAPH_TABLE (lineage MATCH (x) COLUMNS (x.name AS name)) AS r) AS n, \
+        (SELECT COUNT(*) AS n FROM GRAPH_TABLE (lineage MATCH ()-[x]->() COLUMNS (x.id AS id)) AS r) AS e;\n";
+    let moved = one_step.replace("raw_orders", "orders_clean");
+    let script = [
+        create, count, one_step, all, back, teams, nodes, count, edge, count, update, count,
+        &moved, delete, count,
+    ]
+    .concat();
+
+    let dir = tempfile::tempdir().unwrap();
+    let made = Command::new("sh")
+        .args(["-ec", files])
+        .current_dir(dir.path())
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let args = ["open", "--no-color", "lineage.pqlite"];
+    let (code, out, err) = run_in(&dir.path().join("lineage-demo"), &args, &script);
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    let rows: Vec<&str> = out
+        .lines()
+        .filter(|l| l.contains('{'))
+        .map(str::trim)
+        .collect();
+    let expected = [
+        "{ 'vs': 7, 'es': 6 }",
+        "{ 'name': 'orders_clean' }",
+        "{ 'name': 'daily_sales', 'team': 'sales' },",
+        "{ 'name': 'exec_dashboard', 'team': 'finance' },",
+        "{ 'name': 'orders_clean', 'team': 'sales' }",
+        "{ 'name': 'daily_sales' },",
+        "{ 'name': 'orders_clean' },",
+        "{ 'name': 'raw_orders' }",
+        "{ 'team': 'finance', 'affected': 1 },",
+        "{ 'team': 'sales', 'affected': 2 }",
+        "{ 'vs': 9, 'es': 6 }",
+        "{ 'vs': 9, 'es': 8 }",
+        "{ 'vs': 9, 'es': 8 }",
+        "{ 'name': 'daily_sales' },",
+        "{ 'name': 'refund_alerts' }",
+        "{ 'vs': 7, 'es': 6 }",
+    ];
+    assert_eq!(rows, expected, "{err}");
+}
+
 /// An error says what is wrong in words, and names what a misspelled word may mean.
 #[test]
 fn errors_say_what_to_change() {
