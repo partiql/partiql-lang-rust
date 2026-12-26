@@ -378,6 +378,13 @@ impl CompiledPlan {
         self.scan_metadata.iter().map(|(id, meta)| (*id, meta))
     }
 
+    /// Whether a result can depend on today's date, which only `JSON_VALUE ... RETURNING TIMESTAMP`
+    /// reads, for a TIME (EXPERIMENTAL). The date in a `DEFAULT` counts too, though the planner has
+    /// read it.
+    pub fn reads_today(&self) -> bool {
+        self.program.json_sites.iter().any(|op| op.reads_today())
+    }
+
     /// Extract scans for a specific catalog.
     ///
     /// Returns a `CatalogScans` containing only the scans that belong to the

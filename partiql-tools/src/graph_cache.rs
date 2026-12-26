@@ -30,6 +30,7 @@
 use crate::change_log::{Followed, WriteLog};
 use crate::session::graph_rows::Elements;
 use crate::storage::{HeedDB, TableVersion};
+use partiql_json_item::ClockDate;
 use partiql_vm::value::VmGraph;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -229,6 +230,8 @@ pub struct BuiltGraph {
     pub cost: BuildCost,
     /// The memory the graph is counted at, without the indexes that queries add to it.
     pub bytes: usize,
+    /// The date before it was built, if it can depend on that.
+    pub today: Option<ClockDate>,
     /// `None` for a graph that is only ever built from all rows.
     pub(crate) parts: Option<Parts>,
     /// Why there is no graph of the tables as they were later, if a statement found that out.
@@ -251,6 +254,11 @@ pub(crate) struct Failed {
 }
 
 impl BuiltGraph {
+    /// Whether it is still the graph on the date `today`.
+    pub(crate) fn is_of_day(&self, today: ClockDate) -> bool {
+        self.today.is_none_or(|of| of == today)
+    }
+
     /// Forgets the ids that the next update would use, which can be made again from the graph.
     pub(crate) fn forget_ids(&mut self) {
         if let Some(parts) = &mut self.parts {
@@ -521,13 +529,14 @@ impl GraphCache {
         inner.keep(self.cap, Key::Stored(key), kept, size);
     }
 
-    /// The property graph `name` of database `db`, if it was built from `source`. A graph built
-    /// from anything else leaves the cache. It is the error, if nothing else holds it.
+    /// The property graph `name` of database `db`, if it was built from `source`, and on the date
+    /// `today` if it depends on that. A graph built from anything else leaves the cache. It is the error, if nothing else holds it.
     pub fn get_built(
         &self,
         db: u64,
         name: &str,
         source: &GraphSource,
+        today: ClockDate,
     ) -> Result<Arc<BuiltGraph>, Option<Box<BuiltGraph>>> {
         let key = Key::Built {
             db,
@@ -535,7 +544,9 @@ impl GraphCache {
         };
         let mut inner = self.lock();
         let found = match inner.entries.get(&key).map(|e| &e.kept) {
-            Some(Kept::Built(built)) if built.source == *source => Some(Arc::clone(built)),
+            Some(Kept::Built(built)) if built.source == *source && built.is_of_day(today) => {
+                Some(Arc::clone(built))
+            }
             _ => None,
         };
         match &found {
@@ -729,6 +740,7 @@ mod tests {
         }
     }
 
+    const TODAY: ClockDate = ClockDate::NoDate;
     const STORED: &[u8] = &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 9];
 
     #[test]
@@ -906,6 +918,7 @@ mod tests {
                 needed: 1,
             },
             bytes,
+            today: None,
             parts: None,
             failed: None,
         })
@@ -919,11 +932,11 @@ mod tests {
         let (old, new) = (built(None, 10), built(Some(1), 10));
         assert_ne!(old.source, new.source);
         cache.insert_built(1, "g", old.clone());
-        assert!(cache.get_built(2, "g", &old.source).is_err());
-        assert!(cache.get_built(1, "h", &old.source).is_err());
-        assert!(cache.get_built(1, "g", &old.source).is_ok());
+        assert!(cache.get_built(2, "g", &old.source, TODAY).is_err());
+        assert!(cache.get_built(1, "h", &old.source, TODAY).is_err());
+        assert!(cache.get_built(1, "g", &old.source, TODAY).is_ok());
         assert_eq!((cache.len(), cache.hits_and_misses()), (1, (1, 2)));
-        let older = cache.get_built(1, "g", &new.source).unwrap_err();
+        let older = cache.get_built(1, "g", &new.source, TODAY).unwrap_err();
         assert!(older.is_none(), "this test holds it too");
         assert_eq!((cache.len(), cache.bytes()), (0, 0));
 
@@ -931,7 +944,7 @@ mod tests {
         let mut other = old.source.clone();
         other.definition = vec![2];
         drop(old);
-        let older = cache.get_built(1, "g", &other).unwrap_err();
+        let older = cache.get_built(1, "g", &other, TODAY).unwrap_err();
         assert_eq!(older.unwrap().source.definition, [1]);
         cache.insert_built(1, "g", new);
         cache.drop_built(1, "g");
@@ -948,7 +961,7 @@ mod tests {
         cache.insert(key(0, 5), STORED, cached(3, STORED.len()));
         cache.insert(key(0, 6), STORED, cached(3, STORED.len()));
         assert_eq!(cache.len(), 2, "the commit dropped the stored graph only");
-        assert!(cache.get_built(1, "g", &graph.source).is_ok());
+        assert!(cache.get_built(1, "g", &graph.source, TODAY).is_ok());
         cache.insert_built(1, "h", graph.clone());
         assert!(cache.get(&key(0, 6), STORED, |_| true).is_none(), "evicted");
         assert_eq!((cache.len(), cache.bytes()), (2, 2 * one));

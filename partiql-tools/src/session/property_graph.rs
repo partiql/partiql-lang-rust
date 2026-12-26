@@ -75,9 +75,6 @@ pub(super) fn row_units(bytes: usize) -> usize {
     bytes.div_ceil(ROW_BYTES_PER_UNIT)
 }
 
-/// The word that a definition needs for its graph to depend on the clock, see [`reads_clock`].
-const CLOCK_WORD: &str = "timestamp";
-
 /// The name both the planner's and the VM's catalog have.
 const CATALOG_NAME: &str = "default";
 
@@ -392,14 +389,11 @@ fn built_bytes(text: &str, row: usize) -> usize {
     copies.saturating_mul(input).saturating_add(padded)
 }
 
-/// Whether the graph of the definition `text` can depend on when it is built, so that it is never
-/// kept. The only clock that a definition reaches is today's date, which `JSON_VALUE ... RETURNING
-/// TIMESTAMP`, with or without a time zone, gives to a TIME: from the path when the query runs, or
-/// from a DEFAULT when it is planned. Both need the word TIMESTAMP in the text, so any definition
-/// with that word, in a string or a name too, counts. The test
-/// `the_engine_reads_the_clock_in_known_places` lists the places that read a clock.
-fn reads_clock(text: &str) -> bool {
-    text.to_ascii_lowercase().contains(CLOCK_WORD)
+/// The date in UTC, which is all of the clock that a definition can read: see
+/// [`CompiledPlan::reads_today`]. The test `the_engine_reads_the_clock_in_known_places` lists the
+/// places that read a clock.
+fn today() -> ClockDate {
+    ClockDate::from(&DateTime::from_system_now_utc())
 }
 
 /// Plans the `CREATE PROPERTY GRAPH` that `text` is.
@@ -512,13 +506,12 @@ enum State {
         largest_built_row: usize,
         /// See [`Parts::sizes`].
         sizes: Vec<RowSizes>,
-        keep: bool,
     },
 }
 
-/// Whether [`build`] may read all rows of the tables.
+/// Whether [`build_or_refuse`] may read all rows of the tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AllRows {
+enum AllRows {
     Read,
     /// It gives no graph if one of them needs that.
     Refuse,
@@ -539,13 +532,33 @@ pub(super) fn build(
     snapshot: &Snapshot,
     entries: &HashSet<EntryId>,
     graphs: &Arc<GraphRead>,
-    all_rows: AllRows,
 ) -> Result<PropertyGraphs> {
+    let built = build_or_refuse(snapshot, entries, graphs, AllRows::Read)?;
+    Ok(built.into_iter().map(|b| (b.id, b.graph)).collect())
+}
+
+/// A property graph that a statement has.
+struct Ready {
+    id: EntryId,
+    graph: Arc<VmGraph>,
+    /// As [`BuiltGraph::today`].
+    today: Option<ClockDate>,
+}
+
+/// As [`build`], but the result is empty if `all_rows` refuses to read what it needs.
+fn build_or_refuse(
+    snapshot: &Snapshot,
+    entries: &HashSet<EntryId>,
+    graphs: &Arc<GraphRead>,
+    all_rows: AllRows,
+) -> Result<Vec<Ready>> {
     if entries.is_empty() {
-        return Ok(PropertyGraphs::new());
+        return Ok(vec![]);
     }
     let db = snapshot.db();
     let rtxn = snapshot.txn();
+    // Before a definition is planned, since that can read the date
+    let today = today();
     let mut stored: Vec<(EntryId, String)> = db
         .list_property_graph_names(&rtxn)?
         .into_iter()
@@ -553,7 +566,7 @@ pub(super) fn build(
         .filter(|(id, _)| entries.contains(id))
         .collect();
     if stored.is_empty() {
-        return Ok(PropertyGraphs::new());
+        return Ok(vec![]);
     }
     stored.sort_by(|a, b| a.1.cmp(&b.1));
     let names = Names::read(db, &rtxn)?;
@@ -589,11 +602,19 @@ pub(super) fn build(
             tables: versions.collect::<Result<_>>()?,
         };
         let cache = graphs.cache();
-        let kept = cache.map_or(Err(None), |c| c.get_built(db.id(), &name, &source));
+        let kept = cache.map_or(Err(None), |c| c.get_built(db.id(), &name, &source, today));
         changed |= kept.is_err();
         let kept = match (cache, kept) {
             (Some(cache), Err(Some(older))) => {
-                let next = update(db, &rtxn, *older, (&name, &def, &text), &source, graphs)?;
+                let next = update(
+                    db,
+                    &rtxn,
+                    *older,
+                    (&name, &def, &text),
+                    &source,
+                    today,
+                    graphs,
+                )?;
                 next.map(|mut built| {
                     if built.bytes > cache.cap() {
                         built.forget_ids();
@@ -620,12 +641,12 @@ pub(super) fn build(
                     None => State::Kept(kept),
                     // Finding out what comes first, the error or the limit, takes all rows
                     Some(most) if most > graphs.left() && all_rows == AllRows::Refuse => {
-                        return Ok(PropertyGraphs::new())
+                        return Ok(vec![])
                     }
                     Some(_) => State::Fails(kept),
                 }
             }
-            None if all_rows == AllRows::Refuse => return Ok(PropertyGraphs::new()),
+            None if all_rows == AllRows::Refuse => return Ok(vec![]),
             None => {
                 let mut sizes = Vec::with_capacity(tables.len());
                 for table in tables {
@@ -649,7 +670,6 @@ pub(super) fn build(
                     copies,
                     largest_built_row,
                     sizes,
-                    keep: !reads_clock(&text),
                 }
             }
         };
@@ -684,7 +704,7 @@ pub(super) fn build(
     let catalog = SnapshotCatalog::new(db, graphs, blocks)?;
     let built = wanted
         .into_iter()
-        .map(|graph| Ok((graph.id, graph.get(snapshot, &catalog, graphs)?)))
+        .map(|graph| graph.get(snapshot, &catalog, today, graphs))
         .collect();
     if let (Some(cache), true) = (graphs.cache(), changed) {
         cache.keep_changes(db);
@@ -702,9 +722,10 @@ fn costs_of(text: &str, sizes: &[RowSizes]) -> (Vec<usize>, usize) {
 
 /// Whether [`update`] may make a graph of `source` from `older`: this process made every write
 /// between them, and noted what it did.
-fn can_update(db: &HeedDB, older: &BuiltGraph, source: &GraphSource) -> bool {
+fn can_update(db: &HeedDB, older: &BuiltGraph, source: &GraphSource, today: ClockDate) -> bool {
     let mut tables = older.source.tables.iter().zip(&source.tables);
     older.parts.is_some()
+        && older.is_of_day(today)
         && older.source.definition == source.definition
         && older.source.tables.len() == source.tables.len()
         && tables.all(|((a, from), (b, to))| a == b && db.knows_changes(a, from, to))
@@ -728,9 +749,10 @@ fn update(
     mut older: BuiltGraph,
     (name, def, text): (&str, &PropertyGraphDef, &str),
     source: &GraphSource,
+    today: ClockDate,
     graphs: &Arc<GraphRead>,
 ) -> Result<Option<BuiltGraph>> {
-    if !can_update(db, &older, source) {
+    if !can_update(db, &older, source, today) {
         return Ok(None);
     }
     if failed_for(&older, source).is_some() || graphs.left() < older.cost.needed {
@@ -804,6 +826,7 @@ fn update(
                     units: built.units,
                     needed: built.needed,
                 },
+                today: older.today,
                 parts: Some(parts),
                 failed: None,
             }));
@@ -901,7 +924,7 @@ pub struct HeldGraph {
     pub graph: Arc<VmGraph>,
     name: String,
     source: GraphSource,
-    /// The date when it was built, if its definition can read it.
+    /// As [`BuiltGraph::today`].
     today: Option<ClockDate>,
 }
 
@@ -918,8 +941,7 @@ pub enum GraphNow {
 
 /// The property graph `name`: `held` or the kept one if it is still right or can be updated, or
 /// else built here if its tables have at most `max_rows` rows together. The graph is built as a
-/// statement builds it, and the cache keeps it if it can. The cache never keeps one that reads the clock, but
-/// `held` stays right until the date changes, since the date is all that a definition reads.
+/// statement builds it, and the cache keeps it if it can.
 pub(super) fn now(
     db: &Arc<HeedDB>,
     name: &str,
@@ -929,7 +951,7 @@ pub(super) fn now(
 ) -> Result<GraphNow> {
     let cache = graphs.graph_cache();
     let snapshot = Snapshot::new(db)?;
-    let (source, today, all_rows) = {
+    let (source, all_rows) = {
         let rtxn = snapshot.txn();
         let Some(row) = db.property_graph_row(&rtxn, name)? else {
             return Ok(GraphNow::Gone);
@@ -940,39 +962,44 @@ pub(super) fn now(
         };
         let mut rows = 0u64;
         let stored = StoredGraph::decode(row)?;
-        let today = reads_clock(&stored.definition)
-            .then(|| ClockDate::from(&DateTime::from_system_now_utc()));
         for table in stored.tables {
             let version = db.table_version(&rtxn, &table)?;
             // LMDB counts the rows that are there, so a DELETE lowers it
             rows = rows.saturating_add(db.open_table(&rtxn, &table)?.len(&rtxn)?);
             source.tables.push((table, version));
         }
-        let right =
-            |held: &&HeldGraph| held.name == name && held.source == source && held.today == today;
+        let today = today();
+        let right = |held: &&HeldGraph| {
+            held.name == name && held.source == source && held.today.is_none_or(|of| of == today)
+        };
         if let Some(held) = held.filter(right) {
             return Ok(GraphNow::Ready(held.clone()));
         }
-        let at_hand = |built: &BuiltGraph| built.source == source || can_update(db, built, &source);
+        let at_hand = |built: &BuiltGraph| {
+            (built.source == source && built.is_of_day(today))
+                || can_update(db, built, &source, today)
+        };
         let all_rows = match rows > max_rows {
             true if !cache.has_built(db.id(), name, at_hand) => return Ok(GraphNow::Changed),
             true => AllRows::Refuse,
             false => AllRows::Read,
         };
-        (source, today, all_rows)
+        (source, all_rows)
     };
     let id = hash_to_entry_id(name);
     let read = GraphRead::new(graphs.max_graph_bindings()).with_cache(Arc::clone(cache));
-    let mut built = build(&snapshot, &HashSet::from([id]), &Arc::new(read), all_rows)?;
+    let entries = HashSet::from([id]);
+    let built = build_or_refuse(&snapshot, &entries, &Arc::new(read), all_rows)?;
     // The snapshot has the graph, so it is only missing if it needs all rows
-    Ok(built.remove(&id).map_or(GraphNow::Changed, |graph| {
+    let ready = built.into_iter().next().map(|built| {
         GraphNow::Ready(HeldGraph {
-            graph,
+            graph: built.graph,
             name: name.to_string(),
             source,
-            today,
+            today: built.today,
         })
-    }))
+    });
+    Ok(ready.unwrap_or(GraphNow::Changed))
 }
 
 /// Every row of `table` as `rtxn` sees it. `charge` gets one unit for each started 64 bytes of the
@@ -998,17 +1025,20 @@ impl Wanted {
         self,
         snapshot: &Snapshot,
         catalog: &SnapshotCatalog,
+        today: ClockDate,
         graphs: &Arc<GraphRead>,
-    ) -> Result<Arc<VmGraph>> {
+    ) -> Result<Ready> {
+        let id = self.id;
+        let ready = |graph, today| Ok(Ready { id, graph, today });
         let name = &self.name;
         let db = snapshot.db();
-        let (copies, largest_built_row, sizes, keep) = match self.state {
+        let (copies, largest_built_row, sizes) = match self.state {
             State::Kept(kept) => {
                 let cost = &kept.cost;
                 if graphs.left() < cost.needed || !graphs.charge_hit(cost.units) {
                     return Err(over_budget(name, graphs));
                 }
-                return Ok(Arc::clone(&kept.graph));
+                return ready(Arc::clone(&kept.graph), kept.today);
             }
             State::Fails(kept) => {
                 if let Some(failed) = kept.failed.as_ref().filter(|f| f.most <= graphs.left()) {
@@ -1024,24 +1054,26 @@ impl Wanted {
                 let blocks = blocks.collect::<Result<Vec<_>>>()?;
                 drop(rtxn);
                 let catalog = SnapshotCatalog::new(db, graphs, blocks)?;
-                return Ok(build_with_engine(name, &self.def, &catalog, graphs)?.0);
+                let built = build_with_engine(name, &self.def, &catalog, graphs)?;
+                return ready(built.graph, built.reads_today.then_some(today));
             }
             State::ToBuild {
                 copies,
                 largest_built_row,
                 sizes,
-                keep,
-            } => (copies, largest_built_row, sizes, keep),
+            } => (copies, largest_built_row, sizes),
         };
         let stored_reads = graphs.stored_reads();
         let before = graphs.used();
-        let (graph, needed, elements) = build_one(name, &self.def, catalog, graphs)?;
+        let built = build_one(name, &self.def, catalog, graphs)?;
+        let (graph, needed) = (built.graph, built.needed);
+        let today = built.reads_today.then_some(today);
         let units = graphs.used() - before;
         // A statement charges a stored graph once, wherever it reads it, so what a build with
         // stored graphs in its rows charges depends on the rest of the statement
         let same_charge = graphs.stored_reads() == stored_reads;
-        if let (Some(cache), true) = (graphs.cache(), keep && same_charge) {
-            let parts = elements.map(|elements| Parts { sizes, elements });
+        if let (Some(cache), true) = (graphs.cache(), same_charge) {
+            let parts = built.elements.map(|elements| Parts { sizes, elements });
             let built = BuiltGraph {
                 graph: Arc::clone(&graph),
                 source: self.source,
@@ -1052,12 +1084,13 @@ impl Wanted {
                     needed,
                 },
                 bytes: graph.heap_bytes() + parts.as_ref().map_or(0, Parts::heap_bytes),
+                today,
                 parts,
                 failed: None,
             };
             cache.insert_built(db.id(), name, Arc::new(built));
         }
-        Ok(graph)
+        ready(graph, today)
     }
 }
 
@@ -1117,14 +1150,24 @@ fn build_bug(name: &str) -> Box<dyn std::error::Error> {
     in_graph(name, "building it failed: this is a bug in pqlite")
 }
 
-/// Builds the property graph `name`. Also returns the units that had to be left at the start, and
-/// the elements of each table if [`graph_rows::update`] can change them.
+/// A property graph that was just built.
+struct New {
+    graph: Arc<VmGraph>,
+    /// The units that had to be left at the start.
+    needed: usize,
+    /// The elements of each table, if [`graph_rows::update`] can change them.
+    elements: Option<Vec<Elements>>,
+    /// Whether it can depend on the date.
+    reads_today: bool,
+}
+
+/// Builds the property graph `name`.
 fn build_one(
     name: &str,
     def: &PropertyGraphDef,
     catalog: &SnapshotCatalog,
     graphs: &GraphRead,
-) -> Result<(Arc<VmGraph>, usize, Option<Vec<Elements>>)> {
+) -> Result<New> {
     // What this gives up on, the engine does from the start with the whole budget, so a build that
     // fails can do up to twice the work of the budget. Which error a statement gets depends on what
     // comes first in the order of the rows, the end of the budget or a bad row. Threads that stop
@@ -1132,14 +1175,18 @@ fn build_one(
     let built = graph_rows::build(def, catalog, graphs.left(), graphs.build_threads());
     if let Some(built) = built.map_err(|Bug| build_bug(name))? {
         if graphs.charge_hit(built.units) {
-            return Ok((built.graph, built.needed, Some(built.tables)));
+            return Ok(New {
+                graph: built.graph,
+                needed: built.needed,
+                elements: Some(built.tables),
+                reads_today: false,
+            });
         }
     }
     if let Some(found) = graph_errors::find(def, catalog, None, graphs.left()) {
         return Err(found.error.to_string().into());
     }
-    let (graph, needed) = build_with_engine(name, def, catalog, graphs)?;
-    Ok((graph, needed, None))
+    build_with_engine(name, def, catalog, graphs)
 }
 
 /// As [`build_one`], with the engine running the query of each element table.
@@ -1148,9 +1195,10 @@ fn build_with_engine(
     def: &PropertyGraphDef,
     catalog: &SnapshotCatalog,
     graphs: &GraphRead,
-) -> Result<(Arc<VmGraph>, usize)> {
+) -> Result<New> {
     let before = graphs.used();
     let mut needed = 0;
+    let mut reads_today = false;
     let charge = |units| graphs.charge_hit(units);
     let mut materializer = Materializer::new(def, &charge);
     let failed = |e: MaterializeError| match e {
@@ -1181,6 +1229,7 @@ fn build_with_engine(
             cannot_read(&why)
         };
         let (compiled, context) = compile(table, catalog).map_err(unreadable)?;
+        reads_today |= compiled.reads_today();
         let mut vm = PartiQLVM::new(compiled, &context).map_err(unreadable)?;
         let shape = vm.shape().clone();
         let columns = Materializer::columns(table);
@@ -1202,7 +1251,12 @@ fn build_with_engine(
     let graph = materializer.finish().map_err(failed)?;
     // This error names an element's position and a type, never its data
     let graph = VmGraph::try_from_owned(graph).map_err(|e| in_graph(name, &e.to_string()))?;
-    Ok((graph, needed.max(graphs.used() - before)))
+    Ok(New {
+        graph,
+        needed: needed.max(graphs.used() - before),
+        elements: None,
+        reads_today,
+    })
 }
 
 #[cfg(test)]
@@ -1949,13 +2003,12 @@ mod tests {
                     &Snapshot::new(db(&session)).unwrap(),
                     &HashSet::from([hash_to_entry_id(name)]),
                     &Arc::new(read),
-                    AllRows::Read,
                 )
                 .unwrap();
             }
             let read = Arc::new(GraphRead::new(budget).with_cache(Arc::clone(cache)));
             let snapshot = Snapshot::new(db(&session)).unwrap();
-            let built = build(&snapshot, &entries, &read, AllRows::Read);
+            let built = build(&snapshot, &entries, &read);
             if built.is_ok() {
                 assert_eq!(cache.hits_and_misses().0, names.len() as u64);
             }
@@ -2004,9 +2057,9 @@ mod tests {
         assert_eq!(lookups(&session), (1, 3));
     }
 
-    /// Each expression that gives a TIME today's date, and each that could, is not kept.
+    /// The graph of each expression that gives a TIME today's date, or could, is kept for that day.
     #[test]
-    fn a_graph_that_reads_the_clock_is_not_kept() {
+    fn a_graph_that_reads_the_clock_is_kept_for_a_day() {
         let (_dir, session) = open();
         let row =
             r#"{'id': 1, 'j': '{"t": "10:00:00", "d": "2024-01-31"}', 'time': TIME '10:00:00'}"#;
@@ -2024,27 +2077,29 @@ mod tests {
                  ((SELECT t.id, {value} AS p FROM t) AS v KEY (id))"
             )
         };
-        // The definition, whether its value has today's date, and whether it is kept
+        // The definition, whether its value has today's date, and whether it is kept for a day only
         let cases = [
-            ("JSON_VALUE(t.j, 'lax $.t.time()' RETURNING TIMESTAMP)", true, false),
-            ("json_value(t.j, 'lax $.t.time()' returning Timestamp)", true, false),
-            ("JSON_VALUE(t.j, 'lax $.t.time()' RETURNING TIMESTAMP WITH TIME ZONE)", true, false),
-            ("JSON_VALUE(t.j, 'lax $x' PASSING t.\"time\" AS x RETURNING TIMESTAMP)", true, false),
+            ("JSON_VALUE(t.j, 'lax $.t.time()' RETURNING TIMESTAMP)", true, true),
+            ("json_value(t.j, 'lax $.t.time()' returning Timestamp)", true, true),
+            ("JSON_VALUE(t.j, 'lax $.t.time()' RETURNING TIMESTAMP WITH TIME ZONE)", true, true),
+            ("JSON_VALUE(t.j, 'lax $x' PASSING t.\"time\" AS x RETURNING TIMESTAMP)", true, true),
             (
                 "JSON_VALUE(t.j, 'lax $.none' RETURNING TIMESTAMP DEFAULT TIME '09:00:00' ON EMPTY)",
                 true,
-                false,
+                true,
             ),
             ("CAST(t.\"time\" AS TIMESTAMP)", false, false),
             ("t.\"time\" < TIMESTAMP '2024-01-31 10:00:00'", false, false),
             ("JSON_VALUE(t.j, 'lax $.t.time().timestamp()')", false, false),
             ("JSON_VALUE(t.j, 'lax $.t.time().timestamp_tz()')", false, false),
-            // these have no clock to read, and neither do comparisons of a TIME in a path
-            ("JSON_VALUE(t.j, 'lax $.t.time()' RETURNING TIME)", false, true),
-            ("JSON_VALUE(t.j, 'lax $.t.time()' RETURNING DATE)", false, true),
-            ("JSON_VALUE(t.j, 'lax $.d.date()' RETURNING DATE)", false, true),
-            ("JSON_EXISTS(t.j, 'lax $.t.time() ? (@ < $.d.date())')", false, true),
-            ("CAST(t.\"time\" AS DATE)", false, true),
+            // this could, but its path gives no TIME
+            ("JSON_VALUE(t.j, 'lax $.t' RETURNING TIMESTAMP)", false, true),
+            // comparisons of a TIME in a path have no clock to read
+            ("JSON_VALUE(t.j, 'lax $.t.time()' RETURNING TIME)", false, false),
+            ("JSON_VALUE(t.j, 'lax $.t.time()' RETURNING DATE)", false, false),
+            ("JSON_VALUE(t.j, 'lax $.d.date()' RETURNING DATE)", false, false),
+            ("JSON_EXISTS(t.j, 'lax $.t.time() ? (@ < $.d.date())')", false, false),
+            ("CAST(t.\"time\" AS DATE)", false, false),
         ];
         let values = "SELECT v.p FROM GRAPH_TABLE (g MATCH (a) COLUMNS (a.p AS p)) AS v";
         let today = || match ClockDate::from(&DateTime::from_system_now_utc()) {
@@ -2052,11 +2107,11 @@ mod tests {
             _ => panic!("the clock has no date"),
         };
         let mut ran = 0;
-        for (value, has_today, kept) in cases {
+        for (value, has_today, for_a_day) in cases {
             for create in [property(&value.replace("t.j", "j")), query(value)] {
                 if let Err(e) = run(&session, &create) {
                     // a path method that the engine does not have yet cannot read a clock
-                    assert!(!has_today && !kept, "{create}: {e}");
+                    assert!(!has_today, "{create}: {e}");
                     continue;
                 }
                 ran += 1;
@@ -2066,16 +2121,25 @@ mod tests {
                 let days = [before, today()];
                 let found = days.iter().any(|day| text.contains(day.as_str()));
                 assert_eq!(found, has_today, "{create}: {text}");
-                let len = session.graphs.graph_cache().len();
-                assert_eq!(len, usize::from(kept), "{create}");
+                let cache = session.graphs.graph_cache();
+                let id = db(&session).id();
+                let mut source = None;
+                let of_today = |built: &BuiltGraph| {
+                    source = Some(built.source.clone());
+                    built.today.is_some()
+                };
+                assert_eq!(cache.has_built(id, "g", of_today), for_a_day, "{create}");
+                // On another day the graph is not found, and the next statement builds it
+                let other_day = cache.get_built(id, "g", &source.unwrap(), ClockDate::NoDate);
+                assert_eq!(other_day.is_err(), for_a_day, "{create}");
+                assert_eq!(cache.len(), usize::from(!for_a_day), "{create}");
                 run(&session, "DROP PROPERTY GRAPH g RESTRICT").unwrap();
             }
         }
         assert!(ran >= 20, "{ran}");
     }
 
-    /// A caller can hold a graph that reads the date until the date changes, though the cache does
-    /// not keep it.
+    /// A caller can hold a graph that reads the date until the date changes.
     #[test]
     fn a_held_graph_that_reads_the_clock_is_right_for_a_day() {
         let (_dir, session) = open();
@@ -2096,7 +2160,6 @@ mod tests {
         // midnight can pass between two of these, but not twice
         let same = |a: &HeldGraph, b: &HeldGraph| Arc::ptr_eq(&a.graph, &b.graph);
         let first = now(None);
-        assert_eq!(session.graphs.graph_cache().len(), 0);
         let second = now(Some(&first));
         assert!(same(&second, &first) || same(&now(Some(&second)), &second));
         let old = HeldGraph {
@@ -2107,6 +2170,10 @@ mod tests {
             }),
             ..second
         };
+        session
+            .graphs
+            .graph_cache()
+            .drop_built(db(&session).id(), "g");
         assert!(!same(&now(Some(&old)), &old));
     }
 
@@ -2374,9 +2441,9 @@ mod tests {
     }
 
     /// The places that can read a clock, by file: a statement that reaches a new one may give
-    /// another graph each time. If this fails, check that [`reads_clock`] is true for every
-    /// definition that reaches the new place, add a case to
-    /// `a_graph_that_reads_the_clock_is_not_kept`, and then change the list.
+    /// another graph each time. If this fails, check that [`CompiledPlan::reads_today`]
+    /// is true for every plan that reaches the new place, add a case to
+    /// `a_graph_that_reads_the_clock_is_kept_for_a_day`, and then change the list.
     #[test]
     fn the_engine_reads_the_clock_in_known_places() {
         // Every crate that a query runs through
@@ -2538,7 +2605,7 @@ mod tests {
         // not `assert_eq`, whose message would be the graph
         assert!(by_rows == on(2) && by_rows == on(8));
         let by_engine = build_with_engine("g", &def, &catalog, &graphs)
-            .map(|(graph, needed)| shown(&graph, graphs.used(), needed));
+            .map(|new| shown(&new.graph, graphs.used(), new.needed));
         (by_rows, by_engine)
     }
 
@@ -2578,7 +2645,9 @@ mod tests {
         let twice = def.vertex_tables[0].clone();
         def.vertex_tables.push(twice);
         assert!(build(&def).is_none());
-        let error = build_with_engine("g", &def, &catalog, &graphs).unwrap_err();
+        let error = build_with_engine("g", &def, &catalog, &graphs)
+            .err()
+            .unwrap();
         assert!(error.to_string().contains("two tables with one alias"));
     }
 

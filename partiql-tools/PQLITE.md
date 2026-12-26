@@ -555,6 +555,9 @@ definition is another one, or if a table that the definition reads, in a subquer
 to since, in this process or another one. The file counts the writes to each table for this. A write
 to any other table keeps the graph.
 
+A definition can read today's date in one way: `JSON_VALUE(... RETURNING TIMESTAMP)` gives it to a
+TIME. The graph of such a definition is built again on the first query of each day, in UTC.
+
 After an `INSERT`, `UPDATE` or `DELETE` in this session, the next query makes the new graph from
 the kept one and the rows that changed. It does not read the other rows again. It builds the graph
 from all rows after a write by another process, if `UPDATE` changed more than half of the rows of the
@@ -584,10 +587,6 @@ These graphs are built for every statement:
   fits only without its indexes, the queries that add them build it again and again. Raise
   `--graph-cache-bytes` to avoid that. The REPL and a script on stdin name such a graph once, with a
   value that keeps it, and again when it has grown a lot or was made again.
-- One whose definition has the word `TIMESTAMP` anywhere: as a type, in `CAST(... AS TIMESTAMP)`,
-  in a literal such as `TIMESTAMP '2024-01-31 10:00:00'`, or in a name or a string. Only
-  `JSON_VALUE(... RETURNING TIMESTAMP)` reads the clock, for the date it gives a TIME, but pqlite
-  looks for the word alone.
 - One whose tables have graph values in the rows it reads.
 
 The first query of a graph waits for the build. The build reads the rows on several threads if each
