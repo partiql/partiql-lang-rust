@@ -660,9 +660,19 @@ fn a_join_past_its_memory_reads_again() {
     };
     // Two nested loops, and then nothing, or two batches
     let runs = 2;
-    assert_eq!(read(DEFAULT_MAX_JOIN_MEMORY), runs * (8 + 2 * 50));
-    for limit in [4_000, 32_000] {
-        assert_eq!(read(limit), runs * (8 + 4 * 50), "{limit}");
+    let (table, batches) = (runs * (8 + 2 * 50), runs * (8 + 4 * 50));
+    let (mut too_small, mut enough) = (4_000, DEFAULT_MAX_JOIN_MEMORY);
+    assert_eq!((read(too_small), read(enough)), (batches, table));
+    // Up to the last byte: how many the table takes depends on the size of a pointer
+    while enough - too_small > 1 {
+        let limit = too_small + (enough - too_small) / 2;
+        match read(limit) {
+            rows if rows == table => enough = limit,
+            rows => {
+                assert_eq!(rows, batches, "{limit}");
+                too_small = limit;
+            }
+        }
     }
 }
 
