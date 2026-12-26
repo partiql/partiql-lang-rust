@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-logical-planner, partiql-eval: in a subquery, a bare name reads a variable of an enclosing query before an attribute of the subquery's rows, as in partiql-vm and PartiQL Kotlin. For the attribute, write `y.e`.
 - pqlite (EXPERIMENTAL): a property graph whose properties are expressions, or whose element tables are queries of one table with `WHERE`, is built on several threads, and a write updates it from the changed rows. Results and `used()` are unchanged ([#1045](https://github.com/partiql/partiql-lang-rust/pull/1045)).
 - pqlite (EXPERIMENTAL): a query that fails on the changed rows of a property graph keeps the graph of before, so the query after the correction is fast. A graph that can read today's date is kept for that day, and an updated graph keeps its index of names ([#1045](https://github.com/partiql/partiql-lang-rust/pull/1045)).
+- partiql-eval, partiql-vm (EXPERIMENTAL): `x IN` a literal list of four or more values finds `x` in an index and no longer compares it with each value. Results are unchanged ([#1046](https://github.com/partiql/partiql-lang-rust/pull/1046)).
 - partiql-vm (EXPERIMENTAL): `FROM t, s WHERE t.a = s.a`, and `FULL JOIN` with an equality in the `ON`, use a hash join, as the other joins do ([#1037](https://github.com/partiql/partiql-lang-rust/pull/1037)).
 - *BREAKING* partiql-eval, partiql-vm (EXPERIMENTAL): a key step on a NULL value, as in `t.a.b` where `t.a` is NULL, is NULL. It was MISSING. A step on the literal NULL and an index step on NULL stay MISSING ([#1042](https://github.com/partiql/partiql-lang-rust/pull/1042)).
 - *BREAKING* partiql-eval, partiql-vm (EXPERIMENTAL): `=` and `<>` with a MISSING operand are NULL. They were MISSING ([#1042](https://github.com/partiql/partiql-lang-rust/pull/1042)).
@@ -378,7 +379,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
-- *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): each key of `GROUP BY t.a, u.a` keeps its own value. They all had the value of the last one. A bare `a` that is the name of several keys is none of them.
+- *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): each key of `GROUP BY t.a, u.a` keeps its own value. They all had the value of the last one. A bare `a` that is the name of several keys is none of them (`AstTransformError::AmbiguousGroupKey` with static resolution).
 - *BREAKING* partiql-vm (EXPERIMENTAL): after `GROUP BY u.b`, a column `t.b` that is no key is an error. It was the value of `u.b`.
 - partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): in `FROM t AS m, k` and in a subquery's `FROM k`, `k` is the attribute `m.k` when there is no table or variable `k`, as in PartiQL Kotlin. It was MISSING, or an error in strict mode.
 - *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): a `SELECT` subquery as a `GROUP BY` key is its single value, not a bag of rows ([#1023](https://github.com/partiql/partiql-lang-rust/pull/1023)).

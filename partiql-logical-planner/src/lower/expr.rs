@@ -57,12 +57,8 @@ impl Lowerer<'_> {
             Expr::In(in_expr) => self.lower_in(&in_expr.node, cx),
             Expr::Case(case) => self.lower_case(&case.node, cx),
             Expr::Struct(tuple) => self.lower_struct(&tuple.node, cx),
-            Expr::Bag(bag) => self
-                .lower_exprs(&bag.node.values, cx)
-                .map(|elements| ValueExpr::BagExpr(BagExpr { elements })),
-            Expr::List(list) => self
-                .lower_exprs(&list.node.values, cx)
-                .map(|elements| ValueExpr::ListExpr(ListExpr { elements })),
+            Expr::Bag(bag) => self.lower_exprs(&bag.node.values, cx).map(bag_expr),
+            Expr::List(list) => self.lower_exprs(&list.node.values, cx).map(list_expr),
             Expr::Path(path) => self.lower_path(&path.node, cx),
             Expr::Call(call) => self.lower_call(&call.node, cx),
             Expr::CallAgg(call) => match self.graph_aggregates.get(&call.id).cloned() {
@@ -900,6 +896,31 @@ fn bin_op_expr(kind: &BinOpKind, lhs: ValueExpr, rhs: ValueExpr) -> Result<Value
         _ => return Err(nyi("Unsupported binary operator")),
     };
     Ok(ValueExpr::BinaryExpr(op, Box::new(lhs), Box::new(rhs)))
+}
+
+fn list_expr(elements: Vec<ValueExpr>) -> ValueExpr {
+    match literals(&elements) {
+        Some(literals) => ValueExpr::Lit(Box::new(logical::Lit::List(literals))),
+        None => ValueExpr::ListExpr(ListExpr { elements }),
+    }
+}
+
+fn bag_expr(elements: Vec<ValueExpr>) -> ValueExpr {
+    match literals(&elements) {
+        Some(literals) => ValueExpr::Lit(Box::new(logical::Lit::Bag(literals))),
+        None => ValueExpr::BagExpr(BagExpr { elements }),
+    }
+}
+
+/// The elements of a list or bag that is a literal except that some of its numbers have a sign, such as `[-1, 2]`: the
+/// parser reads `-1` as an operator and a literal. The negation of the smallest integer is out of range, so it isn't one.
+fn literals(elements: &[ValueExpr]) -> Option<Vec<logical::Lit>> {
+    let min = ValueExpr::Lit(Box::new(logical::Lit::Int64(i64::MIN)));
+    let literal = |element: &ValueExpr| match element {
+        ValueExpr::UnExpr(logical::UnaryOp::Neg, operand) if **operand == min => None,
+        _ => json::literal_of(element),
+    };
+    elements.iter().map(literal).collect()
 }
 
 pub(super) fn lit_to_lit(lit: &Lit) -> Result<logical::Lit> {
