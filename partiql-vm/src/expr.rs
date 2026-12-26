@@ -868,18 +868,38 @@ pub enum Inst {
         join: u16,
         target: u32,
     },
+    /// Jump to the loop over the other side that also keeps its rows, if the kept side's row is the one that fills
+    /// the table of `join`.
+    RowJoinFill {
+        join: u16,
+        target: u32,
+    },
     /// Put the next candidate in its registers, or jump after the last.
     RowJoinNext {
         join: u16,
         target: u32,
     },
-    /// Jump if the loop over the other side of `join` runs to keep its rows, not to join them.
+    /// In the loop over the other side of `join`: jump over the row's key and the `RowJoinPass` if the loop only joins
+    /// the rows. If it joins and keeps them, an error in the key makes it a loop that only joins, from there on.
+    RowJoinKey {
+        join: u16,
+        target: u32,
+    },
+    /// In the loop over the other side of `join`: keep its row if the loop runs for that. Jump if it runs for that
+    /// only, not to join the rows too.
     RowJoinPass {
         join: u16,
         target: u32,
     },
-    /// Keep the other side's row for `join`.
-    RowJoinKeep {
+    /// After the last row of the loop over the other side of `join`: jump unless the loop ran to keep the rows only.
+    RowJoinEnd {
+        join: u16,
+        target: u32,
+    },
+    /// In the nested loop of `join`: evaluate its conditions on the other side's row for its [`Clean`] register.
+    ///
+    /// [`Clean`]: crate::row_join::Clean
+    RowJoinClean {
         join: u16,
     },
     /// Start `batch` again, and the joins that read its rows.
@@ -2303,8 +2323,11 @@ impl Program {
             | Inst::JoinRow { .. }
             | Inst::RowJoinStart { .. }
             | Inst::RowJoinNext { .. }
+            | Inst::RowJoinKey { .. }
             | Inst::RowJoinPass { .. }
-            | Inst::RowJoinKeep { .. }
+            | Inst::RowJoinEnd { .. }
+            | Inst::RowJoinFill { .. }
+            | Inst::RowJoinClean { .. }
             | Inst::BatchReset { .. }
             | Inst::BatchNext { .. }
             | Inst::BatchYield { .. }

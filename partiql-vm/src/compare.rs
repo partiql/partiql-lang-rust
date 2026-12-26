@@ -580,9 +580,17 @@ fn write_key(key: &ValueRef<'_>, state: &mut impl Hasher) {
             b.hash(state);
         }
         ValueRef::I64(_) | ValueRef::F64(_) | ValueRef::Decimal(_) => {
-            state.write_u8(3);
-            let number = Number::of(key).expect("a number");
-            number.canonical().hash(state);
+            match Number::of(key).expect("a number").canonical() {
+                // Without the tag of `Canonical`, as most keys are integers
+                Canonical::Int(n) => {
+                    state.write_u8(3);
+                    state.write_i64(n);
+                }
+                number => {
+                    state.write_u8(16);
+                    number.hash(state);
+                }
+            }
         }
         ValueRef::Str(s) => {
             state.write_u8(4);

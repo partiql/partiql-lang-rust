@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- partiql-vm (EXPERIMENTAL): `FROM t, s WHERE t.a = s.a`, and `FULL JOIN` with an equality in the `ON`, use a hash join, as the other joins do ([#1037](https://github.com/partiql/partiql-lang-rust/pull/1037)).
 - *BREAKING* partiql-eval, partiql-vm (EXPERIMENTAL): a key step on a NULL value, as in `t.a.b` where `t.a` is NULL, is NULL. It was MISSING. A step on the literal NULL and an index step on NULL stay MISSING ([#1042](https://github.com/partiql/partiql-lang-rust/pull/1042)).
 - *BREAKING* partiql-eval, partiql-vm (EXPERIMENTAL): `=` and `<>` with a MISSING operand are NULL. They were MISSING ([#1042](https://github.com/partiql/partiql-lang-rust/pull/1042)).
 - *BREAKING* partiql-value, partiql-eval, partiql-vm (EXPERIMENTAL): `<`, `<=`, `>` and `>=` of two collections or tuples, `||` with an operand that is no string, and `x IN y` where `y` is no collection are MISSING, or an error in strict mode. `Comparable` and `NullableOrd` follow this ([#1042](https://github.com/partiql/partiql-lang-rust/pull/1042)).

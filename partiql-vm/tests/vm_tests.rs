@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::sync::Arc;
 
 // The `CAST` cases the legacy evaluator runs too.
@@ -71,6 +72,11 @@ enum SlotMapping {
     },
 }
 
+thread_local! {
+    /// How many rows the sources of this thread have given.
+    static ROWS_READ: Cell<usize> = const { Cell::new(0) };
+}
+
 struct InMemorySource {
     rows: Vec<Value>,
     cursor: usize,
@@ -111,6 +117,7 @@ impl DataSource for InMemorySource {
         }
         let row = &self.rows[self.cursor];
         self.cursor += 1;
+        ROWS_READ.set(ROWS_READ.get() + 1);
         if matches!(row, Value::Null) {
             writer.mark_null_row();
         }
