@@ -2,7 +2,7 @@
 //! the subquery of an `EXISTS` never reaches, a COALESCE around that of an `IN`, and two NOTs around the ON of
 //! a join prevent one.
 
-use super::{parse_ion, read_rows, start_vm};
+use super::{parse_ion, read_rows, start_vm, ROWS_READ};
 use partiql_value::Value;
 use partiql_vm::{EvaluationMode, ExecutionContext, PartiQLVM, DEFAULT_MAX_JOIN_MEMORY};
 
@@ -62,8 +62,12 @@ impl Settings {
     }
 }
 
+fn joins(plan: &str) -> usize {
+    plan.matches("JoinProbe").count() + plan.matches("RowJoinStart").count()
+}
+
 fn is_join(plan: &str) -> bool {
-    plan.contains("JoinProbe") || plan.contains("RowJoinStart")
+    joins(plan) > 0
 }
 
 fn outcome(query: &str, vm: &mut PartiQLVM) -> Outcome {
@@ -198,7 +202,7 @@ const QUERIES: &[&str] = &[
     "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r WHERE r.k = t.k<end>) ORDER BY t.v, t.id DESC",
     "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r WHERE r.k = t.k<end>) LIMIT 3 OFFSET 1",
     // What the inner rows come from
-    "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r, s WHERE r.v = s.v AND r.k = t.k<end>)",
+    "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r, s WHERE <on>r.v = s.v AND r.k = t.k<no><end>)",
     "SELECT VALUE t.id FROM t WHERE EXISTS (SELECT 1 FROM r, r.arr AS a WHERE a.k = t.k<end>)",
     "SELECT VALUE t.id FROM t WHERE NOT EXISTS (SELECT 1 FROM r LEFT JOIN s ON <on>r.id = s.id<no> WHERE s.k = t.k<end>)",
     "SELECT VALUE t.id FROM t WHERE EXISTS \
@@ -254,6 +258,15 @@ const FROM_QUERIES: &[&str] = &[
     "SELECT VALUE [t.id, r.id] FROM t INNER JOIN r ON <on>r.k = t.k<no>",
     "SELECT * FROM t LEFT JOIN r ON <on>t.k = r.k<no>",
     "SELECT VALUE [t, r] FROM t LEFT JOIN r ON <on>t.v = r.v<no>",
+    "SELECT VALUE [t.id, r.id] FROM t FULL JOIN r ON <on>t.k = r.k<no>",
+    "SELECT * FROM t FULL JOIN r ON <on>r.v = t.v<no>",
+    "SELECT VALUE [t.id, r.id] FROM t FULL JOIN r ON <on>r.v > 1 AND t.id > 2 AND t.k = r.k AND r.id > t.v<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t FULL JOIN r ON <on>t.k = r.k<no> FULL JOIN s ON <on>s.v = r.v<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t LEFT JOIN (r FULL JOIN s ON <on>r.v = s.v<no>) ON <on>t.k = r.k<no>",
+    "SELECT VALUE [t.id, r.id] FROM t FULL JOIN r ON <on>t.k = r.k AND 1 / (r.id - t.id) < 9<no>",
+    "SELECT VALUE [t.id, a.k, r.id] FROM t, t.arr AS a FULL JOIN r ON <on>r.k = a.k<no>",
+    "SELECT VALUE [t.id, (SELECT VALUE [r.id, s.id] FROM r FULL JOIN s ON <on>r.v = s.v AND s.id < t.v<no>)] FROM t",
+    "SELECT VALUE [t.id, (SELECT VALUE [r.id, s.id] FROM r FULL JOIN s ON <on>r.v = s.v + t.v<no>)] FROM t",
     // Other conditions, before and after the key
     "SELECT VALUE [t.id, r.id] FROM t LEFT JOIN r ON <on>t.k = r.k AND r.id > t.v<no>",
     "SELECT VALUE [t.id, r.id] FROM t JOIN r ON <on>t.k = r.k AND r.id > t.v AND t.id < 9<no>",
@@ -266,7 +279,7 @@ const FROM_QUERIES: &[&str] = &[
     "SELECT VALUE [t.id, r.id, s.id] FROM t LEFT JOIN r ON <on>t.k = r.k<no> JOIN s ON <on>s.v = t.v<no> LIMIT 40",
     "SELECT VALUE [t.id, r.id, s.id] FROM t LEFT JOIN (r JOIN s ON <on>r.v = s.v<no>) ON <on>t.k = r.k<no>",
     "SELECT VALUE [t.id, r.id, s.id] FROM t RIGHT JOIN r ON <on>t.k = r.k<no> RIGHT JOIN s ON <on>s.v = r.v AND s.id > t.v<no>",
-    "SELECT VALUE [t.id, r.id, s.id] FROM (t LEFT JOIN r ON <on>t.k = r.k<no>) FULL JOIN s ON s.v = r.v",
+    "SELECT VALUE [t.id, r.id, s.id] FROM (t LEFT JOIN r ON <on>t.k = r.k<no>) FULL JOIN s ON <on>s.v = r.v<no>",
     "SELECT VALUE [t.id, r.id, a.k] FROM t LEFT JOIN r ON <on>t.k = r.k<no>, r.arr AS a",
     "SELECT VALUE [t.id, a.k, i, r.id] FROM t, t.arr AS a AT i LEFT JOIN r ON <on>r.k = a.k<no>",
     "SELECT VALUE [t.id, x.v, x.n] FROM t LEFT JOIN (SELECT r.v AS v, COUNT(*) AS n FROM r GROUP BY r.v) AS x \
@@ -276,7 +289,31 @@ const FROM_QUERIES: &[&str] = &[
     "SELECT VALUE [t.id, r.id] FROM t LEFT JOIN r ON <on>t.k = r.k<no> ORDER BY t.v, r.v, t.id, r.id",
     "SELECT VALUE [t.id, r.id] FROM t LEFT JOIN r ON <on>t.k = r.k<no> \
      WHERE NOT EXISTS (SELECT 1 FROM s WHERE s.k = r.k<end>)",
+    // The equality is in the WHERE (a FROM source `r.arr` reads the table `r`, not the row)
+    "SELECT VALUE [t.id, r.id] FROM t, r WHERE <on>t.k = r.k<no>",
+    "SELECT * FROM t, r WHERE <on>r.v = t.v AND r.k > 1<no>",
+    "SELECT VALUE [t.id, r.id] FROM t CROSS JOIN r WHERE <on>r.v > 1 AND t.id > 2 AND t.k = r.k AND r.id > t.v<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t, r, s WHERE <on>t.k = r.k AND r.v = s.v<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t, r, s WHERE <on>r.v = s.v AND t.k = r.k<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t, r, s WHERE <on>r.k > 1 AND t.k = r.k AND r.v = s.v<no>",
+    // The conditions are in another order than the sources, and some give MISSING or NULL
+    "SELECT VALUE [t.id, r.id, s.id] FROM t, r, s WHERE <on>r.k = s.k AND t.v = r.v<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t, r, s WHERE <on>r.k <> s.k AND t.k = r.k<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t, r, s WHERE <on>s.k = 1 AND t.v = r.v AND r.k = s.k<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t, r, s WHERE <on>t.k <> r.k AND t.v = r.v AND r.k = s.k<no>",
+    "SELECT VALUE [t.id, r.id, s.id, x.id] FROM t, r, s, r AS x WHERE <on>s.v = x.v AND r.k = s.k AND t.k = r.k<no>",
+    "SELECT VALUE [t.id, r.id, s.id, x.id] FROM t, r, s, r AS x WHERE <on>r.k = s.k AND s.v = x.v AND t.k = r.k<no>",
+    "SELECT VALUE [t.id, r.id] FROM t LEFT JOIN r ON <on>t.id <> r.id AND t.k = r.k<no>",
+    "SELECT VALUE [t.id, r.id] FROM t FULL JOIN r ON <on>t.k <> r.id AND t.v = r.v<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t, r, s WHERE <on>t.k > 1 AND t.id = r.id AND r.v = s.v<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t, r, s WHERE <on>t.k = r.k AND r.v = s.v AND t.id + s.id < 20<no> LIMIT 9",
+    "SELECT VALUE [t.id, r.id, a.k] FROM t, r, r.arr AS a WHERE <on>t.k = r.k AND a.k = t.k<no>",
+    "SELECT VALUE [o.id, a.k, r.id] FROM t AS o, o.arr AS a, r WHERE <on>r.k = a.k<no>",
+    "SELECT VALUE [t.id, r.id, s.id] FROM t, r LEFT JOIN s ON <on>s.v = r.v<no> WHERE <on>t.k = r.k<no>",
+    "SELECT r.v AS v, COUNT(*) AS n FROM t, r WHERE <on>t.k = r.k AND t.v = 1<no> GROUP BY r.v",
+    "SELECT VALUE [t.id, r.id] FROM t, r WHERE <on>t.k = r.k AND EXISTS (SELECT 1 FROM s WHERE s.v = r.v<end>)<no>",
     // In a subquery, which starts it again
+    "SELECT VALUE [t.id, (SELECT VALUE [r.id, s.id] FROM r, s WHERE <on>r.v = s.v AND s.id < t.v<no>)] FROM t",
     "SELECT VALUE [t.id, (SELECT VALUE [r.id, s.id] FROM r LEFT JOIN s ON <on>r.v = s.v AND s.id < t.v<no>)] FROM t",
 ];
 
@@ -308,6 +345,7 @@ fn several_batches_are_the_same() {
     for query in queries
         .iter()
         .chain([&IN_QUERIES[2], &IN_QUERIES[8], &FROM_QUERIES[0]])
+        .chain([&"SELECT VALUE [t.id, r.id, s.id] FROM t, r, r AS s WHERE <on>t.k = r.k AND r.v = s.v<no>"])
     {
         assert_same(query, &tables[..]);
     }
@@ -318,7 +356,8 @@ fn several_batches_are_the_same() {
 fn errors_are_the_same() {
     let t = "$bag::[{id: 1, k: 2}, {id: 2, k: 1}, {id: 3, k: \"a\"}, {id: 4}, {id: 5, k: 3}]";
     let r = "$bag::[{k: 1, v: 1}, {k: 2, v: 1}, {k: 3, v: 0}]";
-    let tables = [("t", t), ("r", r), ("none", "$bag::[]")];
+    let u = "$bag::[{id: 1}, {id: 2}, {id: 3}, {id: 4}, {id: 5}, {id: 6}, {id: 7}, {id: 8}]";
+    let tables = [("t", t), ("r", r), ("u", u), ("none", "$bag::[]")];
     let mut failed = 0;
     for query in [
         // The inner key, another condition or the SELECT list fails on some inner row
@@ -358,6 +397,42 @@ fn errors_are_the_same() {
          AND 1 / r.v = 1<no>",
         "SELECT VALUE [t.id, r.k] FROM t LEFT JOIN r ON <on>CASE WHEN r.v = 0 THEN JSON('1') ELSE r.k END = t.id<no>",
         "SELECT VALUE [t.id, 1 / r.v] FROM t LEFT JOIN r ON <on>r.k = t.id<no>",
+        // A FULL JOIN reads each side again for the right rows
+        "SELECT VALUE [t.id, r.k] FROM none AS t FULL JOIN r ON <on>1 / r.v = 1 AND r.k = t.id<no>",
+        "SELECT VALUE [t.id, r.k] FROM none AS t FULL JOIN r ON <on>1 / r.v = t.id<no>",
+        "SELECT VALUE [t.id, r.k] FROM t FULL JOIN none AS r ON <on>4 / (t.id - 3) < 100 AND r.k = t.id<no>",
+        "SELECT VALUE [t.id, r.k] FROM t FULL JOIN r ON <on>1 / r.v = 1 AND r.k = t.id<no>",
+        "SELECT VALUE [t.id, r.k] FROM t FULL JOIN r ON <on>4 / (t.id - 3) < 100 AND r.k = t.id<no>",
+        "SELECT VALUE [t.id, r.k] FROM t FULL JOIN r ON <on>r.k = t.id AND 1 / r.v = 1<no>",
+        // The equality is in the WHERE
+        "SELECT VALUE [t.id, r.k] FROM t, r WHERE <on>r.k = t.id AND 1 / r.v = 1<no>",
+        "SELECT VALUE [t.id, r.k] FROM t, r WHERE <on>1 / r.v = 1 AND r.k = t.id<no>",
+        "SELECT VALUE [t.id, r.k] FROM t, r WHERE <on>r.k = 4 / (t.id - 3)<no>",
+        "SELECT VALUE [t.id, r.k, s.k] FROM t, r, r AS s WHERE <on>r.k = t.id AND 1 / s.v = 1<no>",
+        "SELECT VALUE [t.id, r.k, s.k] FROM t, r, r AS s WHERE <on>r.k = t.id AND s.k = 6 / r.v<no>",
+        // A later join leaves out the row for which a condition fails, which an earlier join evaluates
+        "SELECT VALUE t.id FROM t, r, r AS s WHERE <on>4 / (t.id - 3) < 100 AND r.k = t.id AND s.k = r.k + 100<no>",
+        "SELECT VALUE t.id FROM t, r, r AS s WHERE <on>1 / r.v = 1 AND r.k = t.id AND s.k = r.k + 100<no>",
+        "SELECT VALUE t.id FROM t, r, r AS s, r AS x WHERE <on>6 / (s.k + 1) > 0 AND r.v = s.v \
+         AND 4 / (t.id - 3) < 100 AND r.k = t.id AND x.k = s.k + 100<no>",
+        // The equality in front fails for a row of the last source, but not for the rows of `u` before the table
+        "SELECT VALUE u.id FROM u, r, r AS s WHERE <on>u.id > 2 AND r.k = CASE WHEN s.k = 3 THEN JSON('1') \
+         ELSE s.k END AND r.k = u.id + 100<no>",
+        // Only the second row of `u`, which fills the table, raises an error: for an own condition, and one of a later source
+        "SELECT VALUE u.id FROM u, r WHERE <on>1 / (u.id - 2) < 5 AND CASE WHEN r.k > 0 THEN NULL ELSE r.k END = u.id<no>",
+        "SELECT VALUE u.id FROM u, r, r AS s WHERE <on>u.id = 2 AND 1 / s.v = 1 AND r.k = u.id + 100<no>",
+        // No row of the last source, so nothing evaluates the WHERE
+        "SELECT VALUE [t.id, r.k] FROM t, r, none AS s WHERE <on>t.k + 1 = r.k<no>",
+        "SELECT VALUE [t.id, r.k] FROM t, r, none AS s WHERE <on>1 / r.v = 1 AND r.k = t.id<no>",
+        "SELECT VALUE [t.id, r.k] FROM t, r, none AS s WHERE <on>4 / (t.id - 3) < 100 AND r.k = t.id<no>",
+        // No pair of the first two sources is left, and strict mode refuses what reads the last one
+        "SELECT VALUE [t.id, i] FROM t, r, t AS s AT i WHERE <on>r.k = t.id + 100<no>",
+        "SELECT VALUE [t.id, s.absent] FROM t, r, r AS s WHERE <on>r.k = t.id + 100<no>",
+        "SELECT VALUE [t.id, s.k] FROM t, r, r AS s WHERE <on>r.k = t.id + 100 AND s.absent = 1<no>",
+        "SELECT VALUE [t.absent, s.k] FROM t, r, r AS s WHERE <on>r.k = t.id + 100<no>",
+        "SELECT VALUE [r.absent, s.k] FROM t, r, r AS s WHERE <on>r.k = t.id + 100<no>",
+        "SELECT VALUE [t.absent, r.k] FROM t, r WHERE <on>r.k = t.id + 100<no>",
+        "SELECT VALUE [t.id, r.absent] FROM t, r WHERE <on>r.k = t.id + 100<no>",
         // The same with an `IN`, whose sides fail too
         "SELECT VALUE t.id FROM t WHERE t.k IN <in>(SELECT VALUE 1 / r.v FROM r WHERE r.k = t.id)<ni>",
         "SELECT VALUE t.id FROM t WHERE t.k IN <in>(SELECT VALUE r.k FROM r WHERE 1 / r.v = t.id)<ni>",
@@ -382,6 +457,223 @@ fn errors_are_the_same() {
         failed >= 10,
         "only {failed} runs failed, so little was tested"
     );
+}
+
+/// A join reads rows ahead, of which only some raised an error in an earlier join.
+#[test]
+fn a_row_read_ahead_keeps_its_error() {
+    let ids = |n: i64| {
+        (1..=n)
+            .map(|id| format!("{{id: {id}}}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let (t, r) = (format!("[{}]", ids(12)), format!("[{}]", ids(1)));
+    for id in 1..=12 {
+        let query = format!(
+            "SELECT VALUE t.id FROM t, r, r AS s WHERE <on>4 / (t.id - {id}) < 100 AND r.id = t.id - t.id + 1 \
+             AND s.id = r.id + 100<no>"
+        );
+        for outcome in assert_same(&query, &[("t", &t), ("r", &r)]) {
+            assert!(outcome.error.is_some(), "{outcome:?}");
+        }
+    }
+}
+
+/// The conditions of a WHERE in any order, of which some raise an error, or give NULL or MISSING, for some rows.
+#[test]
+fn conditions_in_any_order_are_the_same() {
+    const SOURCES: usize = 4;
+    const ROUNDS: usize = 400;
+    let mut rng = Rng(23);
+    let (mut joined, mut failed, mut gave_rows) = ([0; SOURCES], 0, 0);
+    for round in 0..ROUNDS {
+        // One odd value in a few of the tables: JSON does not compare, and strict mode refuses an absent field
+        let tables: Vec<String> = (0..SOURCES)
+            .map(|_| {
+                let size = 5 + rng.below(4);
+                let odd = rng.below(3 * size);
+                let row = |id: usize, rng: &mut Rng| {
+                    let key = match (id == odd, rng.below(4)) {
+                        (true, 0) => "JSON('1')",
+                        (true, 1) => "NULL",
+                        (true, 2) => "MISSING",
+                        (true, _) => "'a'",
+                        (_, i) => ["1", "2", "3", "2.0"][i],
+                    };
+                    let d = if id + 1 == odd { 0 } else { 1 + rng.below(3) };
+                    format!("{{'id': {id}, 'k': {key}, 'd': {d}}}")
+                };
+                let rows: Vec<_> = (0..size).map(|id| row(id, &mut rng)).collect();
+                format!("<<{}>>", rows.join(", "))
+            })
+            .collect();
+        let count = 2 + rng.below(SOURCES - 1);
+        let mut conditions: Vec<String> = (1..count)
+            .map(|i| format!("s{}.k = s{i}.k", rng.below(i)))
+            .collect();
+        for _ in 0..rng.below(4) {
+            let (i, j) = (rng.below(count), rng.below(count));
+            let condition = match rng.below(6) {
+                0 => format!("6 / s{i}.d > 1"),
+                1 => format!("s{i}.k <> s{j}.id"),
+                2 => format!("s{i}.d <= s{j}.k"),
+                3 => format!("s{i}.d = 6 / s{j}.d"),
+                4 => format!("s{i}.k < 3"),
+                _ => format!("s{i}.d + s{j}.d < 6"),
+            };
+            conditions.insert(rng.below(conditions.len() + 1), condition);
+        }
+        for i in (1..conditions.len()).rev() {
+            conditions.swap(i, rng.below(i + 1));
+        }
+        let from: Vec<_> = (0..count)
+            .map(|i| format!("{} AS s{i}", tables[i]))
+            .collect();
+        let ids: Vec<_> = (0..count).map(|i| format!("s{i}.id")).collect();
+        let query = format!(
+            "SELECT VALUE [{}] FROM {} WHERE <on>{}<no>",
+            ids.join(", "),
+            from.join(", "),
+            conditions.join(" AND "),
+        );
+        for mode in MODES {
+            let (expected, _, is_join) = run(&unjoined(&query), &[], &Settings::new(mode, 1));
+            assert!(!is_join);
+            // The same with a LIMIT that ends it at some row, or before its error
+            let limited = format!("{query} LIMIT {}", 1 + rng.below(expected.rows.len() + 1));
+            let plain = run(&unjoined(&limited), &[], &Settings::new(mode, 1)).0;
+            for limit in [DEFAULT_MAX_JOIN_MEMORY, 1_000, 1] {
+                let (actual, ..) = run(&self::joined(&limited), &[], &Settings::new(mode, limit));
+                assert_eq!(actual, plain, "round {round}, {mode:?}, {limit}: {limited}");
+            }
+            failed += usize::from(expected.error.is_some());
+            gave_rows += usize::from(expected.rows.len() > 1);
+            let (_, plan) = start_vm(&self::joined(&query), &[], mode, ExecutionContext::new());
+            joined[joins(&plan)] += 1;
+            for limit in [DEFAULT_MAX_JOIN_MEMORY, 1_000, 1] {
+                let (actual, ..) = run(&self::joined(&query), &[], &Settings::new(mode, limit));
+                assert_eq!(
+                    actual, expected,
+                    "round {round}, {mode:?}, {limit}: {query}"
+                );
+            }
+        }
+    }
+    assert!(joined.iter().all(|&n| n > ROUNDS / 10), "{joined:?}");
+    assert!(
+        failed > ROUNDS / 5 && gave_rows > ROUNDS / 5,
+        "{failed} failed, {gave_rows} gave rows"
+    );
+}
+
+/// A join that stops early, at any of its rows, gives the same, and reads no row twice before a nested loop would.
+#[test]
+fn a_join_that_stops_early_is_the_same() {
+    /// The rows of the kept side that a join reads ahead, of each of the two sides that a FULL JOIN keeps.
+    const AHEAD: usize = 2 * 5;
+    let rows = |n: usize, key: fn(usize) -> &'static str| {
+        let rows: Vec<_> = (0..n)
+            .map(|id| format!("{{id: {id}, k: {}}}", key(id)))
+            .collect();
+        format!("[{}]", rows.join(", "))
+    };
+    /// About how many LIMITs each query gets.
+    const LIMITED: usize = 30;
+    const KEPT: usize = 8;
+    const OTHER: usize = 9;
+    let t = rows(KEPT, |id| ["1", "1", "2", "null", "5"][id % 5]);
+    let r = rows(OTHER, |id| ["1", "2", "1", "3"][id % 4]);
+    let o = rows(KEPT * OTHER, |_| "1");
+    let tables = [("t", &*t), ("r", &*r), ("o", &*o)];
+    for from in [
+        "FROM t, r WHERE <on>t.k = r.k<no>",
+        "FROM t, r WHERE <on>t.k = r.k AND r.id >= 0<no>",
+        "FROM t, r, r AS s WHERE <on>r.id <> s.k AND t.k = r.k<no>",
+        "FROM t, r, r AS s WHERE <on>r.k = s.k AND t.k = r.k<no>",
+        "FROM t JOIN r ON <on>t.k = r.k<no>",
+        "FROM t LEFT JOIN r ON <on>t.k = r.k<no>",
+        "FROM r RIGHT JOIN t ON <on>t.k = r.k<no>",
+        "FROM t FULL JOIN r ON <on>t.k = r.k<no>",
+        "FROM t LEFT JOIN (r JOIN r AS s ON <on>r.k = s.k<no>) ON <on>t.k = r.k<no>",
+    ] {
+        let query = format!("SELECT VALUE [t.id, r.id] {from}");
+        let read = |query: &str| {
+            let before = ROWS_READ.get();
+            run(
+                query,
+                &tables,
+                &Settings::new(MODES[0], DEFAULT_MAX_JOIN_MEMORY),
+            );
+            // `run` runs it twice
+            (ROWS_READ.get() - before) / 2
+        };
+        let all = assert_same(&query, &tables)[0].rows.len();
+        assert!(all > 2 * OTHER, "{all}");
+        assert!(read(&joined(&query)) < read(&unjoined(&query)), "{query}");
+        for limit in (1..=all).step_by(1 + all / LIMITED) {
+            let query = format!("{query} LIMIT {limit}");
+            assert_same(&query, &tables);
+            let (now, nested) = (read(&joined(&query)), read(&unjoined(&query)));
+            // The second half of a FULL JOIN reads `t` at most once more
+            let more = if from.contains("FULL") { KEPT } else { 0 };
+            assert!(
+                now <= nested + AHEAD + more,
+                "{now} rows, a nested loop {nested}: {query}"
+            );
+        }
+        // One that starts again after it stopped early
+        let (from, and) = match from.contains("WHERE") {
+            true => (
+                from.replace(NO, ""),
+                format!(" AND t.id * {OTHER} + r.id > o.id<no>"),
+            ),
+            false => (
+                from.to_string(),
+                format!(" WHERE t.id * {OTHER} + r.id > o.id"),
+            ),
+        };
+        for query in [
+            format!("SELECT VALUE o.id FROM o WHERE EXISTS (SELECT 1 {from}{and}<end>)"),
+            format!("SELECT VALUE (SELECT VALUE [t.id, r.id] {from}{and} LIMIT {OTHER}) FROM o"),
+        ] {
+            assert_same(&query, &tables);
+        }
+    }
+}
+
+/// The rows that a join keeps count towards its memory limit, and so do their keys. Past it, the join reads the
+/// other side again, for a batch of rows.
+#[test]
+fn a_join_past_its_memory_reads_again() {
+    let rows = |n: usize| {
+        let rows: Vec<_> = (0..n).map(|id| format!("{{id: {id}, k: {id}}}")).collect();
+        format!("[{}]", rows.join(", "))
+    };
+    let (t, r) = (rows(8), rows(50));
+    let tables = [("t", &*t), ("r", &*r)];
+    let query = joined("SELECT VALUE [t.id, r.id] FROM t JOIN r ON <on>t.k = r.k<no>");
+    let read = |limit| {
+        let before = ROWS_READ.get();
+        run(&query, &tables, &Settings::new(MODES[0], limit));
+        ROWS_READ.get() - before
+    };
+    // Two nested loops, and then nothing, or two batches
+    let runs = 2;
+    let (table, batches) = (runs * (8 + 2 * 50), runs * (8 + 4 * 50));
+    let (mut too_small, mut enough) = (4_000, DEFAULT_MAX_JOIN_MEMORY);
+    assert_eq!((read(too_small), read(enough)), (batches, table));
+    // Up to the last byte: how many the table takes depends on the size of a pointer
+    while enough - too_small > 1 {
+        let limit = too_small + (enough - too_small) / 2;
+        match read(limit) {
+            rows if rows == table => enough = limit,
+            rows => {
+                assert_eq!(rows, batches, "{limit}");
+                too_small = limit;
+            }
+        }
+    }
 }
 
 /// The conditions after the keys fail on an inner row that a run for a batch of outer rows need not read to
@@ -438,7 +730,7 @@ fn the_plan_has_a_join_only_where_it_can_be_one() {
         ("t", "$bag::[{k: 1, v: 1}]"),
         ("r", "$bag::[{k: 1, v: true}]"),
     ];
-    let joins = |query: &str, mode| run(query, &tables, &Settings::new(mode, 1)).2;
+    let has_join = |query: &str, mode| run(query, &tables, &Settings::new(mode, 1)).2;
     for query in [
         // No equality, or none between the two rows
         "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM r)",
@@ -464,7 +756,7 @@ fn the_plan_has_a_join_only_where_it_can_be_one() {
         "SELECT 1 FROM t WHERE t.k IN (SELECT VALUE r.k FROM r WHERE r.k < t.k)",
         "SELECT 1 FROM t WHERE t.k IN (SELECT VALUE r.k + t.v FROM r WHERE r.k = t.k)",
         "SELECT 1 FROM t WHERE COLL_COUNT(SELECT VALUE 1 FROM r) IN (SELECT VALUE r.k FROM r)",
-        // In a FROM clause: no equality of the two sides, one side that reads the other, and FULL JOIN
+        // In a FROM clause: no equality of the two sides, and one side that reads the other
         "SELECT 1 FROM t LEFT JOIN r ON r.k < t.k",
         "SELECT 1 FROM t LEFT JOIN r ON r.k = 1",
         "SELECT 1 FROM t LEFT JOIN r ON r.k + t.k = t.v AND r.k = t.k",
@@ -472,16 +764,55 @@ fn the_plan_has_a_join_only_where_it_can_be_one() {
         "SELECT 1 FROM t LEFT JOIN r ON r.k = t.k OR r.k = 2",
         "SELECT 1 FROM t AS o LEFT JOIN (SELECT r.k AS k FROM r WHERE r.v = o.v) AS x ON x.k = o.k",
         "SELECT 1 FROM t AS o INNER JOIN o.arr AS x ON x.k = o.k",
-        "SELECT 1 FROM t FULL JOIN r ON r.k = t.k",
+        // In a WHERE: the row of a later source is read first, or not at all if no pair is left
+        "SELECT 1 FROM t, r WHERE r.k < t.k",
+        "SELECT 1 FROM t, r WHERE r.k = 1 AND t.k = 1",
+        // What a condition computes from two sources can fail for a pair that a key behind it would leave out
+        "SELECT 1 FROM t, r, t AS x WHERE x.k + r.k = 2 AND r.k = t.k AND x.k = r.k",
+        "SELECT 1 FROM t, r, <<1 / 0>> AS x WHERE r.k = t.k",
+        "SELECT 1 FROM t AS o, r AS i, o.arr AS x WHERE i.k = o.k",
+        "SELECT 1 FROM t AS o, o.arr AS x WHERE x.k = o.k",
+        "SELECT 1 FROM t FULL JOIN r ON r.k < t.k WHERE r.k = t.k",
         // An ON has no rows to keep for its subqueries
         "SELECT 1 FROM t LEFT JOIN r ON EXISTS (SELECT 1 FROM r AS x WHERE x.k = t.k)",
     ] {
-        assert!(!joins(query, EvaluationMode::Permissive), "`{query}`");
+        assert!(!has_join(query, EvaluationMode::Permissive), "`{query}`");
+    }
+    for (query, expected) in [
+        ("SELECT 1 FROM t, r WHERE r.k = t.k", 1),
+        (
+            "SELECT 1 FROM t, r, t AS x WHERE r.k = t.k AND x.k < t.k",
+            1,
+        ),
+        (
+            "SELECT 1 FROM t, r, t AS x WHERE r.k = t.k AND x.k = r.k",
+            2,
+        ),
+        (
+            "SELECT 1 FROM t, r, <<1, 2>> AS x WHERE r.k = t.k AND x = r.k",
+            2,
+        ),
+        ("SELECT 1 FROM t, r, <<1 / 0>> AS x WHERE x = t.k", 1),
+        // The conditions may be in another order than the sources
+        (
+            "SELECT 1 FROM t, r, t AS x WHERE x.k = r.k AND r.k = t.k",
+            2,
+        ),
+        (
+            "SELECT 1 FROM t, r, t AS x WHERE x.k < 5 AND x.k < r.k AND r.k = t.k",
+            1,
+        ),
+        // Each pass over a FULL JOIN is one
+        ("SELECT 1 FROM t FULL JOIN r ON r.k = t.k", 2),
+    ] {
+        let context = ExecutionContext::new();
+        let (_, plan) = start_vm(query, &tables, EvaluationMode::Permissive, context);
+        assert_eq!(joins(&plan), expected, "`{query}`");
     }
     // A condition that may be no boolean is an error in an AND, in strict mode
     let query = "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM r WHERE r.k = t.k AND r.v)";
-    assert!(joins(query, EvaluationMode::Permissive));
-    assert!(!joins(query, EvaluationMode::Strict));
+    assert!(has_join(query, EvaluationMode::Permissive));
+    assert!(!has_join(query, EvaluationMode::Strict));
 }
 
 /// A chain of `n` nodes, each with a number as its key and its name.
@@ -577,7 +908,7 @@ fn a_graph_match_inside_gives_the_same() {
 /// A graph of 9 nodes and 30 edges, some parallel, some from a node to itself and some undirected. Of
 /// its elements one in `odd` has no `k`, one that is NULL, or a string.
 fn random_graph(rng: &mut Rng, odd: usize) -> String {
-    let mut payload = |rng: &mut Rng| match rng.below(odd) {
+    let payload = |rng: &mut Rng| match rng.below(odd) {
         0 => ["", ", payload: {k: null}", ", payload: {k: \"a\"}"][rng.below(3)].to_string(),
         _ => format!(", payload: {{k: {}, j: {}}}", rng.below(6), rng.below(3)),
     };

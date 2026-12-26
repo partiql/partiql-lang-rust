@@ -425,8 +425,8 @@ impl ExecutionContext {
     /// The same context, with `bytes` as the most memory that the hash joins of one query may use to keep rows and
     /// keys (EXPERIMENTAL). A query past it still gives the same result, but reads the inner side of a join once per
     /// batch of outer rows. It reads a batch, of 1,024 rows at first and then more, before it returns any of its rows.
-    /// If the matches of a batch don't fit, a join of a FROM clause takes half as many rows, down to one, whose matches
-    /// it then does not keep. Under any limit, such a join reads up to 4 rows of its outer side ahead.
+    /// If the matches of a batch don't fit, a join of a FROM clause takes half as many rows. One row whose matches
+    /// still don't fit is joined by a nested loop. Under any limit, such a join reads up to 4 rows of its outer side ahead.
     /// The limit is split evenly between the tables and batches of the query's joins. It counts an estimate of what
     /// each row and key takes, not what the allocator holds. The default is [`DEFAULT_MAX_JOIN_MEMORY`].
     pub fn with_max_join_memory(mut self, bytes: usize) -> Self {

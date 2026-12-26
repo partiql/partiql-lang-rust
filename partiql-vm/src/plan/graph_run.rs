@@ -105,7 +105,7 @@ impl QueryIterator<'_> {
         let ip = self.vm.ip;
         let floors = self.vm.scratch_floors.len();
         self.vm.ip = routine.entry as usize;
-        let exit = self.dispatch(regs, true);
+        let exit = self.dispatch_nested(regs);
         self.vm.ip = ip;
         let error = match exit {
             Some(Ok(Exit::Yield)) => return Ok(regs[routine.result as usize]),
