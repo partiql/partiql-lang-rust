@@ -108,6 +108,8 @@ fn a_reference_finds_every_spelling_of_its_variable() {
                     let expected = if name == first { 2 } else { 1 };
                     assert_eq!(matches(&pattern), Ok(expected), "{pattern}");
                 }
+                // Left out: `(x) -> (x) WHERE "X".id = 1`. No spelling is `"X"`, so nothing declares
+                // the name, and the engines do not treat such a name alike in any query (#1042).
             }
         }
     }

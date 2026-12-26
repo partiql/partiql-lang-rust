@@ -119,6 +119,8 @@ pub(super) struct Scope<'p> {
     bindings: Vec<Binding>,
     /// The scope of a graph pattern's variables. It is part of its parent's query level.
     graph: bool,
+    /// The bindings that may not be read here, by their index, and the error of a name that is one.
+    refused: Vec<(usize, String)>,
     /// The GROUP BY keys, for the clauses after GROUP BY.
     pub keys: Option<Rc<GroupKeys>>,
 }
@@ -129,6 +131,7 @@ impl<'p> Scope<'p> {
             parent,
             bindings: vec![],
             graph: false,
+            refused: vec![],
             keys: None,
         }
     }
@@ -139,8 +142,21 @@ impl<'p> Scope<'p> {
             parent: Some(parent),
             bindings: vec![],
             graph: true,
+            refused: vec![],
             keys: None,
         }
+    }
+
+    /// A copy of a graph pattern's scope for a WHERE that may not read some of its variables, each
+    /// with the error of a name that is that variable. `None` when it may read them all.
+    pub fn refusing(&self, variables: &[(usize, String)]) -> Option<Scope<'p>> {
+        if variables.is_empty() {
+            return None;
+        }
+        Some(Scope {
+            refused: variables.to_vec(),
+            ..self.prefix(self.len())
+        })
     }
 
     /// The bindings of this scope's query level: its own, then, for a graph pattern's scope,
@@ -162,6 +178,7 @@ impl<'p> Scope<'p> {
             parent: self.parent,
             bindings: self.bindings[..len].to_vec(),
             graph: self.graph,
+            refused: vec![],
             keys: None,
         }
     }
@@ -246,7 +263,7 @@ impl<'p> Scope<'p> {
     }
 
     /// The innermost visible binding named `name`; an error if `name` finds several variables of a
-    /// graph pattern.
+    /// graph pattern, or one that may not be read here.
     fn binding(&self, name: &SymbolPrimitive) -> Result<Option<Source>> {
         for scope in self.levels() {
             let at = match scope.graph {
@@ -256,7 +273,11 @@ impl<'p> Scope<'p> {
                 }
                 false => scope.bindings.iter().position(|b| b.is_named(name)),
             };
-            if let Some(binding) = at.map(|at| &scope.bindings[at]) {
+            if let Some(at) = at {
+                if let Some((_, error)) = scope.refused.iter().find(|(v, _)| *v == at) {
+                    return Err(AstTransformError::InvalidGraphTable(error.clone()));
+                }
+                let binding = &scope.bindings[at];
                 return Ok(Some(Source::Binding {
                     level: scope.level(),
                     kind: binding.kind,

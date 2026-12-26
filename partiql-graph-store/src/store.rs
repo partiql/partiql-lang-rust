@@ -348,7 +348,8 @@ pub trait GraphStore: 'static {
     ) -> Result<PropRead<'_, Self::Native>, StoreError>;
 
     /// Calls `f` with the name and value of each property `elem` has, each once, and in the same
-    /// order each time. An element with none reads as `MISSING` where a query reads the whole element.
+    /// order each time. An unquoted name, which ignores case, reads the first property that matches,
+    /// so with another order a query would give another value. An element with none reads as `MISSING` where a query reads the whole element.
     fn for_each_prop<F>(&self, elem: StoreElem<Self>, f: F) -> Result<(), StoreError>
     where
         F: FnMut(&str, PropRead<'_, Self::Native>) -> ControlFlow<()>;

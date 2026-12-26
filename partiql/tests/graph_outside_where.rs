@@ -393,3 +393,94 @@ fn a_where_cannot_read_a_list_or_another_selective_path_from_outside() {
         assert!(e.contains("can reference only its own variables"), "{e}");
     }
 }
+
+/// The node `n0` to `n3` in a row, with their number as `id` and `v`, and edges with `w` from 0.
+fn row() -> Value {
+    let nodes = (0..4).map(Some).collect();
+    let edges = (0..3).map(|i| (i, i + 1, i as i64)).collect();
+    Shape { nodes, edges }.in_memory()
+}
+
+/// A subquery in a WHERE after the pattern reads a list too. One in a WHERE of an element may not,
+/// but it may use the name for something else.
+#[test]
+fn a_subquery_reads_a_list_only_after_the_pattern() {
+    let refused = "variable `k` is declared under a quantifier outside this WHERE";
+    // The lengths of the lists `k` that pass, of the three paths of two or three edges
+    for (test, expected) in [
+        ("EXISTS(SELECT 1 FROM k AS x)", vec!["1", "1", "2"]),
+        ("EXISTS(SELECT 1 FROM k AS x WHERE x.w = 0)", vec!["1", "2"]),
+        (
+            "EXISTS(SELECT 1 FROM <<0>> AS y, k AS x WHERE x.w = y)",
+            vec!["1", "2"],
+        ),
+        (
+            "EXISTS(SELECT 1 FROM <<1>> AS y WHERE EXISTS(SELECT 1 FROM k AS x WHERE x.w = y))",
+            vec!["1", "2"],
+        ),
+        (
+            "EXISTS(SELECT 1 FROM <<1>> AS y WHERE k IS MISSING)",
+            vec![],
+        ),
+    ] {
+        let after = format!("SELECT VALUE CARDINALITY(m.k) FROM (g MATCH (a) -[k]->{{1,2}} () -[l]-> (b) WHERE {test}) AS m");
+        for strict in [false, true] {
+            let rows = run(&row(), &after, strict, LARGE).0;
+            assert_eq!(
+                rows,
+                Ok(expected.iter().map(|n| n.to_string()).collect()),
+                "{after}"
+            );
+        }
+        for pattern in [
+            "(a) -[k]->{1,2} () -[l WHERE {}]-> (b)",
+            "(a) -[k]->{1,2} () (() -[l]-> (b) WHERE {}){1,2}",
+        ] {
+            let e = error(&format!(
+                "SELECT * FROM (g MATCH {}) AS m",
+                pattern.replace("{}", test)
+            ));
+            assert!(e.contains(refused), "{test}: {e}");
+        }
+    }
+    for (pattern, count) in [
+        (
+            "(a) -[k]->{1,2} () -[l WHERE EXISTS(SELECT 1 FROM <<1>> AS k WHERE k = 1)]-> (b)",
+            "3",
+        ),
+        (
+            "(a) -[k]->{1,2} () -[l WHERE EXISTS(SELECT 1 FROM <<1>> AS k WHERE k = 2)]-> (b)",
+            "0",
+        ),
+        // `c` is of another path pattern, which this one may not read
+        (
+            "(c), ANY (a) -[l WHERE EXISTS(SELECT 1 FROM <<1>> AS c WHERE c = 1)]->+ (b)",
+            "24",
+        ),
+    ] {
+        let query = format!("SELECT VALUE COUNT(*) FROM (g MATCH {pattern}) AS m");
+        assert_eq!(
+            run(&row(), &query, false, LARGE).0,
+            Ok(vec![count.to_string()]),
+            "{query}"
+        );
+    }
+    let e = error("SELECT * FROM (g MATCH (c), ANY (a) -[l WHERE EXISTS(SELECT 1 FROM <<1>> AS t WHERE c.v = t)]->+ (b)) AS m");
+    assert!(e.contains("can reference only its own variables"), "{e}");
+}
+
+/// A variable of the pattern without a payload is MISSING in a subquery, not an outer variable with
+/// its name.
+#[test]
+fn a_subquery_reads_no_outer_variable_for_one_without_a_payload() {
+    let graph = GraphBuilder::new().node("n0", ["N"], None).build();
+    let graph = Value::from(Graph::from(graph.expect("graph")));
+    for (test, count) in [("a.v = 9", "0"), ("a IS MISSING", "1")] {
+        let query = format!("SELECT VALUE (SELECT VALUE COUNT(*) FROM (g MATCH (a) WHERE EXISTS(SELECT 1 FROM <<1>> AS t WHERE {test})) AS m) FROM <<{{'v': 9}}>> AS a");
+        assert_eq!(
+            run(&graph, &query, false, LARGE).0,
+            Ok(vec![format!("<< {count} >>")]),
+            "{query}"
+        );
+    }
+}
