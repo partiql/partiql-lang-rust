@@ -504,3 +504,174 @@ fn a_select_on_the_left_is_its_value() {
         of_row,
     );
 }
+
+/// A literal list is indexed after the first rows, and one from a column is read element by element. Both give the same
+/// results and errors, on lists of these values, for each value on the left.
+#[test]
+fn a_literal_list_gives_what_a_column_gives() {
+    const VALUES: &[&str] = &[
+        "0",
+        "1",
+        "2",
+        "-7",
+        "-1.0",
+        "+2.5",
+        "-0.0",
+        "-9223372036854775808",
+        "1.0",
+        "1.00",
+        "2.5",
+        "0.1",
+        "`1e0`",
+        "`-0e0`",
+        "`2.5e0`",
+        "`0.1e0`",
+        "`0.10000000000000002e0`",
+        "`1.0000000000000002e0`",
+        "`1e-40`",
+        "`1e300`",
+        "`nan`",
+        "`+inf`",
+        "`-inf`",
+        "9007199254740992",
+        "9007199254740993",
+        "9007199254740993.0",
+        "`9007199254740992e0`",
+        "999999999999999",
+        "`999999999999999e0`",
+        "1000000000000000",
+        "`1e15`",
+        "1000000000000000.5",
+        "9007199254740993e0",
+        "123456789012345678901234567.8",
+        "`1.234567890123456789012345678e26`",
+        "123456789012345680000000000",
+        "`123456789012345680000000000e0`",
+        "0.30000000000000004",
+        "`0.30000000000000004e0`",
+        "0.3",
+        "`0.3e0`",
+        "0.0",
+        "`0e0`",
+        "9223372036854775807",
+        "9223372036854775807.0",
+        "9223372036854775808",
+        "`9223372036854775808e0`",
+        "true",
+        "false",
+        "''",
+        "'a'",
+        "'1'",
+        "`'a'`",
+        "`{{aGk=}}`",
+        "`2024-01-02T00:00Z`",
+        "`null.int`",
+        "NULL",
+        "MISSING",
+        "DATE '2024-01-02'",
+        "DATE '2024-01-03'",
+        "TIMESTAMP '2024-01-02 00:00:00'",
+        "TIMESTAMP WITH TIME ZONE '2024-01-02 00:00:00+00:00'",
+        "`2024-01-02T02:00+02:00`",
+        "`2024-01-02T`",
+        "`2024-01-02T00:00-00:00`",
+        "TIME '10:00:00.000'",
+        "TIME '10:00:00'",
+        "TIME WITH TIME ZONE '10:00:00+00:00'",
+        "TIME WITH TIME ZONE '12:00:00+02:00'",
+        "TIMESTAMP WITH TIME ZONE '2024-01-02 02:00:00+02:00'",
+        "INTERVAL '1' DAY",
+        "INTERVAL '24' HOUR",
+        "INTERVAL '12' MONTH",
+        "INTERVAL '1' YEAR",
+        "[]",
+        "[1]",
+        "[1.0]",
+        "[`1e0`]",
+        "[`nan`]",
+        "[NULL]",
+        "[MISSING]",
+        "[1, 2]",
+        "[2, 1]",
+        "<<1, 2>>",
+        "<<2, 1>>",
+        "<<1, 1, 2>>",
+        "<<2.0, 1.0>>",
+        "<<NULL>>",
+        "{}",
+        "{'a': 1}",
+        "{'a': 1.0}",
+        "{'a': NULL}",
+        "{'a': MISSING}",
+        "{'a': 1, 'b': 2}",
+        "{'b': 2, 'a': 1}",
+        "[[1], {'a': <<`nan`>>}]",
+    ];
+    let json = ["JSON('1')", "[JSON('1')]"];
+    let mut seed = 7_u64;
+    let mut random = |below: usize| {
+        // The generator of Knuth's MMIX
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % below
+    };
+    let outcomes = |query: &str| {
+        let mut outcomes = vec![];
+        for (mode, strict) in [
+            (EvaluationMode::Permissive, false),
+            (EvaluationMode::Strict, true),
+        ] {
+            outcomes.push(
+                eval_query(query, mode)
+                    .map(|r| r.result)
+                    .map_err(|e| format!("{e:?}")),
+            );
+            outcomes.push(
+                vm_runner::run_vm(&Value::Null, strict, DEFAULT_MAX_GRAPH_BINDINGS, query).result,
+            );
+        }
+        outcomes
+    };
+    // Each value with three that equal none, so that each pair of values is compared, and random lists. Some of those have
+    // few kinds of values, so that a value is often in no list
+    let mut lists: Vec<_> = VALUES
+        .iter()
+        .map(|v| format!("['x', {v}, 'y', 'z']"))
+        .collect();
+    let scalars = VALUES.iter().position(|v| *v == "[]").unwrap();
+    for round in 0..40 {
+        // partiql-eval makes no index of a list with a collection in it
+        let values = &VALUES[..[scalars, VALUES.len()][round / 2 % 2]];
+        let kinds: Vec<_> = (0..1 + random(30))
+            .map(|_| values[random(values.len())])
+            .collect();
+        let elements: Vec<_> = (0..random(40))
+            .map(|_| kinds[random(kinds.len())])
+            .collect();
+        lists.push(match round % 2 {
+            0 => format!("[{}]", elements.join(", ")),
+            _ => format!("<<{}>>", elements.join(", ")),
+        });
+    }
+    for list in lists {
+        // The first rows are in no list, so that the index is made
+        let query = |lefts: &[&str], right: &str| {
+            let first = ["'none'"; 3];
+            format!(
+                "SELECT VALUE [i, v IN {right}] FROM [{}, {}] AS v AT i, <<{{'c': {list}}}>> AS t",
+                first.join(", "),
+                lefts.join(", ")
+            )
+        };
+        // A value of type JSON is refused, so each of those has a query of its own
+        for lefts in [VALUES, &json[..1], &json[1..]] {
+            let indexed = outcomes(&query(lefts, &list));
+            assert_eq!(indexed, outcomes(&query(lefts, "t.c")), "{lefts:?} {list}");
+            assert!(
+                lefts.len() == 1 || indexed.iter().all(Result::is_ok),
+                "{indexed:?}"
+            );
+        }
+    }
+}
