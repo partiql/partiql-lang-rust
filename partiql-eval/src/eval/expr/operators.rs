@@ -605,12 +605,18 @@ impl BindEvalExpr for EvalFnExists {
         self,
         args: Vec<Box<dyn EvalExpr>>,
     ) -> Result<Box<dyn EvalExpr>, BindError> {
-        UnaryValueExpr::create_with_any::<{ STRICT }, _>(args, |v| {
-            Value::from(match v.category() {
-                DatumCategoryRef::Tuple(tuple) => !tuple.is_empty(),
-                DatumCategoryRef::Sequence(seq) => !seq.is_empty(),
-                _ => false,
-            })
+        // use DummyShapeBuilder, as we don't care about shape Ids for evaluation dispatch
+        let mut bld = PartiqlNoIdShapeBuilder::default();
+        let collections = [
+            bld.new_array_of_dyn(),
+            bld.new_bag_of_dyn(),
+            bld.new_struct_of_dyn(),
+        ]
+        .into_any_of(&mut bld);
+        UnaryValueExpr::create_typed::<{ STRICT }, _>([collections], args, |v| match v.category() {
+            DatumCategoryRef::Tuple(tuple) => Value::from(!tuple.is_empty()),
+            DatumCategoryRef::Sequence(seq) => Value::from(!seq.is_empty()),
+            _ => Missing,
         })
     }
 }
@@ -757,7 +763,8 @@ fn row_equal<'a>(
 /// single tuple with a single attribute coerces to that attribute's value. An empty collection
 /// coerces to `NULL`, as SQL:2023 part 2, 7.19 GR 3b says; the PartiQL spec says `MISSING`. Every
 /// other input (multiple elements, an element that is not a single-attribute tuple, or a
-/// non-collection) produces `MISSING`. It never fails.
+/// non-collection) is `MISSING`, or an error in strict mode (SQL:2023 part 2, 7.19 GR 3a: a cardinality
+/// violation).
 #[derive(Debug, Default, Clone)]
 pub(crate) struct EvalFnCollToScalar {}
 
@@ -768,10 +775,10 @@ impl BindEvalExpr for EvalFnCollToScalar {
     ) -> Result<Box<dyn EvalExpr>, BindError> {
         // `NullArgChecker` so NULL/MISSING reach the closure and coerce to MISSING rather than
         // propagating NULL.
-        UnaryValueExpr::create_checked::<{ STRICT }, NullArgChecker, _>(
+        UnaryValueExpr::create_checked_with_ctx::<{ STRICT }, NullArgChecker, _>(
             [PartiqlShape::Dynamic; 1],
             args,
-            |v| {
+            |v, ctx| {
                 let elem = match v {
                     Value::List(l) if l.is_empty() => return Null,
                     Value::Bag(b) if b.is_empty() => return Null,
@@ -779,12 +786,18 @@ impl BindEvalExpr for EvalFnCollToScalar {
                     Value::Bag(b) if b.len() == 1 => b.iter().next(),
                     _ => None,
                 };
-                match elem {
-                    Some(Value::Tuple(t)) if t.len() == 1 => {
-                        t.values().next().cloned().unwrap_or(Missing)
+                if let Some(Value::Tuple(t)) = elem {
+                    if t.len() == 1 {
+                        return t.values().next().cloned().unwrap_or(Missing);
                     }
-                    _ => Missing,
                 }
+                if STRICT {
+                    ctx.add_error(EvaluationError::IllegalState(
+                        "a scalar subquery gives more than one row, or a row that is not one value"
+                            .into(),
+                    ));
+                }
+                Missing
             },
         )
     }

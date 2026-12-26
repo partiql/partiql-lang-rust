@@ -90,7 +90,7 @@ pub enum Expr {
         dst: SlotId,
     },
     /// COLL_TO_SCALAR: the one attribute of the one tuple in a collection, NULL for an empty
-    /// collection, else MISSING.
+    /// collection, else MISSING, or an error in strict mode.
     CollToScalar(Box<Expr>),
     /// NULLIF(a, b): NULL when `a = b` is true, else `a`.
     NullIf(Box<Expr>, Box<Expr>),
@@ -403,10 +403,11 @@ pub enum Inst {
     },
     /// COLL_TO_SCALAR (spec 9.1): a collection of one tuple with one attribute becomes that
     /// attribute's value, an empty collection becomes NULL (SQL:2023 part 2, 7.19 GR 3b), and
-    /// anything else becomes MISSING.
+    /// anything else becomes MISSING, or an error in strict mode (GR 3a: a cardinality violation).
     CollToScalar {
         dst: u16,
         src: u16,
+        strict: bool,
     },
     IsNull {
         dst: u16,
@@ -1859,17 +1860,8 @@ impl Program {
                 regs[*dst as usize] =
                     compare::in_rows(regs[*row as usize], regs[*rows as usize], arena)?;
             }
-            Inst::CollToScalar { dst, src } => {
-                regs[*dst as usize] = match regs[*src as usize] {
-                    ValueRef::Bag([ValueRef::Tuple(t)]) | ValueRef::List([ValueRef::Tuple(t)]) => {
-                        match t.fields {
-                            [field] => field.value,
-                            _ => ValueRef::Missing,
-                        }
-                    }
-                    ValueRef::Bag([]) | ValueRef::List([]) => ValueRef::Null,
-                    _ => ValueRef::Missing,
-                };
+            Inst::CollToScalar { dst, src, strict } => {
+                regs[*dst as usize] = coll_to_scalar(regs[*src as usize], *strict)?;
             }
             // An Ion typed null (`null.int`) is NULL once decoded
             Inst::IsNull { dst, src } => {
@@ -2612,7 +2604,8 @@ impl ExprCompiler<'_> {
                 strict,
             }),
             Expr::CollToScalar(expr) => {
-                self.compile_unary(expr, |dst, src| Inst::CollToScalar { dst, src })
+                let strict = self.builder.strict;
+                self.compile_unary(expr, |dst, src| Inst::CollToScalar { dst, src, strict })
             }
             Expr::Like {
                 value,
@@ -3931,6 +3924,28 @@ fn computed_key<'a>(base: ValueRef<'a>, key: ValueRef<'a>, strict: bool) -> Resu
     )))
 }
 
+/// What [`Inst::CollToScalar`] makes of `rows`.
+///
+/// Not inlined, for the reason `concat_not_strings` gives.
+#[inline(never)]
+fn coll_to_scalar(rows: ValueRef<'_>, strict: bool) -> Result<ValueRef<'_>> {
+    match rows {
+        ValueRef::Bag([]) | ValueRef::List([]) => return Ok(ValueRef::Null),
+        ValueRef::Bag([ValueRef::Tuple(row)]) | ValueRef::List([ValueRef::Tuple(row)]) => {
+            if let [field] = row.fields {
+                return Ok(field.value);
+            }
+        }
+        _ => {}
+    }
+    match strict {
+        true => Err(EngineError::StrictModeViolation(
+            "a scalar subquery gives more than one row, or a row that is not one value".to_string(),
+        )),
+        false => Ok(ValueRef::Missing),
+    }
+}
+
 /// `operator`, as written, doesn't take an operand of type JSON: FUNCTION_TYPE_MISMATCH, an error in strict mode and
 /// MISSING in permissive mode, before any NULL or MISSING rule, as partiql-lang-kotlin 1.9.0's dispatch gives.
 fn undefined_on_json<'a>(operator: &'static str, strict: bool) -> Result<ValueRef<'a>> {
@@ -4138,7 +4153,7 @@ impl ValueOperands {
             | Inst::NegNum { dst, src }
             | Inst::PosNum { dst, src }
             | Inst::MissingToNull { dst, src }
-            | Inst::CollToScalar { dst, src }
+            | Inst::CollToScalar { dst, src, .. }
             | Inst::IsNull { dst, src }
             | Inst::IsMissing { dst, src }
             | Inst::IsType { dst, src, .. }

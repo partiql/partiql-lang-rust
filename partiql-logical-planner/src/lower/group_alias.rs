@@ -115,7 +115,7 @@ impl Lowerer<'_> {
         let (fresh_ids, agg_ids) = (self.fresh_ids, self.agg_ids);
         let (errors, aggs) = (self.errors.len(), self.aggs.len());
         let outer = std::mem::replace(&mut self.trial, true);
-        let (lowered, reads) = self.recorded(|this| this.lower_select_item(item, cx.coerce(true)));
+        let (lowered, reads) = self.recorded(|this| this.lower_select_item(item, cx));
         self.trial = outer;
         let has_aggregate = self.aggs.len() > aggs;
         self.aggs.truncate(aggs);

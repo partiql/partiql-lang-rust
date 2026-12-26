@@ -322,9 +322,6 @@ impl Source {
 pub(super) struct Cx<'s> {
     pub scope: &'s Scope<'s>,
     pub clause: Clause,
-    /// Whether this position expects a single value, so a scalar-position SQL `SELECT`
-    /// subquery here is coerced to its single value (spec section 9.1).
-    pub coerce: bool,
     /// The SELECT list, each item's alias and expression, when lowering the ORDER BY of a SELECT
     /// query.
     pub select_aliases: Option<&'s [(String, ValueExpr)]>,
@@ -340,7 +337,6 @@ impl<'s> Cx<'s> {
         Cx {
             scope,
             clause,
-            coerce: false,
             select_aliases: None,
             aggregate_scope: None,
             path_root: false,
@@ -377,10 +373,6 @@ impl<'s> Cx<'s> {
             }
             _ => place.to_string(),
         }
-    }
-
-    pub fn coerce(self, coerce: bool) -> Self {
-        Cx { coerce, ..self }
     }
 
     /// The expression of the first SELECT-list item whose alias is `name`, in ORDER BY.
