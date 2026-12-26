@@ -10,7 +10,7 @@ use crate::value::{variant, DatetimeKey, TupleField, TupleRef, ValueRef};
 use partiql_json::{feature, JsonError};
 use partiql_json_item::JsonView;
 use rust_decimal::Decimal;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 use std::cmp::Ordering;
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 
@@ -278,7 +278,19 @@ pub(crate) struct EqOperand<'a> {
 }
 
 impl<'a> EqOperand<'a> {
+    #[inline]
     pub(crate) fn new(value: ValueRef<'a>, scratch: &'a Arena) -> Result<Self> {
+        match is_key_scalar(&value) {
+            true => Ok(EqOperand {
+                value,
+                key: None,
+                json: false,
+            }),
+            false => Self::of_complex(value, scratch),
+        }
+    }
+
+    fn of_complex(value: ValueRef<'a>, scratch: &'a Arena) -> Result<Self> {
         let value = variant::lower(value, scratch)?;
         // A value that holds JSON is refused only when it is compared, after the NULL and MISSING rules
         let json = contains_json(&value);
@@ -289,7 +301,24 @@ impl<'a> EqOperand<'a> {
         Ok(EqOperand { value, key, json })
     }
 
+    /// A hash that values which are `=` share, for a `ListIndex`: `Some(None)` if the value is NULL or MISSING, and
+    /// `None` if it holds a value of type JSON, which `=` refuses only when it reaches it. Unlike the hash of
+    /// [`EqgHasher`], it is the same in every run, so values can be chosen to collide.
+    #[inline]
+    pub(crate) fn hash(&self) -> Option<Option<u64>> {
+        match self.key.as_ref().unwrap_or(&self.value) {
+            _ if self.json => None,
+            ValueRef::Null | ValueRef::Missing => Some(None),
+            key => {
+                let mut state = FxHasher::default();
+                write_key(key, &mut state);
+                Some(Some(state.finish()))
+            }
+        }
+    }
+
     /// `self = other`.
+    #[inline]
     pub(crate) fn eq(&self, other: ValueRef<'a>, scratch: &'a Arena) -> Result<ValueRef<'a>> {
         let other = variant::lower(other, scratch)?;
         Ok(match (self.value, other) {

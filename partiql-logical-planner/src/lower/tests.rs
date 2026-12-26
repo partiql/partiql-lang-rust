@@ -1507,6 +1507,40 @@ fn overlaps_lowers_to_an_overlaps_expression() {
     assert_matches!(errs.as_slice(), [AstTransformError::Literal { .. }]);
 }
 
+// A list or bag of literals, some with a sign, is a literal. The negation of the smallest integer has no value.
+#[test]
+fn a_list_of_signed_numbers_is_a_literal() {
+    use partiql_logical::Lit;
+    let list = |text: &str| match &lower_expr_query(text).expect("lower") {
+        ValueExpr::Lit(lit) => match &**lit {
+            Lit::List(elements) | Lit::Bag(elements) => Some(elements.clone()),
+            lit => panic!("{lit:?}"),
+        },
+        ValueExpr::ListExpr(_) | ValueExpr::BagExpr(_) => None,
+        expr => panic!("{expr:?}"),
+    };
+    let numbers = [
+        Lit::Int64(-1),
+        Lit::Int64(2),
+        Lit::Decimal(rust_decimal::Decimal::new(-150, 2)),
+        Lit::Int64(i64::MIN),
+    ];
+    assert_eq!(
+        list("[-1, +2, -1.50, -9223372036854775808]").as_deref(),
+        Some(numbers.as_slice())
+    );
+    assert_eq!(
+        list("<<[-1], 'a'>>"),
+        Some(vec![
+            Lit::List(vec![Lit::Int64(-1)]),
+            Lit::String("a".into())
+        ])
+    );
+    for expression in ["[1, - -9223372036854775808]", "[-'a']", "[-1, 1 + 1]"] {
+        assert_eq!(list(expression), None, "{expression}");
+    }
+}
+
 // Datetime and interval literals lower to their values; text that is no value is a literal error.
 #[test]
 fn datetime_and_interval_literals() {
