@@ -8,10 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): a bare name that two FROM variables have, as in `FROM t AS e, s AS e`, `FROM t AS "E", s AS e` and `FROM t AS x AT x`, is neither, as in PartiQL Kotlin: MISSING, or an error in strict mode. partiql-vm refuses it over two FROM items.
-- *BREAKING* partiql-logical (EXPERIMENTAL): `GroupBy` has the field `group_as_names`, the names that a `GROUP AS` row gives its variables.
-- *BREAKING* partiql-eval: in strict mode, a bare name that is no variable, table or attribute is an error, as `t.a` is and as in partiql-vm and PartiQL Kotlin. It was MISSING.
-- *BREAKING* partiql-logical-planner, partiql-eval: in a subquery, a bare name reads a variable of an enclosing query before an attribute of the subquery's rows, as in partiql-vm and PartiQL Kotlin. For the attribute, write `y.e`.
+- *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): a bare name that two FROM variables have, as in `FROM t AS e, s AS e`, `FROM t AS "E", s AS e` and `FROM t AS x AT x`, is neither, as in PartiQL Kotlin: MISSING, or an error in strict mode. partiql-vm refuses it over two FROM items ([#1049](https://github.com/partiql/partiql-lang-rust/pull/1049)).
+- *BREAKING* partiql-logical (EXPERIMENTAL): `GroupBy` has the field `group_as_names`, the names that a `GROUP AS` row gives its variables ([#1049](https://github.com/partiql/partiql-lang-rust/pull/1049)).
+- *BREAKING* partiql-eval: in strict mode, a bare name that is no variable, table or attribute is an error, as `t.a` is and as in partiql-vm and PartiQL Kotlin. It was MISSING ([#1049](https://github.com/partiql/partiql-lang-rust/pull/1049)).
+- *BREAKING* partiql-logical-planner, partiql-eval: in a subquery, a bare name reads a variable of an enclosing query before an attribute of the subquery's rows, as in partiql-vm and PartiQL Kotlin. For the attribute, write `y.e` ([#1049](https://github.com/partiql/partiql-lang-rust/pull/1049)).
 - pqlite (EXPERIMENTAL): a property graph whose properties are expressions, or whose element tables are queries of one table with `WHERE`, is built on several threads, and a write updates it from the changed rows. Results and `used()` are unchanged ([#1045](https://github.com/partiql/partiql-lang-rust/pull/1045)).
 - pqlite (EXPERIMENTAL): a query that fails on the changed rows of a property graph keeps the graph of before, so the query after the correction is fast. A graph that can read today's date is kept for that day, and an updated graph keeps its index of names ([#1045](https://github.com/partiql/partiql-lang-rust/pull/1045)).
 - partiql-eval, partiql-vm (EXPERIMENTAL): `x IN` a literal list of four or more values finds `x` in an index and no longer compares it with each value. Results are unchanged ([#1046](https://github.com/partiql/partiql-lang-rust/pull/1046)).
@@ -382,7 +382,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
-- partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): in `FROM t AS m, k` and in a subquery's `FROM k`, `k` is the attribute `m.k` when there is no table or variable `k`, as in PartiQL Kotlin. It was MISSING, or an error in strict mode.
+- partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): in `FROM t AS m, k` and in a subquery's `FROM k`, `k` is the attribute `m.k` when there is no table or variable `k`, as in PartiQL Kotlin. It was MISSING, or an error in strict mode ([#1049](https://github.com/partiql/partiql-lang-rust/pull/1049)).
 - *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): each key of `GROUP BY t.a, u.a` keeps its own value. They all had the value of the last one. A bare `a` that names several keys is MISSING in partiql-eval and an `AstTransformError::AmbiguousGroupKey` in partiql-vm ([#1047](https://github.com/partiql/partiql-lang-rust/pull/1047)).
 - *BREAKING* partiql-eval, partiql-vm (EXPERIMENTAL): after `GROUP BY t.k AS g GROUP AS g`, a bare `g` is neither the key nor the group. partiql-eval gave the key. partiql-vm refused every such query and now runs those without a bare `g` ([#1047](https://github.com/partiql/partiql-lang-rust/pull/1047)).
 - *BREAKING* partiql-vm (EXPERIMENTAL): after `GROUP BY u.b`, reading `t.b`, which is not a key, is an error. It gave the value of `u.b` ([#1047](https://github.com/partiql/partiql-lang-rust/pull/1047)).
