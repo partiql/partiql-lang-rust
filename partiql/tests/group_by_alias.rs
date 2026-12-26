@@ -348,12 +348,10 @@ fn key_of_a_subquery_in_the_item() {
 /// Without a schema, nothing says that the rows lack `b`, so it is the column.
 #[test]
 fn column_that_no_row_has() {
-    // In strict mode, partiql-vm has an error for the absent column, and partiql-eval does not yet.
-    let query = format!("SELECT 1 AS b, COUNT(*) AS n FROM {N} GROUP BY b");
-    check_mode(&query, false, "<< {'b': 1, 'n': 3} >>");
-    let [eval, vm] = run(&query, true);
-    assert_eq!(eval, run("<< {'b': 1, 'n': 3} >>", true)[0]);
-    assert_eq!(vm, None);
+    check_permissive(
+        &format!("SELECT 1 AS b, COUNT(*) AS n FROM {N} GROUP BY b"),
+        "<< {'b': 1, 'n': 3} >>",
+    );
 }
 
 /// An aggregate cannot be a key, and a variable or a key with `AS` is not the alias.

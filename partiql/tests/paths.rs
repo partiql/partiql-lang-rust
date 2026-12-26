@@ -157,12 +157,14 @@ fn an_unqualified_name_is_still_looked_up() {
     let query = "SELECT a, x FROM << {'a': 1} >> AS t, << {'x': 2} >> AS u";
     assert_eq!(permissive(query), strict(query));
     assert_eq!(strict(query), literal("<< {'a': 1, 'x': 2} >>"));
-    // When no candidate has a value, the name is MISSING in both modes, with no error, where
-    // the qualified `t.b` is a Strict error. The lookup cannot tell a name that nothing binds
-    // from a variable bound to MISSING, which is not an error.
+    // When no candidate has a value, the name is MISSING, and a Strict error as the qualified `t.b`
+    // is. A variable bound to MISSING is not an error.
     let query = "SELECT b FROM << {'a': 1} >> AS t";
     assert_eq!(permissive(query), literal("<< {} >>"));
-    assert_eq!(strict(query), literal("<< {} >>"));
+    assert_strict_path_error(
+        query,
+        "Illegal State: `b` is no variable, no table and no attribute",
+    );
     let query = "SELECT VALUE [v] FROM << MISSING >> AS v";
     assert_eq!(permissive(query), strict(query));
 }

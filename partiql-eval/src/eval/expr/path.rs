@@ -352,6 +352,8 @@ impl<const STRICT: bool> EvalExpr for BoundEvalPath<STRICT> {
 #[derive(Debug)]
 pub(crate) struct EvalDynamicLookup {
     pub(crate) lookups: Vec<LookupCandidate>,
+    /// The name, if it is an error that no candidate has it.
+    pub(crate) required: Option<BindingsName<'static>>,
 }
 
 /// One thing a name may read.
@@ -383,6 +385,19 @@ impl EvalExpr for EvalDynamicLookup {
                     absent = Value::Null;
                 }
                 _ => return val,
+            }
+        }
+        if let (Missing, Some(name)) = (&absent, &self.required) {
+            // One error is enough to fail the query
+            if !ctx.has_errors() {
+                let name = match name {
+                    BindingsName::CaseSensitive(s) => format!("\"{s}\""),
+                    BindingsName::CaseInsensitive(s) => s.to_string(),
+                    name => format!("{name:?}"),
+                };
+                ctx.add_error(EvaluationError::IllegalState(format!(
+                    "`{name}` is no variable, no table and no attribute"
+                )));
             }
         }
         Cow::Owned(absent)

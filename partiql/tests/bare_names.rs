@@ -216,3 +216,30 @@ fn a_missing_variable_is_no_table() {
         "<<<<MISSING>>>>",
     );
 }
+
+/// A name that nothing has is MISSING, or an error in strict mode, as `t.a` is.
+#[test]
+fn an_absent_name_is_an_error_in_strict_mode() {
+    let from = "FROM <<{'b': 1}>> AS t";
+    is_absent(&format!("SELECT VALUE a {from}"), "<<MISSING>>");
+    is_absent(&format!("SELECT VALUE a.c {from}"), "<<MISSING>>");
+    is_absent(&format!("SELECT VALUE \"B\" {from}"), "<<MISSING>>");
+    is_absent(&format!("SELECT VALUE t.b {from} WHERE a = 1"), "<<>>");
+    is_absent(
+        "SELECT VALUE t.b FROM <<{'b': 1}, {'b': 2}>> AS t ORDER BY a",
+        "[1, 2]",
+    );
+    is_absent(&format!("SELECT VALUE SUM(a) {from}"), "<<NULL>>");
+    is_absent("SELECT VALUE a FROM <<1>> AS v", "<<MISSING>>");
+}
+
+#[test]
+fn a_name_that_has_no_value_is_no_error() {
+    is("SELECT VALUE v FROM <<MISSING>> AS v", "<<MISSING>>");
+    is("SELECT VALUE a FROM <<NULL>> AS v", "<<NULL>>");
+    is("SELECT VALUE a FROM <<{'a': NULL}>> AS v", "<<NULL>>");
+    is(
+        "SELECT VALUE [x] FROM <<MISSING>> AS k, <<k>> AS x",
+        "<<[MISSING]>>",
+    );
+}
