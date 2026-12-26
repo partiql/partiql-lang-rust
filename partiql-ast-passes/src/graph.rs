@@ -11,6 +11,7 @@ use partiql_ast::visit::{Traverse, Visit, Visitor};
 use partiql_common::node::NodeId;
 use partiql_common::{MAX_GRAPH_GROUP_DEPTH, MAX_GRAPH_QUANTIFIER_BOUND};
 use std::collections::{HashMap, HashSet};
+use std::slice;
 
 /// Which syntax a graph match was written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,9 +37,11 @@ pub enum GraphElementKind {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct GraphVariable {
-    /// The name as first declared, with its case sensitivity. References find it as
-    /// [`SymbolPrimitive`] lookups do: exactly when quoted, ignoring case otherwise.
+    /// The name as first declared, which rows and messages use.
     pub name: SymbolPrimitive,
+    /// Each different way the pattern spells the name, [`Self::name`] first: `x` and `"X"` in
+    /// `(x) -> ("X")`. [`find_graph_name`] finds the variable by any of them.
+    pub spellings: Vec<SymbolPrimitive>,
     /// Whether the variable binds to nodes or to edges.
     pub kind: GraphElementKind,
 }
@@ -232,12 +235,9 @@ pub struct GraphAggregate {
 }
 
 impl GraphAnalysis {
-    /// The index in [`Self::variables`] of the variable that `name`, written in the pattern or
-    /// in a reference, names: exactly if `name` is quoted, ignoring case otherwise.
+    /// The index in [`Self::variables`] of the variable that the pattern declares as `name`.
     pub fn variable_named(&self, name: &SymbolPrimitive) -> Option<usize> {
-        self.variables
-            .iter()
-            .position(|v| refers_to(name, &v.name.value))
+        named(name, self.variables.iter().map(|v| &v.spellings[..])).next()
     }
 
     /// Records where the WHERE at `site` goes, if it reads variables declared `outside` it.
@@ -287,7 +287,7 @@ pub fn analyze_graph_match(
         // §4.7.4: a path variable may only be declared once.
         if let Some(earlier) = collector.paths[..i]
             .iter()
-            .find(|e| names_clash(&path.name, &e.name))
+            .find(|e| same_name(&path.name, &e.name))
         {
             errors.push(invalid(format!(
                 "path variable `{}` is declared by path patterns {} and {}; a path variable names one path pattern, so rename one",
@@ -301,7 +301,7 @@ pub fn analyze_graph_match(
         if let Some(element) = collector
             .vars
             .iter()
-            .find(|d| names_clash(&path.name, &d.var.name))
+            .find(|d| same_name(&path.name, &d.var.name))
         {
             let kind = match element.var.kind {
                 GraphElementKind::Node => "a node variable",
@@ -408,7 +408,7 @@ pub fn analyze_graph_match(
         }
     }
     for (i, name) in analysis.columns.iter().enumerate() {
-        if let Some(earlier) = analysis.columns[..i].iter().find(|n| names_clash(n, name)) {
+        if let Some(earlier) = analysis.columns[..i].iter().find(|n| same_name(n, name)) {
             let names = if earlier.value == name.value {
                 format!("`{}`", name.value)
             } else {
@@ -507,18 +507,63 @@ impl<'ast> Visitor<'ast> for FindAggregate {
     }
 }
 
-/// Whether reference `name` refers to a variable declared as `declared`: exactly if the
-/// reference is quoted, else ignoring case.
-fn refers_to(name: &SymbolPrimitive, declared: &str) -> bool {
-    match name.case {
-        CaseSensitivity::CaseSensitive => name.value == declared,
-        _ => unicase::eq(name.value.as_str(), declared),
-    }
+/// Finds the graph variable that a reference to `name` reads, where `spellings` gives the
+/// spellings of each variable: a quoted name exactly, another ignoring case. The result is its
+/// position.
+///
+/// # Errors
+/// `name` finds more than one variable, as `x` does after `("x") -> ("X")`.
+pub fn find_graph_name<'n>(
+    name: &'n SymbolPrimitive,
+    spellings: impl Iterator<Item = &'n [SymbolPrimitive]> + Clone + 'n,
+) -> Result<Option<usize>, AstTransformError> {
+    let mut found = named(name, spellings.clone());
+    let first = found.next();
+    let Some(second) = found.next() else {
+        return Ok(first);
+    };
+    let spelling = |at| spellings.clone().nth(at).and_then(<[_]>::first);
+    Err(match (first.and_then(spelling), spelling(second)) {
+        (Some(first), Some(second)) => ambiguous_name(name, first, second),
+        _ => AstTransformError::IllegalState("a graph variable without a name".into()),
+    })
 }
 
-/// Whether two column names would be found by the same lookup: exactly equal when both are
-/// quoted, equal ignoring case otherwise (SQL §5.2, SQL/PGQ §7.1 SR 2)m)).
-fn names_clash(a: &SymbolPrimitive, b: &SymbolPrimitive) -> bool {
+/// The positions of the variables that a reference to `name` finds.
+fn named<'n>(
+    name: &'n SymbolPrimitive,
+    spellings: impl Iterator<Item = &'n [SymbolPrimitive]> + 'n,
+) -> impl Iterator<Item = usize> + 'n {
+    let finds = move |s: &SymbolPrimitive| match name.case {
+        CaseSensitivity::CaseSensitive => name.value == s.value,
+        _ => unicase::eq(&name.value, &s.value),
+    };
+    spellings
+        .enumerate()
+        .filter(move |(_, spellings)| spellings.iter().any(finds))
+        .map(|(i, _)| i)
+}
+
+/// The error for an unquoted `name` that equals the names of two different variables.
+fn ambiguous_name(
+    name: &SymbolPrimitive,
+    first: &SymbolPrimitive,
+    second: &SymbolPrimitive,
+) -> AstTransformError {
+    let (name, first, second) = (&name.value, &first.value, &second.value);
+    invalid(format!(
+        "variable `{name}` can be `\"{first}\"` or `\"{second}\"`, which are different variables: put the one you mean in quotes"
+    ))
+}
+
+/// Whether two declarations in a graph pattern, or two columns, have one name: exactly equal when
+/// both are quoted, equal ignoring case otherwise (SQL §5.2, SQL/PGQ §7.1 SR 2)m)).
+///
+/// The rule is the same in either order, so a pattern means the same however its parts are
+/// ordered (SQL/PGQ §4.7.4). An unquoted name equals every spelling, as an unquoted name finds any
+/// `FROM` alias. SQL folds an unquoted name to upper case, so there `x` is `"X"` and not `"x"`;
+/// PartiQL folds no name.
+fn same_name(a: &SymbolPrimitive, b: &SymbolPrimitive) -> bool {
     match (&a.case, &b.case) {
         (CaseSensitivity::CaseSensitive, CaseSensitivity::CaseSensitive) => a.value == b.value,
         _ => unicase::eq(a.value.as_str(), b.value.as_str()),
@@ -638,6 +683,16 @@ struct Declared {
     paths: Vec<usize>,
     /// A path pattern that declares the variable under a quantifier.
     quantified_in: Option<usize>,
+}
+
+/// The name of each of `paths`, for [`find_graph_name`]. A path variable is declared once.
+fn path_spellings(paths: &[GraphPathVariable]) -> impl Iterator<Item = &[SymbolPrimitive]> + Clone {
+    paths.iter().map(|p| slice::from_ref(&p.name))
+}
+
+/// The spellings of each of `vars`, for [`find_graph_name`].
+fn spellings(vars: &[Declared]) -> impl Iterator<Item = &[SymbolPrimitive]> + Clone {
+    vars.iter().map(|d| &d.var.spellings[..])
 }
 
 /// The element variables declared where a WHERE clause is written.
@@ -760,11 +815,7 @@ impl<'a> Collector<'a> {
             self.selective = false;
             let boundaries = prefix.is_selective().then(|| {
                 let named = |name: Option<&SymbolPrimitive>| {
-                    name.and_then(|name| {
-                        self.vars
-                            .iter()
-                            .position(|d| refers_to(name, &d.var.name.value))
-                    })
+                    name.and_then(|name| named(name, spellings(&self.vars)).next())
                 };
                 SelectiveInfo {
                     left: named(end_vertex(&path.node.path.node, false)),
@@ -858,14 +909,47 @@ impl<'a> Collector<'a> {
         }
     }
 
+    /// The earlier variable that a declaration of `name` declares again ([`same_name`]), with this
+    /// spelling added to it.
+    ///
+    /// Names that are equal ignoring case are one variable when one of them is unquoted, and then
+    /// two different quoted ones are an error, wherever they are.
+    fn declared_as(&mut self, name: &SymbolPrimitive) -> Option<usize> {
+        let mut same = (0..self.vars.len()).filter(|v| {
+            self.vars[*v]
+                .var
+                .spellings
+                .iter()
+                .any(|s| same_name(s, name))
+        });
+        let idx = same.next()?;
+        let other = same.next();
+        let quoted = |s: &&SymbolPrimitive| s.case == CaseSensitivity::CaseSensitive;
+        let known = &self.vars[idx].var.spellings;
+        let different = match other {
+            // `name` is unquoted, and equals two quoted names.
+            Some(other) => Some((name, &known[0], &self.vars[other].var.spellings[0])),
+            // An unquoted name equals this one and an earlier quoted one.
+            None if quoted(&name) => {
+                let unquoted = known.iter().find(|s| !quoted(s));
+                let earlier = known.iter().find(|s| quoted(s) && s.value != name.value);
+                unquoted.zip(earlier).map(|(u, e)| (u, e, name))
+            }
+            None => None,
+        };
+        if let Some((name, first, second)) = different {
+            let error = ambiguous_name(name, first, second);
+            self.errors.push(error);
+        }
+        let known = &mut self.vars[idx].var.spellings;
+        if !known.contains(name) {
+            known.push(name.clone());
+        }
+        Some(idx)
+    }
+
     fn declare(&mut self, name: &SymbolPrimitive, kind: GraphElementKind) -> usize {
-        // A later declaration finds an earlier one as a reference would, so `(x) -> (X)` is
-        // one variable.
-        let idx = match self
-            .vars
-            .iter()
-            .position(|d| refers_to(name, &d.var.name.value))
-        {
+        let idx = match self.declared_as(name) {
             Some(idx) => {
                 // §10.6 SR 21c ii: a variable declared under a quantifier binds a list, so it
                 // cannot join another declaration of it in the same path pattern.
@@ -896,6 +980,7 @@ impl<'a> Collector<'a> {
                 self.vars.push(Declared {
                     var: GraphVariable {
                         name: name.clone(),
+                        spellings: vec![name.clone()],
                         kind,
                     },
                     quantifier: self.scopes.last().copied(),
@@ -1156,32 +1241,28 @@ impl<'ast> Visitor<'ast> for OutsideRefs<'_, '_> {
         {
             return Traverse::Continue;
         }
-        let Some(variable) = self
-            .collector
-            .vars
-            .iter()
-            .position(|d| refers_to(&var_ref.name, &d.var.name.value))
-        else {
-            return Traverse::Continue;
-        };
-        if self.site.locals.declare(variable) {
+        let vars = &self.collector.vars;
+        let found = || named(&var_ref.name, spellings(vars));
+        if self.nested == 0 && found().nth(1).is_some() {
+            // Lowering the name reports that it is ambiguous.
             return Traverse::Continue;
         }
-        let declared = &self.collector.vars[variable];
-        if let Some(error) = outside_reference(
-            &self.collector.vars,
-            &self.collector.prefixes,
-            self.site,
-            variable,
-        ) {
-            self.errors.push(error);
-        } else if self.site.degree(declared) == Degree::Singleton {
-            if !self.outside.contains(&variable) {
-                self.outside.push(variable);
+        for variable in found() {
+            if self.site.locals.declare(variable) {
+                continue;
             }
-        } else if self.nested == 0 {
-            self.errors
-                .push(list_from_outside(&declared.var.name.value));
+            let declared = &vars[variable];
+            let prefixes = &self.collector.prefixes;
+            if let Some(error) = outside_reference(vars, prefixes, self.site, variable) {
+                self.errors.push(error);
+            } else if self.site.degree(declared) == Degree::Singleton {
+                if !self.outside.contains(&variable) {
+                    self.outside.push(variable);
+                }
+            } else if self.nested == 0 {
+                self.errors
+                    .push(list_from_outside(&declared.var.name.value));
+            }
         }
         Traverse::Continue
     }
@@ -1255,9 +1336,8 @@ impl<'ast> Visitor<'ast> for OwnRefs<'_, '_> {
         if self.nested > 0 || !self.property_roots.contains(&id) {
             return Traverse::Continue;
         }
-        let mut named = (0..self.vars.len())
-            .filter(|v| refers_to(&var_ref.name, &self.vars[*v].var.name.value));
-        if let (Some(variable), None) = (named.next(), named.next()) {
+        // Lowering a name that finds two variables is an error.
+        if let Ok(Some(variable)) = find_graph_name(&var_ref.name, spellings(self.vars)) {
             let own = self.site.locals.declare(variable);
             let degree = self.site.degree(&self.vars[variable]);
             if own && degree == Degree::Singleton {
@@ -1330,15 +1410,11 @@ impl<'s, 'a> RefCheck<'s, 'a> {
     }
 
     fn lookup(&self, name: &SymbolPrimitive) -> Option<usize> {
-        self.vars
-            .iter()
-            .position(|d| refers_to(name, &d.var.name.value))
+        named(name, spellings(self.vars)).next()
     }
 
     fn lookup_path(&self, name: &SymbolPrimitive) -> Option<usize> {
-        self.paths
-            .iter()
-            .position(|p| refers_to(name, &p.name.value))
+        named(name, path_spellings(self.paths)).next()
     }
 
     /// Marks the variable an argument names, bare or as the root of a path such as `p.x`, as
@@ -1408,6 +1484,11 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
             return Traverse::Continue;
         };
         if self.attribute_names.contains(&id) || self.reported.contains(&id) {
+            return Traverse::Continue;
+        }
+        let all = spellings(self.vars).chain(path_spellings(self.paths));
+        if let Err(error) = find_graph_name(&var_ref.name, all) {
+            self.errors.push(error);
             return Traverse::Continue;
         }
         if let Some(path) = self.lookup_path(&var_ref.name) {
@@ -2163,7 +2244,11 @@ mod tests {
             vec!["x"]
         );
         assert_eq!(
-            names(r#"SELECT 1 FROM GRAPH_TABLE (g MATCH (x) -> ("X") COLUMNS (x.a AS a))"#),
+            names(r#"SELECT 1 FROM GRAPH_TABLE (g MATCH (x) -> ("X") COLUMNS ("X".a AS a))"#),
+            vec!["x"]
+        );
+        assert_eq!(
+            names(r#"SELECT 1 FROM GRAPH_TABLE (g MATCH ("x") -> ("X") COLUMNS ("X".a AS a))"#),
             vec!["x", "X"]
         );
     }

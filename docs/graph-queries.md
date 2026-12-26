@@ -1468,10 +1468,9 @@ Three more things to check when a query returns fewer rows than you expect:
 - Labels are case-sensitive, so `:person` does not match `Person`.
 - Unquoted variable names ignore case, so `(x) -> (X)` is one variable and matches only edges
   from a node to itself. Quoted names match exactly, so `("x") -> ("X")` is two variables.
-- With one name quoted and one not, the result today depends on how the later occurrence is
-  written. `("x") -> (X)` is one variable, since the unquoted `X` ignores case. `(x) -> ("X")`
-  is two, since the quoted `"X"` must match exactly. This may change, so spell each variable the
-  same way every time.
+- With one name quoted and one not, the two are one variable, in either order: `("x") -> (X)` and
+  `(X) -> ("x")` both match only edges from a node to itself. The rows use the first spelling.
+  A name that equals two different variables, as in `("x") -> (X) -> ("X")`, is an error.
 
 ## Coming soon
 

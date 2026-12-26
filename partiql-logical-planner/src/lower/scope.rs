@@ -8,6 +8,7 @@
 
 use partiql_ast::ast::{CaseSensitivity, Expr, ScopeQualifier, SymbolPrimitive, VarRef};
 use partiql_ast_passes::error::AstTransformError;
+use partiql_ast_passes::graph::find_graph_name;
 use partiql_logical::{Lit, PathComponent, ValueExpr, VarRefType};
 use partiql_value::BindingsName;
 use std::rc::Rc;
@@ -62,6 +63,16 @@ pub(super) struct Binding {
     /// The name was generated (`_1`, ...) because the query gave none.
     pub generated: bool,
     pub kind: BindingKind,
+    /// For a variable of a graph pattern, each way the pattern spells the name.
+    pub spellings: Vec<SymbolPrimitive>,
+}
+
+impl Binding {
+    /// Whether `name` finds it.
+    fn is_named(&self, name: &SymbolPrimitive) -> bool {
+        names_match(name, &self.name.value)
+            || self.spellings.iter().any(|s| names_match(name, &s.value))
+    }
 }
 
 /// The names bound by one query level (or graph pattern), plus the enclosing scope. A query level has
@@ -124,6 +135,22 @@ impl<'p> Scope<'p> {
             name,
             generated,
             kind,
+            spellings: vec![],
+        });
+    }
+
+    /// Binds a variable of a graph pattern, which the pattern spells in each of `spellings`.
+    pub fn bind_graph(
+        &mut self,
+        name: &SymbolPrimitive,
+        spellings: &[SymbolPrimitive],
+        kind: BindingKind,
+    ) {
+        self.bindings.push(Binding {
+            name: name.clone(),
+            generated: false,
+            kind,
+            spellings: spellings.to_vec(),
         });
     }
 
@@ -143,9 +170,7 @@ impl<'p> Scope<'p> {
 
     /// Whether this scope itself has a binding named `name`.
     pub(super) fn has(&self, name: &SymbolPrimitive) -> bool {
-        self.bindings
-            .iter()
-            .any(|b| names_match(name, &b.name.value))
+        self.bindings.iter().any(|b| b.is_named(name))
     }
 
     /// Whether any visible binding is named `name`.
@@ -166,17 +191,23 @@ impl<'p> Scope<'p> {
         self.levels().filter(|scope| !scope.graph).count()
     }
 
-    /// The innermost visible binding named `name`.
-    fn binding(&self, name: &SymbolPrimitive) -> Option<Source> {
-        self.levels().find_map(|scope| {
-            let mut bindings = scope.bindings.iter();
-            let binding = bindings.find(|b| names_match(name, &b.name.value))?;
-            Some(Source::Binding {
-                level: scope.level(),
-                kind: binding.kind,
-                name: binding.name.value.clone(),
-            })
-        })
+    /// The innermost visible binding named `name`; an error if `name` finds several variables of a
+    /// graph pattern.
+    fn binding(&self, name: &SymbolPrimitive) -> Result<Option<Source>> {
+        for scope in self.levels() {
+            let at = match scope.graph {
+                true => find_graph_name(name, scope.bindings.iter().map(|b| &b.spellings[..]))?,
+                false => scope.bindings.iter().position(|b| b.is_named(name)),
+            };
+            if let Some(binding) = at.map(|at| &scope.bindings[at]) {
+                return Ok(Some(Source::Binding {
+                    level: scope.level(),
+                    kind: binding.kind,
+                    name: binding.name.clone(),
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// `name` as an attribute of a FROM variable of the innermost level that has any. GROUP BY keys
@@ -221,7 +252,7 @@ pub(super) enum Source {
     Binding {
         level: usize,
         kind: BindingKind,
-        name: String,
+        name: SymbolPrimitive,
     },
     /// An attribute of the FROM variable `from`. If the FROM has several items, a bare name may be an
     /// attribute of any of them, and `from` is `None`.
@@ -247,7 +278,7 @@ impl Source {
                 name,
             } => Some(Source::Attribute {
                 level: *level,
-                from: Some(name.clone()),
+                from: Some(name.value.clone()),
                 attribute: attribute.clone(),
             }),
             _ => None,
@@ -264,17 +295,30 @@ impl Source {
 
     /// The variable that it is or is an attribute of.
     pub fn variable(&self) -> Option<SymbolPrimitive> {
-        let (Source::Binding { name, .. }
-        | Source::Attribute {
-            from: Some(name), ..
-        }) = self
-        else {
-            return None;
+        let name = match self {
+            Source::Binding { name, .. } => &name.value,
+            Source::Attribute {
+                from: Some(name), ..
+            } => name,
+            _ => return None,
         };
         Some(SymbolPrimitive {
             value: name.clone(),
             case: CaseSensitivity::CaseInsensitive,
         })
+    }
+
+    /// The variable of a graph pattern that it is, by the name that the rows of the match have, and
+    /// the query level that has it.
+    fn graph_variable(&self) -> Option<(&SymbolPrimitive, usize)> {
+        match self {
+            Source::Binding {
+                level,
+                kind: BindingKind::Graph | BindingKind::GraphElement,
+                name,
+            } => Some((name, *level)),
+            _ => None,
+        }
     }
 
     /// Whether both are one. Attributes that differ only in case are.
@@ -443,7 +487,7 @@ impl Lowerer<'_> {
         let source = self.source(var, cx)?;
         let lowered = match (cx.scope.key_column(&source), self.resolution) {
             (Some(lowered), _) => Ok(lowered.clone()),
-            (None, VarRefResolution::Dynamic) => self.resolve_dynamic(var, cx),
+            (None, VarRefResolution::Dynamic) => self.resolve_dynamic(var, &source, cx),
             (None, VarRefResolution::Static) => self.resolve_static(&var.name, &source, cx),
         };
         let lowered = match lowered {
@@ -500,7 +544,7 @@ impl Lowerer<'_> {
         if table_first && is_table || is_unknown_table {
             return Ok(Source::Table(name.clone()));
         }
-        if let Some(binding) = cx.scope.binding(name) {
+        if let Some(binding) = cx.scope.binding(name)? {
             return Ok(binding);
         }
         if is_table {
@@ -570,7 +614,7 @@ impl Lowerer<'_> {
         cx: &Cx<'_>,
     ) -> Result<ValueExpr> {
         match source {
-            Source::Binding { .. } => local(name),
+            Source::Binding { .. } => local(source.graph_variable().map_or(name, |(name, _)| name)),
             Source::Table(_) => self.table(name),
             Source::Attribute {
                 from: Some(from), ..
@@ -597,7 +641,7 @@ impl Lowerer<'_> {
     /// order; the evaluator uses the first that is not `MISSING`. Candidates come from the
     /// current query level only: the evaluator binds enclosing queries' variables as globals.
     /// A [`partiql_logical::DBRef`] candidate is only the catalog's object.
-    fn resolve_dynamic(&self, var: &VarRef, cx: &Cx<'_>) -> Result<ValueExpr> {
+    fn resolve_dynamic(&self, var: &VarRef, source: &Source, cx: &Cx<'_>) -> Result<ValueExpr> {
         let name = &var.name;
         let binding = symprim_to_binding(name)?;
         let mut lookups: Vec<ValueExpr> = vec![];
@@ -611,7 +655,17 @@ impl Lowerer<'_> {
                 ))
             }
         };
+        let level = cx.scope.level();
+        let (own, enclosing) = match source.graph_variable() {
+            Some((variable, l)) if l == level => (Some(variable), None),
+            // `name` can be another of its spellings
+            Some((variable, _)) => (None, Some(variable)),
+            None => (None, None),
+        };
         let add_global = |lookups: &mut Vec<ValueExpr>| -> Result<()> {
+            if let Some(variable) = enclosing.filter(|v| !names_match(name, &v.value)) {
+                push_unique(lookups, global(variable)?);
+            }
             push_unique(lookups, global(name)?);
             Ok(())
         };
@@ -625,7 +679,9 @@ impl Lowerer<'_> {
         }
 
         let bindings = cx.scope.query_level_bindings();
-        if bindings.iter().any(|b| !b.generated && b.name == *name) {
+        if let Some(variable) = own {
+            lookups.push(local(variable)?);
+        } else if bindings.iter().any(|b| !b.generated && b.name == *name) {
             lookups.push(local(name)?);
         } else {
             if cx.select_aliases.is_some() {
