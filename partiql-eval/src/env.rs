@@ -28,17 +28,26 @@ pub mod basic {
     }
 
     impl<T> MapBindings<T> {
+        /// Binds `name`, which must differ from every name bound before, ignoring case, to `value`.
         pub fn insert(&mut self, name: &str, value: T) {
-            if let std::collections::hash_map::Entry::Vacant(e) =
-                self.insensitive.entry(UniCase::new(name.to_string()))
+            if self
+                .insensitive
+                .contains_key(&UniCase::new(name.to_string()))
             {
-                let idx = self.values.len();
-                self.values.push(value);
-                self.sensitive.insert(name.to_string(), idx);
-                e.insert(idx);
-            } else {
                 panic!("Cannot insert duplicate binding of name {name}")
             }
+            self.bind(name, value);
+        }
+
+        /// Binds a name of a query, which may have several that are equal ignoring case, such as `"t"` and
+        /// `"T"`. A name reads the first that it matches, as in a tuple.
+        fn bind(&mut self, name: &str, value: T) {
+            let idx = self.values.len();
+            self.values.push(value);
+            self.sensitive.entry(name.to_string()).or_insert(idx);
+            self.insensitive
+                .entry(UniCase::new(name.to_string()))
+                .or_insert(idx);
         }
     }
 
@@ -63,7 +72,7 @@ pub mod basic {
         fn from(value: &'a dyn RefTupleView<'a, Value>) -> Self {
             let mut bindings = MapBindings::default();
             for RefFieldView { name, value } in value.tuple_fields_iter() {
-                bindings.insert(name.unwrap_or("_1"), value.into_owned());
+                bindings.bind(name.unwrap_or("_1"), value.into_owned());
             }
             bindings
         }
@@ -73,7 +82,7 @@ pub mod basic {
         fn from(t: &Tuple) -> Self {
             let mut bindings = MapBindings::default();
             for (k, v) in t.pairs() {
-                bindings.insert(k, v.clone());
+                bindings.bind(k, v.clone());
             }
             bindings
         }
@@ -83,7 +92,7 @@ pub mod basic {
         fn from(t: Tuple) -> Self {
             let mut bindings = MapBindings::default();
             for (k, v) in t.into_pairs() {
-                bindings.insert(&k, v);
+                bindings.bind(&k, v);
             }
             bindings
         }

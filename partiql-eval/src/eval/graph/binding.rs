@@ -214,9 +214,13 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
         Some(self.graph.binding(name, elem))
     }
 
-    /// Every variable and its value, which is what a subquery reads. One with no value is MISSING, so
-    /// it still hides an outer name. The enclosing row's fields are not listed: an expression reaches
-    /// them only by name, through [`Self::get_val`].
+    /// Every variable and its value. One with no value is MISSING, so it still hides an outer name. The
+    /// enclosing row's fields are not listed: an expression reaches them only by name, through
+    /// [`Self::get_val`].
+    ///
+    /// Only a subquery reads this list, to bind the names it may use, so no query returns the list
+    /// itself. Each run of a subquery makes the list of every group variable, also of one it does not
+    /// name.
     fn tuple_fields_iter(&'x self) -> Box<dyn Iterator<Item = RefFieldView<'x, Value>> + 'x> {
         Box::new(self.vars.iter().map(|(name, binding)| RefFieldView {
             name: Some(*name),

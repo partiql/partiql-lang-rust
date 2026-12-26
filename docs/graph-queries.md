@@ -1446,6 +1446,7 @@ runs.
 | `(g MATCH (p WHERE ELEMENT_ID(p) = 'alice'))` | ``ELEMENT_ID needs element variables, so it is only allowed inside GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))` `` | Use `GRAPH_TABLE`. |
 | `(g MATCH (p:Person) COLUMNS (p.name AS name))` | ``COLUMNS is only allowed in GRAPH_TABLE: write `GRAPH_TABLE (g MATCH ... COLUMNS (...))` `` | Add `GRAPH_TABLE`, or drop `COLUMNS`. |
 | `MATCH (x) -[x]-> (y)` | ``variable `x` is declared as a node and as an edge: give the node variable and the edge variable different names `` | Rename the edge, as in `-[e]->`. |
+| `MATCH ("x") -> (X) -> ("X")` | ``variable `X` can be `"x"` or `"X"`, which are different variables: put the one you mean in quotes`` | Quote the name you mean, as in `("x") -> ("X") -> ("X")`. |
 | `MATCH (a) -[k:Knows]->{1,2} (b) -[l WHERE l.since > k.since]-> (c)` | ``variable `k` is declared under a quantifier outside this WHERE, so it binds a list here, and a WHERE inside the pattern can read only single elements from outside; in GRAPH_TABLE, aggregate it in the WHERE after the whole pattern, such as `MAX(k.id)` `` | Write `WHERE l.since > MAX(k.since)` after the pattern. |
 | `COLUMNS (a IS DIRECTED AS d)`, with `a` a node | ``argument 1 of IS DIRECTED must be an edge variable, but `a` is a node variable `` | Pass an edge variable. |
 | `COLUMNS (ELEMENT_ID(p.name) AS i)` | ``argument 1 of ELEMENT_ID must be an element variable, such as `x`, but it is a path `` | Pass the variable, `ELEMENT_ID(p)`. |
@@ -1471,7 +1472,8 @@ Four more things to check when a query returns fewer rows than you expect:
   from a node to itself. Quoted names match exactly, so `("x") -> ("X")` is two variables.
 - With one name quoted and one not, the two are one variable, in either order: `("x") -> (X)` and
   `(X) -> ("x")` both match only edges from a node to itself. The rows use the first spelling.
-  A name that equals two different variables, as in `("x") -> (X) -> ("X")`, is an error.
+  A name that equals two different variables, as in `("x") -> (X) -> ("X")`, is an
+  [error](#common-errors).
 - An unquoted property name ignores case too. When an element has both `name` and `Name`, `x.name`
   reads the one it lists first, in a graph value and in a store, as a field of a row does. To read
   one of them, quote it: `x."Name"`.

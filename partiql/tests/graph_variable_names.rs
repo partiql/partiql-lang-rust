@@ -25,43 +25,46 @@ fn graph() -> Value {
     Value::from(Graph::from(g.build().expect("graph")))
 }
 
-/// How many matches `pattern` has, or the error of planning it, the same in both forms and modes
-/// and on both engines.
-fn matches(pattern: &str) -> Result<usize, String> {
+/// How many rows `query` gives, or the error of planning it, the same in both modes and on both
+/// engines.
+fn count(query: &str) -> Result<usize, String> {
     let graph = graph();
     let catalog = PartiqlCatalog::default().to_shared_catalog();
-    let mut counts = vec![];
-    for query in [
-        format!("SELECT 1 AS c FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS (1 AS c)) AS r"),
-        format!("SELECT 1 AS c FROM (g MATCH {pattern}) AS r"),
-    ] {
-        let lowered = match lower(&catalog, &parse(&query).expect("parse")) {
-            Ok(lowered) => lowered,
-            Err(error) => {
-                assert!(vm_runner::run_vm(&graph, false, 1_000, &query)
-                    .result
-                    .is_err());
-                counts.push(Err(error.errors[0].to_string()));
-                continue;
-            }
-        };
-        for (mode, strict) in [
-            (EvaluationMode::Permissive, false),
-            (EvaluationMode::Strict, true),
-        ] {
-            let plan = compile(mode, &catalog, lowered.clone()).expect("compile");
-            let ctx = CountingContext::new(tuple![("g", graph.clone())].into(), 1_000);
-            let rows = plan.execute(&ctx).expect("result").result;
-            let vm = vm_runner::run_vm(&graph, strict, 1_000, &query);
-            assert_eq!(rows, vm.result.expect("VM result"), "{query}");
-            counts.push(Ok(rows.into_iter().count()));
+    let lowered = match lower(&catalog, &parse(query).expect("parse")) {
+        Ok(lowered) => lowered,
+        Err(error) => {
+            let vm = vm_runner::run_vm(&graph, false, 1_000, query);
+            assert!(vm.result.is_err(), "{query}");
+            return Err(error.errors[0].to_string());
         }
-    }
-    assert!(
-        counts.iter().all(|c| *c == counts[0]),
-        "{pattern}: {counts:?}"
-    );
-    counts.remove(0)
+    };
+    let [permissive, strict] = [
+        (EvaluationMode::Permissive, false),
+        (EvaluationMode::Strict, true),
+    ]
+    .map(|(mode, strict)| {
+        let plan = compile(mode, &catalog, lowered.clone()).expect("compile");
+        let ctx = CountingContext::new(tuple![("g", graph.clone())].into(), 1_000);
+        let rows = plan.execute(&ctx).expect("result").result;
+        let vm = vm_runner::run_vm(&graph, strict, 1_000, query);
+        assert_eq!(rows, vm.result.expect("VM result"), "{query}");
+        rows.into_iter().count()
+    });
+    assert_eq!(permissive, strict, "{query}");
+    Ok(permissive)
+}
+
+/// How many matches `pattern` has, or the error of planning it, the same in both forms.
+fn matches(pattern: &str) -> Result<usize, String> {
+    let table = count(&format!(
+        "SELECT 1 AS c FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS (1 AS c)) AS r"
+    ));
+    assert_eq!(table, count_match_form(pattern), "{pattern}");
+    table
+}
+
+fn count_match_form(pattern: &str) -> Result<usize, String> {
+    count(&format!("SELECT 1 AS c FROM (g MATCH {pattern}) AS r"))
 }
 
 fn is_ambiguous(result: Result<usize, String>) -> bool {
@@ -106,7 +109,7 @@ fn a_reference_finds_every_spelling_of_its_variable() {
                 } else if !one {
                     // 1 -> 1 and 1 -> 2, or 1 -> 1
                     let expected = if name == first { 2 } else { 1 };
-                    assert_eq!(matches(&pattern), Ok(expected), "{pattern}");
+                    assert_eq!(count_match_form(&pattern), Ok(expected), "{pattern}");
                 }
                 // Left out: `(x) -> (x) WHERE "X".id = 1`. No spelling is `"X"`, so nothing declares
                 // the name, and the engines do not treat such a name alike in any query (#1042).
@@ -169,6 +172,26 @@ fn a_subquery_reads_the_variable_by_any_spelling() {
                 expected,
                 "{query}"
             );
+        }
+    }
+}
+
+/// A subquery binds every variable of the pattern by its own name, also two that differ only in
+/// case, and a list. A `SELECT *` in it lists none of them.
+#[test]
+fn a_subquery_next_to_names_that_differ_in_case() {
+    // The edges are 1 to 1, 1 to 2 and 2 to 3.
+    for (condition, expected) in [
+        ("EXISTS (SELECT 1 FROM << 2 >> AS o WHERE \"X\".id = o)", 1),
+        ("EXISTS (SELECT 1 FROM << 1 >> AS o WHERE \"x\".id = o)", 2),
+        (
+            "EXISTS (SELECT 1 FROM (SELECT * FROM << {'q': 1} >> AS o) AS u WHERE u = {'q': 1})",
+            3,
+        ),
+    ] {
+        for step in ["->", "-[e]->{1,1}"] {
+            let pattern = format!("(\"x\") {step} (\"X\") WHERE {condition}");
+            assert_eq!(count_match_form(&pattern), Ok(expected), "{pattern}");
         }
     }
 }

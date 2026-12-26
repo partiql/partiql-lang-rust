@@ -308,3 +308,32 @@ fn an_alias_hides_the_table_name_from_its_own_query() {
         bag![5, 5].into(),
     );
 }
+
+/// A name that is a FROM variable reads it before an attribute of another FROM item, also when they
+/// differ in case.
+#[test]
+fn a_variable_in_any_case_comes_before_an_attribute_of_another() {
+    for (name, attribute, alias) in [("t", "t", "T"), ("T", "t", "t"), ("\"T\"", "T", "T")] {
+        let s = format!("<< {{'{attribute}': 1}} >> AS s");
+        let v = format!("<< 2 >> AS {alias}");
+        for from in [format!("{s}, {v}"), format!("{v}, {s}")] {
+            check(&format!("SELECT VALUE {name} FROM {from}"), bag![2].into());
+        }
+    }
+    // By the attribute, `i` would be 2 and then 1.
+    let from = "FROM << {'t': 1, 'i': 1}, {'t': 3, 'i': 2} >> AS s, << 2 >> AS T";
+    check(
+        &format!("SELECT VALUE s.i {from} ORDER BY t DESC, s.i"),
+        list![1, 2].into(),
+    );
+}
+
+/// Each of two aliases that differ only in case is bound for a subquery.
+#[test]
+fn a_subquery_reads_each_of_two_aliases_that_differ_in_case() {
+    let from = "FROM << 2 >> AS \"T\", << 3 >> AS \"t\"";
+    check(
+        &format!("SELECT VALUE [(SELECT VALUE \"T\" + o FROM << 10 >> AS o), (SELECT VALUE \"t\" + o FROM << 10 >> AS o)] {from}"),
+        bag![list![bag![12], bag![13]]].into(),
+    );
+}
