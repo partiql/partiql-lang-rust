@@ -889,9 +889,12 @@ fn cast(item: ItemRef<'_>, ty: &SqlJsonType, today: JsonDate) -> R<ValueOutcome>
     let cast_scalar = |s: &JsonScalar<'_>| match json_value_cast(s, ty, today) {
         Ok(CastValue::Null) => Ok(ValueOutcome::Null),
         Ok(v) => Ok(ValueOutcome::Value(v.into_owned())),
-        Err(e @ (CastError::Undefined | CastError::InvalidCharValue | CastError::OutOfRange)) => {
-            Err(Fail::Status(e.sqlstate().unwrap_or(INVALID_JSON_TEXT)))
-        }
+        Err(
+            e @ (CastError::Undefined
+            | CastError::InvalidCharValue
+            | CastError::InvalidDatetime
+            | CastError::OutOfRange),
+        ) => Err(Fail::Status(e.sqlstate().unwrap_or(INVALID_JSON_TEXT))),
         Err(e) => Err(Fail::Raise(JsonError::internal(format!(
             "the RETURNING cast failed: {e}"
         )))),
@@ -1372,10 +1375,12 @@ mod tests {
         assert_eq!(value_status("lax $", "1e400", String), Some("22032"));
         assert_eq!(value_status("lax $", "3000000000", Integer), Some("22003"));
         assert_eq!(value_status("lax $", r#""x""#, Integer), Some("22018"));
+        assert_eq!(value_status("lax $", r#""2024-01-31""#, Date), None);
         assert_eq!(
-            value_status("lax $", r#""2024-01-31""#, Date),
-            Some("2203G")
+            value_status("lax $", r#""2024-02-30""#, Date),
+            Some("22007")
         );
+        assert_eq!(value_status("lax $", "1", Date), Some("2203G"));
         assert_eq!(value_status("strict $.a", "{}", String), Some("2203A"));
         assert_eq!(value_status("lax $", "null", Integer), None);
         assert_eq!(query_status("lax $[*]", "[1, 2]", String), Some("22034"));

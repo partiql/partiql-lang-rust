@@ -1529,7 +1529,11 @@ mod tests {
                 NumericValueOutOfRange,
             ),
             (
-                "JSON_VALUE('{}', 'lax $' RETURNING DATE DEFAULT '2024-01-01' ON EMPTY)",
+                "JSON_VALUE('{}', 'lax $' RETURNING DATE DEFAULT '2024-02-30' ON EMPTY)",
+                InvalidCharValueForCast,
+            ),
+            (
+                "JSON_VALUE('{}', 'lax $' RETURNING DATE DEFAULT 1 ON EMPTY)",
                 UndefinedCast,
             ),
             (

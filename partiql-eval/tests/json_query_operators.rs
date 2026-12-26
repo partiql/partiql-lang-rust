@@ -198,8 +198,8 @@ fn errors_go_to_on_error_in_both_modes() {
         // A number too large for DOUBLE PRECISION is invalid text.
         r#"JSON_VALUE('{"n": 1e400}', 'lax $.n')"#.to_string(),
         "JSON_VALUE('{}', 'lax $j' PASSING '[1e400]' FORMAT JSON AS j)".to_string(),
-        // PartiQL's CAST has no string to DATE.
-        r#"JSON_VALUE('{"d": "2024-01-31"}', 'lax $.d' RETURNING DATE)"#.to_string(),
+        // The text is no date.
+        r#"JSON_VALUE('{"d": "2024-02-30"}', 'lax $.d' RETURNING DATE)"#.to_string(),
         format!("JSON_QUERY({p}, 'lax $.items[*].price')"),
         // The text doesn't fit.
         format!("JSON_QUERY({p}, 'lax $.customer' RETURNING VARCHAR(5))"),
@@ -373,7 +373,7 @@ fn compile_errors() {
             "NUMERIC_VALUE_OUT_OF_RANGE",
         ),
         (
-            "JSON_VALUE('{}', 'lax $' RETURNING DATE DEFAULT '2024-01-01' ON EMPTY)",
+            "JSON_VALUE('{}', 'lax $' RETURNING DATE DEFAULT 1 ON EMPTY)",
             "UNDEFINED_CAST",
         ),
     ] {

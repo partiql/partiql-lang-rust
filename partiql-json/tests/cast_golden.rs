@@ -2,7 +2,8 @@
 //! 1.9.0's own `JsonValueCast.cast` (`data/cast_golden.tsv`). `plk-oracle/README.md` says how the file is made.
 //!
 //! Where PLK throws an exception that is not a cast error, or returns a DECIMAL that PartiQL Rust can't hold,
-//! `data/cast_differences.tsv` gives PLR's answer and the reason. Every other answer must be PLK's.
+//! `data/cast_differences.tsv` gives PLR's answer and the reason. PLK casts no string to a datetime type, and PLR
+//! does, as RFC 0107 says (`strings_to_datetimes` has the values). Every other answer must be PLK's.
 
 use std::collections::HashMap;
 
@@ -183,6 +184,11 @@ fn casts_as_plk() {
         let f: Vec<&str> = line.split('\t').collect();
         let (s, t, plk) = (f[0], f[1], f[2]);
         lines += 1;
+        if s.starts_with("s:") && (t == "DATE" || t.starts_with("TIME")) {
+            assert_eq!(plk, "E:UNDEFINED_CAST", "{s} {t}");
+            assert_ne!(answer(s, t), plk, "{s} {t}");
+            continue;
+        }
         let expected = match differences.get(&(s.to_string(), t.to_string())) {
             Some((plr, reason)) => {
                 used += 1;

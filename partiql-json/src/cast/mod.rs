@@ -37,8 +37,9 @@
 //!
 //! # Datetimes
 //!
-//! - A string never casts to DATE, TIME or TIMESTAMP, as in PLK. It is [`CastError::Undefined`], 2203G. PartiQL's
-//!   `CAST` does cast such text, and `RETURNING` does not yet.
+//! - A string casts to a datetime type as PartiQL's `CAST` casts it, because RFC 0107 says that `RETURNING` is an
+//!   ordinary `CAST`. Text that is no datetime is [`CastError::InvalidDatetime`], 22007 (SQL:2023 part 2, 6.13).
+//!   PLK has no such cast: its `CAST` gives MISSING, and its `RETURNING` sends 2203G to `ON ERROR`.
 //! - A datetime casts to STRING, but not to CHAR(n) or VARCHAR(n), which is [`CastError::Undefined`].
 //! - `TIME(p)` and `TIMESTAMP(p)` carry no precision here. PLK records the precision but keeps every digit
 //!   (`Datum.java:853-892`), so the value is the same.
@@ -59,7 +60,9 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use partiql_json_item::{JsonDate, JsonDecimal, JsonScalar, JsonTime};
+use partiql_json_item::{
+    parse_date, parse_time, parse_timestamp, JsonDate, JsonDecimal, JsonScalar, JsonTime, TextForm,
+};
 
 use crate::error::JsonErrorCode;
 use crate::num::Dec;
@@ -253,10 +256,13 @@ impl std::error::Error for SqlJsonTypeError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum CastError {
-    /// The cast is not defined, such as a string to DATE. UNDEFINED_CAST, SQLSTATE 2203G.
+    /// The cast is not defined, such as a number to DATE. UNDEFINED_CAST, SQLSTATE 2203G.
     Undefined,
     /// A string that isn't a value of the type, such as `'abc'` to INT. INVALID_CHAR_VALUE_FOR_CAST, SQLSTATE 22018.
     InvalidCharValue,
+    /// A string that isn't a datetime of the type, such as `'abc'` to DATE. SQLSTATE 22007. PLK has no code of its
+    /// own for it, so the code is INVALID_CHAR_VALUE_FOR_CAST.
+    InvalidDatetime,
     /// A number outside the type's range. NUMERIC_VALUE_OUT_OF_RANGE, SQLSTATE 22003.
     OutOfRange,
     /// The type fails [`SqlJsonType::check`]. Lowering refuses such a type, so a cast never sees one from a checked
@@ -273,7 +279,9 @@ impl CastError {
     pub fn code(&self) -> JsonErrorCode {
         match self {
             CastError::Undefined => JsonErrorCode::UndefinedCast,
-            CastError::InvalidCharValue => JsonErrorCode::InvalidCharValueForCast,
+            CastError::InvalidCharValue | CastError::InvalidDatetime => {
+                JsonErrorCode::InvalidCharValueForCast
+            }
             CastError::OutOfRange => JsonErrorCode::NumericValueOutOfRange,
             CastError::Type(e) => e.code(),
             CastError::Internal => JsonErrorCode::InternalError,
@@ -285,6 +293,7 @@ impl CastError {
         match self {
             CastError::Undefined => Some("2203G"),
             CastError::InvalidCharValue => Some("22018"),
+            CastError::InvalidDatetime => Some("22007"),
             CastError::OutOfRange => Some("22003"),
             CastError::Type(_) | CastError::Internal => None,
         }
@@ -296,6 +305,7 @@ impl fmt::Display for CastError {
         match self {
             CastError::Undefined => f.write_str("the cast is not defined"),
             CastError::InvalidCharValue => f.write_str("an invalid character value for the cast"),
+            CastError::InvalidDatetime => f.write_str("an invalid datetime format"),
             CastError::OutOfRange => f.write_str("a numeric value is out of range"),
             CastError::Type(e) => write!(f, "an invalid RETURNING type: {e}"),
             CastError::Internal => f.write_str("an internal error in the cast"),
@@ -370,6 +380,12 @@ pub fn json_value_cast<'a>(
     // Only a guard: lowering checks the type once, so a checked plan never fails here. The check is a few
     // comparisons, and it keeps a plan built without lowering from casting to a type that can't hold a value.
     ty.check().map_err(CastError::Type)?;
+    if let JsonScalar::String(s) = v {
+        if let Some(datetime) = datetime_of(s, ty) {
+            // The datetime casts on, to drop or add the time zone
+            return json_value_cast(&datetime?, ty, today);
+        }
+    }
     match *ty {
         SqlJsonType::String => Ok(CastValue::String(text_of(v)?)),
         SqlJsonType::Varchar(n) => {
@@ -439,6 +455,27 @@ pub fn json_value_cast<'a>(
             _ => Err(unhandled(v)),
         },
     }
+}
+
+/// The datetime that the text `s` is, if `ty` is a datetime type.
+fn datetime_of(s: &str, ty: &SqlJsonType) -> Option<Result<JsonScalar<'static>, CastError>> {
+    let s = s.trim_matches(' ');
+    let datetime = match ty {
+        SqlJsonType::Date => parse_date(s).map(JsonScalar::Date),
+        SqlJsonType::Time | SqlJsonType::TimeTz => {
+            parse_time(s, TextForm::Cast).map(|(t, offset)| match offset {
+                None => JsonScalar::Time(t),
+                Some(offset) => JsonScalar::TimeTz(t, offset),
+            })
+        }
+        SqlJsonType::Timestamp | SqlJsonType::TimestampTz => parse_timestamp(s, TextForm::Cast)
+            .map(|(d, t, offset)| match offset {
+                None => JsonScalar::Timestamp(d, t),
+                Some(offset) => JsonScalar::TimestampTz(d, t, offset),
+            }),
+        _ => return None,
+    };
+    Some(datetime.ok_or(CastError::InvalidDatetime))
 }
 
 const MIDNIGHT: JsonTime = JsonTime {
