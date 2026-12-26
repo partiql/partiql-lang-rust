@@ -596,12 +596,6 @@ pub(super) fn names_match(name: &SymbolPrimitive, binding: &str) -> bool {
     }
 }
 
-fn push_unique(lookups: &mut Vec<ValueExpr>, expr: ValueExpr) {
-    if !lookups.contains(&expr) {
-        lookups.push(expr);
-    }
-}
-
 fn local(name: &SymbolPrimitive) -> Result<ValueExpr> {
     Ok(ValueExpr::VarRef(
         symprim_to_binding(name)?,
@@ -863,32 +857,34 @@ impl Lowerer<'_> {
             _ => None,
         };
         let table_first = cx.clause == Clause::From && var.qualifier == ScopeQualifier::Unqualified;
+        let variable = match variable {
+            Some(variable) if !table_first => return Ok(variable),
+            variable => variable,
+        };
         // An enclosing query's `t` is a global too, which `t` as a table does not read
         let table = match cx.scope.enclosing_query_binds(name) {
             true => self.catalog_object(symprim_to_binding(name)?),
             false => global(name)?,
         };
-        let mut lookups = vec![];
-        if table_first {
-            lookups.push(table.clone());
-        }
-        match variable {
-            Some(variable) if !table_first => return Ok(variable),
-            Some(variable) => lookups.push(variable),
+        let mut lookups = match variable {
+            Some(variable) => vec![variable],
+            // The catalog has the table
+            None if matches!(source, Source::Table(_)) && self.has_type(name)? => vec![],
             None => {
-                let enclosing = matches!(
-                    other.as_ref().unwrap_or(source),
-                    Source::Attribute { level, .. } if *level != own_level
-                );
-                for owner in self.attributes(name, enclosing, cx)? {
-                    push_unique(&mut lookups, owner);
-                }
-                if !table_first {
-                    push_unique(&mut lookups, table);
-                }
+                let source = other.as_ref().unwrap_or(source);
+                let enclosing =
+                    matches!(source, Source::Attribute { level, .. } if *level != own_level);
+                self.attributes(name, enclosing, cx)?
             }
-        }
+        };
+        lookups.insert(if table_first { 0 } else { lookups.len() }, table);
         Ok(ValueExpr::DynamicLookup(Box::new(lookups)))
+    }
+
+    /// Whether the catalog has a type for `name`.
+    fn has_type(&self, name: &SymbolPrimitive) -> Result<bool> {
+        let binding = symprim_to_binding(name)?;
+        Ok(self.catalog.resolve_binding_type(&binding).is_some())
     }
 
     /// `name` as an attribute of each variable that may have it: those of the innermost enclosing
@@ -899,10 +895,6 @@ impl Lowerer<'_> {
         enclosing: bool,
         cx: &Cx<'_>,
     ) -> Result<Vec<ValueExpr>> {
-        let binding = symprim_to_binding(name)?;
-        if self.catalog.resolve_binding_type(&binding).is_some() {
-            return Ok(vec![global(name)?]);
-        }
         let (kind, owners) = match enclosing {
             true => {
                 let owners = cx.scope.owners_of(name);
