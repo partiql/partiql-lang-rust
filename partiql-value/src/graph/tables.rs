@@ -1,8 +1,11 @@
 //! Building a topology from tables of elements.
 
 use super::index;
-use super::topology::Elements;
-use super::{EdgeDirection, EdgeEnds, GEdgeId, GLabelId, GNodeId, GraphBuildError, GraphTopology};
+use super::topology::{offset, Elements};
+use super::{
+    EdgeDirection, EdgeEnds, GEdgeId, GElemRef, GLabelId, GNodeId, GraphBuildError, GraphTopology,
+};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// The elements that follow one call of [`TopologyBuilder::table`].
@@ -123,6 +126,12 @@ impl TopologyBuilder {
     #[must_use]
     pub fn node_count(&self) -> usize {
         self.len() - self.ends.len()
+    }
+
+    /// The number of edges so far.
+    #[must_use]
+    pub fn edge_count(&self) -> usize {
+        self.ends.len()
     }
 
     /// The id of `node`, or `None` for a node that is not added.
@@ -265,6 +274,100 @@ impl TopologyBuilder {
         Ok(())
     }
 
+    /// Adds the ids of the elements at the positions `elements` among all elements of `graph`.
+    fn elements_of(
+        &mut self,
+        graph: &GraphTopology,
+        elements: Range<usize>,
+    ) -> Result<(), GraphBuildError> {
+        let count = elements.len();
+        let (text, offsets) =
+            (graph.ids_of(elements)).ok_or(GraphBuildError::SpecLengthMismatch)?;
+        self.check("elements", self.len().saturating_add(count))?;
+        let start = self.ids.len();
+        let end = start.saturating_add(text.len());
+        self.check("bytes of element ids", end)?;
+        self.ids.push_str(text);
+        let before = offsets.first().map_or(0, |first| *first as usize);
+        // Every one is at most `end`, which fits
+        let ends = offsets[1..]
+            .iter()
+            .map(|end| start + (*end as usize - before));
+        let ends = ends.map(|end| u32::try_from(end).unwrap_or(u32::MAX));
+        self.id_offsets.extend(ends);
+        if let Some(table) = self.tables.last_mut() {
+            table.end += count;
+        }
+        Ok(())
+    }
+
+    /// Adds a node with the id of each of the nodes `nodes` of `graph`, as [`Self::node`] does.
+    /// Their labels are those of the table here, not those in `graph`.
+    ///
+    /// # Errors
+    /// [`GraphBuildError::SpecLengthMismatch`] if `graph` does not have all these nodes, and the
+    /// errors of [`Self::node`].
+    pub fn nodes_of(
+        &mut self,
+        graph: &GraphTopology,
+        nodes: Range<usize>,
+    ) -> Result<(), GraphBuildError> {
+        if nodes.end > graph.node_count() {
+            return Err(GraphBuildError::SpecLengthMismatch);
+        }
+        if !self.ends.is_empty() && !nodes.is_empty() {
+            let id = graph.id(GElemRef::Node(GNodeId::new(offset(nodes.start))));
+            return Err(GraphBuildError::NodeAfterEdge(
+                id.unwrap_or_default().into(),
+            ));
+        }
+        self.elements_of(graph, nodes)
+    }
+
+    /// Adds an edge with the id and the direction of each of the edges `edges` of `graph`, as
+    /// [`Self::edge`] does. `node` gives the node here for a node of `graph`.
+    ///
+    /// # Errors
+    /// [`GraphBuildError::SpecLengthMismatch`] if `graph` does not have all these edges, and the
+    /// errors of [`Self::edge`].
+    pub fn edges_of(
+        &mut self,
+        graph: &GraphTopology,
+        edges: Range<usize>,
+        node: impl Fn(GNodeId) -> GNodeId,
+    ) -> Result<(), GraphBuildError> {
+        let of_edges =
+            (graph.all_ends().get(edges.clone())).ok_or(GraphBuildError::SpecLengthMismatch)?;
+        let (nodes, before) = (self.node_count(), self.ends.len());
+        let mut unknown = None;
+        self.ends
+            .extend(of_edges.iter().enumerate().map(|(at, ends)| {
+                let (from, to) = (node(ends.from), node(ends.to));
+                let bad = [from, to].into_iter().find(|node| node.index() >= nodes);
+                if let (None, Some(node)) = (unknown, bad) {
+                    unknown = Some((at, node));
+                }
+                EdgeEnds { from, to, ..*ends }
+            }));
+        let added = match unknown {
+            None => {
+                let first = graph.node_count();
+                self.elements_of(graph, first + edges.start..first + edges.end)
+            }
+            Some((at, node)) => {
+                let edge = GElemRef::Edge(GEdgeId::new(offset(edges.start + at)));
+                Err(GraphBuildError::UnknownEndpoint {
+                    edge: graph.id(edge).unwrap_or_default().into(),
+                    node: node.index().to_string(),
+                })
+            }
+        };
+        if added.is_err() {
+            self.ends.truncate(before);
+        }
+        added
+    }
+
     /// Makes room for this many more nodes and edges, or for as many as a graph can still have.
     pub fn reserve(&mut self, nodes: usize, edges: usize) {
         let most = usize::try_from(self.limit).unwrap_or(usize::MAX);
@@ -338,7 +441,6 @@ impl TopologyBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::GElemRef;
     use crate::{Graph, GraphBuilder, SimpleGraph};
     use std::rc::Rc;
 
@@ -501,6 +603,84 @@ mod tests {
         let (a, b) = (b.build().unwrap(), one.build().unwrap());
         assert_eq!(graph(&a), graph(&b));
         assert_eq!(format!("{:?}", a.index()), format!("{:?}", b.index()));
+    }
+
+    /// Ranges of a graph, with an element more in the first and in the last table, are the graph
+    /// that adding every element gives.
+    #[test]
+    fn a_graph_can_be_built_from_parts_of_another() {
+        let max = u64::from(u32::MAX);
+        let old = by_table(TABLES, max).unwrap();
+        let (nodes, edges) = TABLES;
+        let mut b = TopologyBuilder::new();
+        let mut next = 0;
+        for (at, (labels, ids)) in nodes.iter().enumerate() {
+            b.table(labels.iter().copied());
+            b.nodes_of(&old, next..next + ids.len()).unwrap();
+            next += ids.len();
+            if at == 0 {
+                b.node("new").unwrap();
+            }
+        }
+        // The first table has two nodes
+        let moved = |n: GNodeId| GNodeId(n.0 + u32::from(n.0 >= 2));
+        next = 0;
+        for (labels, of_table) in edges {
+            b.table(labels.iter().copied());
+            b.edges_of(&old, next..next + of_table.len(), moved)
+                .unwrap();
+            next += of_table.len();
+        }
+        b.edge("last", GNodeId(2), GNodeId(4), D).unwrap();
+        assert_eq!((b.node_count(), b.edge_count()), (5, 7));
+
+        let nodes = [
+            (nodes[0].0, &["a", "b", "new"][..]),
+            nodes[1],
+            nodes[2],
+            nodes[3],
+        ];
+        let far = |ends: &[(&'static str, u32, u32, EdgeDirection)]| -> Vec<_> {
+            let moved = |n: u32| moved(GNodeId(n)).0;
+            ends.iter()
+                .map(|(id, f, t, d)| (*id, moved(*f), moved(*t), *d))
+                .collect()
+        };
+        let mut moved_edges: Vec<_> = edges.iter().map(|(l, e)| (*l, far(e))).collect();
+        moved_edges[3].1.push(("last", 2, 4, D));
+        let moved_edges: Vec<_> = moved_edges.iter().map(|(l, e)| (*l, &e[..])).collect();
+        let all = by_table((&nodes, &moved_edges), max).unwrap();
+        let b = b.build().unwrap();
+        assert_eq!(graph(&b), graph(&all));
+        assert_eq!(format!("{:?}", b.index()), format!("{:?}", all.index()));
+        assert_eq!(format!("{:?}", b.tally()), format!("{:?}", all.tally()));
+        assert_eq!(
+            format!("{:?}", b.all_ends()),
+            format!("{:?}", all.all_ends())
+        );
+    }
+
+    #[test]
+    fn parts_of_another_graph_are_checked() {
+        let old = by_table(TABLES, u64::from(u32::MAX)).unwrap();
+        let mut b = TopologyBuilder::within(20);
+        let mismatch = Err(GraphBuildError::SpecLengthMismatch);
+        assert_eq!(b.nodes_of(&old, 3..5), mismatch);
+        b.nodes_of(&old, 0..2).unwrap();
+        assert_eq!(b.edges_of(&old, 5..7, |n| n), mismatch);
+        let unknown = Err(GraphBuildError::UnknownEndpoint {
+            edge: "f".into(),
+            node: "3".into(),
+        });
+        assert_eq!(b.edges_of(&old, 0..2, |n| n), unknown);
+        assert_eq!(b.edge_count(), 0);
+        b.edges_of(&old, 0..1, |n| n).unwrap();
+        let late = Err(GraphBuildError::NodeAfterEdge("c".into()));
+        assert_eq!(b.nodes_of(&old, 2..3), late);
+        b.nodes_of(&old, 2..2).unwrap();
+        let mut small = TopologyBuilder::within(1);
+        let too_large = small.nodes_of(&old, 0..2).map_err(|e| e.to_string());
+        assert!(too_large.unwrap_err().contains("elements"));
     }
 
     #[test]

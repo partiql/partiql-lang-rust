@@ -1,6 +1,6 @@
 //! LMDB-backed storage for pqlite.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -101,6 +101,27 @@ pub struct TableVersion {
     last_key: Option<Vec<u8>>,
 }
 
+impl TableVersion {
+    /// The number of rows.
+    pub(crate) fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    /// The key of the last row, if there is a row.
+    pub(crate) fn last_key(&self) -> Option<&[u8]> {
+        self.last_key.as_deref()
+    }
+}
+
+/// Writes to one table that only added rows at its end, one right after the other.
+#[derive(Debug)]
+struct Appends {
+    /// The version before the first.
+    from: TableVersion,
+    /// The version after the last.
+    to: TableVersion,
+}
+
 /// The error for the file of a newer pqlite, at schema `version`.
 pub(crate) fn newer_schema_error(version: u32) -> String {
     format!(
@@ -128,7 +149,10 @@ fn writes_key(name: &str) -> Vec<u8> {
 
 /// Drop without `commit` rolls back. `key_buf` is reused across pushes.
 pub struct TableWriter<'env> {
+    db: &'env HeedDB,
     wtxn: heed::RwTxn<'env>,
+    /// The table's name and its version before the write, unless the write makes the table.
+    appends_to: Option<(String, TableVersion)>,
     table: RowDb,
     row_id: u64,
     key_buf: [u8; 8],
@@ -156,7 +180,17 @@ impl<'env> TableWriter<'env> {
 
     /// Commit the write txn and return the row count.
     pub fn commit(self) -> Result<u64, StorageError> {
+        let appended = match self.appends_to {
+            Some((name, from)) => {
+                let to = self.db.table_version(&self.wtxn, &name)?;
+                Some((name, from, to))
+            }
+            None => None,
+        };
         self.wtxn.commit()?;
+        if let Some((name, from, to)) = appended {
+            self.db.log_append(name, from, to);
+        }
         Ok(self.row_id)
     }
 }
@@ -446,6 +480,8 @@ pub struct HeedDB {
     /// This open database's number in the process, unique among every `HeedDB` opened, so
     /// that what is cached from one file is never taken for another's.
     id: u64,
+    /// The latest unbroken run of appends to each table by this open database.
+    appends: Mutex<HashMap<String, Appends>>,
 }
 
 /// The number the next `HeedDB` opened takes.
@@ -493,6 +529,7 @@ impl HeedDB {
             default_db,
             path: path.to_path_buf(),
             id: NEXT_DB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            appends: Mutex::default(),
         })
     }
 
@@ -547,7 +584,9 @@ impl HeedDB {
         tables.put(&mut wtxn, name, tables_value)?;
         self.count_write(&mut wtxn, name)?;
         Ok(TableWriter {
+            db: self,
             wtxn,
+            appends_to: None,
             table,
             row_id: 0,
             key_buf: [0u8; 8],
@@ -704,9 +743,12 @@ impl HeedDB {
             }
             None => 0,
         };
+        let version = self.table_version(&wtxn, name)?;
         self.count_write(&mut wtxn, name)?;
         Ok(TableWriter {
+            db: self,
             wtxn,
+            appends_to: Some((name.to_string(), version)),
             table,
             row_id: next_row_id,
             key_buf: [0u8; 8],
@@ -924,6 +966,37 @@ impl HeedDB {
             writes: self.table_writes(txn, name)?,
             rows: table.len(txn)?,
             last_key: table.last(txn)?.map(|(key, _)| key.to_vec()),
+        })
+    }
+
+    /// Notes a committed append that took the table `name` from version `from` to `to`. A write that
+    /// is not noted here, such as one of another process, leaves a gap between two versions, and the
+    /// run starts again after it.
+    fn log_append(&self, name: String, from: TableVersion, to: TableVersion) {
+        let mut appends = self.appends.lock().unwrap_or_else(PoisonError::into_inner);
+        let run = appends.entry(name).or_insert_with(|| Appends {
+            from: from.clone(),
+            to: from.clone(),
+        });
+        if run.to != from {
+            run.from = from;
+        }
+        run.to = to;
+    }
+
+    /// Whether this open database made every write to the table `name` between its versions `from`
+    /// and `to`, and each only added rows at the end. The rows of `to` are then those of `from`,
+    /// and after them the rows whose keys come after `from`'s last. False if that is not known.
+    pub fn only_appended(&self, name: &str, from: &TableVersion, to: &TableVersion) -> bool {
+        if from == to {
+            return true;
+        }
+        let appends = self.appends.lock().unwrap_or_else(PoisonError::into_inner);
+        appends.get(name).is_some_and(|run| {
+            // In an unbroken run the table has one version at each count between the ends: a write
+            // without a count would have broken it
+            let within = run.from.writes < from.writes && from.writes < run.to.writes;
+            run.to == *to && (run.from == *from || within)
         })
     }
 

@@ -1,6 +1,7 @@
 //! Heed-backed CompilationCatalog, ExecutionCatalog, and DataSource for pqlite.
 
 use std::collections::HashMap;
+use std::ops::Bound;
 use std::sync::Arc;
 
 use partiql_catalog::catalog::{
@@ -412,6 +413,17 @@ impl RowBlock {
         db: &HeedDB,
         rtxn: &heed::RoTxn<'_>,
         table: &str,
+        admit: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<RowBlock, E> {
+        Self::copy_after(db, rtxn, table, None, admit)
+    }
+
+    /// As [`Self::copy_table`], but only the rows whose keys come after `last`.
+    pub(crate) fn copy_after<E: From<StorageError>>(
+        db: &HeedDB,
+        rtxn: &heed::RoTxn<'_>,
+        table: &str,
+        last: Option<&[u8]>,
         mut admit: impl FnMut(usize) -> Result<(), E>,
     ) -> Result<RowBlock, E> {
         let mut block = RowBlock {
@@ -419,10 +431,21 @@ impl RowBlock {
             ..RowBlock::default()
         };
         let rows = db.open_table(rtxn, table)?;
-        for row in rows.iter(rtxn).map_err(StorageError::Heed)? {
+        let mut add = |row: heed::Result<(&[u8], &[u8])>| {
             let (key, value) = row.map_err(StorageError::Heed)?;
             admit(value.len())?;
-            block.push(table, key, value)?;
+            block.push(table, key, value).map_err(E::from)
+        };
+        match last {
+            // A range takes more work for each row
+            None => rows
+                .iter(rtxn)
+                .map_err(StorageError::Heed)?
+                .try_for_each(&mut add)?,
+            Some(last) => rows
+                .range(rtxn, &(Bound::Excluded(last), Bound::Unbounded))
+                .map_err(StorageError::Heed)?
+                .try_for_each(&mut add)?,
         }
         Ok(block)
     }

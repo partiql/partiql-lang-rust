@@ -38,6 +38,7 @@ use partiql_value::{
     List, SimpleGraph, Tuple, Value,
 };
 use partiql_vm::value::{PayloadValue, VmGraph};
+use partiql_vm::EngineError;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -372,16 +373,17 @@ fn read_vm_graph(
     work: &GraphWork,
 ) -> Result<Arc<VmGraph>, DeserializeError> {
     // The first payload that the VM cannot hold. An error in the bytes comes before it, wherever
-    // that is.
+    // that is. No row has such a payload today: a row's own types are the VM's.
     let mut refused = None;
     let (topology, payloads) = read_elements(bytes, cursor, depth, work, |value, at| {
         PayloadValue::try_from(value).unwrap_or_else(|why| {
-            refused.get_or_insert_with(|| format!("{}'s payload {why}", element_name(at)));
+            let why = || EngineError::TypeError(format!("{}'s payload {why}", element_name(at)));
+            refused.get_or_insert_with(why);
             PayloadValue::MISSING
         })
     })?;
     match refused {
-        Some(why) => Err(corrupt(format!("type error: {why}"))),
+        Some(why) => Err(corrupt(why.to_string())),
         None => VmGraph::try_from_payloads(topology, payloads.into_vec())
             .map_err(|e| corrupt(e.to_string())),
     }
@@ -461,7 +463,6 @@ fn read_elements<P>(
     let (reserve_ids, reserve_nodes) = reservation(nodes, edges, work);
     let mut ids: HashMap<&str, (bool, usize)> = HashMap::with_capacity(reserve_ids);
     let mut builder = GraphBuilder::with_payload_type();
-    let name = element_name;
     let mut node_ids: Vec<&str> = Vec::with_capacity(reserve_nodes);
     #[cfg(test)]
     RESERVED.with(|r| r.set((ids.capacity(), node_ids.capacity())));
@@ -480,8 +481,8 @@ fn read_elements<P>(
         if let Some(first) = ids.insert(id, at) {
             return Err(corrupt(format!(
                 "{} and {} have the same id",
-                name(first),
-                name(at)
+                element_name(first),
+                element_name(at)
             )));
         }
         let n = take_count(
@@ -497,7 +498,7 @@ fn read_elements<P>(
             let label = labels.get(l).ok_or_else(|| {
                 corrupt(format!(
                     "{} names label position {l}; the label count is {label_count}",
-                    name(at)
+                    element_name(at)
                 ))
             })?;
             elem_labels.push(label.as_str());
@@ -505,7 +506,12 @@ fn read_elements<P>(
         let payload = match take_byte(bytes, cursor)? {
             0 => None,
             1 => Some(payload(read_payload(bytes, cursor, depth + 1, work)?, at)),
-            b => return Err(corrupt(format!("{} has payload flag 0x{b:02x}", name(at)))),
+            b => {
+                return Err(corrupt(format!(
+                    "{} has payload flag 0x{b:02x}",
+                    element_name(at)
+                )))
+            }
         };
         if !at.0 {
             node_ids.push(id);
@@ -515,14 +521,19 @@ fn read_elements<P>(
         let direction = match take_byte(bytes, cursor)? {
             DIRECTED => EdgeDirection::Directed,
             UNDIRECTED => EdgeDirection::Undirected,
-            b => return Err(corrupt(format!("{} has direction 0x{b:02x}", name(at)))),
+            b => {
+                return Err(corrupt(format!(
+                    "{} has direction 0x{b:02x}",
+                    element_name(at)
+                )))
+            }
         };
         let mut end = || -> Result<&str, DeserializeError> {
             let p = take_u32(bytes, cursor)?;
             node_ids.get(p as usize).copied().ok_or_else(|| {
                 corrupt(format!(
                     "{} names node position {p}; the node count is {nodes}",
-                    name(at)
+                    element_name(at)
                 ))
             })
         };
