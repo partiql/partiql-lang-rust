@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): `e` after `FROM t AS "E", s AS e` is neither variable, as in PartiQL Kotlin: MISSING, or an error in strict mode and on partiql-vm. Write `"E"` or `"e"`.
 - *BREAKING* partiql-eval: in strict mode, a bare name that is no variable, table or attribute is an error, as `t.a` is and as in partiql-vm and PartiQL Kotlin. It was MISSING.
 - *BREAKING* partiql-logical-planner, partiql-eval: in a subquery, a bare name reads a variable of an enclosing query before an attribute of the subquery's rows, as in partiql-vm and PartiQL Kotlin. For the attribute, write `y.e`.
 - pqlite (EXPERIMENTAL): a property graph whose properties are expressions, or whose element tables are queries of one table with `WHERE`, is built on several threads, and a write updates it from the changed rows. Results and `used()` are unchanged ([#1045](https://github.com/partiql/partiql-lang-rust/pull/1045)).

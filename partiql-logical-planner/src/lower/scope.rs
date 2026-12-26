@@ -277,37 +277,65 @@ impl<'p> Scope<'p> {
     }
 
     /// Whether `name` is the name of several GROUP BY keys, or of a key and the `GROUP AS`, of the
-    /// innermost query that has it. It is none of them then, as in partiql-lang-kotlin's
-    /// `Scope.matchRoot`, so `a` after `GROUP BY t.a, u.a` can only be a column.
+    /// innermost query that has it.
     fn names_several_keys(&self, name: &SymbolPrimitive) -> bool {
         let scope = self.levels().find(|scope| scope.has(name));
-        scope.is_some_and(|scope| {
-            let bindings = scope.bindings.iter().map(Rc::as_ref);
-            let mut keys = bindings.filter(|b| b.kind.is_grouped());
-            let is_named = |b: &Binding| names_match(name, &b.name.value);
-            scope.keys.is_some() && keys.by_ref().any(is_named) && keys.any(is_named)
-        })
+        scope.is_some_and(|scope| scope.count_named(name)[1].0 > 1)
     }
 
-    /// The variable `name`, unless several keys have the name. The first name of a path is a FROM
-    /// variable before a key: after `GROUP BY a.b, a.c`, `a.b` is a key.
+    /// Whether `name` is the name of several variables of the innermost query that has it, and so of
+    /// none of them ([`Self::variable`]).
+    fn names_several(&self, name: &SymbolPrimitive) -> bool {
+        let scope = self.levels().find(|scope| scope.has(name));
+        scope.is_some_and(|scope| !scope.graph && scope.only_variable(name, false).is_none())
+    }
+
+    /// A name for the variable `name`: in quotes if the name is also of another variable.
+    fn reference(&self, name: &SymbolPrimitive) -> Result<BindingsName<'static>> {
+        match self.names_several(name) {
+            true => Ok(BindingsName::CaseSensitive(name.value.clone().into())),
+            false => symprim_to_binding(name),
+        }
+    }
+
+    /// How many FROM variables and how many columns of the grouped rows this scope has named `name`,
+    /// each with the index of the first.
+    fn count_named(&self, name: &SymbolPrimitive) -> [(usize, Option<usize>); 2] {
+        let mut counts = [(0, None); 2];
+        for (at, binding) in self.bindings.iter().enumerate() {
+            if binding.is_named(name) {
+                let grouped = self.keys.is_some() && binding.kind.is_grouped();
+                let (count, first) = &mut counts[usize::from(grouped)];
+                *count += 1;
+                first.get_or_insert(at);
+            }
+        }
+        counts
+    }
+
+    /// The one binding of this scope that `name` is, by its index: a FROM variable, or after GROUP BY
+    /// a key. The first name of a path is a FROM variable before a key: after `GROUP BY a.b, a.c`,
+    /// `a.b` is a key.
+    fn only_variable(&self, name: &SymbolPrimitive, path_root: bool) -> Option<usize> {
+        match self.count_named(name) {
+            [(1, from), (keys, _)] if path_root || keys < 2 => from,
+            [_, (1, key)] => key,
+            _ => None,
+        }
+    }
+
+    /// The variable `name` of the innermost query that has the name. If several variables there have it,
+    /// as `e` after `AS "E", ... AS e` and `a` after `GROUP BY t.a, u.a`, it is none of them, and no
+    /// variable of an enclosing query, as in partiql-lang-kotlin's `Scope.matchRoot`. An error if
+    /// `name` finds several variables of a graph pattern, or one that may not be read here.
     fn variable(&self, name: &SymbolPrimitive, path_root: bool) -> Result<Option<Source>> {
-        let binding = self.binding(name)?;
-        let is_key = |b: &Source| matches!(b, Source::Binding { kind, .. } if kind.is_grouped());
-        let is_none = |b: &Source| (!path_root || is_key(b)) && self.names_several_keys(name);
-        Ok(binding.filter(|b| !is_none(b)))
-    }
-
-    /// The innermost visible binding named `name`; an error if `name` finds several variables of a
-    /// graph pattern, or one that may not be read here.
-    fn binding(&self, name: &SymbolPrimitive) -> Result<Option<Source>> {
         for scope in self.levels() {
             let at = match scope.graph {
                 true => {
                     let all = scope.bindings.iter();
                     find_graph_name(name, all.map(|b| (&b.name, &b.other_spellings[..])))?
                 }
-                false => scope.bindings.iter().position(|b| b.is_named(name)),
+                false => scope.only_variable(name, path_root),
             };
             if let Some(at) = at {
                 if let Some((_, error)) = scope.refused.iter().find(|(v, _)| *v == at) {
@@ -319,6 +347,9 @@ impl<'p> Scope<'p> {
                     kind: binding.kind,
                     name: binding.name.clone(),
                 }));
+            }
+            if scope.has(name) {
+                return Ok(None);
             }
         }
         Ok(None)
@@ -786,8 +817,17 @@ impl Lowerer<'_> {
             Source::Attribute {
                 from: Some(from), ..
             } => {
-                let from = BindingsName::CaseInsensitive(from.clone().into());
+                let from = SymbolPrimitive {
+                    value: from.clone(),
+                    case: CaseSensitivity::CaseInsensitive,
+                };
+                let from = cx.scope.reference(&from)?;
                 attribute(ValueExpr::VarRef(from, VarRefType::Local), name)
+            }
+            Source::Attribute { from: None, .. }
+                if cx.scope.names_several(name) && !cx.scope.is_inside(source, name) =>
+            {
+                Err(AstTransformError::AmbiguousVariable(name.value.clone()))
             }
             Source::Attribute { from: None, .. } => Err(cx.scope.ambiguous(name)),
             Source::PropertyGraph => {
@@ -876,11 +916,7 @@ impl Lowerer<'_> {
         let path = |owner: &Binding| {
             let variable = match owner.generated {
                 true => BindingsName::CaseInsensitive(owner.name.value.clone().into()),
-                // Another key can have the name
-                false if cx.scope.names_several_keys(&owner.name) => {
-                    BindingsName::CaseSensitive(owner.name.value.clone().into())
-                }
-                false => symprim_to_binding(&owner.name)?,
+                false => cx.scope.reference(&owner.name)?,
             };
             attribute(ValueExpr::VarRef(variable, kind.clone()), name)
         };

@@ -253,7 +253,7 @@ pub(crate) fn fail_eval(statement: &str, mode: EvaluationMode, env: &Option<Test
         // failure. Other lowering errors (e.g. an unsupported feature) do not.
         Err(TestError::Lower(err))
             if !err.errors.is_empty()
-                && err.errors.iter().all(|e| matches!(e, AstTransformError::AmbiguousReference { .. } | AstTransformError::AmbiguousGroupKey(_))) => {}
+                && err.errors.iter().all(|e| matches!(e, AstTransformError::AmbiguousReference { .. } | AstTransformError::AmbiguousGroupKey(_) | AstTransformError::AmbiguousVariable(_))) => {}
         Err(TestError::Lower(err)) => panic!("When evaluating (mode = {mode:#?}) `{statement}`, unexpected lowering error `{err:?}`"),
         Err(TestError::Plan(_)) | Err(TestError::Eval(_)) => {}
     }

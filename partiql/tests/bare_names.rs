@@ -243,3 +243,87 @@ fn a_name_that_has_no_value_is_no_error() {
         "<<[MISSING]>>",
     );
 }
+
+/// An unquoted name of two variables of one FROM is neither, and no variable of an enclosing query. So
+/// it is an attribute or nothing. partiql-vm refuses a name that nothing has in both modes.
+#[test]
+fn a_name_of_two_variables_is_neither() {
+    let from = "FROM <<1>> AS \"E\", <<2>> AS e";
+    is(&format!("SELECT VALUE [\"e\", \"E\"] {from}"), "<<[2, 1]>>");
+    is(
+        &format!("SELECT VALUE (SELECT VALUE [\"e\", \"E\"] FROM <<0>> AS x) {from}"),
+        "<<<<[2, 1]>>>>",
+    );
+    is(&format!("SELECT VALUE 1 {from} WHERE \"e\" = 2"), "<<1>>");
+    for (query, expected) in [
+        (format!("SELECT VALUE e {from}"), "<<MISSING>>"),
+        (format!("SELECT VALUE @E {from}"), "<<MISSING>>"),
+        (format!("SELECT VALUE e.k {from}"), "<<MISSING>>"),
+        (format!("SELECT VALUE 1 {from} WHERE e = 2"), "<<>>"),
+        (format!("SELECT VALUE COUNT(e) {from}"), "<<0>>"),
+        (
+            "SELECT VALUE 1 FROM <<1>> AS \"E\" JOIN <<2>> AS e ON e = 2".into(),
+            "<<>>",
+        ),
+        (
+            format!("SELECT VALUE (SELECT VALUE e {from}) FROM <<9>> AS e"),
+            "<<<<MISSING>>>>",
+        ),
+        (
+            "SELECT VALUE e FROM <<1>> AS e, <<2>> AS e".into(),
+            "<<MISSING>>",
+        ),
+    ] {
+        let [eval, vm] = run(&query, false);
+        assert_eq!(eval, run(expected, false)[0], "{query}");
+        assert_eq!(vm, None, "{query}");
+        assert_eq!(run(&query, true), [None, None], "strict: {query}");
+    }
+    for query in [
+        format!("SELECT VALUE (SELECT VALUE e FROM <<0>> AS x) {from}"),
+        format!("SELECT VALUE (SELECT VALUE x FROM e AS x) {from}"),
+    ] {
+        is_absent(&query, "<<<<MISSING>>>>");
+    }
+}
+
+#[test]
+fn a_name_of_two_variables_can_be_an_attribute() {
+    let from = "FROM <<1>> AS \"E\", <<2>> AS e";
+    is(
+        &format!("SELECT VALUE (SELECT VALUE e FROM <<{{'e': 5}}>> AS x) {from}"),
+        "<<<<5>>>>",
+    );
+    is("SELECT VALUE k FROM [{'k': 5}] AS \"E\" AT e", "<<5>>");
+    is(
+        "SELECT VALUE e FROM <<{'k': 1}>> AS \"E\", <<{'k': 2}>> AS e GROUP BY \"E\".k AS e",
+        "<<1>>",
+    );
+    // Only partiql-eval reads an attribute that several variables may have
+    for (query, expected) in [
+        (
+            "SELECT VALUE e FROM <<{'e': 7}>> AS a, <<1>> AS \"E\", <<2>> AS e",
+            "<<7>>",
+        ),
+        (
+            "SELECT VALUE [k, \"E\"] FROM <<2>> AS \"E\", <<{'k': 1}>> AS e",
+            "<<[1, 2]>>",
+        ),
+    ] {
+        assert_eq!(
+            run(query, true),
+            [run(expected, true)[0].clone(), None],
+            "{query}"
+        );
+    }
+}
+
+/// The innermost query that has the name decides.
+#[test]
+fn a_name_of_two_variables_of_two_queries_is_the_inner_one() {
+    is(
+        "SELECT VALUE (SELECT VALUE (SELECT VALUE [e, \"E\"] FROM <<0>> AS x) FROM <<3>> AS e) \
+         FROM <<1>> AS \"E\"",
+        "<<<<<<[3, 1]>>>>>>",
+    );
+}

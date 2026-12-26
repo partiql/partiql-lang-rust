@@ -23,6 +23,10 @@ pub enum AstTransformError {
     #[error("Ambiguous reference `{0}`: it names a GROUP BY key and another key or the GROUP AS")]
     AmbiguousGroupKey(String),
 
+    /// Indicates a name of more than one `FROM` variable.
+    #[error("unresolved variable `{0}`: more than one FROM variable has that name")]
+    AmbiguousVariable(String),
+
     /// Indicates that AST lowering has not yet been implemented for this feature.
     #[error("Not yet implemented: {0}")]
     NotYetImplemented(String),
