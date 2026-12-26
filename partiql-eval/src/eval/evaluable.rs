@@ -9,7 +9,7 @@ use itertools::Itertools;
 use partiql_json::{feature, JsonError};
 use partiql_value::Value::{Boolean, Missing, Null};
 use partiql_value::{
-    bag, list, tuple, Bag, List, NullSortedValue, Tuple, Value, ValueIntoIterator,
+    bag, list, tuple, Bag, BindingsName, List, NullSortedValue, Tuple, Value, ValueIntoIterator,
 };
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
@@ -1774,12 +1774,15 @@ impl Debug for EvalSink {
 #[derive(Debug)]
 pub(crate) struct EvalSubQueryExpr {
     pub(crate) plan: Rc<RefCell<EvalPlan>>,
+    /// The names that the subquery, or one inside it, reads from outside it. A run binds only these.
+    outer_names: Vec<BindingsName<'static>>,
 }
 
 impl EvalSubQueryExpr {
-    pub(crate) fn new(plan: EvalPlan) -> Self {
+    pub(crate) fn new(plan: EvalPlan, outer_names: Vec<BindingsName<'static>>) -> Self {
         EvalSubQueryExpr {
             plan: Rc::new(RefCell::new(plan)),
+            outer_names,
         }
     }
 }
@@ -1795,7 +1798,7 @@ impl EvalExpr for EvalSubQueryExpr {
         'a: 'o,
     {
         let value = {
-            let bindings = MapBindings::from(bindings);
+            let bindings = MapBindings::<Value>::of_names(bindings, &self.outer_names);
             let nested_ctx = NestedContext::new(bindings, ctx);
 
             let plan = RefCell::borrow(&self.plan);

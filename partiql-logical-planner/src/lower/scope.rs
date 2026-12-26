@@ -101,10 +101,14 @@ fn attribute_owners<'s>(
     name: &SymbolPrimitive,
     level: impl IntoIterator<Item = &'s Binding>,
 ) -> Vec<&'s Binding> {
-    let (known, possible): (Vec<_>, Vec<_>) = level
-        .into_iter()
-        .filter(|b| b.has_attribute(name) != Some(false))
-        .partition(|b| b.has_attribute(name) == Some(true));
+    let (mut known, mut possible) = (vec![], vec![]);
+    for binding in level {
+        match binding.has_attribute(name) {
+            Some(true) => known.push(binding),
+            Some(false) => {}
+            None => possible.push(binding),
+        }
+    }
     match known.is_empty() {
         true => possible,
         false => known,

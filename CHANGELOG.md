@@ -209,6 +209,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-json, partiql-eval, partiql-vm (EXPERIMENTAL): `JSON_VALUE ... RETURNING` a datetime type reads a string as `CAST` does. It was an error for `ON ERROR` ([#1044](https://github.com/partiql/partiql-lang-rust/pull/1044)).
 
 ### Added
+- partiql-value: `RefTupleView::tuple_fields_named`, with a default, gives the fields with the given names. partiql-eval binds only the names that a subquery reads ([#1045](https://github.com/partiql/partiql-lang-rust/pull/1045)).
 - partiql-ast-passes (EXPERIMENTAL): `GraphAnalysis::where_places` and `unreadable`, `WherePlace`, `GraphVariable::other_spellings` and `find_graph_name` tell a planner where a `WHERE` runs and what a name reads ([#1045](https://github.com/partiql/partiql-lang-rust/pull/1045)).
 - partiql-graph (EXPERIMENTAL): `plan::Where` is a `WHERE` and the work of testing it once. `PathPatternMatch::SelectiveEnds` and `reach::ends_only` are for a match that is read only through the ends of its paths ([#1045](https://github.com/partiql/partiql-lang-rust/pull/1045)).
 - partiql-graph (EXPERIMENTAL): `seed::SeedEdits` updates a graph's index of names from the changed elements ([#1045](https://github.com/partiql/partiql-lang-rust/pull/1045)).

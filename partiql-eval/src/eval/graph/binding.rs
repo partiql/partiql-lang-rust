@@ -219,13 +219,24 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
     /// [`Self::get_val`].
     ///
     /// Only a subquery reads this list, to bind the names it may use, so no query returns the list
-    /// itself. Each run of a subquery makes the list of every group variable, also of one it does not
-    /// name.
+    /// itself. It takes [`Self::tuple_fields_named`], which makes no value that it does not name.
     fn tuple_fields_iter(&'x self) -> Box<dyn Iterator<Item = RefFieldView<'x, Value>> + 'x> {
         Box::new(self.vars.iter().map(|(name, binding)| RefFieldView {
             name: Some(*name),
             value: self.value(name, binding),
         }))
+    }
+
+    fn tuple_fields_named(&'x self, names: &[BindingsName<'_>]) -> Vec<RefFieldView<'x, Value>> {
+        let is_named = |var: &str| names.iter().any(|n| n.matcher().matches(var));
+        self.vars
+            .iter()
+            .filter(|(name, _)| is_named(name))
+            .map(|(name, binding)| RefFieldView {
+                name: Some(*name),
+                value: self.value(name, binding),
+            })
+            .collect()
     }
 
     /// The elements the `var`th declared variable binds as a group, in path order.
@@ -307,6 +318,14 @@ mod tests {
         // A subquery reads it as MISSING too, not an outer variable with its name.
         let field = mb.tuple_fields_iter().find(|f| f.name == Some("p"));
         assert_eq!(field.expect("p").value.into_owned(), Value::Missing);
+        // It takes only the names that it reads.
+        let named = |names: &[BindingsName<'_>]| {
+            let fields = mb.tuple_fields_named(names);
+            fields.iter().filter_map(|f| f.name).collect::<Vec<_>>()
+        };
+        assert_eq!(named(&[name("P"), name("q")]), ["p"]);
+        assert_eq!(named(&[name("p"), name("x")]), ["x", "p"]);
+        assert!(named(&[]).is_empty());
     }
 
     /// A group variable reads as the list of its payloads, MISSING for an element with none or

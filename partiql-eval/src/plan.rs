@@ -94,6 +94,8 @@ pub struct EvaluatorPlanner<'c> {
     /// Set while the subquery of an `EXISTS` is planned, which reads only whether it has a
     /// row; [`Self::plan_eval`] takes it.
     exists_subquery: bool,
+    /// The names that the query being planned reads from outside it, each once.
+    outer_names: Vec<BindingsName<'static>>,
     /// Set while a scan that [`partiql_graph::reach::reach_scans`] chose is planned; its graph match takes
     /// it, and runs its path pattern as [`physical::PathPatternMatch::Reach`].
     reach_next: bool,
@@ -185,6 +187,7 @@ impl<'c> EvaluatorPlanner<'c> {
             graph_node_wheres: vec![],
             graph_kernels: vec![],
             exists_subquery: false,
+            outer_names: vec![],
             reach_next: false,
             group_next: None,
             weight_next: None,
@@ -697,8 +700,14 @@ impl<'c> EvaluatorPlanner<'c> {
             ValueExpr::GraphElementCall(call) => self.plan_graph_call(call),
             ValueExpr::GraphGroup(group) => self.plan_graph_group::<{ STRICT }>(group),
             ValueExpr::SubQueryExpr(expr) => {
+                let enclosing = std::mem::take(&mut self.outer_names);
                 let plan = self.plan_eval::<{ STRICT }>(&expr.plan);
-                Box::new(EvalSubQueryExpr::new(plan))
+                let names = std::mem::replace(&mut self.outer_names, enclosing);
+                // The enclosing query's own subquery has to bind them too
+                for name in &names {
+                    self.reads_outer_name(name);
+                }
+                Box::new(EvalSubQueryExpr::new(plan, names))
             }
             ValueExpr::SimpleCase(case) => self.plan_simple_case::<{ STRICT }>(case),
             ValueExpr::SearchedCase(case) => self.plan_searched_case::<{ STRICT }>(case),
@@ -788,13 +797,22 @@ impl<'c> EvaluatorPlanner<'c> {
         self.unwrap_bind("path", path.bind::<{ STRICT }>(vec![]))
     }
 
+    fn reads_outer_name(&mut self, name: &BindingsName<'static>) {
+        if !self.outer_names.contains(name) {
+            self.outer_names.push(name.clone());
+        }
+    }
+
     fn plan_var_ref<const STRICT: bool>(
         &mut self,
         name: &BindingsName<'static>,
         scope: &VarRefType,
     ) -> Box<dyn EvalExpr> {
         let var = match scope {
-            VarRefType::Global => EvalVarRef::Global(name.clone()),
+            VarRefType::Global => {
+                self.reads_outer_name(name);
+                EvalVarRef::Global(name.clone())
+            }
             VarRefType::Local | VarRefType::GraphElement => EvalVarRef::Local(name.clone()),
             _ => return self.err_nyi("variable reference type"),
         };
