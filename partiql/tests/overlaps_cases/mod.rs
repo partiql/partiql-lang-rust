@@ -23,18 +23,13 @@ pub const DATES: Cases = &[
         "(DATE '2023-01-01', DATE '2023-01-31') OVERLAPS (DATE '2023-01-31', DATE '2023-02-01')",
         "false",
     ),
-    // A month after January 31st is the last day of February, which `[Feb 28, ...]` touches
-    // only in a leap year.
+    // A month after January 29th is February 29th, which only a leap year has.
     (
-        "(DATE '2023-01-31', INTERVAL '1' MONTH) OVERLAPS (DATE '2023-02-28', DATE '2023-03-01')",
-        "false",
-    ),
-    (
-        "(DATE '2024-01-31', INTERVAL '1' MONTH) OVERLAPS (DATE '2024-02-28', DATE '2024-03-01')",
+        "(DATE '2024-01-29', INTERVAL '1' MONTH) OVERLAPS (DATE '2024-02-28', DATE '2024-03-01')",
         "true",
     ),
     (
-        "(DATE '2023-03-31', INTERVAL '-1-1' YEAR TO MONTH) OVERLAPS (DATE '2022-02-28', DATE '2022-03-01')",
+        "(DATE '2023-03-28', INTERVAL '-1-1' YEAR TO MONTH) OVERLAPS (DATE '2022-02-28', DATE '2022-03-01')",
         "true",
     ),
     // A date plus a day-time interval adds its whole days: 47 hours is one day.
@@ -76,6 +71,20 @@ pub const TIMES: Cases = &[
         "(TIME '23:00:00', INTERVAL '2' HOUR) OVERLAPS (TIME '12:00:00', TIME '12:30:00')",
         "true",
     ),
+    // A value without a time zone is in UTC.
+    (
+        "(TIME '10:00:00', TIME '11:00:00') OVERLAPS (TIME WITH TIME ZONE '12:30:00+02:00', INTERVAL '1' HOUR)",
+        "true",
+    ),
+    // Unknown ends, as for two values without a time zone
+    (
+        "(TIME '10:00:00', NULL) OVERLAPS (TIME WITH TIME ZONE '10:00:00+00:00', NULL)",
+        "NULL",
+    ),
+    (
+        "(TIMESTAMP '2023-01-01 00:00:00', INTERVAL '1' DAY) OVERLAPS (TIMESTAMP WITH TIME ZONE '2023-01-01 23:00:00-02:00', INTERVAL '1' DAY)",
+        "false",
+    ),
     // Zoned times compare in UTC: 10:00+02:00 to 11:00+02:00 is 08:00Z to 09:00Z.
     (
         "(TIME WITH TIME ZONE '10:00:00+02:00', TIME WITH TIME ZONE '11:00:00+02:00') OVERLAPS (TIME WITH TIME ZONE '08:30:00+00:00', INTERVAL '1' HOUR)",
@@ -86,7 +95,7 @@ pub const TIMES: Cases = &[
         "false",
     ),
     (
-        "(TIMESTAMP '2023-01-31 12:00:00', INTERVAL '1' MONTH) OVERLAPS (TIMESTAMP '2023-02-28 11:59:59', TIMESTAMP '2023-02-28 12:00:00')",
+        "(TIMESTAMP '2023-01-28 12:00:00', INTERVAL '1' MONTH) OVERLAPS (TIMESTAMP '2023-02-28 11:59:59', TIMESTAMP '2023-02-28 12:00:00')",
         "true",
     ),
     (
@@ -148,13 +157,9 @@ pub const ROWS: Cases = &[
 
 /// Queries whose periods are no periods: MISSING, and an error in strict mode.
 pub const DATA_ERRORS: Cases = &[
-    // A DATE and a TIMESTAMP, and values with a time zone and without, do not compare.
+    // A DATE and a TIMESTAMP do not compare.
     (
         "(DATE '2023-01-01', NULL) OVERLAPS (TIMESTAMP '2023-01-01 00:00:00', NULL)",
-        "MISSING",
-    ),
-    (
-        "(TIME '10:00:00', NULL) OVERLAPS (TIME WITH TIME ZONE '10:00:00+00:00', NULL)",
         "MISSING",
     ),
     (
@@ -172,6 +177,20 @@ pub const DATA_ERRORS: Cases = &[
     ),
     (
         "<<INTERVAL '1' DAY, INTERVAL '2' DAY>> OVERLAPS (DATE '2023-01-01', NULL)",
+        "MISSING",
+    ),
+    // The end is `D1 + I1` (8.14 GR 3 b), which has no value where the month does not have the day
+    // (6.42 GR 6 b).
+    (
+        "(DATE '2023-01-31', INTERVAL '1' MONTH) OVERLAPS (DATE '2023-02-28', DATE '2023-03-01')",
+        "MISSING",
+    ),
+    (
+        "(DATE '2023-03-31', INTERVAL '-1-1' YEAR TO MONTH) OVERLAPS (DATE '2022-02-28', DATE '2022-03-01')",
+        "MISSING",
+    ),
+    (
+        "(TIMESTAMP '2023-01-31 12:00:00', INTERVAL '1' MONTH) OVERLAPS (TIMESTAMP '2023-02-28 11:59:59', TIMESTAMP '2023-02-28 12:00:00')",
         "MISSING",
     ),
     // Out of range: past the year 9999.
@@ -229,8 +248,8 @@ pub const MESSAGES: Cases = &[
         "a DATE does not compare with a TIMESTAMP",
     ),
     (
-        "(TIME '10:00:00', NULL) OVERLAPS (TIME WITH TIME ZONE '10:00:00+00:00', NULL)",
-        "a TIME does not compare with a TIME WITH TIME ZONE",
+        "(TIME '10:00:00', NULL) OVERLAPS (TIMESTAMP '2023-01-01 10:00:00', NULL)",
+        "a TIME does not compare with a TIMESTAMP",
     ),
     // The interval's display may differ between the evaluators, so only the start is checked.
     (

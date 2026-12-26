@@ -104,7 +104,7 @@ pub enum JsonErrorCode {
     NumericValueOutOfRange,
     FeatureNotSupported,
     InternalError,
-    /// A cast that is not defined, such as a string to DATE.
+    /// A cast that is not defined, such as a number to DATE.
     UndefinedCast,
     /// A string that isn't a value of the cast's type.
     InvalidCharValueForCast,

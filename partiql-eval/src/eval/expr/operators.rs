@@ -11,8 +11,8 @@ use crate::eval::EvalContext;
 use partiql_json::feature;
 
 use partiql_types::{
-    type_bool, type_dynamic, type_numeric, type_string, PartiqlNoIdShapeBuilder, PartiqlShape,
-    ShapeBuilderExtensions,
+    type_bool, type_datetime, type_dynamic, type_numeric, type_string, IntervalQualifier,
+    IntervalType, PartiqlNoIdShapeBuilder, PartiqlShape, ShapeBuilderExtensions, Static,
 };
 use partiql_value::Value::{Boolean, Missing, Null};
 use partiql_value::{
@@ -167,6 +167,40 @@ impl BindEvalExpr for EvalOpUnary {
     }
 }
 
+/// `lhs + rhs` where one is a datetime or an interval: of two intervals, or a datetime and an interval in either
+/// order; or why it has no value.
+fn add_datetimes(lhs: &Value, rhs: &Value) -> Result<Value, String> {
+    use Value::{DateTime, Interval};
+    let sum = match (lhs, rhs) {
+        (Interval(l), Interval(r)) => l.checked_add(r).map(Value::from),
+        (DateTime(d), Interval(i)) | (Interval(i), DateTime(d)) => i.add_to(d).map(Value::from),
+        _ => None,
+    };
+    sum.ok_or_else(|| no_result(lhs, "+", rhs))
+}
+
+/// `lhs - rhs` where one is a datetime or an interval: of two intervals, two datetimes, or a datetime and an
+/// interval; or why it has no value.
+fn subtract_datetimes(lhs: &Value, rhs: &Value) -> Result<Value, String> {
+    use Value::{DateTime, Interval};
+    let difference = match (lhs, rhs) {
+        (DateTime(_) | Interval(_), Interval(i)) => i
+            .checked_neg()
+            .and_then(|negative| add_datetimes(lhs, &Value::from(negative)).ok()),
+        (DateTime(end), DateTime(start)) => end.since(start).map(Value::from),
+        _ => None,
+    };
+    difference.ok_or_else(|| no_result(lhs, "-", rhs))
+}
+
+fn no_result(lhs: &Value, operator: &str, rhs: &Value) -> String {
+    format!(
+        "{} {operator} {} is undefined or out of range",
+        value_type_name(lhs),
+        value_type_name(rhs)
+    )
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum EvalOpBinary {
     // Logical ops. The left operand skips the right one when it decides the result, if `skip`
@@ -264,13 +298,13 @@ impl<const STRICT: bool, OnMissing: ArgShortCircuit> ArgChecker
 
 /// An [`ArgChecker`] for arithmetic, `&` too. The types it takes are numbers, but a datetime or an interval
 /// with a NULL is NULL, and with a MISSING is MISSING, as in PartiQL Kotlin 1.9.0 (SQL:2023 part 2, 6.42 and
-/// 6.44).
+/// 6.44). Without a NULL or MISSING, one is a type mismatch unless the operator takes `DATETIMES`, as `+` and `-` do.
 ///
-/// TODO: arithmetic on datetimes and intervals. Without a NULL or MISSING it is a type mismatch here.
+/// TODO: `*` and `/` of an interval and a number.
 #[derive(Debug)]
-pub(crate) struct MathArgChecker<const STRICT: bool> {}
+pub(crate) struct MathArgChecker<const STRICT: bool, const DATETIMES: bool> {}
 
-impl<const STRICT: bool> ArgChecker for MathArgChecker<STRICT> {
+impl<const STRICT: bool, const DATETIMES: bool> ArgChecker for MathArgChecker<STRICT, DATETIMES> {
     #[inline]
     fn arg_check<'a>(
         typ: &PartiqlShape,
@@ -291,6 +325,9 @@ impl<const STRICT: bool> ArgChecker for MathArgChecker<STRICT> {
     fn validate_args(args: Vec<Cow<'_, Value>>) -> Result<Vec<Cow<'_, Value>>, ArgValidateError> {
         let not_a_number =
             |arg: &&Cow<'_, Value>| matches!(arg.as_ref(), Value::DateTime(_) | Value::Interval(_));
+        if DATETIMES {
+            return Ok(args);
+        }
         match args.iter().find(not_a_number) {
             None => Ok(args),
             Some(arg) => Err(ArgValidateError {
@@ -378,7 +415,37 @@ impl BindEvalExpr for EvalOpBinary {
         macro_rules! math {
             ($f:expr) => {{
                 let nums = type_numeric!(&mut bld);
-                create!(MathArgChecker<STRICT>, [nums.clone(), nums], $f)
+                create!(MathArgChecker<STRICT, false>, [nums.clone(), nums], $f)
+            }};
+        }
+
+        // As `math`, with `$datetimes` when one is a datetime or an interval
+        macro_rules! math_or_datetime {
+            ($f:expr, $datetimes:expr) => {{
+                let interval = IntervalType::new(IntervalQualifier::DayToSecond, 2, 6);
+                let types = [
+                    type_numeric!(&mut bld),
+                    type_datetime!(bld),
+                    // Any interval satisfies it, of either kind
+                    bld.new_static(Static::Interval(interval)),
+                ]
+                .into_union(&mut bld);
+                EvalExprWrapper::create_checked::<{ STRICT }, 2, MathArgChecker<STRICT, true>>(
+                    BinaryValueExpr::default(),
+                    [types.clone(), types],
+                    args,
+                    |lhs: &Value, rhs: &Value, ctx: &dyn EvalContext| match (lhs, rhs) {
+                        (Value::DateTime(_) | Value::Interval(_), _)
+                        | (_, Value::DateTime(_) | Value::Interval(_)) => $datetimes(lhs, rhs)
+                            .unwrap_or_else(|why| {
+                                if STRICT {
+                                    ctx.add_error(EvaluationError::IllegalState(why));
+                                }
+                                Missing
+                            }),
+                        _ => $f(lhs, rhs),
+                    },
+                )
             }};
         }
 
@@ -393,8 +460,8 @@ impl BindEvalExpr for EvalOpBinary {
             EvalOpBinary::Gteq => comparison!(NullableOrd::gteq),
             EvalOpBinary::Lt => comparison!(NullableOrd::lt),
             EvalOpBinary::Lteq => comparison!(NullableOrd::lteq),
-            EvalOpBinary::Add => math!(|lhs, rhs| lhs + rhs),
-            EvalOpBinary::Sub => math!(|lhs, rhs| lhs - rhs),
+            EvalOpBinary::Add => math_or_datetime!(|lhs, rhs| lhs + rhs, add_datetimes),
+            EvalOpBinary::Sub => math_or_datetime!(|lhs, rhs| lhs - rhs, subtract_datetimes),
             EvalOpBinary::Mul => math!(|lhs, rhs| lhs * rhs),
             EvalOpBinary::Div => math!(|lhs, rhs| lhs / rhs),
             EvalOpBinary::Mod => math!(|lhs, rhs| lhs % rhs),
@@ -406,7 +473,7 @@ impl BindEvalExpr for EvalOpBinary {
                 // to a BIGINT (a DECIMAL rounded half to even, out of range an error) and AND the
                 // BIGINTs; until a case pins that, such an operand is not implemented.
                 let nums = type_numeric!(&mut bld);
-                EvalExprWrapper::create_checked::<{ STRICT }, 2, MathArgChecker<STRICT>>(
+                EvalExprWrapper::create_checked::<{ STRICT }, 2, MathArgChecker<STRICT, false>>(
                     BinaryValueExpr::default(),
                     [nums.clone(), nums],
                     args,

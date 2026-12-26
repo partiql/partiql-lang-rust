@@ -8,7 +8,9 @@
 //! [`DateTime`]'s precision is: so `INTERVAL '1' YEAR` and `INTERVAL '12' MONTH` are the same
 //! value, as SQL compares them equal.
 
+use crate::datetime::DateTimeKey;
 use crate::DateTime;
+use partiql_json_item::MAX_YEAR;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -138,6 +140,17 @@ impl Interval {
         }
     }
 
+    /// `self + other` (SQL:2023 part 2, 6.44); `None` for a year-month and a day-time interval, or
+    /// if that overflows.
+    #[must_use]
+    pub fn checked_add(&self, other: &Self) -> Option<Self> {
+        match (self.total_months(), other.total_months()) {
+            (Some(l), Some(r)) => Some(Interval::from_months(l.checked_add(r)?)),
+            (None, None) => Interval::from_nanos(self.total_nanos()? + other.total_nanos()?),
+            _ => None,
+        }
+    }
+
     /// SQL's comparison: the order of two intervals of one kind, `None` for one of each.
     #[must_use]
     pub fn compare(&self, other: &Self) -> Option<Ordering> {
@@ -200,18 +213,20 @@ impl Interval {
         (self.nanos_abs() % NANOS_PER_SECOND as u128) as u32
     }
 
-    /// `datetime + self` (SQL:2023 6.44), or `None` when the sum is not defined or out of range:
-    /// - a `DATE` plus a year-month interval adds the months, with the day of the month made
-    ///   the month's last day where the month is shorter (`DATE '2023-01-31'` plus one month is
-    ///   `DATE '2023-02-28'`); plus a day-time interval it adds the interval's whole days,
-    ///   toward zero (36 hours is one day), as the reference results do;
+    /// `datetime + self` (SQL:2023 part 2, 6.42), or `None` when the sum is not defined or SQL has a
+    /// datetime field overflow (22008):
+    /// - a `DATE` plus a year-month interval adds the months and keeps the day (GR 4). There is no
+    ///   sum when the month does not have the day, as in `DATE '2023-01-31'` plus one month (GR 6 b).
+    ///   Plus a day-time interval it adds the interval's whole days, toward zero (36 hours is one
+    ///   day), as the reference results do;
     /// - a `TIME` plus a day-time interval wraps around midnight; a year-month interval has no
     ///   sum with a time;
     /// - a `TIMESTAMP` adds either, keeping its offset if it has one: months as for a date,
-    ///   nanoseconds to the instant.
+    ///   nanoseconds to the instant;
+    /// - the year of a sum is 1 to 9999.
     #[must_use]
     pub fn add_to(&self, datetime: &DateTime) -> Option<DateTime> {
-        match (self.0, datetime) {
+        let sum = match (self.0, datetime) {
             (Repr::YearMonth { months }, DateTime::Date(d)) => {
                 add_months(*d, months).map(DateTime::Date)
             }
@@ -243,8 +258,48 @@ impl Interval {
             (Repr::DayTime { seconds, nanos }, DateTime::TimestampWithTz(ts)) => ts
                 .checked_add(duration(seconds, nanos))
                 .map(DateTime::TimestampWithTz),
-        }
+        }?;
+        let year = match &sum {
+            DateTime::Date(d) => d.year(),
+            DateTime::Timestamp(ts) => ts.year(),
+            DateTime::TimestampWithTz(ts) => ts.year(),
+            DateTime::Time(_) | DateTime::TimeWithTz(..) => return Some(sum),
+        };
+        (1..=i32::from(MAX_YEAR)).contains(&year).then_some(sum)
     }
+}
+
+impl DateTime {
+    /// `self - start`, a day-time interval (SQL:2023 part 2, 6.44 GR 7); `None` for a time and a value
+    /// with a date, which do not compare (SR 4). These are choices made here:
+    /// - A date and a timestamp are instants, as they compare, and a value without a time zone is in
+    ///   UTC, so two values that are equal have a difference of zero.
+    /// - The difference of two times is that of their local times less that of their offsets. SQL
+    ///   has it between -24 and 24 hours and leaves which of the two values it is to the
+    ///   implementation (IA026), so a longer one loses a day.
+    #[must_use]
+    pub fn since(&self, start: &DateTime) -> Option<Interval> {
+        let nanos = match (self.key(), start.key()) {
+            (DateTimeKey::Instant(end, end_nanos), DateTimeKey::Instant(start, start_nanos)) => {
+                i128::from(end - start) * NANOS_PER_SECOND + i128::from(end_nanos)
+                    - i128::from(start_nanos)
+            }
+            _ => (utc_time_nanos(self)? - utc_time_nanos(start)?) % NANOS_PER_DAY,
+        };
+        Interval::from_nanos(nanos)
+    }
+}
+
+/// The nanoseconds from midnight UTC to a time, which may be on the day before or after; `None` for
+/// a value with a date.
+fn utc_time_nanos(datetime: &DateTime) -> Option<i128> {
+    let (time, offset) = match datetime {
+        DateTime::Time(t) => (t, time::UtcOffset::UTC),
+        DateTime::TimeWithTz(t, offset) => (t, *offset),
+        _ => return None,
+    };
+    let local = (*time - time::Time::MIDNIGHT).whole_nanoseconds();
+    Some(local - i128::from(offset.whole_seconds()) * NANOS_PER_SECOND)
 }
 
 /// `seconds` and `nanos` more as a duration.
@@ -252,7 +307,7 @@ fn duration(seconds: i64, nanos: u32) -> time::Duration {
     time::Duration::new(seconds, nanos as i32)
 }
 
-/// The date `months` months after `d`, its day made the month's last where the month is shorter.
+/// The date `months` months after `d`, on the same day; `None` where the month does not have it.
 fn add_months(d: time::Date, months: i64) -> Option<time::Date> {
     let index = i64::from(d.year())
         .checked_mul(12)?
@@ -260,8 +315,7 @@ fn add_months(d: time::Date, months: i64) -> Option<time::Date> {
         .checked_add(months)?;
     let year = i32::try_from(index.div_euclid(12)).ok()?;
     let month = time::Month::try_from(u8::try_from(index.rem_euclid(12) + 1).ok()?).ok()?;
-    let day = d.day().min(time::util::days_in_month(month, year));
-    time::Date::from_calendar_date(year, month, day).ok()
+    time::Date::from_calendar_date(year, month, d.day()).ok()
 }
 
 /// The time of day `nanos` after `t`, around midnight.
@@ -384,6 +438,17 @@ mod tests {
     }
 
     #[test]
+    fn intervals_add() {
+        let month = Interval::from_months(1);
+        let day = day_time(1, 0, 0, 0, 0);
+        assert_eq!(month.checked_add(&month), Some(Interval::from_months(2)));
+        assert_eq!(month.checked_add(&day), None);
+        assert_eq!(Interval::from_months(i64::MAX).checked_add(&month), None);
+        let most = Interval::from_nanos(i128::from(i64::MAX) * NANOS_PER_SECOND).unwrap();
+        assert_eq!(most.checked_add(&day), None);
+    }
+
+    #[test]
     fn sixteen_bytes() {
         assert_eq!(std::mem::size_of::<Interval>(), 16);
         assert_eq!(std::mem::align_of::<Interval>(), 8);
@@ -489,17 +554,18 @@ mod tests {
     }
 
     #[test]
-    fn date_plus_months_clamps_the_day() {
+    fn date_plus_months_keeps_the_day() {
         let d = |y, m, day| DateTime::from_ymd(y, NonZeroU8::new(m).unwrap(), day);
         let add = |i: Interval, dt: DateTime| i.add_to(&dt);
+        assert_eq!(add(Interval::from_months(1), d(2023, 1, 31)), None);
+        assert_eq!(add(Interval::from_months(1), d(2023, 1, 29)), None);
         assert_eq!(
-            add(Interval::from_months(1), d(2023, 1, 31)),
-            Some(d(2023, 2, 28))
-        );
-        assert_eq!(
-            add(Interval::from_months(1), d(2024, 1, 31)),
+            add(Interval::from_months(1), d(2024, 1, 29)),
             Some(d(2024, 2, 29))
         );
+        assert_eq!(add(Interval::from_months(1), d(9999, 12, 1)), None);
+        assert_eq!(add(Interval::from_months(-1), d(1, 1, 1)), None);
+        assert_eq!(add(day_time(-1, 0, 0, 0, 0), d(1, 1, 1)), None);
         assert_eq!(
             add(Interval::from_months(12), d(2023, 1, 1)),
             Some(d(2024, 1, 1))
@@ -558,9 +624,10 @@ mod tests {
     #[test]
     fn timestamps_keep_their_offset() {
         let ts = DateTime::Timestamp(datetime!(2023-01-31 10:00));
+        assert_eq!(Interval::from_months(1).add_to(&ts), None);
         assert_eq!(
-            Interval::from_months(1).add_to(&ts),
-            Some(DateTime::Timestamp(datetime!(2023-02-28 10:00)))
+            Interval::from_months(2).add_to(&ts),
+            Some(DateTime::Timestamp(datetime!(2023-03-31 10:00)))
         );
         assert_eq!(
             day_time(0, 15, 0, 0, 1).add_to(&ts),

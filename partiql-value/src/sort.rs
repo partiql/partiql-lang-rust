@@ -64,6 +64,8 @@ impl<const NULLS_FIRST: bool> Ord for NullSortedValue<'_, NULLS_FIRST, Value> {
                 self.cmp(&wrap_value(r_val.as_ref()))
             }
 
+            (Value::DateTime(l), Value::DateTime(r)) => l.sort_cmp(r),
+
             (l, r) => l.cmp(r),
         }
     }

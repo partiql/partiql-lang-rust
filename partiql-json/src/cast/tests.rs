@@ -90,7 +90,7 @@ fn plk_default_and_error_cases() {
         Err(CastError::OutOfRange)
     );
     assert_eq!(
-        cast(&string("2024-01-31"), SqlJsonType::Date),
+        cast(&item(|b| b.int(1)), SqlJsonType::Date),
         Err(CastError::Undefined)
     );
     // `RETURNING STRING` writes CAST's text: `JSON_VALUE('[1e3]', 'lax $[0]')` is `1000.0`.
@@ -102,6 +102,82 @@ fn plk_default_and_error_cases() {
         cast(&item(|b| b.int(7)), SqlJsonType::Integer),
         Ok(CastValue::Integer(7))
     );
+}
+
+/// Text casts to each datetime type, with and without an offset in the text.
+#[test]
+fn strings_to_datetimes() {
+    let date = JsonDate {
+        year: 2024,
+        month: 1,
+        day: 31,
+    };
+    let time = |nanosecond| JsonTime {
+        hour: 10,
+        minute: 20,
+        second: 30,
+        nanosecond,
+    };
+    for (text, ty, expected) in [
+        (" 2024-01-31 ", SqlJsonType::Date, CastValue::Date(date)),
+        (
+            "10:20:30.25",
+            SqlJsonType::Time,
+            CastValue::Time(time(250_000_000)),
+        ),
+        (
+            "10:20:30+01:30",
+            SqlJsonType::Time,
+            CastValue::Time(time(0)),
+        ),
+        (
+            "10:20:30",
+            SqlJsonType::TimeTz,
+            CastValue::TimeTz(time(0), 0),
+        ),
+        (
+            "10:20:30-01:30",
+            SqlJsonType::TimeTz,
+            CastValue::TimeTz(time(0), -90),
+        ),
+        (
+            "2024-01-31 10:20:30",
+            SqlJsonType::Timestamp,
+            CastValue::Timestamp(date, time(0)),
+        ),
+        (
+            "2024-01-31T10:20:30Z",
+            SqlJsonType::Timestamp,
+            CastValue::Timestamp(date, time(0)),
+        ),
+        (
+            "2024-01-31 10:20:30",
+            SqlJsonType::TimestampTz,
+            CastValue::TimestampTz(date, time(0), 0),
+        ),
+        (
+            "2024-01-31T10:20:30+18:00",
+            SqlJsonType::TimestampTz,
+            CastValue::TimestampTz(date, time(0), 1080),
+        ),
+    ] {
+        assert_eq!(cast(&string(text), ty), Ok(expected), "{text} as {ty:?}");
+    }
+    for (text, ty) in [
+        ("", SqlJsonType::Date),
+        ("2024-02-30", SqlJsonType::Date),
+        ("2024-01-31 10:20:30", SqlJsonType::Date),
+        ("24:00:00", SqlJsonType::Time),
+        ("10:20:30+18:01", SqlJsonType::TimeTz),
+        ("2024-01-31", SqlJsonType::Timestamp),
+        ("2024-01-31  10:20:30", SqlJsonType::TimestampTz),
+    ] {
+        assert_eq!(
+            cast(&string(text), ty),
+            Err(CastError::InvalidDatetime),
+            "{text} as {ty:?}"
+        );
+    }
 }
 
 /// The CLI cases of the design: a string goes through PLK's `normalize` and then Ion's reader.
@@ -427,6 +503,7 @@ fn type_checks() {
 fn error_codes() {
     assert_eq!(CastError::Undefined.sqlstate(), Some("2203G"));
     assert_eq!(CastError::InvalidCharValue.sqlstate(), Some("22018"));
+    assert_eq!(CastError::InvalidDatetime.sqlstate(), Some("22007"));
     assert_eq!(CastError::OutOfRange.sqlstate(), Some("22003"));
     assert_eq!(
         CastError::InvalidCharValue.code().name(),

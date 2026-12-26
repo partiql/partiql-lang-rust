@@ -5,30 +5,44 @@
 use itertools::Itertools;
 use partiql_eval::plan::EvaluationMode;
 use partiql_value::Value;
+use vm_runner::run_vm;
 
 #[allow(dead_code)]
 mod common;
 use common::TestError;
+#[allow(dead_code)]
+mod vm_runner;
 
 /// Whether to run in strict mode.
 const BOTH: [bool; 2] = [false, true];
 
-/// The result of `query`, printed. The rows of a bag are sorted, as their order is open.
+/// The results of `query` on partiql-eval and on partiql-vm, printed. The rows of a bag are sorted, as their order is open.
 #[track_caller]
-fn eval(query: &str, strict: bool) -> String {
+fn run(query: &str, strict: bool) -> [String; 2] {
     let mode = if strict {
         EvaluationMode::Strict
     } else {
         EvaluationMode::Permissive
     };
-    match common::eval_query(query, mode).map(|evaluated| evaluated.result) {
-        Ok(Value::Bag(rows)) => {
+    let eval = match common::eval_query(query, mode).map(|evaluated| evaluated.result) {
+        Ok(value) => print(&value),
+        Err(TestError::Eval(_)) => "error".to_string(),
+        Err(err) => panic!("{query}: {err}"),
+    };
+    let vm = run_vm(&Value::Missing, strict, usize::MAX, query).result;
+    [
+        eval,
+        vm.map_or_else(|_| "error".to_string(), |value| print(&value)),
+    ]
+}
+
+fn print(value: &Value) -> String {
+    match value {
+        Value::Bag(rows) => {
             let rows = rows.iter().map(|row| format!("{row:?}")).sorted();
             format!("<<{}>>", rows.format(", "))
         }
-        Ok(value) => format!("{value:?}"),
-        Err(TestError::Eval(_)) => "error".to_string(),
-        Err(err) => panic!("{query}: {err}"),
+        value => format!("{value:?}"),
     }
 }
 
@@ -36,7 +50,11 @@ fn eval(query: &str, strict: bool) -> String {
 fn assert_values(modes: &[bool], cases: &[(&str, &str)]) {
     for (query, expected) in cases {
         for &strict in modes {
-            assert_eq!(eval(query, strict), *expected, "{query}, strict {strict}");
+            assert_eq!(
+                run(query, strict),
+                [*expected; 2],
+                "{query}, strict {strict}"
+            );
         }
     }
 }

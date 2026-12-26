@@ -7,14 +7,14 @@ CREATE PROPERTY GRAPH days
   EDGE TABLES (hop KEY (id) SOURCE KEY (a) REFERENCES day (d) DESTINATION KEY (b) REFERENCES day (d))
 '''
 
-// A date key matches the timestamp at its midnight, where `=` is false.
+// A date key matches the timestamp at its midnight, as `=` does.
 {
   sql: '''SELECT * FROM GRAPH_TABLE (days MATCH (x)->(y) COLUMNS (ELEMENT_ID(x) AS x, ELEMENT_ID(y) AS y))''',
   expect: $bag::[{ x: "[\"day\",2024-02-29]", y: "[\"day\",2024-03-01]" }]
 }
 {
   sql: '''SELECT VALUE COUNT(*) FROM hop AS h, day AS s WHERE h.a = s.d''',
-  expect: $bag::[0]
+  expect: $bag::[1]
 }
 {
   sql: '''SELECT VALUE COUNT(*) FROM hop AS h, day AS s WHERE h.a = CAST(s.d AS TIMESTAMP)''',

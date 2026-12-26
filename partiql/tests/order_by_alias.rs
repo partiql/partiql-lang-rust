@@ -243,6 +243,15 @@ fn name_of_an_unnamed_item() {
         "SELECT t.a, COUNT(*) FROM << {'a': 1}, {'a': 1} >> AS t GROUP BY t.a ORDER BY _1",
         "[{'a': 1, '_1': 2}]",
     );
+    // An item that is named `_1` does not count either, so two items have the name.
+    check(
+        "SELECT t.a AS _1, t.a + 1 FROM << {'a': 1}, {'a': 2} >> AS t ORDER BY _1 DESC",
+        "[{'_1': 2, '_1': 3}, {'_1': 1, '_1': 2}]",
+    );
+    check(
+        "SELECT t._1, t._1 + 1 FROM << {'_1': 1}, {'_1': 2} >> AS t ORDER BY _1 DESC",
+        "[{'_1': 2, '_1': 3}, {'_1': 1, '_1': 2}]",
+    );
 }
 
 /// Of two items with one alias, ORDER BY sorts by the first.

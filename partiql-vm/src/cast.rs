@@ -8,7 +8,7 @@
 //! in step until they move to a shared crate.
 //!
 //! One difference comes from the value model: a VM datetime holds microseconds, so a datetime
-//! with nanoseconds is rounded to microseconds before it is cast
+//! with nanoseconds, or text with them, is rounded to microseconds (half up) before it is cast
 //! (`` `2017-01-02T03:04:05.123456789+01:00` `` casts to the text
 //! `'2017-01-02T03:04:05.123457+01:00'`). An Ion literal the VM keeps undecoded, such as an
 //! integer beyond its 96-bit decimal, fails to cast (except to `ANY`): "the Ion literal has no
@@ -20,10 +20,12 @@
 //! the reference cast semantics, which write the local date and time only).
 
 use crate::arena::Arena;
+use crate::expr::datetime_value;
 use crate::value::variant::alloc_str;
-use crate::value::ValueRef;
 use crate::value::{Date, Offset, Time, Timestamp};
+use crate::value::{ValueOwned, ValueRef};
 use partiql_logical::Type;
+use partiql_value::{DateTime, TextForm};
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::{Decimal, RoundingStrategy};
 use std::str::FromStr;
@@ -46,6 +48,26 @@ pub(crate) fn cast<'a>(
     }
     let fail = || Err(format!("{} does not convert", kind(&value)));
     let string = |s: String| ValueRef::Str(alloc_str(arena, &s));
+    if let ValueRef::Str(s) = value {
+        let s = s.trim_matches(' ');
+        let datetime = match t {
+            Type::DateType => Some(DateTime::parse_date(s, TextForm::Cast)),
+            Type::TimeType => Some(DateTime::parse_time(s, TextForm::Cast)),
+            Type::TimestampType | Type::ZonedTimestampType => {
+                Some(DateTime::parse_timestamp(s, TextForm::Cast))
+            }
+            _ => None,
+        };
+        if let Some(datetime) = datetime {
+            // The datetime casts on, to drop or add the time zone
+            return match datetime.as_ref().and_then(datetime_value) {
+                Some(ValueOwned::Date(d)) => cast(ValueRef::Date(d), t, arena),
+                Some(ValueOwned::Time(time)) => cast(ValueRef::Time(time), t, arena),
+                Some(ValueOwned::Timestamp(ts)) => cast(ValueRef::Timestamp(ts), t, arena),
+                _ => fail(),
+            };
+        }
+    }
     match t {
         Type::AnyType => Ok(value),
         Type::BooleanType => match value {
@@ -633,9 +655,29 @@ mod tests {
         for (v, t) in [
             (ValueRef::Time(time(Offset::NONE)), Type::DateType),
             (ValueRef::Date(date), Type::TimeType),
-            (ValueRef::Str("2020-01-02"), Type::DateType),
+            (ValueRef::Str("2020-13-02"), Type::DateType),
         ] {
             assert!(cast(v, &t, &arena).is_err(), "{v:?} to {t:?}");
         }
+    }
+
+    #[test]
+    fn fraction_of_text() {
+        let arena = Arena::new(1024);
+        let text = |s: &'static str, t: Type| {
+            let datetime = cast(ValueRef::Str(s), &t, &arena).expect("casts");
+            match cast(datetime, &Type::StringType, &arena) {
+                Ok(ValueRef::Str(s)) => s,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(text("03:04:05.1234565", Type::TimeType), "03:04:05.123457");
+        assert_eq!(text("03:04:05.1234564", Type::TimeType), "03:04:05.123456");
+        assert_eq!(
+            text("2020-12-31 23:59:59.9999999", Type::TimestampType),
+            "2021-01-01T00:00:00"
+        );
+        // A time cannot carry into the next day, so it is cut.
+        assert_eq!(text("23:59:59.9999999", Type::TimeType), "23:59:59.999999");
     }
 }

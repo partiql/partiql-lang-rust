@@ -12,14 +12,13 @@
   expect: { rows: [true, true, true, true, true] }
 }
 
-// One with a time zone and one without are not equal, and don't compare: there is no session
-// time zone to place the one without in
+// There is no session time zone, so one without a time zone is in UTC
 {
   sql: '''
     [`2000-01-01T00:00Z` = `2000-01-01T00:00-00:00`, `2000-01-01T00:00Z` < `2000-01-01T00:00-00:00`,
      `2000T` = `2000-01-01T00:00-00:00`, `2000T` < `2000-01-02T`]
   ''',
-  expect: { rows: [false, $missing::null, true, true] }
+  expect: { rows: [true, false, true, true] }
 }
 
 // Fractions of a second round to microseconds
@@ -47,7 +46,7 @@
     SELECT VALUE COUNT(DISTINCT x)
     FROM << `2000-01-01T00:00Z`, `2000-01-01T01:00+01:00`, `2000-01-01T00:00-00:00` >> x
   ''',
-  expect: $bag::[2]
+  expect: $bag::[1]
 }
 
 {

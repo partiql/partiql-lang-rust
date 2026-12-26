@@ -6,7 +6,7 @@
 use crate::arena::Arena;
 use crate::error::{EngineError, Result};
 use crate::plan::SortOrder;
-use crate::value::{variant, TupleField, TupleRef, ValueRef};
+use crate::value::{variant, DatetimeKey, TupleField, TupleRef, ValueRef};
 use partiql_json::{feature, JsonError};
 use partiql_json_item::JsonView;
 use rust_decimal::Decimal;
@@ -28,7 +28,7 @@ impl SortOrder {
             // The most common keys, without one more call
             (ValueRef::I64(a), ValueRef::I64(b)) => a.cmp(b),
             (ValueRef::Str(a), ValueRef::Str(b)) => a.cmp(b),
-            _ => order_cmp(a, b, nulls_low),
+            _ => order_cmp(a, b, nulls_low, true),
         };
         if self.desc {
             cmp.reverse()
@@ -38,14 +38,30 @@ impl SortOrder {
     }
 }
 
-/// PartiQL's total order of values (NULL and MISSING first), as for MIN and MAX.
+/// The order of two datetimes as `<` has it: none for a time and an instant.
+pub(crate) fn datetime_order(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Option<Ordering> {
+    let (a, b) = (DatetimeKey::of(a)?, DatetimeKey::of(b)?);
+    a.is_comparable_to(b).then(|| a.cmp(&b))
+}
+
+/// The place of a datetime's kind in ORDER BY.
+fn datetime_kind(v: &ValueRef<'_>) -> u8 {
+    match v {
+        ValueRef::Date(_) => 0,
+        ValueRef::Time(_) => 1,
+        _ => 2,
+    }
+}
+
+/// PartiQL's total order of values (NULL and MISSING first), as for MIN and MAX. Datetimes are in the order of `<`.
 pub(crate) fn total_order(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Ordering {
-    order_cmp(a, b, true)
+    order_cmp(a, b, true, false)
 }
 
 /// PartiQL's total order of values, with NULL and MISSING below every other value when
-/// `nulls_low`, else above.
-fn order_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>, nulls_low: bool) -> Ordering {
+/// `nulls_low`, else above. With `by_kind`, dates are before times and times before timestamps, as ORDER BY
+/// has them (`DateTime::sort_cmp` in `partiql_value`).
+fn order_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>, nulls_low: bool, by_kind: bool) -> Ordering {
     let nulls = |cmp: Ordering| if nulls_low { cmp } else { cmp.reverse() };
     match (a, b) {
         (ValueRef::Missing | ValueRef::Null, ValueRef::Missing | ValueRef::Null) => Ordering::Equal,
@@ -58,7 +74,6 @@ fn order_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>, nulls_low: bool) -> Ordering {
         (ValueRef::Decimal(a), ValueRef::Decimal(b)) => a.cmp(b),
         (ValueRef::F64(a), ValueRef::F64(b)) => cmp_floats(*a, *b),
         (ValueRef::Bytes(a), ValueRef::Bytes(b)) => a.cmp(b),
-        // Times and timestamps without a time zone first, then those with, in UTC
         (ValueRef::Date(a), ValueRef::Date(b)) => a.cmp(b),
         (ValueRef::Time(a), ValueRef::Time(b)) => a.key().cmp(&b.key()),
         (ValueRef::Timestamp(a), ValueRef::Timestamp(b)) => a.key().cmp(&b.key()),
@@ -72,13 +87,23 @@ fn order_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>, nulls_low: bool) -> Ordering {
         (ValueRef::List(_) | ValueRef::Tuple(_) | ValueRef::Bag(_), _) if same_type(a, b) => {
             // Nested values sort with the same NULL order; bags and tuples are put in a
             // canonical order first, which puts NULLs low
-            cmp_collections(a, b, &|x, y| order_cmp(x, y, nulls_low), &|x, y| {
-                order_cmp(x, y, true)
-            })
+            cmp_collections(
+                a,
+                b,
+                &|x, y| order_cmp(x, y, nulls_low, by_kind),
+                &|x, y| order_cmp(x, y, true, by_kind),
+            )
         }
         _ => match (Number::of(a), Number::of(b)) {
             (Some(a), Some(b)) => a.cmp(b),
-            _ => type_rank(a).cmp(&type_rank(b)),
+            // Two datetimes share a rank, and compare by their keys
+            _ => type_rank(a)
+                .cmp(&type_rank(b))
+                .then_with(|| match by_kind {
+                    true => datetime_kind(a).cmp(&datetime_kind(b)),
+                    false => Ordering::Equal,
+                })
+                .then_with(|| DatetimeKey::of(a).cmp(&DatetimeKey::of(b))),
         },
     }
 }
@@ -274,14 +299,9 @@ impl<'a> EqOperand<'a> {
             (ValueRef::Bool(a), ValueRef::Bool(b)) => ValueRef::Bool(a == b),
             (ValueRef::Str(a), ValueRef::Str(b)) => ValueRef::Bool(a == b),
             (ValueRef::Bytes(a), ValueRef::Bytes(b)) => ValueRef::Bool(a == b),
-            // A time or timestamp with a time zone equals one without none
             (ValueRef::Date(a), ValueRef::Date(b)) => ValueRef::Bool(a == b),
-            (ValueRef::Time(a), ValueRef::Time(b)) => {
-                ValueRef::Bool(a.compare(b) == Some(Ordering::Equal))
-            }
-            (ValueRef::Timestamp(a), ValueRef::Timestamp(b)) => {
-                ValueRef::Bool(a.compare(b) == Some(Ordering::Equal))
-            }
+            (ValueRef::Timestamp(a), ValueRef::Timestamp(b)) => ValueRef::Bool(a.key() == b.key()),
+            (ValueRef::Time(a), ValueRef::Time(b)) => ValueRef::Bool(a.key() == b.key()),
             // Intervals of the two kinds are never equal
             (ValueRef::Interval(a), ValueRef::Interval(b)) => {
                 ValueRef::Bool(a.compare(&b) == Some(Ordering::Equal))
@@ -305,7 +325,7 @@ impl<'a> EqOperand<'a> {
             }
             (a, b) => match number_cmp(&a, &b) {
                 Some(order) => ValueRef::Bool(order == Some(Ordering::Equal)),
-                None => ValueRef::Bool(false),
+                None => ValueRef::Bool(datetime_order(&a, &b) == Some(Ordering::Equal)),
             },
         })
     }
@@ -359,14 +379,13 @@ pub(crate) enum Order {
     /// Either is NULL (and neither MISSING).
     Null,
     /// Values that are ordered: numbers by value exactly whatever their type, strings by code
-    /// point, booleans (false first), blobs by byte, dates, times and timestamps (with a time
-    /// zone, as instants: in UTC) of the same kind.
+    /// point, booleans (false first), blobs by byte, dates and timestamps as instants, and times in
+    /// UTC.
     Ordered(Ordering),
     /// A NaN: no order holds.
     Unordered,
     /// Values of types that don't compare (`1 < 'a'`): MISSING, or an error in strict mode.
-    /// So are a date, a time and a timestamp of different kinds (or one with a time zone and
-    /// one without), an Ion value the VM has no type for, and any two lists, bags or tuples
+    /// So are a time and a date or timestamp, an Ion value the VM has no type for, and any two lists, bags or tuples
     /// (SQL:2023 part 2, 9.14 CR 3).
     Incomparable,
 }
@@ -381,15 +400,9 @@ pub(crate) fn order<'a>(a: ValueRef<'a>, b: ValueRef<'a>, scratch: &'a Arena) ->
         (ValueRef::Bool(a), ValueRef::Bool(b)) => Order::Ordered(a.cmp(&b)),
         (ValueRef::Str(a), ValueRef::Str(b)) => Order::Ordered(a.cmp(b)),
         (ValueRef::Bytes(a), ValueRef::Bytes(b)) => Order::Ordered(a.cmp(b)),
-        // A time or timestamp with a time zone and one without don't compare: there is no
-        // session time zone to place the one without in
         (ValueRef::Date(a), ValueRef::Date(b)) => Order::Ordered(a.cmp(&b)),
-        (ValueRef::Time(a), ValueRef::Time(b)) => {
-            a.compare(b).map_or(Order::Incomparable, Order::Ordered)
-        }
-        (ValueRef::Timestamp(a), ValueRef::Timestamp(b)) => {
-            a.compare(b).map_or(Order::Incomparable, Order::Ordered)
-        }
+        (ValueRef::Timestamp(a), ValueRef::Timestamp(b)) => Order::Ordered(a.key().cmp(&b.key())),
+        (ValueRef::Time(a), ValueRef::Time(b)) => Order::Ordered(a.key().cmp(&b.key())),
         // A year-month interval and a day-time one don't compare
         (ValueRef::Interval(a), ValueRef::Interval(b)) => {
             a.compare(&b).map_or(Order::Incomparable, Order::Ordered)
@@ -399,7 +412,7 @@ pub(crate) fn order<'a>(a: ValueRef<'a>, b: ValueRef<'a>, scratch: &'a Arena) ->
         (a, b) => match number_cmp(&a, &b) {
             Some(Some(order)) => Order::Ordered(order),
             Some(None) => Order::Unordered,
-            None => Order::Incomparable,
+            None => datetime_order(&a, &b).map_or(Order::Incomparable, Order::Ordered),
         },
     })
 }
@@ -417,8 +430,7 @@ pub(crate) fn number_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Option<Option<Or
 }
 
 /// `eqg` as a total order of keys (`eqg_key`): the order GROUP BY sorts its keys in, equal
-/// exactly when the values are `eqg` (a time or timestamp with a time zone is equal to one at
-/// the same instant, whatever their offsets, and to none without one). Unlike `=`, NULL and
+/// exactly when the values are `eqg` (datetimes by their [`DatetimeKey`]). Unlike `=`, NULL and
 /// MISSING equal themselves and each other; numbers are equal by value whatever their type (`1`,
 /// `1.0` and `1e0`), and NaN equals NaN; a tuple's attributes and a bag's elements compare in any
 /// order.
@@ -465,7 +477,10 @@ pub(crate) fn eqg_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Ordering {
         _ => match (Number::of(a), Number::of(b)) {
             (Some(a), Some(b)) => a.cmp(b),
             // NULL and MISSING share a rank
-            _ => type_rank(a).cmp(&type_rank(b)),
+            // Two datetimes share a rank, and compare by their keys
+            _ => type_rank(a)
+                .cmp(&type_rank(b))
+                .then_with(|| DatetimeKey::of(a).cmp(&DatetimeKey::of(b))),
         },
     }
 }
@@ -597,17 +612,14 @@ fn write_key(key: &ValueRef<'_>, state: &mut impl Hasher) {
                 write_key(&field.value, state);
             }
         }
-        ValueRef::Date(d) => {
+        ValueRef::Date(_) | ValueRef::Time(_) | ValueRef::Timestamp(_) => {
             state.write_u8(10);
-            d.hash(state);
-        }
-        ValueRef::Time(t) => {
-            state.write_u8(11);
-            t.key().hash(state);
-        }
-        ValueRef::Timestamp(t) => {
-            state.write_u8(12);
-            t.key().hash(state);
+            // The number alone: a time and an instant rarely share one
+            if let Some(DatetimeKey::TimeOfDay(micros) | DatetimeKey::Instant(micros)) =
+                DatetimeKey::of(key)
+            {
+                state.write_i64(micros);
+            }
         }
         ValueRef::Interval(i) => {
             state.write_u8(13);
@@ -686,9 +698,7 @@ fn type_rank(v: &ValueRef<'_>) -> u8 {
         ValueRef::Bool(_) => 1,
         ValueRef::I64(_) | ValueRef::F64(_) | ValueRef::Decimal(_) => 2,
         // Datetimes after numbers, as in the legacy evaluator
-        ValueRef::Date(_) => 3,
-        ValueRef::Time(_) => 4,
-        ValueRef::Timestamp(_) => 5,
+        ValueRef::Date(_) | ValueRef::Time(_) | ValueRef::Timestamp(_) => 3,
         ValueRef::Interval(_) => 6,
         ValueRef::Str(_) => 7,
         ValueRef::Bytes(_) => 8,
@@ -1109,7 +1119,7 @@ mod tests {
     }
 
     fn cmp(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Ordering {
-        order_cmp(a, b, true)
+        order_cmp(a, b, true, false)
     }
 
     fn keys<'a>(values: &[ValueRef<'a>], arena: &'a Arena) -> Vec<ValueRef<'a>> {
