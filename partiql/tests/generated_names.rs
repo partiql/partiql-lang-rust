@@ -1,5 +1,5 @@
-//! Lowering names what a query does not name `_1`, `_2`, ...: these names never hide or replace one of
-//! the query. Both engines, in both modes.
+//! Lowering gives a binding that the query does not name a name `_1`, `_2`, ...; such a name never hides or
+//! replaces a name of the query. Each case runs on both engines, in both modes.
 
 use crate::common::eval_query;
 use crate::vm_runner::run_vm;
@@ -93,4 +93,15 @@ fn order_by_a_numbered_item() {
         "SELECT -a AS _1 FROM << {'a': 1}, {'a': 2} >> ORDER BY _1 + 0",
         "[ {'_1': -2}, {'_1': -1} ]",
     );
+}
+
+/// `_1` does not read the FROM item without a name. Permissive only: an absent name is an error in strict mode.
+#[test]
+fn generated_name_of_an_unnamed_from_item() {
+    let query = "SELECT _1 AS o FROM << 1, 2 >>";
+    let eval = eval_query(query, EvaluationMode::Permissive).expect("a value");
+    let expected = eval_query("<< {}, {} >>", EvaluationMode::Strict).expect("a value");
+    assert_eq!(eval.result, expected.result);
+    let vm = run_vm(&Value::Missing, false, usize::MAX, query);
+    assert_eq!(vm.result, Ok(expected.result));
 }

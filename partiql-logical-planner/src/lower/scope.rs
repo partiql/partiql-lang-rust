@@ -8,9 +8,11 @@
 
 use partiql_ast::ast::{CaseSensitivity, Expr, ScopeQualifier, SymbolPrimitive, VarRef};
 use partiql_ast_passes::error::AstTransformError;
-use partiql_logical::{PathComponent, ValueExpr, VarRefType};
+use partiql_logical::{Lit, PathComponent, ValueExpr, VarRefType};
 use partiql_value::BindingsName;
+use std::rc::Rc;
 
+use super::group_keys::{attribute, GroupKeys};
 use super::{symprim_to_binding, Lowerer, Position, Result, VarRefResolution, MAX_COPIED_NODES};
 use crate::graph_ddl::quoted;
 
@@ -70,6 +72,8 @@ pub(super) struct Scope<'p> {
     bindings: Vec<Binding>,
     /// The scope of a graph pattern's variables. It is part of its parent's query level.
     graph: bool,
+    /// The GROUP BY keys, for the clauses after GROUP BY.
+    pub keys: Option<Rc<GroupKeys>>,
 }
 
 impl<'p> Scope<'p> {
@@ -78,6 +82,7 @@ impl<'p> Scope<'p> {
             parent,
             bindings: vec![],
             graph: false,
+            keys: None,
         }
     }
 
@@ -87,6 +92,7 @@ impl<'p> Scope<'p> {
             parent: Some(parent),
             bindings: vec![],
             graph: true,
+            keys: None,
         }
     }
 
@@ -103,12 +109,13 @@ impl<'p> Scope<'p> {
         bindings
     }
 
-    /// A scope with the same parent and only the first `len` bindings of `self`.
+    /// A scope with the same parent and only the first `len` bindings of `self`, before GROUP BY.
     pub fn prefix(&self, len: usize) -> Scope<'p> {
         Scope {
             parent: self.parent,
             bindings: self.bindings[..len].to_vec(),
             graph: self.graph,
+            keys: None,
         }
     }
 
@@ -130,15 +137,20 @@ impl<'p> Scope<'p> {
     }
 
     /// This scope, then each enclosing scope.
-    fn levels(&self) -> impl Iterator<Item = &Scope<'p>> {
+    pub(super) fn levels(&self) -> impl Iterator<Item = &Scope<'p>> {
         std::iter::successors(Some(self), |s| s.parent)
+    }
+
+    /// Whether this scope itself has a binding named `name`.
+    pub(super) fn has(&self, name: &SymbolPrimitive) -> bool {
+        self.bindings
+            .iter()
+            .any(|b| names_match(name, &b.name.value))
     }
 
     /// Whether any visible binding is named `name`.
     fn binds(&self, name: &SymbolPrimitive) -> bool {
-        self.levels()
-            .flat_map(|level| &level.bindings)
-            .any(|b| names_match(name, &b.name.value))
+        self.levels().any(|scope| scope.has(name))
     }
 
     /// Whether an enclosing query binds `name`.
@@ -149,35 +161,159 @@ impl<'p> Scope<'p> {
             .is_some_and(|enclosing| enclosing.binds(name))
     }
 
-    /// `name` as an attribute of the single FROM binding of the innermost level that has any;
-    /// an error if that level has several. GROUP BY keys and `AT` names are not candidates.
-    fn implicit_attr(&self, name: &SymbolPrimitive) -> Result<Option<ValueExpr>> {
-        for level in self.levels() {
-            let candidates: Vec<&Binding> = level
-                .bindings
-                .iter()
-                .filter(|b| b.kind == BindingKind::FromAs)
-                .collect();
-            match candidates.as_slice() {
-                [] => continue,
-                [from] => {
-                    return Ok(Some(ValueExpr::Path(
-                        Box::new(ValueExpr::VarRef(
-                            BindingsName::CaseInsensitive(from.name.value.clone().into()),
-                            VarRefType::Local,
-                        )),
-                        vec![PathComponent::Key(symprim_to_binding(name)?)],
-                    )))
-                }
-                _ => {
-                    return Err(AstTransformError::AmbiguousReference {
-                        name: name.value.clone(),
-                        candidates: candidates.iter().map(|b| b.name.value.clone()).collect(),
-                    })
-                }
-            }
+    /// The number of query levels up to this one. A graph pattern is part of its query's level.
+    pub(super) fn level(&self) -> usize {
+        self.levels().filter(|scope| !scope.graph).count()
+    }
+
+    /// The innermost visible binding named `name`.
+    fn binding(&self, name: &SymbolPrimitive) -> Option<Source> {
+        self.levels().find_map(|scope| {
+            let mut bindings = scope.bindings.iter();
+            let binding = bindings.find(|b| names_match(name, &b.name.value))?;
+            Some(Source::Binding {
+                level: scope.level(),
+                kind: binding.kind,
+                name: binding.name.value.clone(),
+            })
+        })
+    }
+
+    /// `name` as an attribute of a FROM variable of the innermost level that has any. GROUP BY keys
+    /// and `AT` names are not candidates.
+    pub(super) fn implicit_attr(&self, name: &SymbolPrimitive) -> Option<Source> {
+        self.levels().find_map(|scope| {
+            let from = match scope.variable_names().as_slice() {
+                [] => return None,
+                [from] => Some((*from).clone()),
+                _ => None,
+            };
+            Some(Source::Attribute {
+                level: scope.level(),
+                from,
+                attribute: name.clone(),
+            })
+        })
+    }
+
+    /// The names of the FROM variables of this scope.
+    fn variable_names(&self) -> Vec<&String> {
+        let from = self.bindings.iter();
+        let from = from.filter(|b| b.kind == BindingKind::FromAs);
+        from.map(|b| &b.name.value).collect()
+    }
+
+    /// The error for a bare name that may be an attribute of several FROM variables.
+    fn ambiguous(&self, name: &SymbolPrimitive) -> AstTransformError {
+        let mut from = self.levels().map(Scope::variable_names);
+        let candidates = from.find(|from| !from.is_empty()).unwrap_or_default();
+        AstTransformError::AmbiguousReference {
+            name: name.value.clone(),
+            candidates: candidates.into_iter().cloned().collect(),
         }
-        Ok(None)
+    }
+}
+
+/// What a name is ([`Lowerer::source`]).
+#[derive(Debug, Clone)]
+pub(super) enum Source {
+    /// A binding of the query level `level` ([`Scope::level`]).
+    Binding {
+        level: usize,
+        kind: BindingKind,
+        name: String,
+    },
+    /// An attribute of the FROM variable `from`. If the FROM has several items, a bare name may be an
+    /// attribute of any of them, and `from` is `None`.
+    Attribute {
+        level: usize,
+        from: Option<String>,
+        attribute: SymbolPrimitive,
+    },
+    /// A table.
+    Table(SymbolPrimitive),
+    PropertyGraph,
+    /// Nothing known. It is read as a global.
+    Unknown,
+}
+
+impl Source {
+    /// `<self>.<attribute>`, if `self` is a FROM variable.
+    pub fn step(&self, attribute: &SymbolPrimitive) -> Option<Source> {
+        match self {
+            Source::Binding {
+                level,
+                kind: BindingKind::FromAs | BindingKind::FromAt,
+                name,
+            } => Some(Source::Attribute {
+                level: *level,
+                from: Some(name.clone()),
+                attribute: attribute.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The query level that has it.
+    pub fn level(&self) -> Option<usize> {
+        match self {
+            Source::Binding { level, .. } | Source::Attribute { level, .. } => Some(*level),
+            _ => None,
+        }
+    }
+
+    /// The variable that it is or is an attribute of.
+    pub fn variable(&self) -> Option<SymbolPrimitive> {
+        let (Source::Binding { name, .. }
+        | Source::Attribute {
+            from: Some(name), ..
+        }) = self
+        else {
+            return None;
+        };
+        Some(SymbolPrimitive {
+            value: name.clone(),
+            case: CaseSensitivity::CaseInsensitive,
+        })
+    }
+
+    /// Whether both are one. Attributes that differ only in case are.
+    pub fn is_same(&self, other: &Source) -> bool {
+        self.compare(other, |a, b| unicase::eq(&a.value, &b.value))
+    }
+
+    /// Whether both are one, and lower to one: `"a"` is only `a`, and `a` can be `A`.
+    pub fn is_written_as(&self, other: &Source) -> bool {
+        self.compare(other, |a, b| a.case == b.case && names_match(a, &b.value))
+    }
+
+    fn compare(
+        &self,
+        other: &Source,
+        same: impl Fn(&SymbolPrimitive, &SymbolPrimitive) -> bool,
+    ) -> bool {
+        match (self, other) {
+            (
+                Source::Binding { level, name, .. },
+                Source::Binding {
+                    level: l, name: n, ..
+                },
+            ) => level == l && name == n,
+            (
+                Source::Attribute {
+                    level,
+                    from,
+                    attribute,
+                },
+                Source::Attribute {
+                    level: l,
+                    from: f,
+                    attribute: a,
+                },
+            ) => level == l && from == f && same(attribute, a),
+            (Source::Table(a), Source::Table(b)) => same(a, b),
+            _ => false,
+        }
     }
 }
 
@@ -195,6 +331,8 @@ pub(super) struct Cx<'s> {
     /// Where aggregate arguments resolve: the scope before GROUP BY, since an aggregate's
     /// argument is evaluated on each input row of its group, not on the group.
     pub aggregate_scope: Option<&'s Scope<'s>>,
+    /// Whether this is the first name of a path.
+    pub path_root: bool,
 }
 
 impl<'s> Cx<'s> {
@@ -205,6 +343,7 @@ impl<'s> Cx<'s> {
             coerce: false,
             select_aliases: None,
             aggregate_scope: None,
+            path_root: false,
         }
     }
 
@@ -258,7 +397,7 @@ impl<'s> Cx<'s> {
 
 /// Whether reference `name` matches `binding`: exactly if the reference is quoted, else
 /// case-insensitively.
-fn names_match(name: &SymbolPrimitive, binding: &str) -> bool {
+pub(super) fn names_match(name: &SymbolPrimitive, binding: &str) -> bool {
     match name.case {
         CaseSensitivity::CaseSensitive => name.value == binding,
         _ => unicase::eq(name.value.as_str(), binding),
@@ -301,15 +440,28 @@ impl Lowerer<'_> {
                 return self.copy_select_item(expr);
             }
         }
-        match self.resolution {
-            VarRefResolution::Dynamic => self.resolve_dynamic(var, cx),
-            VarRefResolution::Static => self.resolve_static(var, cx),
-        }
+        let source = self.source(var, cx)?;
+        let lowered = match (cx.scope.key_column(&source), self.resolution) {
+            (Some(lowered), _) => Ok(lowered.clone()),
+            (None, VarRefResolution::Dynamic) => self.resolve_dynamic(var, cx),
+            (None, VarRefResolution::Static) => self.resolve_static(&var.name, &source, cx),
+        };
+        let lowered = match lowered {
+            // The item is lowered again, which reports it
+            Err(_) if self.trial => global(&var.name)?,
+            lowered => lowered?,
+        };
+        self.add_read(source, &lowered, cx);
+        Ok(lowered)
     }
 
     /// A copy of a SELECT item's expression, for an ORDER BY name that stands for it; an error past
     /// [`MAX_COPIED_NODES`].
     pub(super) fn copy_select_item(&self, expr: &ValueExpr) -> Result<ValueExpr> {
+        if self.trial {
+            // The reads of the item are known
+            return Ok(ValueExpr::Lit(Box::new(Lit::Missing)));
+        }
         let copied = self.copied.get().saturating_add(expr.node_count());
         self.copied.set(copied);
         if copied > MAX_COPIED_NODES {
@@ -321,20 +473,68 @@ impl Lowerer<'_> {
         Ok(expr.clone())
     }
 
-    /// A catalog table named `name`.
-    fn resolve_global(&self, name: &SymbolPrimitive) -> Result<Option<ValueExpr>> {
-        if self.position == Position::ElementProperty {
-            return Ok(None);
-        }
+    /// What `var` is. This is the one place that decides it: [`VarRefResolution::Static`] reads just
+    /// that, and [`VarRefResolution::Dynamic`] also keeps the readings that only a row can rule out.
+    ///
+    /// Order (spec section 10; partiql-lang-kotlin's `TypeEnv`): an unqualified name in a FROM
+    /// source is a table first, then a visible binding; anywhere else (or with `@`) a visible
+    /// binding comes first. Failing both, outside FROM it is an attribute of the FROM variables of
+    /// the innermost query that has any.
+    pub(super) fn source(&self, var: &VarRef, cx: &Cx<'_>) -> Result<Source> {
+        let name = &var.name;
+        let table_first = match var.qualifier {
+            ScopeQualifier::Unqualified => cx.clause == Clause::From,
+            ScopeQualifier::Qualified => false,
+            _ => {
+                return Err(AstTransformError::NotYetImplemented(
+                    "scope qualifier".into(),
+                ))
+            }
+        };
         let binding = symprim_to_binding(name)?;
-        if self.catalog.resolve_binding_type(&binding).is_none() {
-            return Ok(None);
+        let is_table = self.position != Position::ElementProperty
+            && self.catalog.resolve_binding_type(&binding).is_some();
+        // A table has no attributes, so only the catalog can say that the `t` of `FROM t.a` is one
+        let is_from_item = table_first && !cx.path_root;
+        let is_unknown_table = is_from_item && self.unknown_tables.borrow().contains(&binding);
+        if table_first && is_table || is_unknown_table {
+            return Ok(Source::Table(name.clone()));
+        }
+        if let Some(binding) = cx.scope.binding(name) {
+            return Ok(binding);
+        }
+        if is_table {
+            return Ok(Source::Table(name.clone()));
+        }
+        // `FROM t1, t2` joins two tables; it never means `t1.t2`.
+        if cx.clause != Clause::From {
+            if let Some(attribute) = cx.scope.implicit_attr(name) {
+                return Ok(attribute);
+            }
+        }
+        // Last, since a graph has a meaning only inside a graph match ([`Self::property_graph`]),
+        // so its name hides no variable and no attribute
+        if self.catalog.is_property_graph(&binding) {
+            return Ok(Source::PropertyGraph);
+        }
+        if is_from_item {
+            // `FROM t` reads a table `t` that the catalog does not have, so the next `FROM t` does too
+            self.unknown_tables.borrow_mut().push(binding);
+        }
+        Ok(Source::Unknown)
+    }
+
+    /// The table named `name`: a global if the catalog does not have it.
+    fn table(&self, name: &SymbolPrimitive) -> Result<ValueExpr> {
+        let binding = symprim_to_binding(name)?;
+        if self.unknown_tables.borrow().contains(&binding) {
+            return global(name);
         }
         let mut tables = self.tables.borrow_mut();
         if !tables.contains(&binding) {
             tables.push(binding.clone());
         }
-        Ok(Some(self.catalog_object(binding)))
+        Ok(self.catalog_object(binding))
     }
 
     /// The object of the catalog named `name`.
@@ -361,54 +561,32 @@ impl Lowerer<'_> {
             .then(|| self.catalog_object(name)))
     }
 
-    /// [`VarRefResolution::Static`]: resolve to a single local `VarRef`, `Path` or `DBRef`.
-    ///
-    /// Order (spec section 10; partiql-lang-kotlin's `TypeEnv`): an unqualified name in a FROM
-    /// source is a table first, then a visible binding; anywhere else (or with `@`) a visible
-    /// binding comes first. Failing both, outside FROM it is an attribute of the single FROM
-    /// binding in scope, else a global.
-    fn resolve_static(&self, var: &VarRef, cx: &Cx<'_>) -> Result<ValueExpr> {
-        let name = &var.name;
-        let globals_first = match var.qualifier {
-            ScopeQualifier::Unqualified => cx.clause == Clause::From,
-            ScopeQualifier::Qualified => false,
-            _ => {
-                return Err(AstTransformError::NotYetImplemented(
-                    "scope qualifier".into(),
-                ))
+    /// [`VarRefResolution::Static`]: `name`, which is `source`, as a single local `VarRef`, `Path` or
+    /// `DBRef`, or as a global if nothing has the name.
+    fn resolve_static(
+        &self,
+        name: &SymbolPrimitive,
+        source: &Source,
+        cx: &Cx<'_>,
+    ) -> Result<ValueExpr> {
+        match source {
+            Source::Binding { .. } => local(name),
+            Source::Table(_) => self.table(name),
+            Source::Attribute {
+                from: Some(from), ..
+            } => {
+                let from = BindingsName::CaseInsensitive(from.clone().into());
+                attribute(ValueExpr::VarRef(from, VarRefType::Local), name)
             }
-        };
-        let resolved = if globals_first {
-            match self.resolve_global(name)? {
-                Some(expr) => Some(expr),
-                None if cx.scope.binds(name) => Some(local(name)?),
-                None => None,
+            Source::Attribute { from: None, .. } => Err(cx.scope.ambiguous(name)),
+            Source::PropertyGraph => {
+                let name = quoted(name);
+                Err(AstTransformError::InvalidPropertyGraph(format!(
+                    "{name} is a property graph: query it with GRAPH_TABLE ({name} MATCH ...)"
+                )))
             }
-        } else if cx.scope.binds(name) {
-            Some(local(name)?)
-        } else {
-            self.resolve_global(name)?
-        };
-        if let Some(expr) = resolved {
-            return Ok(expr);
-        }
-        // `FROM t1, t2` joins two tables; it never means `t1.t2`.
-        if cx.clause != Clause::From {
-            if let Some(expr) = cx.scope.implicit_attr(name)? {
-                return Ok(expr);
-            }
-        }
-        // Last, since a graph has a meaning only inside a graph match ([`Self::property_graph`]),
-        // so its name hides no variable and no attribute
-        if self.catalog.is_property_graph(&symprim_to_binding(name)?) {
-            let name = quoted(name);
-            return Err(AstTransformError::InvalidPropertyGraph(format!(
-                "{name} is a property graph: query it with GRAPH_TABLE ({name} MATCH ...)"
-            )));
-        }
-        match self.position {
-            Position::Query => global(name),
-            _ => Err(AstTransformError::InvalidPropertyGraph(format!(
+            Source::Unknown if self.position == Position::Query => global(name),
+            Source::Unknown => Err(AstTransformError::InvalidPropertyGraph(format!(
                 "it reads {}, which is not a table",
                 quoted(name)
             ))),
@@ -423,11 +601,6 @@ impl Lowerer<'_> {
         let name = &var.name;
         let binding = symprim_to_binding(name)?;
         let mut lookups: Vec<ValueExpr> = vec![];
-
-        if cx.select_aliases.is_some() {
-            // In ORDER BY, a variable comes before an attribute of another variable.
-            lookups.push(ValueExpr::DynamicLookup(Box::new(vec![local(name)?])));
-        }
 
         let locals_first = match var.qualifier {
             ScopeQualifier::Unqualified => cx.clause != Clause::From,
@@ -455,6 +628,11 @@ impl Lowerer<'_> {
         if bindings.iter().any(|b| !b.generated && b.name == *name) {
             lookups.push(local(name)?);
         } else {
+            if cx.select_aliases.is_some() {
+                // In ORDER BY, a variable comes before an attribute of another variable. Above, `name` is a variable
+                // of this query level, which is the only lookup, and lowers as it does in a GROUP BY key.
+                lookups.push(ValueExpr::DynamicLookup(Box::new(vec![local(name)?])));
+            }
             for b in bindings {
                 let var = |n: &SymbolPrimitive| -> Result<ValueExpr> {
                     Ok(ValueExpr::VarRef(

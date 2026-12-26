@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): an expression that is a `GROUP BY` key reads the key in every clause after `GROUP BY`, in larger expressions and in subqueries. It was MISSING or an error ([#1023](https://github.com/partiql/partiql-lang-rust/pull/1023)).
 - partiql-graph, partiql-vm (EXPERIMENTAL): `EXISTS`, `NOT EXISTS` and `IN` over a graph match run the match once. An `EXISTS` that reads only one of its elements reads each element once. Results are unchanged, and the work charged can drop ([#1038](https://github.com/partiql/partiql-lang-rust/pull/1038)).
 - partiql-graph (EXPERIMENTAL): a query that reads only the two ends of its paths, such as `COUNT(DISTINCT b.id)`, no longer rebuilds each path. `used()` drops ([#1039](https://github.com/partiql/partiql-lang-rust/pull/1039)).
 - *BREAKING* partiql-vm (EXPERIMENTAL): a NULL and a MISSING are one value for `DISTINCT`, `GROUP BY` and set operations, and inside a list or bag for `=`, `<=` and the like: `[NULL] = [MISSING]` is true ([#1031](https://github.com/partiql/partiql-lang-rust/pull/1031)).
@@ -340,6 +341,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
+- *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): a `SELECT` subquery as a `GROUP BY` key is its single value, not a bag of rows ([#1023](https://github.com/partiql/partiql-lang-rust/pull/1023)).
+- partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): `GROUP BY x` groups by the aliased expression of `SELECT e AS x` when the query is not valid SQL without the alias ([#1023](https://github.com/partiql/partiql-lang-rust/pull/1023)).
 - *BREAKING* partiql-logical-planner: a query can no longer read a FROM item without a name as `_1`, `_2`, ... These generated names, also of GROUP BY keys, no longer replace a name of the query ([#1036](https://github.com/partiql/partiql-lang-rust/pull/1036)).
 - partiql-eval: in the `(g MATCH ...)` form, `a.id` in the `WHERE` of a path reads the element `a` when it has no payload, not a global table named `a` ([#1030](https://github.com/partiql/partiql-lang-rust/pull/1030)).
 - pqlite (EXPERIMENTAL): a statement reads all its tables, and the graphs built from them, in one snapshot. A write by another process in between could change its result ([#1033](https://github.com/partiql/partiql-lang-rust/pull/1033)).
