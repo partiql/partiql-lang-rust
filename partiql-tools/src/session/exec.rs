@@ -313,7 +313,7 @@ fn dispatch_write(
     statement: LogicalStatement,
     ctx: &mut StatementCtx<'_>,
 ) -> Result<StatementOutcome, Box<dyn std::error::Error>> {
-    match statement {
+    let done = match statement {
         LogicalStatement::Query(_) => Err("dispatch_write called with a Query statement".into()),
         LogicalStatement::CreateTableAs { table_name, query } => exec_ctas(table_name, query, ctx),
         LogicalStatement::InsertInto { table_name, query } => exec_insert(table_name, query, ctx),
@@ -329,7 +329,11 @@ fn dispatch_write(
             ctx.snapshot = None;
             exec_ddl(other, ctx)
         }
+    };
+    if let Some(db) = ctx.db {
+        ctx.graphs.graph_cache().keep_changes(db);
     }
+    done
 }
 
 fn exec_ddl(

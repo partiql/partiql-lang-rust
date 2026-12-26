@@ -21,6 +21,13 @@ mod typer;
 
 pub use crate::lower::VarRefResolution;
 
+/// Plans parsed queries over the tables and functions of a catalog.
+///
+/// A GROUP BY key can name a SELECT alias, as in `SELECT t.a + 1 AS x ... GROUP BY x`. As in SQL, a
+/// column comes first: the alias is the key only when the query is not valid SQL without it. So
+/// `SELECT 1 AS b ... GROUP BY b` groups by the column `b`, where the PartiQL spec (11.2.4) groups by
+/// the value `1`. If the catalog has a closed row type without `b` for the only table, `b` is the
+/// alias, so a schema can change what the key is.
 pub struct LogicalPlanner<'c> {
     catalog: &'c dyn SharedCatalog,
     var_resolution: VarRefResolution,

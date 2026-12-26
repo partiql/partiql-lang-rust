@@ -1,11 +1,14 @@
 use super::*;
 use crate::LogicalPlanner;
 use assert_matches::assert_matches;
+use indexmap::IndexSet;
 use partiql_catalog::catalog::{MutableCatalog, PartiqlCatalog, TypeEnvEntry};
 use partiql_logical::graph::PathElement;
 use partiql_logical::BindingsOp::Project;
 use partiql_logical::ValueExpr;
-use partiql_types::PartiqlShape;
+use partiql_types::{
+    PartiqlShape, PartiqlShapeBuilder, Static, StructConstraint, StructField, StructType,
+};
 
 #[test]
 fn test_plan_non_existent_fns() {
@@ -2352,6 +2355,7 @@ fn node_count_grows_with_the_expression() {
         format!("(SELECT u FROM << 1 >> AS u LIMIT {chain})"),
         format!("(SELECT u FROM << 1 >> AS u JOIN << 2 >> AS v ON {chain} = 1)"),
         format!("(SELECT k FROM << 1 >> AS u GROUP BY {chain} AS k)"),
+        format!("(SELECT VALUE {chain} - 1 FROM << 1 >> AS u GROUP BY {chain} AS k, u)"),
         format!("(SELECT SUM({chain}) FROM << 1 >> AS u)"),
         format!("(SELECT k FROM << 1 >> AS u GROUP BY u AS k HAVING {chain} = 1)"),
         format!("(PIVOT u AT {chain} FROM << 1 >> AS u)"),
@@ -2377,4 +2381,238 @@ fn node_count_grows_with_the_expression() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The key of `SELECT 1 AS b FROM t GROUP BY b` is the alias only if the catalog says that `t` has
+/// no column `b`.
+#[test]
+fn group_by_alias_when_the_table_has_no_such_column() {
+    let mut shapes = PartiqlShapeBuilder::default();
+    let int = shapes.new_static(Static::Int);
+    let mut table = |fields: &[&str], open| {
+        let fields = fields
+            .iter()
+            .map(|name| StructField::new(name, int.clone()));
+        let row = shapes.new_struct(StructType::new(IndexSet::from([
+            StructConstraint::Open(open),
+            StructConstraint::Fields(fields.collect()),
+        ])));
+        shapes.new_bag_of(row)
+    };
+    let cases = [
+        (table(&["a", "B"], false), "b", false),
+        (table(&["a", "B"], false), "\"b\"", true),
+        (table(&["a"], false), "b", true),
+        (table(&["a"], true), "b", false),
+    ];
+    for (table, key, is_alias) in cases {
+        let mut catalog = PartiqlCatalog::default();
+        let _oid = catalog.add_type_entry(TypeEnvEntry::new("t", &[], table));
+        let catalog = catalog.to_shared_catalog();
+        let query = format!("SELECT 1 AS b FROM t GROUP BY {key}");
+        let parsed = partiql_parser::Parser::default()
+            .parse(&query)
+            .expect("parses");
+        for resolution in [VarRefResolution::Dynamic, VarRefResolution::Static] {
+            let planner = LogicalPlanner::with_var_resolution(&catalog, resolution);
+            let plan = planner.lower(&parsed).expect("lowers");
+            let key = plan.operators().iter().find_map(|op| match op {
+                BindingsOp::GroupBy(group_by) => group_by.exprs.get("b"),
+                _ => None,
+            });
+            match key {
+                Some(ValueExpr::Lit(_)) => assert!(is_alias, "{query}"),
+                Some(ValueExpr::Path(..) | ValueExpr::DynamicLookup(_)) => {
+                    assert!(!is_alias, "{query}");
+                }
+                other => panic!("{query}: {other:?}"),
+            }
+        }
+    }
+}
+
+/// As above for an item that is another key as a whole: both keys are the item, not a column `b`.
+#[test]
+fn group_by_alias_of_another_key_when_the_table_has_no_such_column() {
+    let mut shapes = PartiqlShapeBuilder::default();
+    let field = StructField::new("a", shapes.new_static(Static::Int));
+    let row = shapes.new_struct(StructType::new(IndexSet::from([
+        StructConstraint::Open(false),
+        StructConstraint::Fields(IndexSet::from([field])),
+    ])));
+    let table = shapes.new_bag_of(row);
+    let mut catalog = PartiqlCatalog::default();
+    let _oid = catalog.add_type_entry(TypeEnvEntry::new("t", &[], table));
+    let catalog = catalog.to_shared_catalog();
+    let parsed = partiql_parser::Parser::default()
+        .parse("SELECT t.a + 1 AS b FROM t GROUP BY t.a + 1, b")
+        .expect("parses");
+    for resolution in [VarRefResolution::Dynamic, VarRefResolution::Static] {
+        let planner = LogicalPlanner::with_var_resolution(&catalog, resolution);
+        let plan = planner.lower(&parsed).expect("lowers");
+        let group_by = plan.operators().iter().find_map(|op| match op {
+            BindingsOp::GroupBy(group_by) => Some(group_by),
+            _ => None,
+        });
+        let keys = &group_by.expect("a GROUP BY").exprs;
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        assert!(
+            keys.values()
+                .all(|key| matches!(key, ValueExpr::BinaryExpr(..))),
+            "{keys:?}"
+        );
+    }
+}
+
+/// A key that has the name of a table is the alias: the table is no column. If the item is a column of
+/// that name, the key is that column, and `b` stays one too.
+#[test]
+fn group_by_alias_that_is_the_name_of_a_table() {
+    let mut catalog = PartiqlCatalog::default();
+    let mut shapes = PartiqlShapeBuilder::default();
+    let int = shapes.new_static(Static::Int);
+    let table = shapes.new_bag_of(int);
+    let _oid = catalog.add_type_entry(TypeEnvEntry::new("dept", &[], table));
+    let catalog = catalog.to_shared_catalog();
+    for (items, by_alias) in [
+        ("1 AS dept, 2 AS b", true),
+        ("t.dept AS dept, 2 AS b", false),
+    ] {
+        let query = format!("SELECT {items} FROM <<>> AS t GROUP BY dept, b");
+        let parsed = partiql_parser::Parser::default()
+            .parse(&query)
+            .expect("parses");
+        for resolution in [VarRefResolution::Dynamic, VarRefResolution::Static] {
+            let planner = LogicalPlanner::with_var_resolution(&catalog, resolution);
+            let plan = planner.lower(&parsed).expect("lowers");
+            let keys = plan.operators().iter().find_map(|op| match op {
+                BindingsOp::GroupBy(group_by) => Some(&group_by.exprs),
+                _ => None,
+            });
+            let keys = keys.expect("a GROUP BY");
+            for name in ["dept", "b"] {
+                let is_literal = matches!(keys.get(name), Some(ValueExpr::Lit(_)));
+                assert_eq!(is_literal, by_alias, "{keys:?}");
+            }
+        }
+    }
+}
+
+/// `t` in a subquery is not the outer `t` when it is a table or a graph variable there, so the key
+/// stays the column `b`.
+#[test]
+fn group_by_column_when_a_subquery_has_its_own_t() {
+    let without_table = PartiqlCatalog::default().to_shared_catalog();
+    let mut catalog = PartiqlCatalog::default();
+    let mut shapes = PartiqlShapeBuilder::default();
+    let int = shapes.new_static(Static::Int);
+    let table = shapes.new_bag_of(int);
+    let _oid = catalog.add_type_entry(TypeEnvEntry::new("t", &[], table));
+    let with_table = catalog.to_shared_catalog();
+    let of_table = [
+        ("t AS u", false),
+        (
+            "GRAPH_TABLE (g MATCH (t WHERE t.x = 1) COLUMNS (t.x AS y)) AS u",
+            false,
+        ),
+        (
+            "GRAPH_TABLE (g MATCH () -[t]-> () COLUMNS (t.x AS y)) AS u",
+            false,
+        ),
+        (
+            "GRAPH_TABLE (g MATCH t = () COLUMNS (PATH_LENGTH(t) AS y)) AS u",
+            false,
+        ),
+        // These read the outer `t`
+        ("@t AS u", true),
+        ("t.rows AS u", true),
+        (
+            "GRAPH_TABLE (g MATCH (n WHERE n.x = t.x) COLUMNS (n.x AS y)) AS u",
+            true,
+        ),
+    ]
+    .map(|(from, is_alias)| (&without_table, "t", from, is_alias));
+    // The outer `t` is not the table `t`, which only the second catalog has
+    let bag = "<< {'x': 1} >> AS t";
+    let of_bag = [
+        (&without_table, bag, "t AS u", true),
+        (&with_table, bag, "t AS u", false),
+    ];
+    for (catalog, outer, from, is_alias) in of_table.into_iter().chain(of_bag) {
+        let query = format!("SELECT (SELECT COUNT(*) FROM {from}) AS b FROM {outer} GROUP BY b");
+        let parsed = partiql_parser::Parser::default()
+            .parse(&query)
+            .expect("parses");
+        // Graphs need the static resolution
+        let planner = LogicalPlanner::with_var_resolution(catalog, VarRefResolution::Static);
+        let plan = planner.lower(&parsed).expect("lowers");
+        let key = plan.operators().iter().find_map(|op| match op {
+            BindingsOp::GroupBy(group_by) => group_by.exprs.get("b"),
+            _ => None,
+        });
+        match key {
+            // A call that takes the single value of the subquery
+            Some(ValueExpr::Call(_)) => assert!(is_alias, "{query}"),
+            Some(ValueExpr::Path(..)) => assert!(!is_alias, "{query}"),
+            other => panic!("{query}: {other:?}"),
+        }
+    }
+}
+
+/// The planner lowers an item to see whether GROUP BY needs its alias. An error in the item is still
+/// reported once.
+#[test]
+fn errors_of_an_item_that_group_by_names_are_reported_once() {
+    let parsed = partiql_parser::Parser::default()
+        .parse("SELECT no_such_function(t.a) AS b FROM t GROUP BY no_such_function(t.a), b")
+        .expect("parses");
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let errors = LogicalPlanner::new(&catalog)
+        .lower(&parsed)
+        .expect_err("no such function")
+        .errors;
+    // One for the key and one for the item
+    assert_eq!(errors.len(), 2, "{errors:?}");
+}
+
+/// To compare an expression with the GROUP BY keys takes no more stack for a long chain.
+#[test]
+fn long_chains_are_compared_with_group_by_keys() {
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let chain = |terms| vec!["t.a"; terms].join(" + ");
+    let keys = (0..20).map(|i| format!("{} AS k{i}", chain(6_000 - i)));
+    let query = format!(
+        "SELECT {} AS x FROM << 1 >> AS t GROUP BY {}",
+        chain(6_001),
+        keys.collect::<Vec<_>>().join(", ")
+    );
+    let parsed = partiql_parser::Parser::default()
+        .parse(&query)
+        .expect("parse");
+    let plan = LogicalPlanner::new(&catalog).lower(&parsed).expect("lower");
+    let nodes = plan.operators().iter().find_map(|op| match op {
+        Project(p) => Some(p.exprs[0].1.node_count()),
+        _ => None,
+    });
+    // The shortest key is found first, and then `+ t.a` 20 times: far fewer nodes than the 6,001 terms have
+    assert!(nodes.is_some_and(|nodes| nodes < 500), "{nodes:?}");
+}
+
+/// The time to lower a query does not double with each level of items that GROUP BY names.
+#[test]
+fn nested_items_that_group_by_names() {
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    for item in ["1", "t.a", "COUNT(*)"] {
+        let mut query = format!("SELECT {item} AS x FROM << 1 >> AS t GROUP BY x");
+        for operand in ["", " + t.a"].repeat(20) {
+            query = format!("SELECT ({query}){operand} AS x FROM << 1 >> AS t GROUP BY x");
+        }
+        let parsed = partiql_parser::Parser::default()
+            .parse(&query)
+            .expect("parses");
+        for resolution in [VarRefResolution::Dynamic, VarRefResolution::Static] {
+            let planner = LogicalPlanner::with_var_resolution(&catalog, resolution);
+            planner.lower(&parsed).expect("lowers");
+        }
+    }
 }

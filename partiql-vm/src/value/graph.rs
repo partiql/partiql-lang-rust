@@ -231,6 +231,44 @@ impl VmGraph {
 pub struct GraphPayloads(Vec<Option<ValueOwned>>);
 
 impl GraphPayloads {
+    /// Puts each payload of `new` in the place of the one at its position (EXPERIMENTAL).
+    ///
+    /// # Errors
+    /// [`EngineError::IllegalState`] if there is no such position.
+    pub fn try_replace(
+        &mut self,
+        new: impl IntoIterator<Item = (usize, Option<PayloadValue>)>,
+    ) -> Result<()> {
+        for (at, payload) in new {
+            let place = self.0.get_mut(at).ok_or_else(Self::out_of_place)?;
+            *place = payload.map(|PayloadValue(v)| v);
+        }
+        Ok(())
+    }
+
+    /// Removes the payloads at `positions`, which are in order (EXPERIMENTAL).
+    ///
+    /// # Errors
+    /// [`EngineError::IllegalState`] if there is no such position, or they are not in order.
+    pub fn try_remove(&mut self, positions: &[usize]) -> Result<()> {
+        let mut next = positions.iter().peekable();
+        let mut at = 0;
+        self.0.retain(|_| {
+            let gone = next.next_if_eq(&&at).is_some();
+            at += 1;
+            !gone
+        });
+        match next.next() {
+            None => Ok(()),
+            Some(_) => Err(Self::out_of_place()),
+        }
+    }
+
+    fn out_of_place() -> EngineError {
+        let message = "the changed payloads do not fit the graph's elements";
+        EngineError::IllegalState(message.to_string())
+    }
+
     /// The graph of `topology` with these payloads and `added` (EXPERIMENTAL). Each item of `added`
     /// has a position among these payloads, no lower than the item before it, and the payloads
     /// that go in front of the one there.
@@ -250,8 +288,7 @@ impl GraphPayloads {
         let ordered = added.windows(2).all(|two| two[0].0 <= two[1].0)
             && added.last().is_none_or(|(at, _)| *at <= from);
         if !ordered || from + new != elements {
-            let message = "the added payloads do not fit the graph's elements";
-            return Err(EngineError::IllegalState(message.to_string()));
+            return Err(Self::out_of_place());
         }
         payloads.reserve_exact(new);
         payloads.resize_with(elements, || None);
@@ -942,6 +979,37 @@ mod tests {
                 .try_extended(nodes(elements), added)
                 .unwrap_err();
             assert!(matches!(err, EngineError::IllegalState(_)), "{err}");
+        }
+    }
+
+    #[test]
+    fn payloads_are_replaced_and_removed_by_position() {
+        let graph = || {
+            let mut topology = TopologyBuilder::new();
+            (0..4).for_each(|i| assert!(topology.node(&i.to_string()).is_ok()));
+            let payloads = (0..4).map(|i| Some(PayloadValue::from(i))).collect();
+            let topology = topology.build().expect("a topology");
+            let graph = VmGraph::try_from_payloads(topology, payloads).expect("a graph");
+            VmGraph::into_payloads(graph)
+        };
+        let is = |payloads: &GraphPayloads, expected: &[Option<i64>]| {
+            let same = |(a, b): (&Option<ValueOwned>, &Option<i64>)| match (a, b) {
+                (Some(ValueOwned::I64(a)), Some(b)) => a == b,
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            payloads.0.len() == expected.len() && payloads.0.iter().zip(expected).all(same)
+        };
+        let mut payloads = graph();
+        let new = [(3, Some(PayloadValue::from(30))), (0, None)];
+        assert!(payloads.try_replace(new).is_ok());
+        assert!(is(&payloads, &[None, Some(1), Some(2), Some(30)]));
+        assert!(payloads.try_remove(&[]).is_ok());
+        assert!(payloads.try_remove(&[0, 2]).is_ok());
+        assert!(is(&payloads, &[Some(1), Some(30)]));
+
+        assert!(graph().try_replace([(4, None)]).is_err());
+        for wrong in [&[4][..], &[1, 0], &[1, 1]] {
+            assert!(graph().try_remove(wrong).is_err());
         }
     }
 

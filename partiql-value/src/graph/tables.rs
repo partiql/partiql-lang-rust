@@ -39,6 +39,16 @@ impl ElementIds {
         self.ends.push(self.text.len());
     }
 
+    /// Every id, in order.
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        let mut start = 0;
+        self.ends.iter().map(move |end| {
+            let id = &self.text[start..*end];
+            start = *end;
+            id
+        })
+    }
+
     /// The number of ids.
     #[must_use]
     pub fn len(&self) -> usize {

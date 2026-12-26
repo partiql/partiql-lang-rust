@@ -435,8 +435,7 @@
   ]
 }
 
-// A subquery as a GROUP BY key groups by its collection (a key position does not coerce
-// to a scalar, as in the legacy evaluator)
+// A subquery as a GROUP BY key groups by its single value (spec section 9.1), NULL without rows
 {
   sql: '''
     SELECT k, COUNT(*) AS n
@@ -444,9 +443,9 @@
     GROUP BY (SELECT d.title FROM dept d WHERE d.id = e.dept) AS k
   ''',
   expect: $bag::[
-    { k: $bag::[], n: 1 },
-    { k: $bag::[{ title: "eng" }], n: 2 },
-    { k: $bag::[{ title: "ops" }], n: 1 }
+    { k: null, n: 1 },
+    { k: "eng", n: 2 },
+    { k: "ops", n: 1 }
   ]
 }
 
