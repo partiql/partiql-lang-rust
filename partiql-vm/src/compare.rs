@@ -28,7 +28,7 @@ impl SortOrder {
             // The most common keys, without one more call
             (ValueRef::I64(a), ValueRef::I64(b)) => a.cmp(b),
             (ValueRef::Str(a), ValueRef::Str(b)) => a.cmp(b),
-            _ => order_cmp(a, b, nulls_low),
+            _ => order_cmp(a, b, nulls_low, true),
         };
         if self.desc {
             cmp.reverse()
@@ -44,14 +44,24 @@ pub(crate) fn datetime_order(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Option<Order
     a.is_comparable_to(b).then(|| a.cmp(&b))
 }
 
-/// PartiQL's total order of values (NULL and MISSING first), as for MIN and MAX.
+/// The place of a datetime's kind in ORDER BY.
+fn datetime_kind(v: &ValueRef<'_>) -> u8 {
+    match v {
+        ValueRef::Date(_) => 0,
+        ValueRef::Time(_) => 1,
+        _ => 2,
+    }
+}
+
+/// PartiQL's total order of values (NULL and MISSING first), as for MIN and MAX. Datetimes are in the order of `<`.
 pub(crate) fn total_order(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Ordering {
-    order_cmp(a, b, true)
+    order_cmp(a, b, true, false)
 }
 
 /// PartiQL's total order of values, with NULL and MISSING below every other value when
-/// `nulls_low`, else above.
-fn order_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>, nulls_low: bool) -> Ordering {
+/// `nulls_low`, else above. With `by_kind`, dates are before times and times before timestamps, as ORDER BY
+/// has them (`DateTime::sort_cmp` in `partiql_value`).
+fn order_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>, nulls_low: bool, by_kind: bool) -> Ordering {
     let nulls = |cmp: Ordering| if nulls_low { cmp } else { cmp.reverse() };
     match (a, b) {
         (ValueRef::Missing | ValueRef::Null, ValueRef::Missing | ValueRef::Null) => Ordering::Equal,
@@ -77,15 +87,22 @@ fn order_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>, nulls_low: bool) -> Ordering {
         (ValueRef::List(_) | ValueRef::Tuple(_) | ValueRef::Bag(_), _) if same_type(a, b) => {
             // Nested values sort with the same NULL order; bags and tuples are put in a
             // canonical order first, which puts NULLs low
-            cmp_collections(a, b, &|x, y| order_cmp(x, y, nulls_low), &|x, y| {
-                order_cmp(x, y, true)
-            })
+            cmp_collections(
+                a,
+                b,
+                &|x, y| order_cmp(x, y, nulls_low, by_kind),
+                &|x, y| order_cmp(x, y, true, by_kind),
+            )
         }
         _ => match (Number::of(a), Number::of(b)) {
             (Some(a), Some(b)) => a.cmp(b),
             // Two datetimes share a rank, and compare by their keys
             _ => type_rank(a)
                 .cmp(&type_rank(b))
+                .then_with(|| match by_kind {
+                    true => datetime_kind(a).cmp(&datetime_kind(b)),
+                    false => Ordering::Equal,
+                })
                 .then_with(|| DatetimeKey::of(a).cmp(&DatetimeKey::of(b))),
         },
     }
@@ -1084,7 +1101,7 @@ mod tests {
     }
 
     fn cmp(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Ordering {
-        order_cmp(a, b, true)
+        order_cmp(a, b, true, false)
     }
 
     fn keys<'a>(values: &[ValueRef<'a>], arena: &'a Arena) -> Vec<ValueRef<'a>> {

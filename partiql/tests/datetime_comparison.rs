@@ -1,10 +1,13 @@
 //! Datetimes of every pair of kinds compare by one rule (`DateTime::key`) in every operator: on both engines, in
-//! both modes. The expected results are those of partiql-lang-kotlin 1.9.0, but for the time that wraps.
+//! both modes. The expected results are those of partiql-lang-kotlin 1.9.0, but for the time that wraps and for
+//! ORDER BY, which is as in partiql-tests.
 
 use crate::common::eval_query;
 use crate::vm_runner::run_vm;
+use itertools::Itertools;
 use partiql_eval::plan::EvaluationMode;
 use partiql_value::Value;
+use std::collections::BTreeMap;
 
 mod common;
 mod vm_runner;
@@ -163,14 +166,15 @@ fn is_order(condition: &str) -> bool {
 #[test]
 fn groups_and_sets() {
     let rows = rows();
-    let mut counts = std::collections::BTreeMap::new();
+    let mut counts = BTreeMap::new();
     for (_, rank) in VALUES {
         *counts.entry(rank).or_insert(0) += 1;
     }
     let list = |items: Vec<String>| format!("[{}]", items.join(", "));
     let groups = counts.len().to_string();
-    let sizes = list(counts.values().map(ToString::to_string).collect());
-    let order = list((0..VALUES.len()).map(|i| i.to_string()).collect());
+    let mut sizes: Vec<_> = counts.values().copied().collect();
+    sizes.sort_unstable();
+    let sizes = list(sizes.iter().map(ToString::to_string).collect());
     let all = VALUES.map(|(v, _)| v).join(", ");
     for (query, expected) in [
         (
@@ -182,11 +186,9 @@ fn groups_and_sets() {
             format!("[{groups}]"),
         ),
         (
-            format!("SELECT VALUE n FROM (SELECT v, COUNT(*) AS n FROM {rows} AS r GROUP BY r.v AS v ORDER BY v)"),
+            format!("SELECT VALUE n FROM (SELECT v, COUNT(*) AS n FROM {rows} AS r GROUP BY r.v AS v) AS g ORDER BY n"),
             sizes,
         ),
-        // Equal values keep their places
-        (format!("SELECT VALUE r.i FROM {rows} AS r ORDER BY r.v, r.i"), order),
         (format!("COLL_MIN([{all}])"), text_of(VALUES[0].0)),
         (format!("COLL_MAX([{all}])"), text_of(VALUES[20].0)),
         (
@@ -221,6 +223,111 @@ fn groups_and_sets() {
                     "{engine}, strict: {strict}, for `{query}`"
                 );
             }
+        }
+    }
+}
+
+/// The place of a value's kind in ORDER BY: dates, then times, then timestamps, as in partiql-tests.
+fn kind(value: &str) -> usize {
+    let kinds = ["DATE ", "TIME ", "TIMESTAMP "];
+    let is = |kind: &&str| value.starts_with(*kind);
+    kinds.iter().position(is).expect("a datetime")
+}
+
+/// The values beside a number, a string, NULL and MISSING, so all 25 rows have one order. It has the kinds apart, also
+/// for equal values, and equal values of one kind by `i`.
+#[test]
+fn order_by_is_one_order() {
+    let count = VALUES.len();
+    let (number, string, null, missing) = (count, count + 1, count + 2, count + 3);
+    let rows = rows();
+    let rows = rows.trim_end_matches(']');
+    let rows = format!("{rows}, {{'i': {number}, 'v': 1}}, {{'i': {string}, 'v': 'a'}}, {{'i': {null}, 'v': NULL}}, {{'i': {missing}, 'v': MISSING}}]");
+    // The present values, in groups that tie
+    let mut present: Vec<Vec<usize>> = vec![vec![number]];
+    let mut datetimes = BTreeMap::new();
+    for (i, (value, rank)) in VALUES.iter().enumerate() {
+        let ties: &mut Vec<usize> = datetimes.entry((kind(value), *rank)).or_default();
+        ties.push(i);
+    }
+    present.extend(datetimes.into_values());
+    present.push(vec![string]);
+    for (direction, descending) in [("ASC", false), ("DESC", true)] {
+        for (nulls, first) in [("NULLS FIRST", true), ("NULLS LAST", false)] {
+            let mut order = present.clone();
+            if descending {
+                order.reverse();
+            }
+            order.insert(if first { 0 } else { order.len() }, vec![null, missing]);
+            let order = order.concat();
+            let without_missing: Vec<_> = order.iter().copied().filter(|i| *i != missing).collect();
+            let list = |rows: &[usize]| format!("[{}]", rows.iter().join(", "));
+            let by = |key: &str| format!("ORDER BY {key} {direction} {nulls}, i");
+            // The key itself, and inside a list, a tuple and a bag
+            for key in ["r.v", "[r.v]", "{'a': r.v}", "<<r.v>>"] {
+                // `{'a': MISSING}` is `{}`, which is no NULL
+                let (filter, order) = match key {
+                    "r.v" => ("", &order),
+                    _ => ("WHERE r.v IS NOT MISSING ", &without_missing),
+                };
+                let query = format!("SELECT VALUE r.i FROM {rows} AS r {filter}{}", by(key));
+                check(&query, false, Some(&list(order)));
+                if key == "r.v" {
+                    for (limit, offset) in [(1, 0), (3, 4), (9, 2), (40, 5)] {
+                        let page = &order[offset..(offset + limit).min(order.len())];
+                        let query = format!("{query} LIMIT {limit} OFFSET {offset}");
+                        check(&query, false, Some(&list(page)));
+                    }
+                }
+            }
+            // After a set operator, and by a group key and by an aggregate, where each group is one row
+            let split = format!("(SELECT r.i, r.v FROM {rows} AS r WHERE r.i < 9) OUTER UNION ALL (SELECT r.i, r.v FROM {rows} AS r WHERE r.i >= 9)");
+            for query in [
+                format!("SELECT VALUE r.i FROM ({split} {}) AS r", by("v")),
+                format!(
+                    "SELECT VALUE i FROM {rows} AS r GROUP BY r.i AS i, r.v AS v {}",
+                    by("v")
+                ),
+                format!(
+                    "SELECT VALUE i FROM {rows} AS r GROUP BY r.i AS i {}",
+                    by("MIN(r.v)")
+                ),
+            ] {
+                let expected = list(&order);
+                for (engine, value) in run(&query, false) {
+                    let value = value.map(|v| v.replace("<<", "[").replace(">>", "]"));
+                    assert_eq!(
+                        value.as_deref(),
+                        Some(expected.as_str()),
+                        "{engine}, for `{query}`"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Equality takes the elements of a bag in the order of the comparison, not in that of ORDER BY.
+#[test]
+fn bags_with_equal_values_are_equal() {
+    let (day, midnight) = ("DATE '2020-01-02'", "TIMESTAMP '2020-01-02 00:00:00'");
+    let (next, next_midnight) = ("DATE '2020-01-03'", "TIMESTAMP '2020-01-03 00:00:00'");
+    let (a, b) = (
+        format!("<<{day}, {next_midnight}>>"),
+        format!("<<{midnight}, {next}>>"),
+    );
+    for (query, expected) in [
+        (format!("{a} = {b}"), "true"),
+        (format!("[{a}] = [{b}]"), "true"),
+        (format!("{a} IN [{b}]"), "true"),
+        (format!("{a} = <<{midnight}, {midnight}>>"), "false"),
+        (format!("COLL_COUNT(DISTINCT [{a}, {b}])"), "1"),
+        (format!("COLL_COUNT(SELECT x FROM [{a}, {b}] AS x GROUP BY x)"), "1"),
+        // Neither is before the other, so `i` decides
+        (format!("SELECT VALUE r.i FROM [{{'i': 2, 'v': <<{day}, {midnight}>>}}, {{'i': 1, 'v': <<{midnight}, {day}>>}}] AS r ORDER BY r.v, r.i"), "[1, 2]"),
+    ] {
+        for strict in [false, true] {
+            check(&query, strict, Some(expected));
         }
     }
 }

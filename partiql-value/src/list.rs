@@ -195,10 +195,9 @@ impl<const NULLS_EQUAL: bool, const NAN_EQUAL: bool> NullableEq
         if self.0.len() != other.0.len() {
             return Value::Boolean(false);
         }
-        // Nested bags and tuples sort as before: bags with `NullSortedValue<false>`, tuples
-        // with `Value::cmp`.
         let leaf = forest::eqg_leaf::<NAN_EQUAL>;
-        let canon = forest::eqg_canon();
+        // Not the order of ORDER BY, which keeps equal datetimes of two kinds apart
+        let canon = Value::cmp;
         let eq = forest::list_cmp(self.0, other.0, &leaf, &canon) == Ordering::Equal;
         Value::Boolean(eq)
     }
@@ -219,7 +218,7 @@ impl PartialOrd for List {
 impl<const NULLS_FIRST: bool> Ord for NullSortedValue<'_, NULLS_FIRST, List> {
     fn cmp(&self, other: &Self) -> Ordering {
         let leaf = forest::null_sorted_leaf::<NULLS_FIRST>;
-        forest::list_cmp(self.0, other.0, &leaf, &Value::cmp)
+        forest::list_cmp(self.0, other.0, &leaf, &forest::null_sorted_leaf::<true>)
     }
 }
 

@@ -140,8 +140,8 @@ pub enum DateTimeKey {
 }
 
 impl DateTime {
-    /// The one rule of how datetimes compare (EXPERIMENTAL): `=`, `<`, DISTINCT, GROUP BY, joins, ORDER BY and the
-    /// keys of a property graph all use it.
+    /// The one rule of how datetimes compare (EXPERIMENTAL): `=`, `<`, DISTINCT, GROUP BY, joins, MIN and the keys
+    /// of a property graph all use it. ORDER BY sorts by kind first ([`DateTime::sort_cmp`]).
     ///
     /// - A DATE and a TIMESTAMP are instants, a DATE the one of its midnight. SQL has no comparison of the two, so
     ///   this is the one of partiql-lang-kotlin 1.9.0.
@@ -169,6 +169,19 @@ impl DateTime {
     pub fn is_comparable_to(&self, other: &DateTime) -> bool {
         let is_time = |d| matches!(d, &DateTime::Time(_) | &DateTime::TimeWithTz(..));
         is_time(self) == is_time(other)
+    }
+
+    /// The order of ORDER BY (EXPERIMENTAL): dates, then times, then timestamps, each in the order of their keys. It
+    /// is the one of partiql-tests, where partiql-lang-kotlin 1.9.0 puts a date among the timestamps. So a DATE sorts
+    /// before a TIMESTAMP that it equals.
+    #[must_use]
+    pub fn sort_cmp(&self, other: &DateTime) -> Ordering {
+        let kind = |d: &DateTime| match d {
+            DateTime::Date(_) => 0,
+            DateTime::Time(_) | DateTime::TimeWithTz(..) => 1,
+            DateTime::Timestamp(_) | DateTime::TimestampWithTz(_) => 2,
+        };
+        kind(self).cmp(&kind(other)).then_with(|| self.cmp(other))
     }
 }
 
