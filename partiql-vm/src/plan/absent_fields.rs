@@ -376,7 +376,7 @@ fn an_absent_field_is_missing_where_rows_are_kept() {
     );
     assert_eq!(
         run("SELECT x.k, y.s FROM t AS x LEFT JOIN t AS y ON y.k = x.k + 1"),
-        ["1 -", "2 s3", "3 -", "4 -"]
+        ["1 -", "2 s3", "3 -", "4 Null"]
     );
 }
 
@@ -397,11 +397,11 @@ fn a_strict_join_finds_a_field_absent_from_any_row() {
         let absent = [left, right].iter().any(|field| field.ends_with(".s"));
         assert_eq!(strict(&query).is_err(), absent, "{query}");
     }
-    // A row an outer join makes up has no fields to lack: reading them is no error
+    // A row an outer join makes up has no fields to lack: they are NULL
     assert_eq!(
         strict("SELECT x.k, y.k AS yk FROM t AS x LEFT JOIN t AS y ON y.k = x.k + 2")
             .expect("rows"),
-        ["1 3", "2 4", "3 -", "4 -"]
+        ["1 3", "2 4", "3 Null", "4 Null"]
     );
     assert!(strict("SELECT x.k, y.s FROM t AS x LEFT JOIN t AS y ON y.k = x.k + 1").is_err());
 }

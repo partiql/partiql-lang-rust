@@ -1025,6 +1025,10 @@ impl<'vm> QueryIterator<'vm> {
                         self.vm.ip = *eof_target as usize;
                         continue;
                     }
+                    // A field of a NULL row is NULL
+                    if null_row {
+                        window.fill(ValueRef::Null);
+                    }
                     let position = &mut self.vm.positions[c];
                     position.row += 1;
                     // Only a strict query asks if the row is there, for the checks after this. They read

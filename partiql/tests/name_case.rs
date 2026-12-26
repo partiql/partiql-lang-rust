@@ -152,7 +152,7 @@ fn a_cast_to_string_in_brackets_names_an_attribute() {
     ] {
         check(&over_row(e), bag![list![want]].into());
     }
-    // As a step on NULL is for any name
+    // The literal NULL is no struct
     for e in ["NULL[CAST('Id' AS STRING)]", "NULL['Id']"] {
         check_steps(&over_row(e), bag![list![Value::Missing]].into(), false);
     }

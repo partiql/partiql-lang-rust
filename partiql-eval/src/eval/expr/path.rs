@@ -9,7 +9,7 @@ use partiql_value::Value::Missing;
 use partiql_value::{BindingsName, Value};
 
 use partiql_value::datum::{
-    DatumCategory, DatumCategoryOwned, DatumCategoryRef, OwnedSequenceView, OwnedTupleView,
+    Datum, DatumCategory, DatumCategoryOwned, DatumCategoryRef, OwnedSequenceView, OwnedTupleView,
     RefSequenceView, RefTupleView,
 };
 use std::borrow::Cow;
@@ -191,6 +191,15 @@ impl EvalPathComponent {
         }
     }
 
+    /// What this step gives on `NULL`, in both modes. See [`BoundEvalPath`].
+    #[inline]
+    fn of_null(&self) -> Value {
+        match self {
+            EvalPathComponent::Key(_) | EvalPathComponent::KeyExpr(_) => Value::Null,
+            EvalPathComponent::Index(_) | EvalPathComponent::IndexExpr(_) => Value::Missing,
+        }
+    }
+
     #[inline]
     fn get_val<'a, 'c>(
         &'a self,
@@ -204,6 +213,7 @@ impl EvalPathComponent {
         let category = value.category();
         match (self, category) {
             (EvalPathComponent::Key(k), DatumCategoryRef::Tuple(tuple)) => tuple.get_val(k),
+            (_, DatumCategoryRef::Null) => Some(Cow::Owned(self.of_null())),
             (EvalPathComponent::Index(idx), DatumCategoryRef::Sequence(seq)) => seq.get_val(*idx),
             (EvalPathComponent::KeyExpr(ke), DatumCategoryRef::Tuple(tuple)) => {
                 match ke.evaluate(bindings, ctx).borrow() {
@@ -232,6 +242,7 @@ impl EvalPathComponent {
         let category = value.into_category();
         match (self, category) {
             (EvalPathComponent::Key(k), DatumCategoryOwned::Tuple(tuple)) => tuple.take_val(k),
+            (_, DatumCategoryOwned::Null) => Some(self.of_null()),
             (EvalPathComponent::Index(idx), DatumCategoryOwned::Sequence(seq)) => {
                 seq.take_val(*idx)
             }
@@ -265,9 +276,16 @@ impl BindEvalExpr for EvalPath {
 /// A step that finds no value gives `MISSING`. In STRICT mode it is also an error, as the
 /// specification's type checking mode requires for path navigation on wrongly typed data: a key
 /// step on a tuple without the attribute or on a value that is not a tuple, and an index step
-/// out of range or on a value that is not an array. A step on `NULL` gives `MISSING` with no
-/// error in either mode, so a `NULL`-padded outer join variable reads as before. A step on a value of type JSON
-/// is a fatal FEATURE_NOT_SUPPORTED in both modes, as in PLK 1.9.0.
+/// out of range or on a value that is not an array.
+///
+/// A key step on `NULL` gives `NULL` in both modes, as SQL:2023 part 2, 6.16 GR 2 says for a field
+/// of a NULL row, and as PLK 1.9.0 does for a value of a type it does not know. So a column of an outer
+/// join's missing side is `NULL`. The PartiQL specification gives `MISSING` for a value that is not a tuple.
+///
+/// An index step on `NULL` gives `MISSING` in both modes. PLK 1.9.0 reads the type of the NULL: a step on
+/// a NULL list gives `NULL`, and one on any other NULL is an error in STRICT mode. A NULL has no type here.
+///
+/// A step on a value of type JSON is a fatal FEATURE_NOT_SUPPORTED in both modes, as in PLK 1.9.0.
 pub(crate) struct BoundEvalPath<const STRICT: bool> {
     expr: Box<dyn EvalExpr>,
     components: Vec<EvalPathComponent>,
@@ -302,15 +320,10 @@ impl<const STRICT: bool> EvalExpr for BoundEvalPath<STRICT> {
                 refuse_json(ctx, feature::PATH_STEP);
                 return Cow::Owned(Value::Missing);
             }
-            // Only the STRICT error reads these, so PERMISSIVE mode skips them.
-            let (null_base, base_type) = if STRICT {
-                let base = value.as_ref();
-                (
-                    matches!(base.category(), DatumCategoryRef::Null),
-                    value_type_name(base),
-                )
-            } else {
-                (false, "")
+            // Only the STRICT error reads it, so PERMISSIVE mode skips it.
+            let base_type = match STRICT {
+                true => value_type_name(value.as_ref()),
+                false => "",
             };
             let next = match value {
                 Cow::Borrowed(borrowed) => step.get_val(borrowed, bindings, ctx),
@@ -321,7 +334,7 @@ impl<const STRICT: bool> EvalExpr for BoundEvalPath<STRICT> {
                 None => {
                     // One error is enough to fail the query, so a step that fails on every row
                     // of a large input adds only the first.
-                    if STRICT && !null_base && !ctx.has_errors() {
+                    if STRICT && !ctx.has_errors() {
                         ctx.add_error(EvaluationError::IllegalState(format!(
                             "path step `{}` found no value in a value of type `{base_type}`",
                             step.text(bindings, ctx)
@@ -338,7 +351,15 @@ impl<const STRICT: bool> EvalExpr for BoundEvalPath<STRICT> {
 /// Represents an operator for dynamic variable name resolution of a (sub)query.
 #[derive(Debug)]
 pub(crate) struct EvalDynamicLookup {
-    pub(crate) lookups: Vec<Box<dyn EvalExpr>>,
+    pub(crate) lookups: Vec<LookupCandidate>,
+}
+
+/// One thing a name may read.
+#[derive(Debug)]
+pub(crate) struct LookupCandidate {
+    pub(crate) value: Box<dyn EvalExpr>,
+    /// The variable whose attribute `value` is, if it is one.
+    pub(crate) base: Option<Box<dyn EvalExpr>>,
 }
 
 impl EvalExpr for EvalDynamicLookup {
@@ -351,15 +372,20 @@ impl EvalExpr for EvalDynamicLookup {
         'c: 'a,
         'a: 'o,
     {
-        let mut lookups = self.lookups.iter().filter_map(|lookup| {
-            let val = lookup.evaluate(bindings, ctx);
-            match val.as_ref() {
-                Missing => None,
-                _ => Some(val),
+        let mut absent = Missing;
+        for LookupCandidate { value, base } in &self.lookups {
+            let val = value.evaluate(bindings, ctx);
+            match (val.as_ref(), base) {
+                (Missing, _) => {}
+                // An attribute of a variable that is NULL is NULL, which must not hide what a later
+                // candidate finds: `w` in `a LEFT JOIN b ON .. JOIN c ON ..` may be an attribute of `c`.
+                (Value::Null, Some(base)) if base.evaluate(bindings, ctx).is_null() => {
+                    absent = Value::Null;
+                }
+                _ => return val,
             }
-        });
-
-        lookups.next().unwrap_or(Cow::Owned(Value::Missing))
+        }
+        Cow::Owned(absent)
     }
 }
 
