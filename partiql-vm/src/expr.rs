@@ -2806,7 +2806,7 @@ impl ExprCompiler<'_> {
             Expr::BitwiseAnd(..) => self.emit(|dst| Inst::BitwiseAnd { dst, a, b, strict }),
             Expr::Concat(..) => self.emit(|dst| Inst::ConcatDynamic { dst, a, b, strict }),
             Expr::In(_, list) => {
-                let index = literal_index(list).map(Arc::new);
+                let index = literal_index(list);
                 self.emit(|dst| Inst::InDynamic {
                     dst,
                     value: a,
@@ -3704,19 +3704,14 @@ fn operands(expr: &Expr) -> Option<(&Expr, &Expr)> {
     }
 }
 
-/// The index of the right side of `x IN [1, 2, 3]`, if it is a literal list or bag that is worth one. A value of type
-/// JSON has no key: `=` refuses it only when it reaches it.
-fn literal_index(list: &Expr) -> Option<ListIndex> {
-    let Expr::Literal(ValueOwned::List(elements) | ValueOwned::Bag(elements)) = list else {
-        return None;
-    };
-    let arena = Arena::default();
-    ListIndex::new(elements.iter().map(|element| {
-        match compare::eqg_key(ValueRef::from_owned(element, &arena), &arena).ok()? {
-            ValueRef::Null | ValueRef::Missing => Some(None),
-            key => Some(Some(compare::literal_hash(&key))),
+/// The index of the right side of `x IN [1, 2, 3]`, if it is a literal list or bag that is worth one.
+fn literal_index(list: &Expr) -> Option<Arc<ListIndex>> {
+    match list {
+        Expr::Literal(ValueOwned::List(elements) | ValueOwned::Bag(elements)) => {
+            ListIndex::new(elements.len()).map(Arc::new)
         }
-    }))
+        _ => None,
+    }
 }
 
 /// `value IN items`, for a `value` that is neither NULL nor MISSING, with the `index` of a literal list.
@@ -3727,26 +3722,54 @@ fn in_items<'a>(
     arena: &'a Arena,
 ) -> Result<ValueRef<'a>> {
     let value = compare::EqOperand::new(value, arena)?;
-    if let (Some(index), Some(hash)) = (index, value.literal_hash()) {
-        for position in index.candidates(hash) {
-            if let ValueRef::Bool(true) = value.eq(items[position], arena)? {
-                return Ok(ValueRef::Bool(true));
-            }
+    if let Some(index) = index {
+        if let Some(found) = in_index(&value, items, index, arena)? {
+            return Ok(found);
         }
-        return Ok(match index.has_absent() {
-            true => ValueRef::Null,
-            false => ValueRef::Bool(false),
-        });
     }
-    let mut result = ValueRef::Bool(false);
-    for item in items {
+    let mut found = ValueRef::Bool(false);
+    let mut compared = items.len();
+    for (position, item) in items.iter().enumerate() {
         match value.eq(*item, arena)? {
-            ValueRef::Bool(true) => return Ok(ValueRef::Bool(true)),
-            ValueRef::Null => result = ValueRef::Null,
+            ValueRef::Bool(true) => {
+                found = ValueRef::Bool(true);
+                compared = position + 1;
+                break;
+            }
+            ValueRef::Null => found = ValueRef::Null,
             _ => {}
         }
     }
-    Ok(result)
+    if let Some(index) = index {
+        index.add_compared(compared);
+    }
+    Ok(found)
+}
+
+/// `value IN items` by their `index`. `None` if it isn't made, or if only a comparison with each item can tell.
+#[inline(never)]
+fn in_index<'a>(
+    value: &compare::EqOperand<'a>,
+    items: &[ValueRef<'a>],
+    index: &ListIndex,
+    arena: &'a Arena,
+) -> Result<Option<ValueRef<'a>>> {
+    let hash = |item: &ValueRef<'a>| compare::EqOperand::new(*item, arena).ok()?.hash();
+    let Some(hashes) = index.get(|| items.iter().map(hash)) else {
+        return Ok(None);
+    };
+    let Some(Some(hash)) = value.hash() else {
+        return Ok(None);
+    };
+    for position in hashes.candidates(hash) {
+        if let ValueRef::Bool(true) = value.eq(items[position], arena)? {
+            return Ok(Some(ValueRef::Bool(true)));
+        }
+    }
+    Ok(Some(match hashes.has_absent() {
+        true => ValueRef::Null,
+        false => ValueRef::Bool(false),
+    }))
 }
 
 /// The left operand of a binary operator, or `None` for any other expression.

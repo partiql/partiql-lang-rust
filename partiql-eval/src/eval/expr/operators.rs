@@ -9,6 +9,7 @@ use crate::error::EvaluationError;
 use crate::eval::expr::in_list::{in_index, literal_index};
 use crate::eval::expr::{refuse_json, value_type_name, BindError, BindEvalExpr, EvalExpr};
 use crate::eval::EvalContext;
+use partiql_common::list_index::ListIndex;
 use partiql_json::feature;
 
 use partiql_types::{
@@ -384,8 +385,13 @@ pub(crate) fn equals(lhs: &Value, rhs: &Value) -> bool {
     }
 }
 
-/// `lhs IN rhs`, comparing `lhs` with each element.
-fn in_collection(lhs: &Value, rhs: &Value, ctx: &dyn EvalContext) -> Value {
+/// `lhs IN rhs`, with the `index` of a literal `rhs`.
+fn in_collection(
+    lhs: &Value,
+    rhs: &Value,
+    index: Option<&ListIndex>,
+    ctx: &dyn EvalContext,
+) -> Value {
     // TODO apply the changes once we clarify the rules of coercion for `IN` RHS.
     // See also:
     // - https://github.com/partiql/partiql-docs/pull/13
@@ -399,11 +405,16 @@ fn in_collection(lhs: &Value, rhs: &Value, ctx: &dyn EvalContext) -> Value {
     if lhs.is_absent() {
         return elements.next().map_or(Boolean(false), |_| Null);
     }
+    if let Some(found) = index.and_then(|index| in_index(lhs, rhs, index)) {
+        return found;
+    }
     // Each element, decoded, is compared with `lhs` as `=` compares them: a NULL or MISSING element is skipped,
     // and a compared pair that holds a value of type JSON is refused, as RFC 0107 doesn't specify how JSON compares.
     let lhs_json = lhs.contains_json();
-    let mut has_absent = false;
+    let mut found = Boolean(false);
+    let mut compared = 0;
     for element in elements {
+        compared += 1;
         let decoded;
         let element = match element {
             Value::Variant(_) => {
@@ -413,19 +424,22 @@ fn in_collection(lhs: &Value, rhs: &Value, ctx: &dyn EvalContext) -> Value {
             element => element,
         };
         match element {
-            Null | Missing => has_absent = true,
+            Null | Missing => found = Null,
             x if lhs_json || x.contains_json() => {
                 refuse_json(ctx, feature::COMPARISON);
                 return Missing;
             }
-            x if equals(x, lhs) => return Boolean(true),
+            x if equals(x, lhs) => {
+                found = Boolean(true);
+                break;
+            }
             _ => {}
         }
     }
-    match has_absent {
-        true => Null,
-        false => Boolean(false),
+    if let Some(index) = index {
+        index.add_compared(compared);
     }
+    found
 }
 
 impl BindEvalExpr for EvalOpBinary {
@@ -565,14 +579,7 @@ impl BindEvalExpr for EvalOpBinary {
                     BinaryValueExpr::default(),
                     types,
                     args,
-                    move |lhs, rhs, ctx| {
-                        if let (Some(index), false) = (&index, lhs.is_absent()) {
-                            if let Some(found) = in_index(lhs, rhs, index) {
-                                return found;
-                            }
-                        }
-                        in_collection(lhs, rhs, ctx)
-                    },
+                    move |lhs, rhs, ctx| in_collection(lhs, rhs, index.as_ref(), ctx),
                 )
             }
             EvalOpBinary::Concat => {

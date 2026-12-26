@@ -505,8 +505,8 @@ fn a_select_on_the_left_is_its_value() {
     );
 }
 
-/// A long literal list is hashed, and one from a column is read element by element. Both give the same results and
-/// errors, on random lists of these values, for each value on the left.
+/// A literal list is indexed after the first rows, and one from a column is read element by element. Both give the same
+/// results and errors, on lists of these values, for each value on the left.
 #[test]
 fn a_literal_list_gives_what_a_column_gives() {
     const VALUES: &[&str] = &[
@@ -538,6 +538,17 @@ fn a_literal_list_gives_what_a_column_gives() {
         "1000000000000000",
         "`1e15`",
         "1000000000000000.5",
+        "9007199254740993e0",
+        "123456789012345678901234567.8",
+        "`1.234567890123456789012345678e26`",
+        "123456789012345680000000000",
+        "`123456789012345680000000000e0`",
+        "0.30000000000000004",
+        "`0.30000000000000004e0`",
+        "0.3",
+        "`0.3e0`",
+        "0.0",
+        "`0e0`",
         "9223372036854775807",
         "9223372036854775807.0",
         "9223372036854775808",
@@ -556,6 +567,11 @@ fn a_literal_list_gives_what_a_column_gives() {
         "DATE '2024-01-02'",
         "DATE '2024-01-03'",
         "TIMESTAMP '2024-01-02 00:00:00'",
+        "TIMESTAMP WITH TIME ZONE '2024-01-02 00:00:00+00:00'",
+        "`2024-01-02T02:00+02:00`",
+        "`2024-01-02T`",
+        "`2024-01-02T00:00-00:00`",
+        "TIME '10:00:00.000'",
         "TIME '10:00:00'",
         "TIME WITH TIME ZONE '10:00:00+00:00'",
         "TIME WITH TIME ZONE '12:00:00+02:00'",
@@ -574,6 +590,8 @@ fn a_literal_list_gives_what_a_column_gives() {
         "[1, 2]",
         "[2, 1]",
         "<<1, 2>>",
+        "<<2, 1>>",
+        "<<1, 1, 2>>",
         "<<2.0, 1.0>>",
         "<<NULL>>",
         "{}",
@@ -611,32 +629,44 @@ fn a_literal_list_gives_what_a_column_gives() {
         }
         outcomes
     };
+    // Each value with three that equal none, so that each pair of values is compared, and random lists. Some of those have
+    // few kinds of values, so that a value is often in no list
+    let mut lists: Vec<_> = VALUES
+        .iter()
+        .map(|v| format!("['x', {v}, 'y', 'z']"))
+        .collect();
+    let scalars = VALUES.iter().position(|v| *v == "[]").unwrap();
     for round in 0..40 {
-        // Some lists have few kinds of values, so that a value is often in no list
+        // partiql-eval makes no index of a list with a collection in it
+        let values = &VALUES[..[scalars, VALUES.len()][round / 2 % 2]];
         let kinds: Vec<_> = (0..1 + random(30))
-            .map(|_| VALUES[random(VALUES.len())])
+            .map(|_| values[random(values.len())])
             .collect();
         let elements: Vec<_> = (0..random(40))
             .map(|_| kinds[random(kinds.len())])
             .collect();
-        let list = match round % 2 {
+        lists.push(match round % 2 {
             0 => format!("[{}]", elements.join(", ")),
             _ => format!("<<{}>>", elements.join(", ")),
-        };
+        });
+    }
+    for list in lists {
+        // The first rows are in no list, so that the index is made
         let query = |lefts: &[&str], right: &str| {
-            let tests: Vec<_> = lefts.iter().map(|x| format!("{x} IN {right}")).collect();
+            let first = ["'none'"; 3];
             format!(
-                "SELECT VALUE [{}] FROM <<{{'c': {list}}}>> AS t",
-                tests.join(", ")
+                "SELECT VALUE [i, v IN {right}] FROM [{}, {}] AS v AT i, <<{{'c': {list}}}>> AS t",
+                first.join(", "),
+                lefts.join(", ")
             )
         };
         // A value of type JSON is refused, so each of those has a query of its own
         for lefts in [VALUES, &json[..1], &json[1..]] {
-            let hashed = outcomes(&query(lefts, &list));
-            assert_eq!(hashed, outcomes(&query(lefts, "t.c")), "{lefts:?} {list}");
+            let indexed = outcomes(&query(lefts, &list));
+            assert_eq!(indexed, outcomes(&query(lefts, "t.c")), "{lefts:?} {list}");
             assert!(
-                lefts.len() == 1 || hashed.iter().all(Result::is_ok),
-                "{hashed:?}"
+                lefts.len() == 1 || indexed.iter().all(Result::is_ok),
+                "{indexed:?}"
             );
         }
     }
