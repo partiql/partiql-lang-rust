@@ -27,7 +27,7 @@
 //! (`used()`) is the same with and without the cache; see [`crate::row_codec::GraphRead`] and
 //! [`BuildCost`].
 
-use crate::change_log::Followed;
+use crate::change_log::{Followed, WriteLog};
 use crate::session::graph_rows::Elements;
 use crate::storage::{HeedDB, TableVersion};
 use partiql_vm::value::VmGraph;
@@ -298,8 +298,9 @@ struct Inner {
     /// The property graphs that were too large for the cap, by database and name: the size to tell,
     /// and whether it is still to be told.
     too_large: HashMap<(u64, Arc<str>), (usize, bool)>,
-    /// What the noted changes of each database count at, see [`GraphCache::keep_changes`].
-    changes: HashMap<u64, usize>,
+    /// The noted changes of each open database, and what they count at beside `bytes`, see
+    /// [`GraphCache::keep_changes`].
+    changes: HashMap<u64, (Arc<Mutex<WriteLog>>, usize)>,
 }
 
 impl Inner {
@@ -374,7 +375,8 @@ impl Inner {
         self.entries.insert(key, entry);
     }
 
-    /// Drops the least recently used entries until the others fit `cap`.
+    /// Drops the least recently used entries until the others fit `cap`. The noted changes get what
+    /// is left, and are dropped if they do not fit there.
     fn drop_oldest(&mut self, cap: usize) {
         while self.bytes > cap {
             let Some((_, oldest)) = self.by_use.pop_first() else {
@@ -384,12 +386,26 @@ impl Inner {
                 self.bytes -= gone.size;
             }
         }
+        let mut room = cap.saturating_sub(self.bytes);
+        for (log, bytes) in self.changes.values_mut() {
+            *bytes = lock_log(log).limit(room);
+            room -= *bytes;
+        }
+    }
+
+    fn change_bytes(&self) -> usize {
+        self.changes.values().map(|(_, bytes)| bytes).sum()
     }
 
     fn next_tick(&mut self) -> u64 {
         self.tick += 1;
         self.tick
     }
+}
+
+pub(crate) fn lock_log(log: &Mutex<WriteLog>) -> MutexGuard<'_, WriteLog> {
+    // A panic while the lock was held leaves whole writes behind, or too few
+    log.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Graphs within a memory cap, least recently used first out.
@@ -561,8 +577,8 @@ impl GraphCache {
     /// counts their memory, which is part of the cap. They are all forgotten if they do not fit
     /// beside the graphs. A session calls this after each statement that writes or builds a graph.
     pub(crate) fn keep_changes(&self, db: &HeedDB) {
-        let mut tables: HashMap<String, u64> = HashMap::new();
-        let mut rows = 0u64;
+        // The writes and the rows of the oldest version that a graph has
+        let mut tables: HashMap<String, (u64, u64)> = HashMap::new();
         let mut inner = self.lock();
         for (key, entry) in &inner.entries {
             let (Key::Built { db: of, .. }, Kept::Built(built)) = (key, &entry.kept) else {
@@ -572,30 +588,28 @@ impl GraphCache {
                 continue;
             }
             for (table, version) in &built.source.tables {
-                rows = rows.saturating_add(version.rows());
-                let oldest = tables.entry(table.clone()).or_insert(u64::MAX);
-                *oldest = (*oldest).min(version.writes());
+                let version = (version.writes(), version.rows());
+                let oldest = tables.entry(table.clone()).or_insert(version);
+                *oldest = version.min(*oldest);
             }
         }
-        let before = inner.changes.remove(&db.id()).unwrap_or(0);
-        inner.bytes -= before;
-        db.follow_changes(Followed {
-            tables,
+        inner.changes.remove(&db.id());
+        let rows = tables.values().map(|(_, rows)| *rows);
+        let rows = rows.fold(0, u64::saturating_add);
+        let used = inner.bytes + inner.change_bytes();
+        let log = db.change_log();
+        let bytes = lock_log(log).follow(Followed {
+            tables: tables.into_iter().map(|(t, (n, _))| (t, n)).collect(),
             rows: usize::try_from(rows).unwrap_or(usize::MAX),
-            bytes: self.cap.saturating_sub(inner.bytes),
+            bytes: self.cap.saturating_sub(used),
         });
-        let bytes = db.log_bytes();
-        if bytes > 0 {
-            inner.changes.insert(db.id(), bytes);
-            inner.bytes += bytes;
-        }
+        inner.changes.insert(db.id(), (Arc::clone(log), bytes));
     }
 
     /// Drops every graph of database `db`, as when it closes.
     pub fn drop_db(&self, db: u64) {
         let mut inner = self.lock();
-        let changes = inner.changes.remove(&db).unwrap_or(0);
-        inner.bytes -= changes;
+        inner.changes.remove(&db);
         inner.writes.retain(|(of, _), _| *of != db);
         inner.too_large.retain(|(of, _), _| *of != db);
         inner.drop_where(|key| match key {
@@ -659,9 +673,10 @@ impl GraphCache {
         self.len() == 0
     }
 
-    /// The memory the cached graphs are counted at.
+    /// The memory the cached graphs and the noted changes are counted at.
     pub fn bytes(&self) -> usize {
-        self.lock().bytes
+        let inner = self.lock();
+        inner.bytes + inner.change_bytes()
     }
 
     /// Lookups that found their graph, and lookups that did not, since the cache was made.
@@ -673,18 +688,6 @@ impl GraphCache {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn row_sizes_follow_the_rows() {
-        let mut sizes: RowSizes = [3, 5000, 5000, 1023, 1024].into_iter().collect();
-        assert_eq!((sizes.bytes(), sizes.largest()), (12050, 5000));
-        for (size, largest) in [(5000, 5000), (5000, 1024), (1024, 1023), (1023, 3), (3, 0)] {
-            assert!(sizes.remove(size).is_some());
-            assert_eq!(sizes.largest(), largest);
-            assert!(sizes.remove(4999).is_none() && sizes.remove(4).is_none());
-        }
-        assert!(sizes.bytes() == 0 && sizes.remove(3).is_none());
-    }
-
     use super::*;
     use crate::storage::{HeedDB, TABLES_DB};
     use partiql_graph::seed::{SeedIndexes, SeedKey, SeedRead, SeedValue};
@@ -710,6 +713,18 @@ mod tests {
     }
 
     const STORED: &[u8] = &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 9];
+
+    #[test]
+    fn row_sizes_follow_the_rows() {
+        let mut sizes: RowSizes = [3, 5000, 5000, 1023, 1024].into_iter().collect();
+        assert_eq!((sizes.bytes(), sizes.largest()), (12050, 5000));
+        for (size, largest) in [(5000, 5000), (5000, 1024), (1024, 1023), (1023, 3), (3, 0)] {
+            assert!(sizes.remove(size).is_some());
+            assert_eq!(sizes.largest(), largest);
+            assert!(sizes.remove(4999).is_none() && sizes.remove(4).is_none());
+        }
+        assert!(sizes.bytes() == 0 && sizes.remove(3).is_none());
+    }
 
     /// A miss, then a hit that returns the units its decode charged.
     #[test]

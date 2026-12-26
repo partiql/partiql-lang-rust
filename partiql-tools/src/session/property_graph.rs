@@ -717,11 +717,9 @@ fn update(
     let Some(changes) = changes.collect::<Option<Vec<_>>>() else {
         return Ok(None);
     };
-    // Changed rows are found one by one, which takes longer than reading all rows in a row once they
-    // are about half of them. New rows and deleted ones have no such limit
     let had: u64 = versions().map(|((_, from), _)| from.rows()).sum();
     let changed = changes.iter().flat_map(|of_table| &of_table.changed);
-    if changed.filter(|row| !row.deleted).count() as u64 > had / 2 {
+    if changed.filter(|row| !row.deleted).count() as u64 > had / CHANGED_PART {
         return Ok(None);
     }
     let mut room = graphs.left().saturating_mul(ROW_BYTES_PER_UNIT);
@@ -778,6 +776,11 @@ fn update(
         parts: Some(parts),
     }))
 }
+
+/// If more than one row in this many changed, building the graph from all rows is faster than an
+/// [`update`], which finds each of them by its key. Both took about the same time at half of 60,000,
+/// of 600,000 and of 1,000,000 rows. New rows and deleted ones have no such limit.
+const CHANGED_PART: u64 = 2;
 
 /// The rows of `table` in `rtxn`, which has its version `to`, that are not as in the version `from`,
 /// and what became of those of `from`. `None` if `changes` does not fit the table, or if `admit`,
@@ -3164,6 +3167,62 @@ mod tests {
         assert_eq!(UPDATED.get(), before + 1);
         // Both have what they need, so nothing is left to keep
         assert_eq!(db(&session).log_bytes(), 0);
+    }
+
+    /// An update of half of the rows of the graph's tables is followed, and of one more is not.
+    #[test]
+    fn more_changes_than_half_of_the_rows_build_the_graph_again() {
+        for (over, updated) in [(0, true), (1, false)] {
+            let (_dir, session) = open();
+            run_each(
+                &session,
+                &[
+                    "CREATE TABLE t AS (SELECT VALUE {'id': i} FROM << 1, 2, 3, 4, 5, 6, 7, 8 >> AS i)",
+                    CREATE_G,
+                    MATCH_G,
+                ],
+            );
+            let change = format!("UPDATE t SET n = 1 WHERE id <= {}", 4 + over);
+            run(&session, &change).unwrap();
+            let before = UPDATED.get();
+            assert_eq!(run(&session, MATCH_G), Ok(1));
+            assert_eq!(UPDATED.get() > before, updated, "{change}");
+        }
+    }
+
+    /// The noted changes only get the memory that the graphs leave, also while a statement runs.
+    #[test]
+    fn noted_changes_drop_no_graph() {
+        let of_h = "SELECT VALUE COUNT(*) FROM (h MATCH (a)) AS m";
+        let add = "INSERT INTO v << {'id': 70} >>";
+        let (dir, session) = open_mixed();
+        let create = [
+            "CREATE TABLE z AS (SELECT VALUE {'id': i} FROM << 1, 2 >> AS i)",
+            "CREATE PROPERTY GRAPH h VERTEX TABLES (z KEY (id))",
+        ];
+        run_each(&session, &create);
+        run_each(
+            &session,
+            &[of_h, "UPDATE v SET n = 1 WHERE id = 1", MATCH_G],
+        );
+        // A copy of the file, to learn what both graphs take after the insert
+        let copy = dir.path().join("copy.pqlite");
+        fs::copy(db(&session).path(), &copy).unwrap();
+        let after = |path: &Path, cap: usize| {
+            let session = PqliteSession::open(path, DebugFlags::default()).unwrap();
+            let settings = GraphSettings::default().with_graph_cache_bytes(cap);
+            let session = session.with_graph_settings(settings);
+            run_each(&session, &[of_h, MATCH_G, add]);
+            let noted = db(&session).log_bytes();
+            run(&session, MATCH_G).unwrap();
+            let cache = session.graphs.graph_cache();
+            (noted, cache.len(), cache.bytes())
+        };
+        let (noted, graphs, bytes) = after(&copy, usize::MAX);
+        assert!(noted > 0 && graphs == 2);
+        let path = db(&session).path().to_path_buf();
+        drop(session);
+        assert_eq!(after(&path, bytes), (noted, 2, bytes));
     }
 
     /// A reader keeps the graph that it has.

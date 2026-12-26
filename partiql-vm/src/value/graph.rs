@@ -234,7 +234,8 @@ impl GraphPayloads {
     /// Puts each payload of `new` in the place of the one at its position (EXPERIMENTAL).
     ///
     /// # Errors
-    /// [`EngineError::IllegalState`] if there is no such position.
+    /// [`EngineError::IllegalState`] if there is no such position. The payloads before it in `new`
+    /// are in their places then.
     pub fn try_replace(
         &mut self,
         new: impl IntoIterator<Item = (usize, Option<PayloadValue>)>,
@@ -246,11 +247,16 @@ impl GraphPayloads {
         Ok(())
     }
 
-    /// Removes the payloads at `positions`, which are in order (EXPERIMENTAL).
+    /// Removes the payloads at `positions`, each higher than the one before (EXPERIMENTAL).
     ///
     /// # Errors
-    /// [`EngineError::IllegalState`] if there is no such position, or they are not in order.
+    /// [`EngineError::IllegalState`] if there is no such position, or one is not higher than the one
+    /// before. Nothing is removed then.
     pub fn try_remove(&mut self, positions: &[usize]) -> Result<()> {
+        let rising = positions.windows(2).all(|two| two[0] < two[1]);
+        if !rising || positions.last().is_some_and(|last| *last >= self.0.len()) {
+            return Err(Self::out_of_place());
+        }
         let mut next = positions.iter().peekable();
         let mut at = 0;
         self.0.retain(|_| {
@@ -258,10 +264,7 @@ impl GraphPayloads {
             at += 1;
             !gone
         });
-        match next.next() {
-            None => Ok(()),
-            Some(_) => Err(Self::out_of_place()),
-        }
+        Ok(())
     }
 
     fn out_of_place() -> EngineError {
@@ -992,24 +995,26 @@ mod tests {
             let graph = VmGraph::try_from_payloads(topology, payloads).expect("a graph");
             VmGraph::into_payloads(graph)
         };
-        let is = |payloads: &GraphPayloads, expected: &[Option<i64>]| {
-            let same = |(a, b): (&Option<ValueOwned>, &Option<i64>)| match (a, b) {
-                (Some(ValueOwned::I64(a)), Some(b)) => a == b,
-                (a, b) => a.is_none() && b.is_none(),
+        let numbers = |payloads: &GraphPayloads| -> Vec<Option<i64>> {
+            let number = |payload: &Option<ValueOwned>| match payload {
+                Some(ValueOwned::I64(i)) => Some(*i),
+                _ => None,
             };
-            payloads.0.len() == expected.len() && payloads.0.iter().zip(expected).all(same)
+            payloads.0.iter().map(number).collect()
         };
         let mut payloads = graph();
         let new = [(3, Some(PayloadValue::from(30))), (0, None)];
         assert!(payloads.try_replace(new).is_ok());
-        assert!(is(&payloads, &[None, Some(1), Some(2), Some(30)]));
+        assert_eq!(numbers(&payloads), [None, Some(1), Some(2), Some(30)]);
         assert!(payloads.try_remove(&[]).is_ok());
         assert!(payloads.try_remove(&[0, 2]).is_ok());
-        assert!(is(&payloads, &[Some(1), Some(30)]));
+        assert_eq!(numbers(&payloads), [Some(1), Some(30)]);
 
         assert!(graph().try_replace([(4, None)]).is_err());
         for wrong in [&[4][..], &[1, 0], &[1, 1]] {
-            assert!(graph().try_remove(wrong).is_err());
+            let mut payloads = graph();
+            assert!(payloads.try_remove(wrong).is_err());
+            assert_eq!(numbers(&payloads).len(), 4);
         }
     }
 

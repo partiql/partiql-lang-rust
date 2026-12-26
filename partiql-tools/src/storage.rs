@@ -4,12 +4,13 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 
 use partiql_common::quote::quoted_name;
 
 use crate::change_log::{Changes, Followed, LoggedRow, LoggedWrite, WriteLog};
+use crate::graph_cache::lock_log;
 
 /// The default of `--max-db-size`, the most bytes a database file may grow to. LMDB reserves this
 /// much address space at open, and the file grows only as it is used. On other systems it may take
@@ -481,7 +482,7 @@ pub struct HeedDB {
     /// that what is cached from one file is never taken for another's.
     id: u64,
     /// The writes to each table that a kept graph can still follow.
-    log: Mutex<WriteLog>,
+    log: Arc<Mutex<WriteLog>>,
 }
 
 /// The number the next `HeedDB` opened takes.
@@ -529,7 +530,7 @@ impl HeedDB {
             default_db,
             path: path.to_path_buf(),
             id: NEXT_DB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            log: Mutex::default(),
+            log: Arc::default(),
         })
     }
 
@@ -811,6 +812,7 @@ impl HeedDB {
             })?;
             let old_bytes = row.len();
             let what = change(i, row, &mut changed)?;
+            // A value in the file has less than 4 GiB, so its size always fits
             if let (Some(rows), Ok(old_bytes)) = (&mut logged, u32::try_from(old_bytes)) {
                 rows.push(LoggedRow {
                     key: keys[i],
@@ -994,8 +996,12 @@ impl HeedDB {
     }
 
     fn log(&self) -> MutexGuard<'_, WriteLog> {
-        // A panic while the lock was held leaves whole writes behind, or too few
-        self.log.lock().unwrap_or_else(PoisonError::into_inner)
+        lock_log(&self.log)
+    }
+
+    /// The writes that a kept graph can still follow.
+    pub(crate) fn change_log(&self) -> &Arc<Mutex<WriteLog>> {
+        &self.log
     }
 
     /// What this open database did to the table `name` between its versions `from` and `to`. `None`
@@ -1014,12 +1020,8 @@ impl HeedDB {
         self.log().knows_changes(name, from, to)
     }
 
-    /// As [`WriteLog::follow`].
-    pub(crate) fn follow_changes(&self, followed: Followed) {
-        self.log().follow(followed);
-    }
-
     /// The memory that the noted writes take.
+    #[cfg(test)]
     pub(crate) fn log_bytes(&self) -> usize {
         self.log().bytes()
     }
@@ -2120,7 +2122,7 @@ mod tests {
     /// Has `db` note the writes to `t` that come after `writes` others.
     fn follow(db: &HeedDB, writes: u64, rows: usize, bytes: usize) {
         let tables = [("t".to_string(), writes)].into();
-        db.follow_changes(Followed {
+        db.log().follow(Followed {
             tables,
             rows,
             bytes,

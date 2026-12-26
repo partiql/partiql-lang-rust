@@ -557,11 +557,16 @@ to any other table keeps the graph.
 
 After an `INSERT`, `UPDATE` or `DELETE` in this session, the next query makes the new graph from
 the kept one and the rows that changed. It does not read the other rows again. It builds the graph
-from all rows after a write by another process, if `UPDATE` changed more than half of them, and for a
-graph that the engine builds (see below). It also does so if the writes since the last query changed
-or deleted more rows in all than there were. The result, the graph work and the errors are the same
-either way. The session keeps a record of the changed rows until the graph is used again, 24 bytes
-for each and about 130 for each write, which counts against `--graph-cache-bytes`.
+from all rows after a write by another process, if `UPDATE` changed more than half of the rows of the
+graph's tables, and for a graph that the engine builds (see below). It also does so if the writes
+since the last query changed or deleted more rows in all than there were. The result, the graph work
+and the errors are the same either way. After an `INSERT` of more rows than there were, making the
+new graph takes more memory than building it from all rows, since the old one stays until then.
+
+The session keeps a record of the changed rows until the graph is used again, 24 bytes for each and
+about 130 for each write. The record only gets the part of `--graph-cache-bytes` that the graphs
+leave. If it does not fit there, the next query builds the graph from all rows. A query that fails,
+such as on an edge whose vertex was deleted, also drops the kept graph.
 
 These graphs are built for every statement:
 
