@@ -183,7 +183,7 @@ impl<'p> Scope<'p> {
     /// and `AT` names are not candidates.
     pub(super) fn implicit_attr(&self, name: &SymbolPrimitive) -> Option<Source> {
         self.levels().find_map(|scope| {
-            let from = match scope.from_names().as_slice() {
+            let from = match scope.variable_names().as_slice() {
                 [] => return None,
                 [from] => Some((*from).clone()),
                 _ => None,
@@ -197,7 +197,7 @@ impl<'p> Scope<'p> {
     }
 
     /// The names of the FROM variables of this scope.
-    fn from_names(&self) -> Vec<&String> {
+    fn variable_names(&self) -> Vec<&String> {
         let from = self.bindings.iter();
         let from = from.filter(|b| b.kind == BindingKind::FromAs);
         from.map(|b| &b.name.value).collect()
@@ -205,7 +205,7 @@ impl<'p> Scope<'p> {
 
     /// The error for a bare name that may be an attribute of several FROM variables.
     fn ambiguous(&self, name: &SymbolPrimitive) -> AstTransformError {
-        let mut from = self.levels().map(Scope::from_names);
+        let mut from = self.levels().map(Scope::variable_names);
         let candidates = from.find(|from| !from.is_empty()).unwrap_or_default();
         AstTransformError::AmbiguousReference {
             name: name.value.clone(),
