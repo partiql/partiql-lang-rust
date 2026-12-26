@@ -2,11 +2,12 @@
 //! side a few times rather than once per row of the other. `plan::row_join_run` runs them.
 //!
 //! The *kept* side gives the outer loop, and the *other* side is read for each of its rows. The first row runs
-//! the nested loop. So does the second, and that loop keeps the other side's rows by their keys as it reads
-//! them, so a query that stops there has read none of them twice. If the loop stops before its end, as a FULL
-//! JOIN's does at a match, the next row reads the other side for the table. Once the rows pass the join's share
-//! of the memory limit, a [`RowBatch`](crate::hash_join::RowBatch) keeps rows of the kept side instead, and one
-//! run of the other side finds the matches of all of them.
+//! the nested loop. So does the second, and that loop keeps the other side's rows as it reads them. The third
+//! puts them in a table by their keys. So a query that stops before has read no row twice and made no table. If
+//! the second row's loop stops before its end, as a FULL JOIN's does at a match, the third row reads the other
+//! side. Once the rows pass the join's share of the memory limit, a
+//! [`RowBatch`](crate::hash_join::RowBatch) keeps rows of the kept side instead, and one run of the other side
+//! finds the matches of all of them.
 //!
 //! A *candidate* is a row of the other side for which the join evaluates the whole ON. The keys only leave
 //! out rows for which the ON is not true and raises no error, so the rows, their order and the errors are
@@ -117,6 +118,8 @@ pub(crate) struct RowJoin {
     rows: Rows,
     /// How many rows of the other side a run has read.
     read: usize,
+    /// `rows` has all of them, and none is in the table yet.
+    pub(crate) has_all: bool,
     /// The passes of [`RowJoinSite::later`] raised no error.
     pub(crate) later_is_clean: bool,
     /// By the position of a key: the rows of the other side that have it, or while the state is
@@ -145,6 +148,16 @@ impl RowJoin {
         self.most = None;
     }
 
+    /// How many rows are kept.
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Put row `row` in `regs`.
+    pub(crate) fn load(&self, site: &RowJoinSite, row: usize, regs: &mut [ValueRef<'static>]) {
+        self.rows.load(row, regs, &site.regs);
+    }
+
     /// All rows run the nested loop from here on.
     pub(crate) fn give_up(&mut self) {
         self.forget_rows();
@@ -157,6 +170,7 @@ impl RowJoin {
         self.keys.clear();
         self.rows.clear();
         self.read = 0;
+        self.has_all = false;
         self.by_key.clear();
         self.nulls.clear();
         self.matches.clear();
@@ -172,17 +186,47 @@ impl RowJoin {
             .saturating_add(links.saturating_mul(LINK_COST))
     }
 
-    /// Keep the row of the other side in `regs`, unless it is no candidate.
-    pub(crate) fn keep_other(
+    /// Keep the row of the other side in `regs`, to go in the table later.
+    pub(crate) fn keep_row(&mut self, site: &RowJoinSite, regs: &[ValueRef<'static>], room: usize) {
+        self.read += 1;
+        self.full = self.rows.len() >= MOST_NUMBERS || !self.rows.push(regs, &site.regs, room);
+    }
+
+    /// Put row `row` of those kept in the table by its key `key`.
+    pub(crate) fn insert(
         &mut self,
         site: &RowJoinSite,
-        regs: &[ValueRef<'static>],
+        row: usize,
+        key: ValueRef<'_>,
         room: usize,
         scratch: &Arena,
     ) -> Result<()> {
-        let key = compare::eqg_key(regs[site.other_key.reg as usize], scratch)?;
-        let is_null = is_absent(&key);
-        self.read += 1;
+        let key = compare::eqg_key(key, scratch)?;
+        if equals_nothing(&key) && !site.nulls_go_on {
+            return Ok(());
+        }
+        let row = next_number(row);
+        if is_absent(&key) {
+            self.nulls.push(row);
+        } else if let Some(at) = self.keys.insert(key, room, scratch)? {
+            self.by_key.add(at as usize, row);
+        } else {
+            self.full = true;
+        }
+        self.full |= self.used() > room;
+        Ok(())
+    }
+
+    /// Keep the row of the other side in `regs`, whose key is `key`, if a row of the batch wants it.
+    pub(crate) fn mark(
+        &mut self,
+        site: &RowJoinSite,
+        regs: &[ValueRef<'static>],
+        key: ValueRef<'_>,
+        room: usize,
+        scratch: &Arena,
+    ) -> Result<()> {
+        let key = compare::eqg_key(key, scratch)?;
         if equals_nothing(&key) && !site.nulls_go_on {
             return Ok(());
         }
@@ -191,55 +235,36 @@ impl RowJoin {
             return Ok(());
         }
         let row = next_number(self.rows.len());
-        match self.running {
-            Use::Rows => return Ok(()),
-            Use::Build | Use::Fill => {
-                if is_null {
-                    self.nulls.push(row);
-                } else {
-                    let Some(at) = self.keys.insert(key, room, scratch)? else {
-                        self.full = true;
-                        return Ok(());
-                    };
-                    self.by_key.add(at as usize, row);
+        let before = self.matches.links.len();
+        // One row can match every row of the batch, so each link needs the check
+        let mut add = |at: usize| {
+            let has_number = self.matches.links.len() < MOST_NUMBERS;
+            if has_number {
+                self.matches.add(at, row);
+            }
+            has_number
+        };
+        let mut all = true;
+        if is_absent(&key) {
+            let wants = |asked: &Question<_>| matches!(asked, Question::Keys(_));
+            let mut asked = self.asked.iter().enumerate();
+            all = asked.all(|(at, asked)| !wants(asked) || add(at));
+        } else {
+            if let Some(at) = self.keys.find(key, scratch)? {
+                let mut next = self.by_key.first(at as usize);
+                while let (true, Some(link)) = (all, next) {
+                    let Link { item, after } = self.by_key.links[link as usize];
+                    all = add(item as usize);
+                    next = after;
                 }
             }
-            Use::Mark => {
-                let before = self.matches.links.len();
-                // One row can match every row of the batch, so each link needs the check
-                let mut add = |at: usize| {
-                    let has_number = self.matches.links.len() < MOST_NUMBERS;
-                    if has_number {
-                        self.matches.add(at, row);
-                    }
-                    has_number
-                };
-                let mut all = true;
-                if is_null {
-                    let wants = |asked: &Question<_>| matches!(asked, Question::Keys(_));
-                    let mut asked = self.asked.iter().enumerate();
-                    all = asked.all(|(at, asked)| !wants(asked) || add(at));
-                } else {
-                    if let Some(at) = self.keys.find(key, scratch)? {
-                        let mut next = self.by_key.first(at as usize);
-                        while let (true, Some(link)) = (all, next) {
-                            let Link { item, after } = self.by_key.links[link as usize];
-                            all = add(item as usize);
-                            next = after;
-                        }
-                    }
-                    all = all && self.nulls.iter().all(|&at| add(at as usize));
-                }
-                if !all {
-                    self.full = true;
-                    return Ok(());
-                }
-                if self.matches.links.len() == before {
-                    return Ok(());
-                }
-            }
+            all = all && self.nulls.iter().all(|&at| add(at as usize));
         }
-        self.full = !self.rows.push(regs, &site.regs, room) || self.used() > room;
+        if !all {
+            self.full = true;
+        } else if self.matches.links.len() > before {
+            self.full = !self.rows.push(regs, &site.regs, room) || self.used() > room;
+        }
         Ok(())
     }
 
@@ -247,7 +272,7 @@ impl RowJoin {
     pub(crate) fn end_loop(&mut self) -> bool {
         if self.running == Use::Fill {
             self.running = Use::Rows;
-            self.state = State::Table;
+            self.has_all = true;
         }
         self.running == Use::Rows
     }

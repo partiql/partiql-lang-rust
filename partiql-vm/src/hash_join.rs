@@ -141,7 +141,7 @@ pub(crate) enum Use {
     Rows,
     /// Puts them in the table.
     Build,
-    /// Puts them in the table, and gives its rows: for the join of a FROM clause.
+    /// Keeps its rows for the table, and gives them: for the join of a FROM clause.
     Fill,
     /// Marks the keys of the table that they equal.
     Mark,

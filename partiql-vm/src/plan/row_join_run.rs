@@ -70,25 +70,47 @@ impl QueryIterator<'_> {
     ) -> Result<bool> {
         let compiled = Arc::clone(&self.vm.compiled);
         let site = &compiled.program.joins.row_joins[join as usize];
-        let room = self.vm.join_share;
-        let mark = self.vm.banks[1].mark();
-        let key = self.side_key(regs, site.other_key);
-        let join = &mut self.vm.row_joins[join as usize];
-        let kept = key.and_then(|_| join.keep_other(site, regs, room, &self.vm.banks[1]));
-        self.vm.banks[1].rewind(mark);
+        let (j, room) = (join as usize, self.vm.join_share);
+        if self.vm.row_joins[j].running == Use::Mark {
+            let mark = self.vm.banks[1].mark();
+            let key = self.side_key(regs, site.other_key)?;
+            self.vm.row_joins[j].mark(site, regs, key, room, &self.vm.banks[1])?;
+            self.vm.banks[1].rewind(mark);
+        } else {
+            self.vm.row_joins[j].keep_row(site, regs, room);
+        }
+        let join = &mut self.vm.row_joins[j];
         if join.running != Use::Fill {
-            kept?;
             self.vm.ip = next as usize;
             return Ok(!join.full);
         }
-        // The loop goes on for its own rows. It raises the error where that belongs
-        if kept.is_err() {
-            join.give_up();
-        } else if join.full {
+        if join.full {
+            // The loop goes on for its own rows
             join.running = Use::Rows;
             join.forget_rows();
         }
         Ok(true)
+    }
+
+    /// Put the rows that are kept in the table. A key that fails gives no table: the nested loop raises the error
+    /// where it belongs.
+    fn fill_table(&mut self, regs: &mut [ValueRef<'static>], j: usize, site: &RowJoinSite) {
+        let room = self.vm.join_share;
+        for row in 0..self.vm.row_joins[j].len() {
+            let mark = self.vm.banks[1].mark();
+            self.vm.row_joins[j].load(site, row, regs);
+            let key = self.side_key(regs, site.other_key);
+            let join = &mut self.vm.row_joins[j];
+            let put = key.and_then(|key| join.insert(site, row, key, room, &self.vm.banks[1]));
+            self.vm.banks[1].rewind(mark);
+            if put.is_err() {
+                return join.give_up();
+            }
+            if join.full {
+                return join.forget_rows();
+            }
+        }
+        self.vm.row_joins[j].state = State::Table;
     }
 
     fn find_candidates(
@@ -105,24 +127,25 @@ impl QueryIterator<'_> {
                     return false;
                 }
                 State::PerRow => return false,
-                State::Build if self.vm.batches[site.batch as usize].has_few() => {
-                    self.vm.row_joins[j].state = State::PerRow;
-                }
-                // A row before this one started to fill the table
+                // The row before this one kept the other side's rows, unless they have no room
                 State::Build if self.vm.row_joins[j].full => {
                     self.vm.row_joins[j].state = match self.later_rows_are_clean(regs, j, site) {
                         true => State::Batch,
                         false => State::PerRow,
                     };
                 }
+                State::Build if self.vm.row_joins[j].has_all => self.fill_table(regs, j, site),
                 State::Build if self.vm.row_joins[j].running == Use::Fill => {
                     // Its loop stopped early, as this row's may. So a run of its own reads the other side
                     self.vm.row_joins[j].forget_rows();
                     match self.run_other(regs, j, site, Use::Build) {
-                        Ran::Whole => self.vm.row_joins[j].state = State::Table,
+                        Ran::Whole => self.vm.row_joins[j].has_all = true,
                         Ran::Full => self.vm.row_joins[j].forget_rows(),
                         Ran::Failed => self.vm.row_joins[j].give_up(),
                     }
+                }
+                State::Build if self.vm.batches[site.batch as usize].has_few() => {
+                    self.vm.row_joins[j].state = State::PerRow;
                 }
                 State::Build => {
                     self.vm.row_joins[j].running = Use::Fill;
