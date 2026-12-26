@@ -3526,28 +3526,6 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
             }
         }
 
-        // First, try to resolve the first component as a pushed-down field of the
-        // base binding; any remaining components navigate within that field. Skip
-        // this when the base is some other binding: after `GROUP BY d.k AS k`, `k.k`
-        // reads field `k` of the key `k`, not the key itself.
-        // TODO(#695): field slots are keyed by field name only; key them by
-        // (binding, field) and drop this name-only lookup.
-        if let (ValueExpr::VarRef(base_name, scope), Some(PathComponent::Key(name))) =
-            (base, components.first())
-        {
-            let base_is_other_binding = !self.resolver.is_alias(base_name)
-                && self
-                    .resolver
-                    .resolve_var(base_name, scope.clone())
-                    .is_some();
-            if let Some(slot) = (!base_is_other_binding)
-                .then(|| self.resolver.resolve_field(name))
-                .flatten()
-            {
-                return self.path_tail(self.row_field(slot, name), &components[1..]);
-            }
-        }
-
         // Check if base is an alias with a resolvable slot
         if let Some((is_alias, base_slot)) = resolve_alias_info(self.resolver, base) {
             if is_alias {

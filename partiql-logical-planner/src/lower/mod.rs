@@ -29,6 +29,7 @@ use partiql_ast_passes::error::{AstTransformError, AstTransformationError};
 use partiql_ast_passes::graph::GraphForm;
 use partiql_catalog::catalog::SharedCatalog;
 use partiql_common::node::NodeId;
+use partiql_common::pretty::ToPretty;
 use partiql_json::feature;
 use partiql_logical as logical;
 use partiql_logical::{
@@ -40,9 +41,11 @@ use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
+use std::mem::replace;
 use std::rc::Rc;
 
 use crate::builtins::{FnSymTab, FN_SYM_TAB};
+use group_alias::NamedItem;
 use group_keys::{key_ref, GroupKeys, Read};
 use names::NumberedNames;
 use scope::{BindingKind, Clause, Cx, Scope};
@@ -744,7 +747,10 @@ impl<'a> Lowerer<'a> {
         let keys: Vec<_> = group_by.keys.iter().map(|key| &key.node).collect();
         let mut columns = vec![];
         let mut names = vec![];
-        let mut named = vec![];
+        let mut named: Vec<Option<NamedItem<'_>>> = vec![];
+        let mut exprs = vec![];
+        // The binding of each key, by its index in `scope`
+        let mut bound: Vec<usize> = vec![];
         for key in &keys {
             let item = self.named_item(select, key, &key_cx)?;
             let expr = match item {
@@ -757,11 +763,55 @@ impl<'a> Lowerer<'a> {
             let name = key.as_alias.clone().or_else(|| infer_alias(&key.expr));
             let generated = name.is_none();
             let name = name.unwrap_or_else(|| self.fresh_name(BindingKind::GroupKey));
-            scope.bind(name.clone(), generated, BindingKind::GroupKey);
+            // `a` is one value after `GROUP BY t.a, t.a` and `GROUP BY t.a, t.A`
+            let this = names.len();
+            let earlier = (0..this).find(|&i| {
+                let is_same = || match (&columns[i], &columns[this], &named[i], &named[this]) {
+                    ((Ok(a), _), (Ok(b), _), ..) => {
+                        a == b || self.is_same_column(exprs[i], expr, &key_cx)
+                    }
+                    (_, _, Some(a), Some(b)) => a.index == b.index,
+                    _ => false,
+                };
+                unicase::eq(&names[i], &name.value) && is_same()
+            });
+            exprs.push(expr);
+            bound.push(match earlier {
+                Some(i) => {
+                    scope.add_spelling(bound[i], name.clone());
+                    bound[i]
+                }
+                None => {
+                    scope.bind(name.clone(), generated, BindingKind::GroupKey);
+                    scope.len() - 1
+                }
+            });
             names.push(name.value);
         }
         if let Some(group_as) = &group_by.group_as_alias {
             scope.bind(group_as.clone(), false, BindingKind::GroupAs);
+        }
+        // Each key is a value of its own (SQL:2023, 7.13), so the `u.a` of `GROUP BY t.a, u.a` has
+        // another name in the row
+        let group_as = group_by.group_as_alias.iter();
+        // The binding that has each name in the row, and the names of the other keys
+        let mut used: FxHashMap<String, usize> = group_as
+            .map(|name| (name.value.clone(), scope.len() - 1))
+            .collect();
+        let mut renamed: Vec<(usize, String, String)> = vec![];
+        for (name, &at) in names.iter_mut().zip(&bound) {
+            if *used.entry(name.clone()).or_insert(at) == at {
+                continue;
+            }
+            // A repeated key has one name in the row
+            let known = renamed.iter().find(|(b, old, _)| *b == at && old == name);
+            let row = match known {
+                Some((_, _, row)) => row.clone(),
+                // A key without a name can be read as `_1`, but not this one, so it is no name that
+                // the statement reads
+                None => self.fresh_name(BindingKind::FromAs).value,
+            };
+            renamed.push((at, replace(name, row.clone()), row));
         }
 
         // The scope after GROUP BY if no key is an alias
@@ -816,6 +866,14 @@ impl<'a> Lowerer<'a> {
             }
         }
         scope.keys = Some(Rc::new(group_keys));
+        for (key, &at) in keys.iter().zip(&bound) {
+            scope.write_shared(at, || key.to_pretty_string(80).unwrap_or_default());
+        }
+        if let Some(name) = &group_by.group_as_alias {
+            scope.write_shared(scope.len() - 1, || {
+                format!("GROUP AS {}", name.to_pretty_string(80).unwrap_or_default())
+            });
+        }
         Ok(GroupBy {
             strategy,
             keys: Rc::default(),
