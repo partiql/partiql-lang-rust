@@ -44,7 +44,7 @@ edge has:
   no payload or a payload that is not a tuple, the element has no properties. A property the
   element does not have is `MISSING` in `Permissive` mode. In `Strict` mode it is an error, as
   any PartiQL path step that finds no value is, even under `IS MISSING`. A `NULL` payload is the
-  exception: every property of it is `MISSING`, with no error in either mode.
+  exception: every property of it is `NULL`, with no error in either mode.
 
 An edge also has two end nodes. It is directed, from a source to a destination, or undirected.
 
