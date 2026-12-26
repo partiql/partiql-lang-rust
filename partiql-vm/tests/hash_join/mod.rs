@@ -415,8 +415,8 @@ fn errors_are_the_same() {
         "SELECT VALUE t.id FROM t, r, r AS s WHERE <on>1 / r.v = 1 AND r.k = t.id AND s.k = r.k + 100<no>",
         "SELECT VALUE t.id FROM t, r, r AS s, r AS x WHERE <on>6 / (s.k + 1) > 0 AND r.v = s.v \
          AND 4 / (t.id - 3) < 100 AND r.k = t.id AND x.k = s.k + 100<no>",
-        // The equality in front fails for a row of the last source, but not for the first row of `u`
-        "SELECT VALUE u.id FROM u, r, r AS s WHERE <on>u.id > 1 AND r.k = CASE WHEN s.k = 3 THEN JSON('1') \
+        // The equality in front fails for a row of the last source, but not for the rows of `u` before the table
+        "SELECT VALUE u.id FROM u, r, r AS s WHERE <on>u.id > 2 AND r.k = CASE WHEN s.k = 3 THEN JSON('1') \
          ELSE s.k END AND r.k = u.id + 100<no>",
         // No row of the last source, so nothing evaluates the WHERE
         "SELECT VALUE [t.id, r.k] FROM t, r, none AS s WHERE <on>t.k + 1 = r.k<no>",

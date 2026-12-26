@@ -1,13 +1,15 @@
 //! LMDB-backed storage for pqlite.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 
 use partiql_common::quote::quoted_name;
+
+use crate::change_log::{Changes, Followed, LoggedRow, LoggedWrite, WriteLog};
 
 /// The default of `--max-db-size`, the most bytes a database file may grow to. LMDB reserves this
 /// much address space at open, and the file grows only as it is used. On other systems it may take
@@ -102,6 +104,11 @@ pub struct TableVersion {
 }
 
 impl TableVersion {
+    /// The writes to the table before this version, those not counted left out.
+    pub(crate) fn writes(&self) -> u64 {
+        self.writes
+    }
+
     /// The number of rows.
     pub(crate) fn rows(&self) -> u64 {
         self.rows
@@ -111,15 +118,6 @@ impl TableVersion {
     pub(crate) fn last_key(&self) -> Option<&[u8]> {
         self.last_key.as_deref()
     }
-}
-
-/// Writes to one table that only added rows at its end, one right after the other.
-#[derive(Debug)]
-struct Appends {
-    /// The version before the first.
-    from: TableVersion,
-    /// The version after the last.
-    to: TableVersion,
 }
 
 /// The error for the file of a newer pqlite, at schema `version`.
@@ -182,6 +180,7 @@ impl<'env> TableWriter<'env> {
     pub fn commit(self) -> Result<u64, StorageError> {
         let appended = match self.appends_to {
             Some((name, from)) => {
+                // The version that the commit makes. It is noted only after that
                 let to = self.db.table_version(&self.wtxn, &name)?;
                 Some((name, from, to))
             }
@@ -189,7 +188,8 @@ impl<'env> TableWriter<'env> {
         };
         self.wtxn.commit()?;
         if let Some((name, from, to)) = appended {
-            self.db.log_append(name, from, to);
+            let changed = None;
+            self.db.log().add(&name, LoggedWrite { from, to, changed });
         }
         Ok(self.row_id)
     }
@@ -480,8 +480,8 @@ pub struct HeedDB {
     /// This open database's number in the process, unique among every `HeedDB` opened, so
     /// that what is cached from one file is never taken for another's.
     id: u64,
-    /// The latest unbroken run of appends to each table by this open database.
-    appends: Mutex<HashMap<String, Appends>>,
+    /// The writes to each table that a kept graph can still follow.
+    log: Mutex<WriteLog>,
 }
 
 /// The number the next `HeedDB` opened takes.
@@ -529,7 +529,7 @@ impl HeedDB {
             default_db,
             path: path.to_path_buf(),
             id: NEXT_DB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            appends: Mutex::default(),
+            log: Mutex::default(),
         })
     }
 
@@ -766,7 +766,7 @@ impl HeedDB {
         &self,
         name: &str,
         version: &TableVersion,
-        mut positions: Vec<u64>,
+        positions: Vec<u64>,
         schema: u32,
         mut change: impl FnMut(usize, &[u8], &mut Vec<u8>) -> Result<RowChange, StorageError>,
     ) -> Result<bool, StorageError> {
@@ -779,10 +779,10 @@ impl HeedDB {
         if self.table_version(&wtxn, name)? != *version {
             return Ok(false);
         }
-        // The keys take the place of the positions, so this holds 8 bytes per changed row
-        let mut keys = table.iter(&wtxn)?;
+        let mut rows = table.iter(&wtxn)?;
+        let mut keys = Vec::with_capacity(positions.len());
         let mut next = 0;
-        for position in &mut positions {
+        for position in &positions {
             let skipped = position
                 .checked_sub(next)
                 .and_then(|skipped| usize::try_from(skipped).ok())
@@ -791,23 +791,35 @@ impl HeedDB {
                         "table {name}: position {position} is not in order"
                     ))
                 })?;
-            let row = keys.nth(skipped).transpose()?;
+            let row = rows.nth(skipped).transpose()?;
             let key = row.and_then(|(key, _)| <[u8; 8]>::try_from(key).ok());
             let key = key.ok_or_else(|| {
                 StorageError::Codec(format!("table {name}: no row with a u64 key at {position}"))
             })?;
             next = *position + 1;
-            *position = u64::from_be_bytes(key);
+            keys.push(u64::from_be_bytes(key));
         }
-        drop(keys);
+        drop(rows);
 
+        let mut logged =
+            (self.log().takes(name, keys.len())).then(|| Vec::with_capacity(keys.len()));
         let mut changed = Vec::new();
-        for (i, key) in positions.iter().map(|id| id.to_be_bytes()).enumerate() {
+        for (i, key) in keys.iter().map(|id| id.to_be_bytes()).enumerate() {
             changed.clear();
             let row = table.get(&wtxn, &key)?.ok_or_else(|| {
                 StorageError::Codec(format!("table {name}: the row at a key just read is gone"))
             })?;
-            match change(i, row, &mut changed)? {
+            let old_bytes = row.len();
+            let what = change(i, row, &mut changed)?;
+            if let (Some(rows), Ok(old_bytes)) = (&mut logged, u32::try_from(old_bytes)) {
+                rows.push(LoggedRow {
+                    key: keys[i],
+                    position: positions[i],
+                    old_bytes,
+                    deleted: matches!(what, RowChange::Delete),
+                });
+            }
+            match what {
                 RowChange::Delete => {
                     table.delete(&mut wtxn, &key)?;
                 }
@@ -816,7 +828,19 @@ impl HeedDB {
         }
         self.count_write(&mut wtxn, name)?;
         self.stamp(&mut wtxn, schema.max(ROW_CHANGES_SCHEMA_VERSION))?;
+        let to = self.table_version(&wtxn, name)?;
         wtxn.commit()?;
+        match logged.filter(|rows| rows.len() == keys.len()) {
+            Some(rows) => {
+                let write = LoggedWrite {
+                    from: version.clone(),
+                    to,
+                    changed: Some(rows.into()),
+                };
+                self.log().add(name, write);
+            }
+            None => self.log().drop_table(name),
+        }
         Ok(true)
     }
 
@@ -969,35 +993,35 @@ impl HeedDB {
         })
     }
 
-    /// Notes a committed append that took the table `name` from version `from` to `to`. A write that
-    /// is not noted here, such as one of another process, leaves a gap between two versions, and the
-    /// run starts again after it.
-    fn log_append(&self, name: String, from: TableVersion, to: TableVersion) {
-        let mut appends = self.appends.lock().unwrap_or_else(PoisonError::into_inner);
-        let run = appends.entry(name).or_insert_with(|| Appends {
-            from: from.clone(),
-            to: from.clone(),
-        });
-        if run.to != from {
-            run.from = from;
-        }
-        run.to = to;
+    fn log(&self) -> MutexGuard<'_, WriteLog> {
+        // A panic while the lock was held leaves whole writes behind, or too few
+        self.log.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether this open database made every write to the table `name` between its versions `from`
-    /// and `to`, and each only added rows at the end. The rows of `to` are then those of `from`,
-    /// and after them the rows whose keys come after `from`'s last. False if that is not known.
-    pub fn only_appended(&self, name: &str, from: &TableVersion, to: &TableVersion) -> bool {
-        if from == to {
-            return true;
-        }
-        let appends = self.appends.lock().unwrap_or_else(PoisonError::into_inner);
-        appends.get(name).is_some_and(|run| {
-            // In an unbroken run the table has one version at each count between the ends: a write
-            // without a count would have broken it
-            let within = run.from.writes < from.writes && from.writes < run.to.writes;
-            run.to == *to && (run.from == *from || within)
-        })
+    /// What this open database did to the table `name` between its versions `from` and `to`. `None`
+    /// if that is not known, such as after a write of another process.
+    pub(crate) fn changes(
+        &self,
+        name: &str,
+        from: &TableVersion,
+        to: &TableVersion,
+    ) -> Option<Changes> {
+        self.log().changes(name, from, to)
+    }
+
+    /// Whether [`Self::changes`] would know the changes, without working them out.
+    pub(crate) fn knows_changes(&self, name: &str, from: &TableVersion, to: &TableVersion) -> bool {
+        self.log().knows_changes(name, from, to)
+    }
+
+    /// As [`WriteLog::follow`].
+    pub(crate) fn follow_changes(&self, followed: Followed) {
+        self.log().follow(followed);
+    }
+
+    /// The memory that the noted writes take.
+    pub(crate) fn log_bytes(&self) -> usize {
+        self.log().bytes()
     }
 
     /// Enumerate every table name in `_tables`, in lexicographic key order.
@@ -2025,6 +2049,138 @@ mod tests {
         assert!(!db.change_rows("t", &version, vec![0], 0, delete).unwrap());
         assert_eq!(rows_of(&db), [(0, 10), (1, 11), (2, 12)]);
         assert_eq!(db.read_schema_version().unwrap(), 0);
+    }
+
+    /// The changes between any two versions of a table say which rows of the first are gone or
+    /// different and where they were, whatever was written in between.
+    #[test]
+    fn changes_lead_from_each_version_to_the_last() {
+        let mut state = 11u64;
+        let mut random = move |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % n
+        };
+        let mut known = 0;
+        for _ in 0..40 {
+            let dir = tempfile::tempdir().unwrap();
+            let db = open_bootstrapped(&dir.path().join("t.pqlite"));
+            table_of(&db, &[0, 1, 2, 3, 4, 5]);
+            follow(&db, 0, usize::MAX, usize::MAX);
+            let mut versions = vec![(version_of(&db), rows_of(&db))];
+            for round in 0..12u8 {
+                let rows = versions.last().unwrap().1.len();
+                if rows == 0 || random(3) == 0 {
+                    table_append(&db, 100 + round);
+                } else {
+                    // Late rows more often, so that ids are used again
+                    let first = rows - 1 - random(rows.min(4));
+                    let at: Vec<u64> = (first..rows)
+                        .filter(|_| random(3) > 0)
+                        .map(|at| at as u64)
+                        .collect();
+                    let deletes = random(2) == 0;
+                    let change = |_: usize, _: &[u8], out: &mut Vec<u8>| {
+                        out.push(200 + round);
+                        Ok(match deletes {
+                            true => RowChange::Delete,
+                            false => RowChange::Replace,
+                        })
+                    };
+                    let version = version_of(&db);
+                    assert!(db.change_rows("t", &version, at, 0, change).unwrap());
+                }
+                versions.push((version_of(&db), rows_of(&db)));
+                let (to, now) = versions.last().unwrap();
+                for (from, before) in &versions {
+                    assert!(db.knows_changes("t", from, to));
+                    let changes = db.changes("t", from, to).unwrap();
+                    known += 1;
+                    let end = before.len() - changes.gone.len();
+                    for row in changes.changed.iter().chain(&changes.gone) {
+                        assert_eq!(before[row.position as usize].0, row.key);
+                        assert_eq!(row.old_bytes, 1);
+                    }
+                    let gone = changes.gone.iter().map(|row| row.key);
+                    assert!(gone.eq(before[end..].iter().map(|(key, _)| *key)));
+                    // The rows before the end, and those after `last`, are all that there is
+                    let changed = |key: &u64| changes.changed.iter().any(|row| row.key == *key);
+                    let same = |rows: &[(u64, u8)]| -> Vec<(u64, u8)> {
+                        let rows = rows.iter().filter(|(key, _)| Some(*key) <= changes.last);
+                        rows.filter(|(key, _)| !changed(key)).copied().collect()
+                    };
+                    assert_eq!(same(&before[..end]), same(now));
+                }
+            }
+        }
+        assert!(known > 1000);
+    }
+
+    /// Has `db` note the writes to `t` that come after `writes` others.
+    fn follow(db: &HeedDB, writes: u64, rows: usize, bytes: usize) {
+        let tables = [("t".to_string(), writes)].into();
+        db.follow_changes(Followed {
+            tables,
+            rows,
+            bytes,
+        });
+    }
+
+    #[test]
+    fn the_record_of_changes_has_the_rows_of_the_graphs_at_most() {
+        const ROWS: usize = 100;
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_bootstrapped(&dir.path().join("t.pqlite"));
+        table_of(&db, &[0; ROWS + 1]);
+        let change = |rows: usize| {
+            let from = version_of(&db);
+            let replace = |_: usize, row: &[u8], out: &mut Vec<u8>| {
+                out.extend_from_slice(row);
+                Ok(RowChange::Replace)
+            };
+            let positions = (0..rows as u64).collect();
+            assert!(db.change_rows("t", &from, positions, 0, replace).unwrap());
+            from
+        };
+        let knows = |from: &TableVersion| db.knows_changes("t", from, &version_of(&db));
+        // No graph reads the table
+        let unread = change(1);
+        assert!(!knows(&unread));
+        assert_eq!(db.log_bytes(), 0);
+
+        let first = version_of(&db);
+        follow(&db, first.writes(), ROWS, usize::MAX);
+        change(ROWS);
+        assert!(knows(&first));
+        // One write too large to note, and one that does not fit with the others
+        let second = change(ROWS + 1);
+        assert!(!knows(&first) && !knows(&second));
+        let third = change(1);
+        assert!(!knows(&second) && knows(&third));
+        change(ROWS);
+        assert!(!knows(&third));
+        // Many writes
+        let start = change(1);
+        (1..ROWS).for_each(|_| drop(change(1)));
+        assert!(knows(&start));
+        let bytes = db.log_bytes();
+        change(1);
+        assert!(!knows(&start));
+
+        // The memory, for the writes there are and for those that come
+        let start = change(1);
+        (1..ROWS).for_each(|_| drop(change(1)));
+        follow(&db, start.writes(), ROWS, bytes);
+        assert!(knows(&start));
+        follow(&db, start.writes(), ROWS, bytes - 1);
+        assert!(!knows(&start));
+        let start = change(1);
+        (2..ROWS).for_each(|_| drop(change(1)));
+        assert!(knows(&start));
+        change(1);
+        assert!(!knows(&start));
+        assert_eq!(db.log_bytes(), 0);
     }
 
     fn table_append(db: &HeedDB, row: u8) {

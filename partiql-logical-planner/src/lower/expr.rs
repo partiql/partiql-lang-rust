@@ -23,6 +23,7 @@ use std::borrow::Cow;
 
 use super::cast;
 use super::datetime::{self, DatetimeError};
+use super::group_keys::attribute;
 use super::json;
 use super::scope::{BindingKind, Clause, Cx, Scope};
 use super::{nyi, symprim_to_binding, Lowerer, Position, Result};
@@ -37,9 +38,10 @@ impl Lowerer<'_> {
     /// its operands, and it decides whether a SQL `SELECT` subquery is coerced to a scalar.
     pub(super) fn lower_expr(&mut self, expr: &Expr, cx: Cx<'_>) -> Result<ValueExpr> {
         self.check_property_expr(expr)?;
+        let reads = self.read_count();
         // Lowering recurses here once per level of the query, so each arm is only a call: what an
         // arm needs is then on the stack only while that arm runs.
-        match expr {
+        let lowered = match expr {
             Expr::Lit(lit) => self.lower_lit(&lit.node),
             // A reference to an element variable of a graph match reads the current match.
             Expr::VarRef(var) if self.graph_element_vars.contains_key(&var.id) => {
@@ -81,7 +83,8 @@ impl Lowerer<'_> {
                 "error node in expression".into(),
             )),
             _ => Err(nyi("Unsupported expression")),
-        }
+        };
+        self.key_or(lowered?, reads, &cx)
     }
 
     fn lower_lit(&mut self, lit: &Lit) -> Result<ValueExpr> {
@@ -215,7 +218,22 @@ impl Lowerer<'_> {
         // Operands are single-value contexts, except for the `IS` type predicate.
         let coerce = |op: &BinOp| op.kind != BinOpKind::Is;
         let innermost = chain.last().is_none_or(|op| coerce(op));
+        let reads = self.read_count();
         let mut lhs = self.lower_expr(first, cx.coerce(innermost))?;
+        // The operators before the last can be a GROUP BY key, as `a + b` in `a + b + c`. Only those with as many
+        // operators as a key are compared with the keys, as to compare each takes quadratic time.
+        let operators = |expr: &ValueExpr| expr.operator_chain().1.len();
+        let key_lengths: Vec<usize> = match chain.len() {
+            1 => vec![],
+            _ => cx
+                .scope
+                .levels()
+                .filter_map(|scope| scope.keys.as_ref())
+                .flat_map(|group| &group.keys)
+                .map(|key| operators(&key.expr))
+                .collect(),
+        };
+        let mut length = operators(&lhs);
         while let Some(op) = chain.pop() {
             if let (BinOpKind::Is, Some(is_type)) = (&op.kind, named_type_test(&op.rhs)) {
                 lhs = ValueExpr::IsTypeExpr(IsTypeExpr {
@@ -223,10 +241,18 @@ impl Lowerer<'_> {
                     expr: Box::new(lhs),
                     is_type,
                 });
-                continue;
+            } else {
+                let rhs = self.lower_expr(&op.rhs, cx.coerce(coerce(op)))?;
+                lhs = bin_op_expr(&op.kind, lhs, rhs)?;
             }
-            let rhs = self.lower_expr(&op.rhs, cx.coerce(coerce(op)))?;
-            lhs = bin_op_expr(&op.kind, lhs, rhs)?;
+            let is_chain = matches!(lhs, ValueExpr::BinaryExpr(..));
+            length = if is_chain { length + 1 } else { 0 };
+            if !chain.is_empty() && key_lengths.contains(&length) {
+                lhs = self.key_or(lhs, reads, &cx)?;
+                if !matches!(lhs, ValueExpr::BinaryExpr(..)) {
+                    length = 0;
+                }
+            }
         }
         Ok(lhs)
     }
@@ -295,23 +321,77 @@ impl Lowerer<'_> {
     }
 
     fn lower_path(&mut self, path: &Path, cx: Cx<'_>) -> Result<ValueExpr> {
-        let root = self.lower_expr(&path.root, cx)?;
-        self.lower_path_steps(root, path, cx)
+        let reads = self.read_count();
+        let root_cx = Cx {
+            path_root: true,
+            ..cx
+        };
+        let Some(attribute) = self.lower_first_attribute(path, &root_cx)? else {
+            let root = self.lower_expr(&path.root, root_cx)?;
+            // Around GROUP BY, `s.a` is one path, as `t.s.a` is: they can be the same key
+            let joined = cx.clause == Clause::GroupBy
+                || match self.column(&path.root, &root_cx)? {
+                    Some(column) => cx.scope.key_column(&column).is_some(),
+                    None => false,
+                };
+            return self.lower_path_steps(root, joined, &path.steps, cx);
+        };
+        if path.steps.len() == 1 {
+            return Ok(attribute);
+        }
+        // `t.s.a` reads the attribute `a` of the key `t.s`
+        let root = self.key_or(attribute, reads, &cx)?;
+        self.lower_path_steps(root, true, &path.steps[1..], cx)
     }
 
-    /// The steps of `path` after its root, already lowered to `root`. A step on a root lowering knows has type
+    /// `t.a` of a path `t.a` or `t.a.b`, if `t` is a FROM variable.
+    fn lower_first_attribute(&mut self, path: &Path, cx: &Cx<'_>) -> Result<Option<ValueExpr>> {
+        let (Expr::VarRef(root), Some(name)) = (&*path.root, first_attribute(path)) else {
+            return Ok(None);
+        };
+        if self.graph_element_vars.contains_key(&root.id) {
+            return Ok(None);
+        }
+        let Some(column) = self.source(&root.node, cx)?.step(name) else {
+            return Ok(None);
+        };
+        if let Some(lowered) = cx.scope.key_column(&column).cloned() {
+            self.add_read(column, &lowered, cx);
+            return Ok(Some(lowered));
+        }
+        let reads = self.read_count();
+        let variable = self.resolve_var(&root.node, cx)?;
+        let variable = self.key_or(variable, reads, cx)?;
+        let is_key = self.read_count() == reads;
+        let lowered = attribute(variable, name)?;
+        if !is_key {
+            // It reads the attribute, not all of `t`
+            self.drop_reads_after(reads);
+            self.add_read(column, &lowered, cx);
+        }
+        Ok(Some(lowered))
+    }
+
+    /// `path`, the steps after a root that is lowered to `root`. If `joined` and `root` is a path, they are part of
+    /// that path. A step on a root lowering knows has type
     /// JSON is a compile error, whatever the step (`j.a`, `j['a']`, `j[0]`, `j[*]` or `j.*`), as in
     /// partiql-lang-kotlin 1.9.0 (`PlanTyper.kt:1385`, `:1431`, `:1486`, `:694`). SQL:2023's simplified accessor
     /// (§6.36) would give these a meaning, which partiql-lang-kotlin doesn't implement yet, so lowering refuses them
     /// too, an SQL NULL of type JSON included.
-    fn lower_path_steps(&mut self, root: ValueExpr, path: &Path, cx: Cx<'_>) -> Result<ValueExpr> {
+    fn lower_path_steps(
+        &mut self,
+        mut root: ValueExpr,
+        joined: bool,
+        path: &[PathStep],
+        cx: Cx<'_>,
+    ) -> Result<ValueExpr> {
         if json::is_known_json(&root) {
             self.errors
                 .push(json::refuse_known_json("path step", feature::PATH_STEP));
             return Ok(ValueExpr::Lit(Box::new(logical::Lit::Missing)));
         }
-        let mut steps = Vec::with_capacity(path.steps.len());
-        for step in &path.steps {
+        let mut steps = Vec::with_capacity(path.len());
+        for step in path {
             let step = match step {
                 PathStep::PathProject(step) => match &*step.index {
                     // In `a.b`, `b` is an attribute name, not a variable.
@@ -325,6 +405,10 @@ impl Lowerer<'_> {
                 _ => return Err(nyi("Unsupported path step")),
             };
             steps.push(step);
+        }
+        if let (true, ValueExpr::Path(_, first)) = (joined, &mut root) {
+            first.append(&mut steps);
+            return Ok(root);
         }
         Ok(ValueExpr::Path(Box::new(root), steps))
     }
@@ -849,6 +933,18 @@ fn is_key(e: &Expr) -> bool {
             })
         }
         _ => false,
+    }
+}
+
+/// The `a` of a path `t.a` or `t.a.b`, whose root is a name.
+pub(super) fn first_attribute(path: &Path) -> Option<&ast::SymbolPrimitive> {
+    let (Expr::VarRef(_), Some(PathStep::PathProject(step))) = (&*path.root, path.steps.first())
+    else {
+        return None;
+    };
+    match &*step.index {
+        Expr::VarRef(attribute) => Some(&attribute.node.name),
+        _ => None,
     }
 }
 
