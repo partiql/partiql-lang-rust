@@ -4,7 +4,7 @@ use crate::eval::expr::{
     attribute_name, json_array_elements, refuse_json, value_type_name, CountRows, EvalExpr,
     RowCount,
 };
-use crate::eval::{EvalContext, EvalPlan, NestedContext};
+use crate::eval::{EvalContext, EvalPlan, SubqueryContext};
 use itertools::Itertools;
 use partiql_json::{feature, JsonError};
 use partiql_value::Value::{Boolean, Missing, Null};
@@ -21,7 +21,6 @@ use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::fmt::{Debug, Formatter};
 
-use crate::env::basic::MapBindings;
 use partiql_value::datum::{
     Datum, DatumCategory, DatumCategoryRef, DatumLower, DatumLowerResult, DatumTupleRef,
     RefTupleView,
@@ -1798,12 +1797,14 @@ impl EvalExpr for EvalSubQueryExpr {
         'a: 'o,
     {
         let value = {
-            let bindings = MapBindings::<Value>::of_names(bindings, &self.outer_names);
-            let nested_ctx = NestedContext::new(bindings, ctx);
+            let nested_ctx = SubqueryContext {
+                vars: bindings.tuple_fields_named(&self.outer_names),
+                parent: ctx,
+            };
 
             let plan = RefCell::borrow(&self.plan);
 
-            let value = match plan.execute(&nested_ctx) {
+            match plan.execute(&nested_ctx) {
                 Ok(evaluated) => evaluated.result,
                 Err(err) => {
                     for e in err.errors {
@@ -1811,9 +1812,7 @@ impl EvalExpr for EvalSubQueryExpr {
                     }
                     Missing
                 }
-            };
-
-            value.clone()
+            }
         };
         Cow::Owned(value)
     }

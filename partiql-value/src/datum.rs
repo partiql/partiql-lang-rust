@@ -181,6 +181,7 @@ impl<'a> DatumCategory<'a> for Value {
     }
 }
 
+#[derive(Debug)]
 pub struct RefFieldView<'a, DV: DatumValue<DV>> {
     pub name: Option<&'a str>,
     pub value: Cow<'a, DV>,

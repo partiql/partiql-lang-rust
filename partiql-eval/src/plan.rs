@@ -94,8 +94,8 @@ pub struct EvaluatorPlanner<'c> {
     /// Set while the subquery of an `EXISTS` is planned, which reads only whether it has a
     /// row; [`Self::plan_eval`] takes it.
     exists_subquery: bool,
-    /// The names that the query being planned reads from outside it, each once.
-    outer_names: Vec<BindingsName<'static>>,
+    /// For each subquery being planned, outermost first, the names that it reads from outside it, each once.
+    outer_names: Vec<Vec<BindingsName<'static>>>,
     /// Set while a scan that [`partiql_graph::reach::reach_scans`] chose is planned; its graph match takes
     /// it, and runs its path pattern as [`physical::PathPatternMatch::Reach`].
     reach_next: bool,
@@ -700,9 +700,9 @@ impl<'c> EvaluatorPlanner<'c> {
             ValueExpr::GraphElementCall(call) => self.plan_graph_call(call),
             ValueExpr::GraphGroup(group) => self.plan_graph_group::<{ STRICT }>(group),
             ValueExpr::SubQueryExpr(expr) => {
-                let enclosing = std::mem::take(&mut self.outer_names);
+                self.outer_names.push(vec![]);
                 let plan = self.plan_eval::<{ STRICT }>(&expr.plan);
-                let names = std::mem::replace(&mut self.outer_names, enclosing);
+                let names = self.outer_names.pop().unwrap_or_default();
                 // The enclosing query's own subquery has to bind them too
                 for name in &names {
                     self.reads_outer_name(name);
@@ -798,8 +798,10 @@ impl<'c> EvaluatorPlanner<'c> {
     }
 
     fn reads_outer_name(&mut self, name: &BindingsName<'static>) {
-        if !self.outer_names.contains(name) {
-            self.outer_names.push(name.clone());
+        if let Some(names) = self.outer_names.last_mut() {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
         }
     }
 

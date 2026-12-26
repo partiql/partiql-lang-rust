@@ -44,18 +44,6 @@ pub mod basic {
             self.bind(name, value);
         }
 
-        /// The fields of `tuple` that one of `names` matches.
-        pub(crate) fn of_names<'a>(
-            tuple: &'a dyn RefTupleView<'a, Value>,
-            names: &[BindingsName<'_>],
-        ) -> MapBindings<Value> {
-            let mut bindings = MapBindings::default();
-            for RefFieldView { name, value } in tuple.tuple_fields_named(names) {
-                bindings.bind(name.unwrap_or("_1"), value.into_owned());
-            }
-            bindings
-        }
-
         /// Binds a name of a query, which may have several that are equal ignoring case, such as `"t"` and
         /// `"T"`. A name reads the first that it matches, as in a tuple.
         fn bind(&mut self, name: &str, value: T) {
