@@ -9,7 +9,7 @@ use std::thread::ThreadId;
 
 use partiql_common::quote::quoted_name;
 
-use crate::change_log::{Changes, Followed, LoggedRow, LoggedWrite, WriteLog};
+use crate::change_log::{Changes, LoggedRow, LoggedWrite, WriteLog};
 use crate::graph_cache::lock_log;
 
 /// The default of `--max-db-size`, the most bytes a database file may grow to. LMDB reserves this
@@ -1186,6 +1186,7 @@ impl HeedDB {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::change_log::Followed;
 
     fn tables_value(name: &str) -> Vec<u8> {
         let mut v = Vec::new();

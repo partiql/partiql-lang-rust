@@ -131,7 +131,7 @@ pub struct BuildCost {
 }
 
 /// The sizes of a table's rows, in bytes.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct RowSizes {
     bytes: usize,
     /// How many rows have each small size.
@@ -231,6 +231,23 @@ pub struct BuiltGraph {
     pub bytes: usize,
     /// `None` for a graph that is only ever built from all rows.
     pub(crate) parts: Option<Parts>,
+    /// Why there is no graph of the tables as they were later, if a statement found that out.
+    pub(crate) failed: Option<Failed>,
+}
+
+/// Why the tables of a kept graph make no graph after changes to them. The kept one stays, for when
+/// they do again.
+#[derive(Debug)]
+pub(crate) struct Failed {
+    pub(crate) source: GraphSource,
+    pub(crate) error: String,
+    /// What a statement with this many units left after the copies gets the error for. One with
+    /// fewer can get another error first.
+    pub(crate) most: usize,
+    /// As in [`BuildCost`].
+    pub(crate) copies: Vec<usize>,
+    /// As in [`BuildCost`].
+    pub(crate) largest_built_row: usize,
 }
 
 impl BuiltGraph {
@@ -890,6 +907,7 @@ mod tests {
             },
             bytes,
             parts: None,
+            failed: None,
         })
     }
 

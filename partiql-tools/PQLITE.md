@@ -565,8 +565,13 @@ new graph takes more memory than building it from all rows, since the old one st
 
 The session keeps a record of the changed rows until the graph is used again, 24 bytes for each and
 about 130 for each write. The record only gets the part of `--graph-cache-bytes` that the graphs
-leave. If it does not fit there, the next query builds the graph from all rows. A query that fails,
-such as on an edge whose vertex was deleted, also drops the kept graph.
+leave. If it does not fit there, the next query builds the graph from all rows.
+
+If the changed rows make no graph, such as after a `DELETE` of a vertex that an edge names, the query
+fails. The error comes from the changed rows, and the session keeps the graph of before. Queries fail
+with the same error until another write corrects the rows, which then updates that graph. This holds
+for a NULL, MISSING or repeated key and for an edge without its vertex. Any other error, such as a
+key of a type that no key can have, drops the kept graph.
 
 These graphs are built for every statement:
 
@@ -692,9 +697,9 @@ pqlite> SELECT r.name FROM GRAPH_TABLE (lineage
   picture starts from the nodes that the last query matched, or from a sample. Click a node to see
   its properties and add up to 100 of its neighbors, until the page has 400 nodes.
 - After a write the page draws the graph again if its tables have at most 250,000 rows, or if the
-  session made the write and the changed rows fit the kept graph. Otherwise, for example after a new
-  row whose key is there already, `.graph` draws it again, and so does the next query on the graph
-  if its graph is kept.
+  session made the write and the changed rows fit the kept graph. If the changed rows make no graph,
+  the page says why. Otherwise, for example after a write by another process, `.graph` draws it
+  again, and so does the next query on the graph if its graph is kept.
 - The terminal never waits for the page. The page keeps the graph in memory until it shows another.
 
 The page only reads, and it is only for this computer. pqlite listens on 127.0.0.1, on a port that

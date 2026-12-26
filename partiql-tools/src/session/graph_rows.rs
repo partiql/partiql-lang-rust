@@ -45,7 +45,7 @@ use crate::session::property_graph::row_units;
 use crate::session::value::{date_to_value, time_to_value, timestamp_to_value, VALUE_BYTES};
 
 /// The rows that a thread takes at a time. A table of fewer is read on the caller's thread.
-const PART_ROWS: usize = 8192;
+pub(super) const PART_ROWS: usize = 8192;
 /// A thread adds its graph work to the count that all share when it has this much.
 const SHARED_UNITS: usize = 4096;
 
@@ -62,7 +62,7 @@ pub(super) struct Built {
 #[derive(Debug, Default)]
 pub(crate) struct Elements {
     /// How many there are. They follow those of the table before.
-    count: usize,
+    pub(super) count: usize,
     /// The graph work they took.
     units: usize,
     /// The units that had to be left at the first of them.
@@ -87,6 +87,14 @@ impl Elements {
         self.ids = None;
     }
 
+    fn without_ids(&self) -> Self {
+        Elements {
+            costs: self.costs.clone(),
+            ids: None,
+            ..*self
+        }
+    }
+
     /// All that it knows but the ids.
     #[cfg(test)]
     pub(super) fn costs(&self) -> impl std::fmt::Debug + '_ {
@@ -106,7 +114,7 @@ impl Elements {
 }
 
 /// The units of `tables` and those that had to be left at the first row, as [`Built`] has them.
-fn cost(tables: &[Elements]) -> (usize, usize) {
+pub(super) fn cost(tables: &[Elements]) -> (usize, usize) {
     tables.iter().fold((0, 0), |(units, needed), table| {
         (units + table.units, needed.max(units + table.needed))
     })
@@ -115,9 +123,9 @@ fn cost(tables: &[Elements]) -> (usize, usize) {
 /// The size of a value: the values in it, itself included, and its bytes of text, binary data and
 /// attribute names.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct Size {
-    values: usize,
-    text: usize,
+pub(super) struct Size {
+    pub(super) values: usize,
+    pub(super) text: usize,
 }
 
 impl Size {
@@ -127,28 +135,28 @@ impl Size {
     }
 
     /// The bytes that copying the value out of the engine counts.
-    fn copied(self) -> usize {
+    pub(super) fn copied(self) -> usize {
         self.values * VALUE_BYTES + self.text
     }
 }
 
 /// What a column of the row query reads: an attribute of the row, by the name in the definition.
-type Column<'a> = &'a BindingsName<'static>;
+pub(super) type Column<'a> = &'a BindingsName<'static>;
 
 /// An element table that is a table, with only columns of it for keys and properties.
-struct Plain<'a> {
-    def: &'a ElementTableDef,
-    name: String,
-    rows: &'a RowBlock,
-    key: Vec<Column<'a>>,
+pub(super) struct Plain<'a> {
+    pub(super) def: &'a ElementTableDef,
+    pub(super) name: String,
+    pub(super) rows: &'a RowBlock,
+    pub(super) key: Vec<Column<'a>>,
     /// The columns of the source and the destination key, in the order of the vertex table's
     /// `KEY`, and the position of the vertex table.
-    ends: Option<[(Vec<Column<'a>>, usize); 2]>,
-    properties: Vec<(Arc<str>, Column<'a>)>,
+    pub(super) ends: Option<[(Vec<Column<'a>>, usize); 2]>,
+    pub(super) properties: Vec<(Arc<str>, Column<'a>)>,
 }
 
 impl<'a> Plain<'a> {
-    fn new(def: &'a ElementTableDef, catalog: &'a SnapshotCatalog) -> Option<Self> {
+    pub(super) fn new(def: &'a ElementTableDef, catalog: &'a SnapshotCatalog) -> Option<Self> {
         let [BindingsOp::Scan(scan), BindingsOp::Project(project), BindingsOp::Sink] =
             def.rows.operators().as_slice()
         else {
@@ -212,12 +220,12 @@ impl<'a> Plain<'a> {
 }
 
 /// An attribute of a row.
-struct Attribute<'a> {
-    name: &'a str,
+pub(super) struct Attribute<'a> {
+    pub(super) name: &'a str,
     /// Where its value starts in the row.
-    at: usize,
+    pub(super) at: usize,
     /// `None` if it is MISSING.
-    size: Option<Size>,
+    pub(super) size: Option<Size>,
 }
 
 /// The size of the value at `cursor`, which moves past it. `None` for what [`build`] leaves to
@@ -265,7 +273,7 @@ fn take_name<'a>(row: &'a [u8], cursor: &mut usize) -> Option<&'a str> {
 
 /// Reads the attributes of `row` into `attributes` and returns the row's size. `None` as in
 /// [`measure`], and for a row that is not a tuple.
-fn read_row<'a>(row: &'a [u8], attributes: &mut Vec<Attribute<'a>>) -> Option<Size> {
+pub(super) fn read_row<'a>(row: &'a [u8], attributes: &mut Vec<Attribute<'a>>) -> Option<Size> {
     attributes.clear();
     let cursor = &mut 0;
     if take_byte(row, cursor).ok()? != TAG_TUPLE {
@@ -805,25 +813,92 @@ fn build_with(
     })
 }
 
+/// The outcome of [`update`].
+pub(super) enum Updated {
+    Built(Built),
+    /// The graph, and its tables without their ids, as they were.
+    Not(Arc<VmGraph>, Vec<Elements>),
+    /// The new graph is too large, which shows only once the old one is gone.
+    TooLarge,
+}
+
 /// The graph of `def` after changes to its tables: `graph`, which [`build`] or this built before
 /// them with `tables`. `edits` says for each table of `def`, by name, what became of the rows it had,
 /// and `rows` has the new rows: first the changed ones that are still there, in order, then the
-/// added ones. It is the graph that [`build`] gives, and `None` where that is, for `left` and
-/// `threads` as there, and for edits that do not fit. The caller then builds the graph from all rows.
+/// added ones. It is the graph that [`build`] gives, and there is none where that gives none, for
+/// `left` and `threads` as there, and for edits that do not fit.
 pub(super) fn update(
     def: &PropertyGraphDef,
     rows: &SnapshotCatalog,
     edits: &HashMap<String, Edits>,
     graph: Arc<VmGraph>,
-    tables: Vec<Elements>,
+    mut tables: Vec<Elements>,
     left: usize,
     threads: usize,
-) -> Result<Option<Built>, Bug> {
+) -> Result<Updated, Bug> {
     let workers = Workers::new(threads);
-    let built = update_with(def, rows, edits, graph, tables, left, &workers);
+    let before = tables.iter().map(Elements::without_ids).collect();
+    let planned = plan_update(def, rows, edits, &graph, &mut tables, left, &workers);
+    let updated = match planned {
+        None => Updated::Not(graph, before),
+        Some(planned) => {
+            let built = planned.build(graph, &workers);
+            built.map_or(Updated::TooLarge, |(graph, units, needed)| {
+                Updated::Built(Built {
+                    graph,
+                    units,
+                    needed,
+                    tables,
+                })
+            })
+        }
+    };
     match workers.bug.into_inner() {
         true => Err(Bug),
-        false => Ok(built),
+        false => Ok(updated),
+    }
+}
+
+/// All that a new graph takes beside the payloads of the one before.
+struct Planned {
+    /// `None` if the graph keeps the topology that it has.
+    topology: Option<TopologyBuilder>,
+    /// The payloads that take the place of others, by their positions before.
+    replaced: Vec<(usize, Option<PayloadValue>)>,
+    /// The positions before of those that are gone.
+    gone: Vec<usize>,
+    /// Those that are new, by the positions after that.
+    added: Vec<(usize, Vec<Option<PayloadValue>>)>,
+    units: usize,
+    needed: usize,
+}
+
+impl Planned {
+    /// The new graph and its cost. It moves the payloads of `graph`.
+    fn build(self, graph: Arc<VmGraph>, workers: &Workers) -> Option<(Arc<VmGraph>, usize, usize)> {
+        let old = Arc::clone(graph.topology());
+        let mut kept = VmGraph::into_payloads(graph);
+        let topology = match self.topology {
+            None => old,
+            Some(topology) => {
+                // Before the index is built, so there are never two
+                drop(old);
+                topology.build().ok()?
+            }
+        };
+        #[cfg(test)]
+        let gone = match LOSE_A_PAYLOAD.get() {
+            true => [&[0], &*self.gone].concat(),
+            false => self.gone,
+        };
+        #[cfg(not(test))]
+        let gone = self.gone;
+        let built = (kept.try_replace(self.replaced))
+            .and_then(|()| kept.try_remove(&gone))
+            .and_then(|()| kept.try_extended(topology, self.added));
+        // The only error is a payload out of place, so it is a bug of this module
+        let bug = |_| workers.bug.store(true, Ordering::Relaxed);
+        Some((built.map_err(bug).ok()?, self.units, self.needed))
     }
 }
 
@@ -929,15 +1004,16 @@ impl Elements {
     }
 }
 
-fn update_with(
+/// What [`update`] changes. It has made `tables` the new ones, but only read `graph`.
+fn plan_update(
     def: &PropertyGraphDef,
     rows: &SnapshotCatalog,
     edits: &HashMap<String, Edits>,
-    graph: Arc<VmGraph>,
-    mut tables: Vec<Elements>,
+    graph: &VmGraph,
+    tables: &mut [Elements],
     left: usize,
     workers: &Workers,
-) -> Option<Built> {
+) -> Option<Planned> {
     let defs = def.vertex_tables.iter().chain(&def.edge_tables);
     let plain: Vec<Plain<'_>> = defs
         .map(|table| Plain::new(table, rows))
@@ -953,7 +1029,7 @@ fn update_with(
     let spent = AtomicUsize::new(tables.iter().map(|table| table.units).sum());
     let spend = |units| spent.fetch_add(units, Ordering::Relaxed) + units <= left;
 
-    let old = Arc::clone(graph.topology());
+    let old: &GraphTopology = graph.topology();
     let old_id = |elem| old.id(elem);
     let (node_defs, edge_defs) = plain.split_at(def.vertex_tables.len());
     let (node_edits, edge_edits) = edits.split_at(def.vertex_tables.len());
@@ -975,8 +1051,7 @@ fn update_with(
     }
     let same_nodes = nodes.iter().all(Read::same_ids);
 
-    // The payloads that take the place of others, those that are gone, by their positions before,
-    // and those that are new, by the positions after that
+    // As `Planned` has them
     let mut replaced: Vec<(usize, Option<PayloadValue>)> = Vec::new();
     let mut gone: Vec<usize> = Vec::new();
     let mut added: Vec<(usize, Vec<Option<PayloadValue>>)> = Vec::new();
@@ -992,7 +1067,7 @@ fn update_with(
         let mut lost = Vec::new();
         if !same_nodes {
             topology.table(&table.def.labels);
-            lost = places.add_nodes(&mut topology, &old, edits, read, (first, had))?;
+            lost = places.add_nodes(&mut topology, old, edits, read, (first, had))?;
         }
         let id_of = |at| topology.node_id(node_at(start, at)?);
         elements.edit(edits, read, workers, id_of)?;
@@ -1082,7 +1157,7 @@ fn update_with(
         let mut next = 0;
         for (table, elements) in node_defs.iter().zip(&*vertices) {
             topology.table(&table.def.labels);
-            topology.nodes_of(&old, next..next + elements.count).ok()?;
+            topology.nodes_of(old, next..next + elements.count).ok()?;
             next += elements.count;
         }
     }
@@ -1100,7 +1175,7 @@ fn update_with(
                     Step::Kept(rows) => {
                         // An edge that names a node that is gone is an error
                         let rows = first + rows.start..first + rows.end;
-                        topology.edges_of(&old, rows, place).ok()?;
+                        topology.edges_of(old, rows, place).ok()?;
                     }
                     Step::Changed(_) => {
                         let (id, ends) = changed.next()?;
@@ -1133,34 +1208,17 @@ fn update_with(
         first += had;
     }
 
-    let (units, needed) = cost(&tables);
+    let (units, needed) = cost(tables);
     if units.max(needed) > left {
         return None;
     }
-    drop(places);
-    let mut kept = VmGraph::into_payloads(graph);
-    let topology = match shared {
-        true => old,
-        false => {
-            // Before the index is built, so there are never two
-            drop(old);
-            topology.build().ok()?
-        }
-    };
-    #[cfg(test)]
-    if LOSE_A_PAYLOAD.get() {
-        gone.insert(0, 0);
-    }
-    let built = (kept.try_replace(replaced))
-        .and_then(|()| kept.try_remove(&gone))
-        .and_then(|()| kept.try_extended(topology, added));
-    // The only error is a payload out of place, so it is a bug of this module
-    let bug = |_| workers.bug.store(true, Ordering::Relaxed);
-    Some(Built {
-        graph: built.map_err(bug).ok()?,
+    Some(Planned {
+        topology: (!shared).then_some(topology),
+        replaced,
+        gone,
+        added,
         units,
         needed,
-        tables,
     })
 }
 

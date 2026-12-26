@@ -39,15 +39,16 @@ use crate::catalog::{
 };
 use crate::change_log::Changes;
 use crate::common;
-use crate::graph_cache::{BuildCost, BuiltGraph, GraphSource, Parts, RowSizes};
-use crate::interrupt::INTERRUPTED;
+use crate::graph_cache::{BuildCost, BuiltGraph, Failed, GraphSource, Parts, RowSizes};
+use crate::interrupt::{self, INTERRUPTED};
 use crate::lexer::{PartiqlLexer, Token};
 use crate::row_codec::{
     serialize_name_row, take_array, take_byte, take_str, DeserializeError, GraphRead,
     MAX_CONTAINER_ELEMENTS, MAX_STRING_LEN, TAG_INTEGER, TAG_LIST, TAG_STRING, TAG_TUPLE,
 };
 use crate::session::graph_edits::Edits;
-use crate::session::graph_rows::{self, Bug, Elements};
+use crate::session::graph_errors::{self, Before, Found};
+use crate::session::graph_rows::{self, Bug, Elements, Updated};
 use crate::session::value::{row_to_columns, TOO_LARGE};
 use crate::session::GraphSettings;
 use crate::snapshot::Snapshot;
@@ -502,6 +503,8 @@ struct Wanted {
 enum State {
     /// An earlier statement built it from the same source.
     Kept(Arc<BuiltGraph>),
+    /// An earlier one is kept, with the reason why its tables make no graph now.
+    Fails(Arc<BuiltGraph>),
     ToBuild {
         /// See [`BuildCost::copies`].
         copies: Vec<usize>,
@@ -590,8 +593,8 @@ pub(super) fn build(
         changed |= kept.is_err();
         let kept = match (cache, kept) {
             (Some(cache), Err(Some(older))) => {
-                let updated = update(db, &rtxn, *older, (&name, &def, &text), &source, graphs)?;
-                updated.map(|mut built| {
+                let next = update(db, &rtxn, *older, (&name, &def, &text), &source, graphs)?;
+                next.map(|mut built| {
                     if built.bytes > cache.cap() {
                         built.forget_ids();
                     }
@@ -602,14 +605,25 @@ pub(super) fn build(
             }
             (_, kept) => kept.ok(),
         };
+        let is_failed = |kept: &BuiltGraph| failed_for(kept, &source).is_some();
+        let kept = kept.filter(|kept| kept.source == source || is_failed(kept));
         let state = match kept {
             Some(kept) => {
-                for (table, units) in tables.into_iter().zip(&kept.cost.copies) {
+                let failed = failed_for(&kept, &source);
+                let copies = failed.map_or(&kept.cost.copies, |failed| &failed.copies);
+                for (table, units) in tables.into_iter().zip(copies) {
                     if paid.insert(table) && !graphs.charge_hit(*units) {
                         return Err(over_budget(&name, graphs));
                     }
                 }
-                State::Kept(kept)
+                match failed.map(|failed| failed.most) {
+                    None => State::Kept(kept),
+                    // Finding out what comes first, the error or the limit, takes all rows
+                    Some(most) if most > graphs.left() && all_rows == AllRows::Refuse => {
+                        return Ok(PropertyGraphs::new())
+                    }
+                    Some(_) => State::Fails(kept),
+                }
             }
             None if all_rows == AllRows::Refuse => return Ok(PropertyGraphs::new()),
             None => {
@@ -641,6 +655,7 @@ pub(super) fn build(
         };
         let largest_built_row = match &state {
             State::Kept(kept) => kept.cost.largest_built_row,
+            State::Fails(kept) => (kept.failed.as_ref()).map_or(0, |f| f.largest_built_row),
             State::ToBuild {
                 largest_built_row, ..
             } => *largest_built_row,
@@ -669,7 +684,7 @@ pub(super) fn build(
     let catalog = SnapshotCatalog::new(db, graphs, blocks)?;
     let built = wanted
         .into_iter()
-        .map(|graph| Ok((graph.id, graph.get(db, &catalog, graphs)?)))
+        .map(|graph| Ok((graph.id, graph.get(snapshot, &catalog, graphs)?)))
         .collect();
     if let (Some(cache), true) = (graphs.cache(), changed) {
         cache.keep_changes(db);
@@ -695,21 +710,33 @@ fn can_update(db: &HeedDB, older: &BuiltGraph, source: &GraphSource) -> bool {
         && tables.all(|((a, from), (b, to))| a == b && db.knows_changes(a, from, to))
 }
 
-/// The graph of `source` made from `older` and the rows that have changed since, or `None` if it has
-/// to be built from all rows. That also finds the error, if the new rows have one. The graph and its
-/// cost are the same either way, and nothing is charged here.
+/// Why the tables of `kept` make no graph as they are in `source`, if a statement found that out.
+fn failed_for<'a>(kept: &'a BuiltGraph, source: &GraphSource) -> Option<&'a Failed> {
+    kept.failed
+        .as_ref()
+        .filter(|failed| failed.source == *source)
+}
+
+/// What to keep for the graph of `source`, where the cache has `older`: that graph, made from `older`
+/// and the rows that have changed since, or `older` itself. It then has the error of the new rows as
+/// its [`BuiltGraph::failed`], or the statement has too few units left. `None` if the graph has to be
+/// built from all rows, which also finds any other error. A graph, its cost and the error are the
+/// same either way, and nothing is charged here.
 fn update(
     db: &Arc<HeedDB>,
     rtxn: &heed::RoTxn<'_>,
-    older: BuiltGraph,
+    mut older: BuiltGraph,
     (name, def, text): (&str, &PropertyGraphDef, &str),
     source: &GraphSource,
     graphs: &Arc<GraphRead>,
 ) -> Result<Option<BuiltGraph>> {
-    if !can_update(db, &older, source) || graphs.left() < older.cost.needed {
+    if !can_update(db, &older, source) {
         return Ok(None);
     }
-    let Some(mut parts) = older.parts else {
+    if failed_for(&older, source).is_some() || graphs.left() < older.cost.needed {
+        return Ok(Some(older));
+    }
+    let Some(parts) = &older.parts else {
         return Ok(None);
     };
     let versions = || older.source.tables.iter().zip(&source.tables);
@@ -725,7 +752,8 @@ fn update(
     let mut room = graphs.left().saturating_mul(ROW_BYTES_PER_UNIT);
     let mut blocks = Vec::with_capacity(source.tables.len());
     let mut edits = HashMap::new();
-    let tables = versions().zip(changes).zip(&mut parts.sizes);
+    let mut sizes = parts.sizes.clone();
+    let tables = versions().zip(changes).zip(&mut sizes);
     for ((((_, from), (table, to)), changes), sizes) in tables {
         let Some((block, edit)) = read_changes(db, rtxn, (table, from, to), &changes, |row| {
             room = room.checked_sub(row).ok_or(TooMuch)?;
@@ -744,7 +772,12 @@ fn update(
     }
     let rows = SnapshotCatalog::new(db, graphs, blocks)?;
     let (left, threads) = (graphs.left(), graphs.build_threads());
-    let built = graph_rows::update(
+    let (copies, largest_built_row) = costs_of(text, &sizes);
+    let graph_bytes = older.bytes - parts.heap_bytes();
+    let Some(parts) = older.parts.take() else {
+        return Ok(None);
+    };
+    let updated = graph_rows::update(
         def,
         &rows,
         &edits,
@@ -753,27 +786,55 @@ fn update(
         left,
         threads,
     );
-    let Some(built) = built.map_err(|Bug| build_bug(name))? else {
+    let (graph, elements) = match updated.map_err(|Bug| build_bug(name))? {
+        Updated::Built(built) => {
+            #[cfg(test)]
+            UPDATED.set(UPDATED.get() + 1);
+            let parts = Parts {
+                sizes,
+                elements: built.tables,
+            };
+            return Ok(Some(BuiltGraph {
+                bytes: built.graph.heap_bytes() + parts.heap_bytes(),
+                graph: built.graph,
+                source: source.clone(),
+                cost: BuildCost {
+                    copies,
+                    largest_built_row,
+                    units: built.units,
+                    needed: built.needed,
+                },
+                parts: Some(parts),
+                failed: None,
+            }));
+        }
+        Updated::TooLarge => return Ok(None),
+        Updated::Not(graph, elements) => (graph, elements),
+    };
+    let before = Before {
+        topology: graph.topology(),
+        tables: &elements,
+        edits: &edits,
+    };
+    let found = graph_errors::find(def, &rows, Some(&before), usize::MAX);
+    // After a Ctrl-C there is no error to find, and the next statement can use the graph
+    if found.is_none() && !interrupt::requested() {
         return Ok(None);
-    };
-    #[cfg(test)]
-    UPDATED.set(UPDATED.get() + 1);
-    let (copies, largest_built_row) = costs_of(text, &parts.sizes);
-    let parts = Parts {
-        elements: built.tables,
-        ..parts
-    };
-    Ok(Some(BuiltGraph {
-        bytes: built.graph.heap_bytes() + parts.heap_bytes(),
-        graph: built.graph,
+    }
+    let failed = found.map(|Found { error, most }| Failed {
         source: source.clone(),
-        cost: BuildCost {
-            copies,
-            largest_built_row,
-            units: built.units,
-            needed: built.needed,
-        },
+        error: error.to_string(),
+        most,
+        copies,
+        largest_built_row,
+    });
+    let parts = Parts { elements, ..parts };
+    Ok(Some(BuiltGraph {
+        bytes: graph_bytes + parts.heap_bytes(),
+        graph,
         parts: Some(parts),
+        failed,
+        ..older
     }))
 }
 
@@ -935,11 +996,12 @@ impl Wanted {
     /// here is kept for the statements that follow, if nothing but its source decides what it is.
     fn get(
         self,
-        db: &HeedDB,
+        snapshot: &Snapshot,
         catalog: &SnapshotCatalog,
-        graphs: &GraphRead,
+        graphs: &Arc<GraphRead>,
     ) -> Result<Arc<VmGraph>> {
         let name = &self.name;
+        let db = snapshot.db();
         let (copies, largest_built_row, sizes, keep) = match self.state {
             State::Kept(kept) => {
                 let cost = &kept.cost;
@@ -947,6 +1009,22 @@ impl Wanted {
                     return Err(over_budget(name, graphs));
                 }
                 return Ok(Arc::clone(&kept.graph));
+            }
+            State::Fails(kept) => {
+                if let Some(failed) = kept.failed.as_ref().filter(|f| f.most <= graphs.left()) {
+                    return Err(failed.error.clone().into());
+                }
+                // The end of the budget can come first, which the engine finds out
+                let rtxn = snapshot.txn();
+                let copy = |(table, _): &(String, _)| {
+                    let block = copy_table(db, &rtxn, table, |_| Ok(()))?;
+                    Ok((table.clone(), Arc::new(block)))
+                };
+                let blocks = self.source.tables.iter().map(copy);
+                let blocks = blocks.collect::<Result<Vec<_>>>()?;
+                drop(rtxn);
+                let catalog = SnapshotCatalog::new(db, graphs, blocks)?;
+                return Ok(build_with_engine(name, &self.def, &catalog, graphs)?.0);
             }
             State::ToBuild {
                 copies,
@@ -975,6 +1053,7 @@ impl Wanted {
                 },
                 bytes: graph.heap_bytes() + parts.as_ref().map_or(0, Parts::heap_bytes),
                 parts,
+                failed: None,
             };
             cache.insert_built(db.id(), name, Arc::new(built));
         }
@@ -1047,14 +1126,17 @@ fn build_one(
     graphs: &GraphRead,
 ) -> Result<(Arc<VmGraph>, usize, Option<Vec<Elements>>)> {
     // What this gives up on, the engine does from the start with the whole budget, so a build that
-    // fails can do up to twice the work of the budget. Which error a statement gets depends on
-    // what comes first in the order of the rows, the end of the budget or a bad row, and threads
-    // that stop early do not know that.
+    // fails can do up to twice the work of the budget. Which error a statement gets depends on what
+    // comes first in the order of the rows, the end of the budget or a bad row. Threads that stop
+    // early do not know that, and `find` gives an error only if the budget is enough for all rows
     let built = graph_rows::build(def, catalog, graphs.left(), graphs.build_threads());
     if let Some(built) = built.map_err(|Bug| build_bug(name))? {
         if graphs.charge_hit(built.units) {
             return Ok((built.graph, built.needed, Some(built.tables)));
         }
+    }
+    if let Some(found) = graph_errors::find(def, catalog, None, graphs.left()) {
+        return Err(found.error.to_string().into());
     }
     let (graph, needed) = build_with_engine(name, def, catalog, graphs)?;
     Ok((graph, needed, None))
@@ -1126,6 +1208,7 @@ fn build_with_engine(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::graph_errors::{FIND_NOTHING, FOUND};
     use crate::session::{render_query_text, Commands, DebugFlags, PqliteSession, RunOutcome};
     use crate::storage::{RowChange, PROPERTY_GRAPH_SCHEMA_VERSION};
     use partiql_parser::Parser;
@@ -2771,12 +2854,15 @@ mod tests {
         }
     }
 
-    /// Everything that a session keeps for the graph `g`, but not its memory, which depends on how
+    /// Everything that a session keeps for the graph `g` as its tables are, but not its memory, which depends on how
     /// the graph was made.
     fn kept(session: &PqliteSession) -> Option<String> {
         let mut text = None;
         let cache = session.graphs.graph_cache();
         cache.has_built(db(session).id(), "g", |built| {
+            if built.failed.is_some() {
+                return false;
+            }
             let parts = built.parts.as_ref().map(|parts| {
                 let elements: Vec<_> = parts.elements.iter().map(Elements::costs).collect();
                 format!("{:?} {elements:?}", parts.sizes)
@@ -2799,7 +2885,7 @@ mod tests {
     }
 
     /// Runs a query of `g` in the session and in a new one, which must agree on the result or the
-    /// error, and on all that they keep. Returns whether the session updated its graph.
+    /// error, and on all that they keep. The new one gets every error from the engine. Returns whether the session updated its graph.
     fn agrees_with_a_rebuild(session: &PqliteSession, after: &str) -> bool {
         let query = "SELECT * FROM (g MATCH (a)-[e]->(b)) AS m";
         let result = |session: &PqliteSession| match run(session, query) {
@@ -2810,8 +2896,16 @@ mod tests {
         let ours = result(session);
         let updated = UPDATED.get() > before;
         let new = another(session, 1);
+        FIND_NOTHING.set(true);
+        let theirs = result(&new);
+        FIND_NOTHING.set(false);
         // not `assert_eq`, whose message would be the graph
-        assert!(ours == result(&new), "{after}");
+        assert!(
+            ours == theirs,
+            "{after}: {:?} {:?}",
+            ours.err(),
+            theirs.err()
+        );
         assert!(kept(session) == kept(&new), "{after}");
         updated
     }
@@ -3098,6 +3192,122 @@ mod tests {
         }
     }
 
+    /// The graph stays while its tables make none, with the error, which comes from the changed rows.
+    /// The next change that makes the tables good again updates it.
+    #[test]
+    fn a_failed_query_keeps_the_graph() {
+        for (bad, good) in [
+            (
+                "INSERT INTO v << {'id': 3} >>",
+                "DELETE FROM v WHERE n IS MISSING",
+            ),
+            // the changed row comes first, and an unchanged one has the same key
+            (
+                "UPDATE v SET id = 4 WHERE id = 3",
+                "UPDATE v SET id = 3 WHERE n = 'v3'",
+            ),
+            (
+                "UPDATE v SET id = 3 WHERE id = 4",
+                "UPDATE v SET id = 4 WHERE n = 'v4'",
+            ),
+            (
+                "INSERT INTO v << {'id': 200}, {'id': 200} >>",
+                "DELETE FROM v WHERE id = 200",
+            ),
+            (
+                "INSERT INTO v << {'id': NULL} >>",
+                "DELETE FROM v WHERE id IS NULL",
+            ),
+            (
+                "INSERT INTO v << {'n': 1} >>",
+                "DELETE FROM v WHERE id IS MISSING",
+            ),
+            (
+                "UPDATE w SET k = NULL WHERE id = 3",
+                "UPDATE w SET k = 'k' WHERE id = 3",
+            ),
+            (
+                "INSERT INTO e << {'id': 3, 's': 1, 'd': 1} >>",
+                "DELETE FROM e WHERE n IS MISSING",
+            ),
+            (
+                "UPDATE e SET id = 4 WHERE id = 3",
+                "UPDATE e SET id = 3 WHERE s = 3",
+            ),
+            (
+                "INSERT INTO e << {'id': NULL, 's': 1, 'd': 1} >>",
+                "DELETE FROM e WHERE id IS NULL",
+            ),
+            (
+                "INSERT INTO e << {'id': 10, 's': 10, 'd': 1} >>",
+                "DELETE FROM e WHERE s = 10",
+            ),
+            (
+                "INSERT INTO e << {'id': 10, 's': 1} >>",
+                "DELETE FROM e WHERE id = 10",
+            ),
+            (
+                "UPDATE e SET d = [0] WHERE id = 3",
+                "UPDATE e SET d = 1 WHERE id = 3",
+            ),
+            (
+                "UPDATE e SET d = 30 WHERE id > 3 AND id < 7",
+                "UPDATE e SET d = 1 WHERE d = 30",
+            ),
+            (
+                "INSERT INTO f << {'id': 10, 's': 1, 'd': 1, 'k': 'j'} >>",
+                "DELETE FROM f WHERE id = 10",
+            ),
+            (
+                "INSERT INTO f << {'id': 10, 's': 1, 'd': NULL, 'k': 'j'} >>",
+                "DELETE FROM f WHERE id = 10",
+            ),
+            // unchanged edges without a vertex, one of them and all
+            (
+                "DELETE FROM v WHERE id = 3",
+                "INSERT INTO v << {'id': 3} >>",
+            ),
+            (
+                "DELETE FROM v WHERE id = 0",
+                "INSERT INTO v << {'id': 0} >>",
+            ),
+            (
+                "UPDATE v SET id = 30 WHERE id = 3",
+                "UPDATE v SET id = 3 WHERE id = 30",
+            ),
+            (
+                "UPDATE w SET k = 'z' WHERE id = 3",
+                "UPDATE w SET k = 'k' WHERE id = 3",
+            ),
+        ] {
+            let (_dir, session) = open_mixed();
+            run(&session, bad).unwrap();
+            let found = FOUND.get();
+            assert!(!agrees_with_a_rebuild(&session, bad), "{bad}");
+            assert_eq!(FOUND.get(), found + 1, "{bad}");
+            // Asking again finds nothing out again
+            let error = run(&session, MATCH_G).unwrap_err();
+            assert_eq!(FOUND.get(), found + 1, "{bad}");
+            // A statement can end its budget before the bad row
+            let limited = |budget| run(&with_budget(&another(&session, 1), budget), MATCH_G);
+            for budget in (20..1000).step_by(35) {
+                FIND_NOTHING.set(true);
+                let by_engine = limited(budget);
+                FIND_NOTHING.set(false);
+                assert_eq!(limited(budget), by_engine, "{budget} {bad}");
+                let mut small = with_budget(&session, budget);
+                small.graphs.cache = Arc::clone(&session.graphs.cache);
+                assert_eq!(run(&small, MATCH_G), by_engine, "{budget} {bad}");
+            }
+            assert_eq!(run(&session, MATCH_G), Err(error), "{bad}");
+            // A second bad change, and then none
+            run(&session, "INSERT INTO w << {'n': 'bad'} >>").unwrap();
+            assert!(!agrees_with_a_rebuild(&session, bad), "{bad}");
+            run_each(&session, &[good, "DELETE FROM w WHERE n = 'bad'"]);
+            assert!(agrees_with_a_rebuild(&session, good), "{good}");
+        }
+    }
+
     /// Another open database of the file writes, as another process does.
     #[test]
     fn a_write_of_another_connection_builds_the_graph_again() {
@@ -3345,7 +3555,7 @@ mod tests {
             (state >> 33) % n
         };
         let mut next = 1000u64;
-        let (mut updated, mut failed) = (0, 0);
+        let (mut updated, mut failed, mut recovered) = (0, 0, 0);
         for round in 0..400 {
             let mut batch = vec![];
             for _ in 0..1 + random(3) {
@@ -3398,10 +3608,11 @@ mod tests {
                         "DELETE FROM e WHERE d >= 1000 OR id < 9",
                     ],
                 );
-                assert!(!agrees_with_a_rebuild(&session, &after), "{after}");
+                recovered += usize::from(agrees_with_a_rebuild(&session, &after));
                 assert!(kept(&session).is_some(), "{after}");
             }
         }
         assert!(updated > 200 && failed > 5, "{updated} {failed}");
+        assert_eq!(recovered, failed);
     }
 }
