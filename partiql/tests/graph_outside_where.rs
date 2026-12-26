@@ -484,3 +484,54 @@ fn a_subquery_reads_no_outer_variable_for_one_without_a_payload() {
         );
     }
 }
+
+/// A graph match inside a clause of another one, with or without a subquery around it, reads its own
+/// variables before outer ones with the same name.
+#[test]
+fn a_graph_match_inside_another_reads_its_own_variables() {
+    for (query, expected) in [
+        (
+            "SELECT VALUE COUNT(*) FROM (g MATCH (a) -[e]->{1,2} () -[f WHERE EXISTS((g MATCH (e WHERE e.v = {})))]-> (b)) AS m",
+            "3",
+        ),
+        (
+            "SELECT VALUE COUNT(*) FROM (g MATCH (a) -[e]->{1,2} () -[f WHERE EXISTS(SELECT 1 FROM (g MATCH (e WHERE e.v = {})) AS t)]-> (b)) AS m",
+            "3",
+        ),
+        (
+            "SELECT VALUE COUNT(*) FROM (g MATCH (c), ANY (a) -[e WHERE EXISTS((g MATCH (c WHERE c.v = {})))]->+ (b)) AS m",
+            "24",
+        ),
+        (
+            "SELECT VALUE COUNT(*) FROM (g MATCH (a) WHERE EXISTS(SELECT 1 FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,2} (b WHERE b.v = {}) COLUMNS (ELEMENT_ID(b) AS i, COUNT(e.w) AS n)) AS t)) AS m",
+            "4",
+        ),
+        (
+            "SELECT VALUE COUNT(*) FROM GRAPH_TABLE (g MATCH (a) -[e]->{1,2} (b) WHERE EXISTS((g MATCH (e WHERE e.v = {}))) COLUMNS (a.id AS i)) AS t",
+            "5",
+        ),
+        (
+            "SELECT VALUE COUNT(*) FROM GRAPH_TABLE (g MATCH (a) -[e]-> (b) WHERE EXISTS(SELECT 1 FROM GRAPH_TABLE (g MATCH (e WHERE e.v = {}) COLUMNS (ELEMENT_ID(e) AS i)) AS t) COLUMNS (a.id AS i)) AS t",
+            "3",
+        ),
+    ] {
+        // The row has a node whose `v` is 1, and none whose `v` is 9.
+        for (v, expected) in [("1", expected), ("9", "0")] {
+            let query = query.replace("{}", v);
+            for strict in [false, true] {
+                let rows = run(&row(), &query, strict, LARGE).0;
+                assert_eq!(rows, Ok(vec![expected.to_string()]), "{query}");
+            }
+        }
+    }
+    // The graph before MATCH does not see the variables, and `e` is a list out there.
+    for test in [
+        "EXISTS((g MATCH (c WHERE CARDINALITY(e) = c.v)))",
+        "EXISTS((e MATCH (e)))",
+    ] {
+        let e = error(&format!(
+            "SELECT * FROM (g MATCH (a) -[e]->{{1,2}} () -[f WHERE {test}]-> (b)) AS m"
+        ));
+        assert!(e.contains("`e` is declared under a quantifier"), "{e}");
+    }
+}

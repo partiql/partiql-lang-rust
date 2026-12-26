@@ -62,7 +62,7 @@ impl GraphVariable {
 }
 
 /// The name of a graph variable as first declared, and the other ways the pattern spells it.
-pub type Spellings<'n> = (&'n SymbolPrimitive, &'n [SymbolPrimitive]);
+type Spellings<'n> = (&'n SymbolPrimitive, &'n [SymbolPrimitive]);
 
 /// How many elements a reference to an element variable stands for (§4.7.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,7 +347,7 @@ pub fn analyze_graph_match(
                         site,
                         nodes: vec![],
                         attribute_names: HashSet::new(),
-                        nested: 0,
+                        nested: Nested::default(),
                         outside: vec![],
                         unreadable: vec![],
                         errors: &mut errors,
@@ -366,18 +366,20 @@ pub fn analyze_graph_match(
                         references: &mut analysis.references,
                         nodes: vec![],
                         property_roots: HashSet::new(),
-                        nested: 0,
+                        nested: Nested::default(),
                     });
                 }
             }
-            let mut find = FindElementCall(None);
-            graph_match.pattern.visit(&mut find);
-            if let Some(func) = find.0 {
-                errors.push(element_call_outside_graph_table(func));
-            }
+            let mut find = FindElementCall::default();
             // Its variables are payloads, with no group bindings to aggregate.
             let mut aggregates = FindAggregate::default();
-            graph_match.pattern.visit(&mut aggregates);
+            for expr in collector.wheres.iter().filter_map(|site| site.expr) {
+                expr.visit(&mut find);
+                expr.visit(&mut aggregates);
+            }
+            if let Some(func) = find.found {
+                errors.push(element_call_outside_graph_table(func));
+            }
             if aggregates.found {
                 errors.push(AstTransformError::NotYetImplemented(
                     "aggregates in a WHERE clause of (g MATCH ...); write GRAPH_TABLE (g MATCH ... COLUMNS (...))".into(),
@@ -500,36 +502,90 @@ fn argument_kind(arg: &Expr) -> String {
     }
 }
 
-/// Finds the first graph element function or predicate in a tree.
-struct FindElementCall<'ast>(Option<&'ast ast::GraphElementFn>);
+/// The subqueries and other graph matches around the AST node that a walk of a WHERE or `COLUMNS`
+/// item is at. Names there have scopes of their own.
+#[derive(Default)]
+struct Nested {
+    /// How many subqueries. A name there may be one of its own, which only lowering can tell.
+    queries: u32,
+    /// The element and path variables of each graph match. The innermost declaration of a name is
+    /// the one it reads (§9.9 GR 4).
+    matches: Vec<(Vec<Declared>, Vec<GraphPathVariable>)>,
+}
+
+impl Nested {
+    fn is_empty(&self) -> bool {
+        self.queries == 0 && self.matches.is_empty()
+    }
+
+    /// Whether `name` reads a variable of a graph match in [`Self::matches`].
+    fn hides(&self, name: &SymbolPrimitive) -> bool {
+        self.matches.iter().any(|(vars, paths)| {
+            named(name, spellings(vars).chain(path_spellings(paths)))
+                .next()
+                .is_some()
+        })
+    }
+}
+
+/// The methods of a [`Visitor`] that keep its field `nested` up to date.
+macro_rules! track_nested {
+    () => {
+        fn enter_query(&mut self, _query: &'ast ast::Query) -> Traverse {
+            self.nested.queries += 1;
+            Traverse::Continue
+        }
+
+        fn exit_query(&mut self, _query: &'ast ast::Query) -> Traverse {
+            self.nested.queries -= 1;
+            Traverse::Continue
+        }
+
+        // Not as the match is entered: the graph before `MATCH` does not see the variables.
+        fn enter_graph_pattern(&mut self, pattern: &'ast ast::GraphPattern) -> Traverse {
+            let mut collector = Collector::default();
+            collector.pattern(pattern);
+            self.nested.matches.push((collector.vars, collector.paths));
+            Traverse::Continue
+        }
+
+        fn exit_graph_match(&mut self, _graph_match: &'ast ast::GraphMatch) -> Traverse {
+            self.nested.matches.pop();
+            Traverse::Continue
+        }
+    };
+}
+
+/// Finds the first graph element function or predicate outside any other graph match.
+#[derive(Default)]
+struct FindElementCall<'ast> {
+    nested: Nested,
+    found: Option<&'ast ast::GraphElementFn>,
+}
 
 impl<'ast> Visitor<'ast> for FindElementCall<'ast> {
+    track_nested!();
+
     fn enter_graph_element_call(&mut self, call: &'ast ast::GraphElementCall) -> Traverse {
-        self.0.get_or_insert(&call.func);
+        if self.nested.matches.is_empty() {
+            self.found.get_or_insert(&call.func);
+        }
         Traverse::Continue
     }
 }
 
-/// Finds an aggregate outside any subquery.
+/// Finds an aggregate outside any subquery and other graph match.
 #[derive(Default)]
 struct FindAggregate {
-    subqueries: u32,
+    nested: Nested,
     found: bool,
 }
 
 impl<'ast> Visitor<'ast> for FindAggregate {
-    fn enter_query(&mut self, _query: &'ast ast::Query) -> Traverse {
-        self.subqueries += 1;
-        Traverse::Continue
-    }
-
-    fn exit_query(&mut self, _query: &'ast ast::Query) -> Traverse {
-        self.subqueries -= 1;
-        Traverse::Continue
-    }
+    track_nested!();
 
     fn enter_call_agg(&mut self, _call_agg: &'ast ast::CallAgg) -> Traverse {
-        self.found |= self.subqueries == 0;
+        self.found |= self.nested.is_empty();
         Traverse::Continue
     }
 }
@@ -1220,9 +1276,7 @@ struct OutsideRefs<'s, 'a> {
     nodes: Vec<NodeId>,
     /// `VarRef`s that are attribute names in a path step (`b` in `a.b`), not variables.
     attribute_names: HashSet<NodeId>,
-    /// How many subqueries are around the current AST node. A name there may be one of its own,
-    /// which hides the variable, so it only tells that the WHERE may read the variable.
-    nested: u32,
+    nested: Nested,
     /// The variables found.
     outside: Vec<usize>,
     /// Those that a subquery may not read ([`GraphAnalysis::unreadable`]).
@@ -1231,15 +1285,7 @@ struct OutsideRefs<'s, 'a> {
 }
 
 impl<'ast> Visitor<'ast> for OutsideRefs<'_, '_> {
-    fn enter_query(&mut self, _query: &'ast ast::Query) -> Traverse {
-        self.nested += 1;
-        Traverse::Continue
-    }
-
-    fn exit_query(&mut self, _query: &'ast ast::Query) -> Traverse {
-        self.nested -= 1;
-        Traverse::Continue
-    }
+    track_nested!();
 
     fn enter_ast_node(&mut self, id: NodeId) -> Traverse {
         self.nodes.push(id);
@@ -1267,12 +1313,13 @@ impl<'ast> Visitor<'ast> for OutsideRefs<'_, '_> {
             .nodes
             .last()
             .is_some_and(|id| self.attribute_names.contains(id))
+            || self.nested.hides(&var_ref.name)
         {
             return Traverse::Continue;
         }
         let vars = &self.collector.vars;
         let found = || named(&var_ref.name, spellings(vars));
-        if self.nested == 0 && found().nth(1).is_some() {
+        if self.nested.queries == 0 && found().nth(1).is_some() {
             // Lowering the name reports that it is ambiguous.
             return Traverse::Continue;
         }
@@ -1288,7 +1335,7 @@ impl<'ast> Visitor<'ast> for OutsideRefs<'_, '_> {
             match error {
                 None if self.outside.contains(&variable) => {}
                 None => self.outside.push(variable),
-                Some(error) if self.nested == 0 => self.errors.push(invalid(error)),
+                Some(error) if self.nested.queries == 0 => self.errors.push(invalid(error)),
                 Some(_) if self.unreadable.iter().any(|(v, _)| *v == variable) => {}
                 Some(error) => self.unreadable.push((variable, error)),
             }
@@ -1317,9 +1364,7 @@ struct OwnRefs<'s, 'a> {
     nodes: Vec<NodeId>,
     /// `VarRef`s that are the root of a property reference.
     property_roots: HashSet<NodeId>,
-    /// How many subqueries and other graph matches are around the current AST node. Their names have
-    /// scopes of their own.
-    nested: u32,
+    nested: Nested,
 }
 
 impl<'ast> Visitor<'ast> for OwnRefs<'_, '_> {
@@ -1333,25 +1378,7 @@ impl<'ast> Visitor<'ast> for OwnRefs<'_, '_> {
         Traverse::Continue
     }
 
-    fn enter_query(&mut self, _query: &'ast ast::Query) -> Traverse {
-        self.nested += 1;
-        Traverse::Continue
-    }
-
-    fn exit_query(&mut self, _query: &'ast ast::Query) -> Traverse {
-        self.nested -= 1;
-        Traverse::Continue
-    }
-
-    fn enter_graph_match(&mut self, _graph_match: &'ast ast::GraphMatch) -> Traverse {
-        self.nested += 1;
-        Traverse::Continue
-    }
-
-    fn exit_graph_match(&mut self, _graph_match: &'ast ast::GraphMatch) -> Traverse {
-        self.nested -= 1;
-        Traverse::Continue
-    }
+    track_nested!();
 
     fn enter_path(&mut self, path: &'ast ast::Path) -> Traverse {
         self.property_roots.extend(property_root(path));
@@ -1362,7 +1389,7 @@ impl<'ast> Visitor<'ast> for OwnRefs<'_, '_> {
         let Some(&id) = self.nodes.last() else {
             return Traverse::Continue;
         };
-        if self.nested > 0 || !self.property_roots.contains(&id) {
+        if !self.nested.is_empty() || !self.property_roots.contains(&id) {
             return Traverse::Continue;
         }
         // Lowering a name that finds two variables is an error.
@@ -1403,7 +1430,7 @@ struct RefCheck<'s, 'a> {
     path_args: HashSet<NodeId>,
     /// `VarRef`s whose error a function call already reported.
     reported: HashSet<NodeId>,
-    subqueries: u32,
+    nested: Nested,
     /// The aggregates entered and not yet exited, outside subqueries: each with its node id and
     /// the group variables its argument references.
     aggregates: Vec<(Option<NodeId>, Vec<usize>)>,
@@ -1432,7 +1459,7 @@ impl<'s, 'a> RefCheck<'s, 'a> {
             element_args: HashMap::new(),
             path_args: HashSet::new(),
             reported: HashSet::new(),
-            subqueries: 0,
+            nested: Nested::default(),
             aggregates: vec![],
             outside: vec![],
         }
@@ -1512,7 +1539,10 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
         let Some(&id) = self.nodes.last() else {
             return Traverse::Continue;
         };
-        if self.attribute_names.contains(&id) || self.reported.contains(&id) {
+        if self.attribute_names.contains(&id)
+            || self.reported.contains(&id)
+            || self.nested.hides(&var_ref.name)
+        {
             return Traverse::Continue;
         }
         let all = spellings(self.vars).chain(path_spellings(self.paths));
@@ -1531,7 +1561,7 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
                 self.errors.push(invalid(format!(
                     "path variable `{name}` can only be used as the argument of PATH_LENGTH, such as `PATH_LENGTH({name})`"
                 )));
-            } else if self.subqueries > 0 {
+            } else if self.nested.queries > 0 {
                 self.errors.push(AstTransformError::NotYetImplemented(
                     "path variables in a subquery".into(),
                 ));
@@ -1551,7 +1581,7 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
             )));
             return Traverse::Continue;
         }
-        if self.subqueries > 0 {
+        if self.nested.queries > 0 {
             self.errors.push(AstTransformError::NotYetImplemented(
                 "element variables in a subquery".into(),
             ));
@@ -1611,6 +1641,10 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
     }
 
     fn enter_graph_element_call(&mut self, call: &'ast ast::GraphElementCall) -> Traverse {
+        // The analysis of the other graph match checks its calls.
+        if !self.nested.matches.is_empty() {
+            return Traverse::Continue;
+        }
         let func = call.func.name();
         // §6.10, §10.11: PATH_LENGTH takes a path variable.
         if call.func == ast::GraphElementFn::PathLength {
@@ -1679,18 +1713,10 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
         Traverse::Continue
     }
 
-    fn enter_query(&mut self, _query: &'ast ast::Query) -> Traverse {
-        self.subqueries += 1;
-        Traverse::Continue
-    }
-
-    fn exit_query(&mut self, _query: &'ast ast::Query) -> Traverse {
-        self.subqueries -= 1;
-        Traverse::Continue
-    }
+    track_nested!();
 
     fn enter_call_agg(&mut self, _call_agg: &'ast ast::CallAgg) -> Traverse {
-        if self.subqueries > 0 {
+        if !self.nested.is_empty() {
             return Traverse::Continue;
         }
         if !self.aggregates.is_empty() {
@@ -1704,7 +1730,7 @@ impl<'ast> Visitor<'ast> for RefCheck<'_, '_> {
     }
 
     fn exit_call_agg(&mut self, _call_agg: &'ast ast::CallAgg) -> Traverse {
-        if self.subqueries > 0 {
+        if !self.nested.is_empty() {
             return Traverse::Continue;
         }
         let Some((id, group)) = self.aggregates.pop() else {
