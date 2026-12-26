@@ -2603,7 +2603,8 @@ impl<'a> Lowerer<'a> {
             column_slots.insert(agg.name.clone(), lowered.accum);
         }
         if let (Some(name), Some(group_as)) = (&group_by.group_as_alias, &group_as) {
-            if keys.iter().any(|(key, _)| key.eq_ignore_ascii_case(name)) {
+            // The planner gives such a key another name, so only a plan from elsewhere has this
+            if keys.iter().any(|(key, _)| *key == name) {
                 return Err(EngineError::InvalidPlan(format!(
                     "GROUP AS {name} names a GROUP BY key too"
                 )));
