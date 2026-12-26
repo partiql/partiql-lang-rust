@@ -12,7 +12,9 @@
 //! The threads read the copies that the statement made of its tables in one read transaction, so
 //! all of them see one state of the tables. None of them uses the database.
 
+use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
+use std::iter::repeat;
 use std::ops::Range;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -24,8 +26,8 @@ use partiql_logical::{
     BindingsOp, EdgeEndDef, ElementTableDef, PathComponent, PropertyGraphDef, ValueExpr, VarRefType,
 };
 use partiql_value::{
-    BindingsName, DateTime, EdgeDirection, EdgeEnds, ElementIds, GEdgeId, GNodeId, TopologyBuilder,
-    Value,
+    BindingsName, DateTime, EdgeDirection, EdgeEnds, ElementIds, GEdgeId, GElemRef, GNodeId,
+    GraphTopology, TopologyBuilder, Value,
 };
 use partiql_vm::source::field_matches;
 use partiql_vm::value::{PayloadValue, VmGraph};
@@ -38,6 +40,7 @@ use crate::row_codec::{
     MAX_FIELDS_PER_ROW, MAX_NAME_LEN_BYTES, MAX_RECURSION_DEPTH, TAG_BAG, TAG_GRAPH, TAG_LIST,
     TAG_MISSING, TAG_TUPLE,
 };
+use crate::session::graph_edits::{Costs, Edits, Step};
 use crate::session::property_graph::row_units;
 use crate::session::value::{date_to_value, time_to_value, timestamp_to_value, VALUE_BYTES};
 
@@ -51,7 +54,7 @@ pub(super) struct Built {
     pub(super) graph: Arc<VmGraph>,
     pub(super) units: usize,
     pub(super) needed: usize,
-    /// Each vertex table and then each edge table, for [`extend`].
+    /// Each vertex table and then each edge table, for [`update`].
     pub(super) tables: Vec<Elements>,
 }
 
@@ -64,7 +67,9 @@ pub(crate) struct Elements {
     units: usize,
     /// The units that had to be left at the first of them.
     needed: usize,
-    /// Their ids, by their position in the table, once an [`extend`] has read them.
+    /// The units of each. `None` if they do not fit in there.
+    costs: Option<Costs>,
+    /// Their ids, by their position in the table, once an [`update`] has read them.
     ids: Option<IdSet>,
 }
 
@@ -74,15 +79,29 @@ impl Elements {
         self.count += part.ids.len();
         self.needed = self.needed.max(self.units + part.needed);
         self.units += part.units;
+        self.costs = (self.costs.take().zip(part.costs.as_ref()))
+            .and_then(|(mut costs, more)| costs.append(more).map(|()| costs));
     }
 
     pub(crate) fn forget_ids(&mut self) {
         self.ids = None;
     }
 
-    /// The memory that its ids take.
+    /// All that it knows but the ids.
+    #[cfg(test)]
+    pub(super) fn costs(&self) -> impl std::fmt::Debug + '_ {
+        (
+            self.count,
+            self.units,
+            self.needed,
+            self.costs.as_ref().map(Costs::all),
+        )
+    }
+
+    /// The memory that its ids and costs take.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.ids.as_ref().map_or(0, IdSet::heap_bytes)
+        let costs = self.costs.as_ref().map_or(0, Costs::heap_bytes);
+        costs + self.ids.as_ref().map_or(0, IdSet::heap_bytes)
     }
 }
 
@@ -119,6 +138,7 @@ type Column<'a> = &'a BindingsName<'static>;
 /// An element table that is a table, with only columns of it for keys and properties.
 struct Plain<'a> {
     def: &'a ElementTableDef,
+    name: String,
     rows: &'a RowBlock,
     key: Vec<Column<'a>>,
     /// The columns of the source and the destination key, in the order of the vertex table's
@@ -179,9 +199,11 @@ impl<'a> Plain<'a> {
         let properties = take(def.properties.len())?;
         let names = def.properties.iter().map(|name| Arc::from(name.as_str()));
         let properties = names.zip(properties).collect();
+        let name = canonical_name(table)?;
         Some(Plain {
             def,
-            rows: catalog.rows(&canonical_name(table)?)?,
+            rows: catalog.rows(&name)?,
+            name,
             key,
             ends,
             properties,
@@ -551,13 +573,16 @@ struct Part {
     units: usize,
     /// As [`Built::needed`], from the first of these rows.
     needed: usize,
+    /// As [`Elements::costs`].
+    costs: Option<Costs>,
 }
 
 /// The vertices of the graph, for the ends of an edge table.
 struct Vertices<'a, F> {
     /// The ids of the table's source and destination vertex tables.
     ends: &'a [ElementId],
-    /// The vertex with an id, which is of the first or the second of `ends`.
+    /// The vertex with an id, which is of the first or the second of `ends`, for the row at a
+    /// position.
     find: F,
 }
 
@@ -597,16 +622,20 @@ impl Plain<'_> {
     fn part(
         &self,
         rows: Range<usize>,
-        vertices: Option<&Vertices<'_, impl Fn(usize, &str) -> Option<GNodeId>>>,
+        vertices: Option<&Vertices<'_, impl Fn(usize, usize, &str) -> Option<GNodeId>>>,
         spend: &impl Fn(usize) -> bool,
     ) -> Option<Part> {
-        let mut part = Part::default();
+        let mut part = Part {
+            costs: Some(Costs::with_capacity(rows.len())),
+            ..Part::default()
+        };
         let mut names = Names::default();
         let mut attributes = vec![];
         let mut id = ElementId::new(&self.def.alias);
         let mut end_ids = vertices.map_or(vec![], |vertices| vertices.ends.to_vec());
         let mut spent = 0;
-        for row in self.rows.rows(rows) {
+        for (position, row) in rows.clone().zip(self.rows.rows(rows)) {
+            let before = part.units;
             part.units += read_units(row);
             let mut copied = read_row(row, &mut attributes)?.copied();
             let attributes = &attributes;
@@ -625,7 +654,7 @@ impl Plain<'_> {
                 let keys = ends.iter().map(|(key, _)| key).zip(&mut end_ids);
                 for (end, (node, (key, id))) in nodes.iter_mut().zip(keys).enumerate() {
                     let id = id_of_key(id, row, key.iter().map(|name| at(column(name))))?;
-                    *node = (vertices.find)(end, id)?;
+                    *node = (vertices.find)(position, end, id)?;
                     text += id.len();
                 }
                 let [from, to] = nodes;
@@ -666,10 +695,16 @@ impl Plain<'_> {
                     keep(Arc::clone(name), at, of_value);
                 }
             }
-            part.needed = part.needed.max(part.units + row_units(copied));
+            let needed = part.units + row_units(copied);
+            part.needed = part.needed.max(needed);
             let mut cost = ElementCost::new(text, left_out);
             cost.add_values(size.values, size.text);
             part.units += cost.units();
+            if let Some(costs) = &mut part.costs {
+                if costs.push(part.units - before, needed - before).is_none() {
+                    part.costs = None;
+                }
+            }
             // Before the values are made, so what the threads hold at once and have not taken
             // from the budget stays small, however large a row is
             if part.units - spent >= SHARED_UNITS {
@@ -770,29 +805,134 @@ fn build_with(
     })
 }
 
-/// The graph of `def` after rows were added at the end of its tables: `graph`, which [`build`] or
-/// this built before that with `tables`, and the rows of `added`, which has only the added rows of
-/// each table. It is the graph that [`build`] gives, and `None` where that is, for `left` and
-/// `threads` as there. The caller then builds the graph from all rows.
-pub(super) fn extend(
+/// The graph of `def` after changes to its tables: `graph`, which [`build`] or this built before
+/// them with `tables`. `edits` says for each table of `def`, by name, what became of the rows it had,
+/// and `rows` has the new rows: first the changed ones that are still there, in order, then the
+/// added ones. It is the graph that [`build`] gives, and `None` where that is, for `left` and
+/// `threads` as there, and for edits that do not fit. The caller then builds the graph from all rows.
+pub(super) fn update(
     def: &PropertyGraphDef,
-    added: &SnapshotCatalog,
+    rows: &SnapshotCatalog,
+    edits: &HashMap<String, Edits>,
     graph: Arc<VmGraph>,
     tables: Vec<Elements>,
     left: usize,
     threads: usize,
 ) -> Result<Option<Built>, Bug> {
     let workers = Workers::new(threads);
-    let built = extend_with(def, added, graph, tables, left, &workers);
+    let built = update_with(def, rows, edits, graph, tables, left, &workers);
     match workers.bug.into_inner() {
         true => Err(Bug),
         false => Ok(built),
     }
 }
 
-fn extend_with(
+/// The new elements of a table.
+struct Read {
+    /// Those of the changed rows that are still there.
+    changed: Vec<Part>,
+    /// Those of the added rows.
+    added: Vec<Part>,
+    /// The number of `added`.
+    more: usize,
+    /// Whether an element that was there is gone.
+    shifts: bool,
+    /// Whether a changed row has another key than before.
+    renames: bool,
+}
+
+impl Read {
+    /// The elements of `table`, whose `edits` leave `there` changed rows. `part` makes a part of
+    /// them, and `id_before` gives the id that the element at a position had.
+    fn new<'a>(
+        table: &Plain<'_>,
+        edits: &Edits,
+        count: usize,
+        workers: &Workers,
+        part: impl Fn(Range<usize>) -> Option<Part> + Sync,
+        id_before: impl Fn(usize) -> Option<&'a str>,
+    ) -> Option<Read> {
+        let there = edits.there().count();
+        let more = table.rows.len().checked_sub(there)?;
+        let changed = workers.in_parts(there, &part)?;
+        let added = workers.in_parts(more, |rows| part(there + rows.start..there + rows.end))?;
+        let mut before = edits.there().map(id_before);
+        let mut renames = false;
+        for id in changed.iter().flat_map(|part| part.ids.iter()) {
+            renames |= before.next().flatten().is_none_or(|before| before != id);
+        }
+        Some(Read {
+            shifts: there < edits.changed.len() || edits.end < count,
+            renames,
+            changed,
+            added,
+            more,
+        })
+    }
+
+    /// Whether the table's elements are the ones it had, with the same ids.
+    fn same_ids(&self) -> bool {
+        self.more == 0 && !self.shifts && !self.renames
+    }
+
+    /// The id and, for an edge table, the ends of each changed row that is still there.
+    fn changed(&self) -> impl Iterator<Item = (&str, Option<EdgeEnds>)> {
+        self.changed.iter().flat_map(|part| {
+            let ends = part.ends.iter().copied().map(Some);
+            part.ids.iter().zip(ends.chain(repeat(None)))
+        })
+    }
+}
+
+impl Elements {
+    /// Takes the units of the changed and the removed rows off. `None` if they are not known, or if
+    /// `edits` does not fit the table.
+    fn forget(&mut self, edits: &Edits) -> Option<()> {
+        drop(edits.steps(self.count)?);
+        let changed = edits.changed.iter().map(|(at, _)| *at);
+        for at in changed.chain(edits.end..self.count) {
+            let units = self.costs.as_ref()?.units(at)?;
+            self.units = self.units.checked_sub(units)?;
+        }
+        Some(())
+    }
+
+    /// Makes these the elements after `edits`, which [`Self::forget`] had, and `read`. `id_of`
+    /// gives the new id at a position in the table. `None` if two are the same, or if the units of
+    /// the elements do not fit where they are kept.
+    fn edit<'a>(
+        &mut self,
+        edits: &Edits,
+        read: &Read,
+        workers: &Workers,
+        id_of: impl Fn(u32) -> Option<&'a str> + Sync,
+    ) -> Option<()> {
+        let had = self.count;
+        if !edits.changed.is_empty() || edits.end < had {
+            let changed = read.changed.iter().map(|part| part.costs.as_ref());
+            let changed = changed.collect::<Option<Vec<_>>>()?;
+            let costs = self.costs.as_mut()?;
+            costs.edit(edits, changed.into_iter())?;
+            (self.units, self.needed) = costs.total()?;
+            self.count = edits.end - (edits.changed.len() - edits.there().count());
+        }
+        read.added.iter().for_each(|part| self.add(part));
+
+        if read.shifts || read.renames {
+            self.ids = None;
+        }
+        if read.more > 0 || read.renames {
+            let ids = self.ids.take();
+            self.ids = Some(workers.more_distinct_ids(ids, had, self.count, id_of)?);
+        }
+        Some(())
+    }
+}
+
+fn update_with(
     def: &PropertyGraphDef,
-    added: &SnapshotCatalog,
+    rows: &SnapshotCatalog,
+    edits: &HashMap<String, Edits>,
     graph: Arc<VmGraph>,
     mut tables: Vec<Elements>,
     left: usize,
@@ -800,110 +940,220 @@ fn extend_with(
 ) -> Option<Built> {
     let defs = def.vertex_tables.iter().chain(&def.edge_tables);
     let plain: Vec<Plain<'_>> = defs
-        .map(|table| Plain::new(table, added))
+        .map(|table| Plain::new(table, rows))
         .collect::<Option<_>>()?;
-    let vertex_tables = def.vertex_tables.len();
+    let edits = plain.iter().map(|table| edits.get(&table.name));
+    let edits: Vec<&Edits> = edits.collect::<Option<_>>()?;
     if plain.len() != tables.len() {
         return None;
     }
-    let old = Arc::clone(graph.topology());
-    let kept = VmGraph::into_payloads(graph);
-    let spent = AtomicUsize::new(cost(&tables).0);
-    let spend = |units| spent.fetch_add(units, Ordering::Relaxed) + units <= left;
-    let rows = |of: &[Plain<'_>]| of.iter().map(|table| table.rows.len()).sum::<usize>();
-    let (nodes, edges) = plain.split_at(vertex_tables);
-    let mut topology = TopologyBuilder::new();
-    topology.reserve(
-        old.node_count() + rows(nodes),
-        old.edge_count() + rows(edges),
-    );
-
-    let mut payloads = Vec::new();
-    // Where each vertex table starts in the old graph and in the new one
-    let mut starts: Vec<(usize, usize)> = Vec::with_capacity(vertex_tables);
-    // The position of the next element of the old graph
-    let mut next = 0;
-    for (table, elements) in nodes.iter().zip(&mut tables) {
-        let (had, start) = (elements.count, topology.node_count());
-        starts.push((next, start));
-        topology.table(&table.def.labels);
-        topology.nodes_of(&old, next..next + had).ok()?;
-        next += had;
-        let none = None::<&Vertices<'_, fn(usize, &str) -> Option<GNodeId>>>;
-        let parts = workers.in_parts(table.rows.len(), |rows| table.part(rows, none, &spend))?;
-        for part in parts {
-            topology.nodes(&part.ids).ok()?;
-            elements.add(&part);
-            payloads.push((next, part.payloads));
-        }
-        if elements.count > had {
-            let id_of = |at| topology.node_id(node_at(start, at)?);
-            let ids = elements.ids.take();
-            elements.ids = Some(workers.more_distinct_ids(ids, had, elements.count, id_of)?);
-        }
+    for (elements, edits) in tables.iter_mut().zip(&edits) {
+        elements.forget(edits)?;
     }
+    let spent = AtomicUsize::new(tables.iter().map(|table| table.units).sum());
+    let spend = |units| spent.fetch_add(units, Ordering::Relaxed) + units <= left;
 
-    // The new place of a node of the old graph, which is in the last table that starts before it
-    let moved = |node: GNodeId| {
-        let table = starts.partition_point(|(old, _)| *old <= node.index());
-        let (old, new) = starts.get(table.wrapping_sub(1)).copied()?;
-        node_at(new, u32::try_from(node.index() - old).ok()?)
-    };
-    let (vertices, edge_tables) = tables.split_at_mut(vertex_tables);
-    let mut next = 0;
-    for (table, elements) in edges.iter().zip(edge_tables) {
-        let (had, start) = (elements.count, topology.edge_count());
-        let end_ids = table.end_ids(def)?;
-        topology.table(&table.def.labels);
-        let nowhere = GNodeId::new(u32::MAX);
-        let place = |node| moved(node).unwrap_or(nowhere);
-        topology.edges_of(&old, next..next + had, place).ok()?;
-        next += had;
-        if table.rows.len() == 0 {
-            continue;
+    let old = Arc::clone(graph.topology());
+    let old_id = |elem| old.id(elem);
+    let (node_defs, edge_defs) = plain.split_at(def.vertex_tables.len());
+    let (node_edits, edge_edits) = edits.split_at(def.vertex_tables.len());
+    let (vertices, edge_tables) = tables.split_at_mut(def.vertex_tables.len());
+
+    let mut nodes: Vec<Read> = Vec::with_capacity(node_defs.len());
+    let mut places = Places::default();
+    let (mut next, mut start) = (0, 0);
+    for ((table, edits), elements) in node_defs.iter().zip(node_edits).zip(&*vertices) {
+        let none = None::<&Vertices<'_, fn(usize, usize, &str) -> Option<GNodeId>>>;
+        let part = |rows| table.part(rows, none, &spend);
+        let id_before = |at| old_id(GElemRef::Node(node_at(next, u32::try_from(at).ok()?)?));
+        let read = Read::new(table, edits, elements.count, workers, part, id_before)?;
+        places.starts.push((next, start));
+        next += elements.count;
+        let gone = edits.changed.len() - edits.there().count() + elements.count - edits.end;
+        start += elements.count - gone + read.more;
+        nodes.push(read);
+    }
+    let same_nodes = nodes.iter().all(Read::same_ids);
+
+    // The payloads that take the place of others, those that are gone, by their positions before,
+    // and those that are new, by the positions after that
+    let mut replaced: Vec<(usize, Option<PayloadValue>)> = Vec::new();
+    let mut gone: Vec<usize> = Vec::new();
+    let mut added: Vec<(usize, Vec<Option<PayloadValue>>)> = Vec::new();
+
+    let mut topology = TopologyBuilder::new();
+    if nodes.iter().any(|read| read.shifts || read.renames) {
+        places.moved = Some(Vec::with_capacity(old.node_count()));
+    }
+    let node_tables = node_defs.iter().zip(node_edits).zip(&mut *vertices);
+    for (((table, edits), elements), (at, read)) in node_tables.zip(nodes.iter_mut().enumerate()) {
+        let had = elements.count;
+        let (first, start) = *places.starts.get(at)?;
+        let mut lost = Vec::new();
+        if !same_nodes {
+            topology.table(&table.def.labels);
+            lost = places.add_nodes(&mut topology, &old, edits, read, (first, had))?;
         }
-        let ends = table.ends.as_ref()?;
-        for (_, of) in ends {
-            let vertices = vertices.get_mut(*of)?;
-            if vertices.ids.is_none() {
-                let (_, start) = *starts.get(*of)?;
-                let id_of = |at| topology.node_id(node_at(start, at)?);
-                vertices.ids = Some(workers.distinct_ids(vertices.count, id_of)?);
+        let id_of = |at| topology.node_id(node_at(start, at)?);
+        elements.edit(edits, read, workers, id_of)?;
+        // A new node can have the key of one that is gone. Without new keys there is none
+        if let (Some(moved), Some(ids)) = (&mut places.moved, &elements.ids) {
+            for at in lost {
+                let id = old_id(GElemRef::Node(node_at(0, u32::try_from(at).ok()?)?))?;
+                if let Some(node) = ids.find(id, id_of) {
+                    moved[at] = node_at(start, node)?;
+                }
             }
         }
-        let find = |end: usize, id: &str| {
-            let (_, of) = ends.get(end)?;
-            let (_, start) = *starts.get(*of)?;
-            let id_of = |at| topology.node_id(node_at(start, at)?);
-            node_at(start, vertices.get(*of)?.ids.as_ref()?.find(id, id_of)?)
+        read.payloads(edits, had, first, &mut replaced, &mut gone, &mut added);
+    }
+
+    let place = |node| places.of(node);
+    let node_id = |node: GNodeId| match same_nodes {
+        true => old_id(GElemRef::Node(node)),
+        false => topology.node_id(node),
+    };
+    let mut edges: Vec<Read> = Vec::with_capacity(edge_defs.len());
+    let mut same_ends = true;
+    let mut next = 0;
+    for ((table, edits), elements) in edge_defs.iter().zip(edge_edits).zip(&*edge_tables) {
+        let ends = table.ends.as_ref()?;
+        let end_ids = table.end_ids(def)?;
+        let there: Vec<usize> = edits.there().collect();
+        let edge_before = |at: usize| Some(GEdgeId::new(u32::try_from(next + at).ok()?));
+        let id_before = |at| old_id(GElemRef::Edge(edge_before(at)?));
+        // Whether a vertex was looked for in a table that has no ids at hand
+        let no_ids = AtomicBool::new(false);
+        let read = |vertices: &[Elements]| {
+            let find = |row: usize, end: usize, id: &str| {
+                // Most changed edges keep their ends
+                if let Some(at) = there.get(row) {
+                    let before = old.ends(edge_before(*at)?)?;
+                    let before = if end == 0 { before.from } else { before.to };
+                    let node = place(before);
+                    if node != NOWHERE && old_id(GElemRef::Node(before)) == Some(id) {
+                        return Some(node);
+                    }
+                }
+                let (_, of) = ends.get(end)?;
+                let (_, start) = *places.starts.get(*of)?;
+                let Some(ids) = &vertices.get(*of)?.ids else {
+                    no_ids.store(true, Ordering::Relaxed);
+                    return None;
+                };
+                node_at(start, ids.find(id, |at| node_id(node_at(start, at)?))?)
+            };
+            let find = Some(Vertices {
+                ends: &end_ids,
+                find,
+            });
+            let part = |rows| table.part(rows, find.as_ref(), &spend);
+            Read::new(table, edits, elements.count, workers, part, id_before)
         };
-        let ends = &end_ids;
-        let find = Some(Vertices { ends, find });
-        let part = |rows| table.part(rows, find.as_ref(), &spend);
-        let parts = workers.in_parts(table.rows.len(), part)?;
-        for part in parts {
-            topology.edges(&part.ids, &part.ends).ok()?;
-            elements.add(&part);
-            payloads.push((old.node_count() + next, part.payloads));
+        let before = spent.load(Ordering::Relaxed);
+        let mut found = match table.rows.len() > there.len() {
+            true => None,
+            false => read(vertices),
+        };
+        if found.is_none() {
+            if table.rows.len() == there.len() && !no_ids.load(Ordering::Relaxed) {
+                return None;
+            }
+            spent.store(before, Ordering::Relaxed);
+            for (_, of) in ends {
+                let elements = vertices.get_mut(*of)?;
+                if elements.ids.is_none() {
+                    let (_, start) = *places.starts.get(*of)?;
+                    let id_of = |at| node_id(node_at(start, at)?);
+                    elements.ids = Some(workers.distinct_ids(elements.count, id_of)?);
+                }
+            }
+            found = read(vertices);
+        }
+        let found = found?;
+        let ends_before = there.iter().map(|at| old.ends(edge_before(*at)?));
+        same_ends &= found.changed().map(|(_, ends)| ends).eq(ends_before);
+        next += elements.count;
+        edges.push(found);
+    }
+
+    let shared = same_nodes && same_ends && edges.iter().all(Read::same_ids);
+    if !shared && same_nodes {
+        let mut next = 0;
+        for (table, elements) in node_defs.iter().zip(&*vertices) {
+            topology.table(&table.def.labels);
+            topology.nodes_of(&old, next..next + elements.count).ok()?;
+            next += elements.count;
+        }
+    }
+    let mut first = 0;
+    for (((table, edits), elements), read) in (edge_defs.iter().zip(edge_edits))
+        .zip(edge_tables)
+        .zip(&mut edges)
+    {
+        let (had, start) = (elements.count, topology.edge_count());
+        if !shared {
+            topology.table(&table.def.labels);
+            let mut changed = read.changed();
+            for step in edits.steps(had)? {
+                match step {
+                    Step::Kept(rows) => {
+                        // An edge that names a node that is gone is an error
+                        let rows = first + rows.start..first + rows.end;
+                        topology.edges_of(&old, rows, place).ok()?;
+                    }
+                    Step::Changed(_) => {
+                        let (id, ends) = changed.next()?;
+                        let EdgeEnds {
+                            from,
+                            to,
+                            direction,
+                        } = ends?;
+                        topology.edge(id, from, to, direction).ok()?;
+                    }
+                    Step::Gone(_) => {}
+                }
+            }
+            for part in &read.added {
+                topology.edges(&part.ids, &part.ends).ok()?;
+            }
         }
         let id_of =
             |at| topology.edge_id(GEdgeId::new(u32::try_from(start).ok()?.checked_add(at)?));
-        let ids = elements.ids.take();
-        elements.ids = Some(workers.more_distinct_ids(ids, had, elements.count, id_of)?);
+        elements.edit(edits, read, workers, id_of)?;
+        let first_payload = old.node_count() + first;
+        read.payloads(
+            edits,
+            had,
+            first_payload,
+            &mut replaced,
+            &mut gone,
+            &mut added,
+        );
+        first += had;
     }
 
     let (units, needed) = cost(&tables);
     if units.max(needed) > left {
         return None;
     }
-    // Before the index is built, so there are never two
-    drop(old);
-    let topology = topology.build().ok()?;
+    drop(places);
+    let mut kept = VmGraph::into_payloads(graph);
+    let topology = match shared {
+        true => old,
+        false => {
+            // Before the index is built, so there are never two
+            drop(old);
+            topology.build().ok()?
+        }
+    };
     #[cfg(test)]
     if LOSE_A_PAYLOAD.get() {
-        payloads.pop();
+        gone.insert(0, 0);
     }
-    let built = kept.try_extended(topology, payloads);
+    let built = (kept.try_replace(replaced))
+        .and_then(|()| kept.try_remove(&gone))
+        .and_then(|()| kept.try_extended(topology, added));
     // The only error is a payload out of place, so it is a bug of this module
     let bug = |_| workers.bug.store(true, Ordering::Relaxed);
     Some(Built {
@@ -912,6 +1162,113 @@ fn extend_with(
         needed,
         tables,
     })
+}
+
+/// The places in a new graph of the nodes of the graph before it.
+#[derive(Default)]
+struct Places {
+    /// Where each vertex table starts in the graph before and in the new one.
+    starts: Vec<(usize, usize)>,
+    /// The place of each node. `None` if each is as far from the start of its table as before.
+    moved: Option<Vec<GNodeId>>,
+}
+
+impl Places {
+    /// The place of `node`, or [`NOWHERE`].
+    fn of(&self, node: GNodeId) -> GNodeId {
+        if let Some(moved) = &self.moved {
+            return moved.get(node.index()).copied().unwrap_or(NOWHERE);
+        }
+        // In the last table that starts before it
+        let table = self.starts.partition_point(|(old, _)| *old <= node.index());
+        let start = self.starts.get(table.wrapping_sub(1));
+        let place = start.and_then(|(old, new)| {
+            let at = u32::try_from(node.index() - old).ok()?;
+            node_at(*new, at)
+        });
+        place.unwrap_or(NOWHERE)
+    }
+
+    /// Adds to `topology` the nodes of a table that had `count` in `old`, from `first` on, after
+    /// `edits` and with the rows of `read`. Tables come in order. Returns the nodes of `old` that are gone or have another
+    /// id, if [`Self::moved`] is wanted: their place is [`NOWHERE`] so far.
+    fn add_nodes(
+        &mut self,
+        topology: &mut TopologyBuilder,
+        old: &GraphTopology,
+        edits: &Edits,
+        read: &Read,
+        (first, count): (usize, usize),
+    ) -> Option<Vec<usize>> {
+        let mut lost = Vec::new();
+        let mut changed = read.changed();
+        for step in edits.steps(count)? {
+            let to = topology.node_count();
+            match step {
+                Step::Kept(rows) => {
+                    let rows = first + rows.start..first + rows.end;
+                    if let Some(moved) = &mut self.moved {
+                        for at in 0..rows.len() {
+                            moved.push(node_at(to, u32::try_from(at).ok()?)?);
+                        }
+                    }
+                    topology.nodes_of(old, rows).ok()?;
+                }
+                Step::Changed(at) => {
+                    let (id, _) = changed.next()?;
+                    let node = topology.node(id).ok()?;
+                    let before = node_at(first, u32::try_from(at).ok()?)?;
+                    if let Some(moved) = &mut self.moved {
+                        if old.id(GElemRef::Node(before)) == Some(id) {
+                            moved.push(node);
+                        } else {
+                            lost.push(before.index());
+                            moved.push(NOWHERE);
+                        }
+                    }
+                }
+                Step::Gone(rows) => {
+                    if let Some(moved) = &mut self.moved {
+                        lost.extend(first + rows.start..first + rows.end);
+                        moved.resize(moved.len() + rows.len(), NOWHERE);
+                    }
+                }
+            }
+        }
+        for part in &read.added {
+            topology.nodes(&part.ids).ok()?;
+        }
+        Some(lost)
+    }
+}
+
+/// No node of a graph.
+const NOWHERE: GNodeId = GNodeId::new(u32::MAX);
+
+impl Read {
+    /// Moves the payloads out, where `first` is the position before of the table's first one. The
+    /// table had `count`.
+    fn payloads(
+        &mut self,
+        edits: &Edits,
+        count: usize,
+        first: usize,
+        replaced: &mut Vec<(usize, Option<PayloadValue>)>,
+        gone: &mut Vec<usize>,
+        added: &mut Vec<(usize, Vec<Option<PayloadValue>>)>,
+    ) {
+        let changed = self
+            .changed
+            .iter_mut()
+            .flat_map(|part| part.payloads.drain(..));
+        replaced.extend(edits.there().map(|at| first + at).zip(changed));
+        let changed = edits.changed.iter().filter(|(_, there)| !there);
+        gone.extend(changed.map(|(at, _)| first + at));
+        gone.extend(first + edits.end..first + count);
+        let end = first + count - gone.len();
+        let new = self.added.iter_mut();
+        added.extend(new.map(|part| (end, std::mem::take(&mut part.payloads))));
+    }
 }
 
 /// The node at `at` in the vertex table whose first node is at `start`.
@@ -942,14 +1299,17 @@ impl Graph<'_> {
     ) -> Option<()> {
         let spend = |units| self.spent.fetch_add(units, Ordering::Relaxed) + units <= self.left;
         let topology = &self.topology;
-        let find = |_, id: &str| find(topology, id);
+        let find = |_, _, id: &str| find(topology, id);
         let vertices = table.ends.is_some().then_some(Vertices { ends, find });
         let parts = self.workers.in_parts(table.rows.len(), |rows| {
             table.part(rows, vertices.as_ref(), &spend)
         })?;
 
         self.topology.table(&table.def.labels);
-        let mut elements = Elements::default();
+        let mut elements = Elements {
+            costs: Some(Costs::with_capacity(table.rows.len())),
+            ..Elements::default()
+        };
         for mut part in parts {
             match table.ends {
                 None => self.topology.nodes(&part.ids).ok()?,

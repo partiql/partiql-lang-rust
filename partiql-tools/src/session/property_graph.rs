@@ -37,14 +37,16 @@ use crate::catalog::{
     canonical_name, hash_to_entry_id, table_type, PropertyGraphs, RowBlock, SnapshotCatalog,
     OVER_BUDGET,
 };
+use crate::change_log::Changes;
 use crate::common;
-use crate::graph_cache::{BuildCost, BuiltGraph, GraphSource, Parts};
+use crate::graph_cache::{BuildCost, BuiltGraph, GraphSource, Parts, RowSizes};
 use crate::interrupt::INTERRUPTED;
 use crate::lexer::{PartiqlLexer, Token};
 use crate::row_codec::{
     serialize_name_row, take_array, take_byte, take_str, DeserializeError, GraphRead,
     MAX_CONTAINER_ELEMENTS, MAX_STRING_LEN, TAG_INTEGER, TAG_LIST, TAG_STRING, TAG_TUPLE,
 };
+use crate::session::graph_edits::Edits;
 use crate::session::graph_rows::{self, Bug, Elements};
 use crate::session::value::{row_to_columns, TOO_LARGE};
 use crate::session::GraphSettings;
@@ -506,7 +508,7 @@ enum State {
         /// See [`BuildCost::largest_built_row`].
         largest_built_row: usize,
         /// See [`Parts::sizes`].
-        sizes: Vec<(usize, usize)>,
+        sizes: Vec<RowSizes>,
         keep: bool,
     },
 }
@@ -567,6 +569,8 @@ pub(super) fn build(
     // The tables whose copy the statement has paid for. A kept graph pays without a copy.
     let mut paid: HashSet<String> = HashSet::new();
     let mut wanted = Vec::with_capacity(stored.len());
+    // Whether the cache keeps other graphs than before
+    let mut changed = false;
     for (id, name) in stored {
         let row = db
             .property_graph_row(&rtxn, &name)?
@@ -583,10 +587,11 @@ pub(super) fn build(
         };
         let cache = graphs.cache();
         let kept = cache.map_or(Err(None), |c| c.get_built(db.id(), &name, &source));
+        changed |= kept.is_err();
         let kept = match (cache, kept) {
             (Some(cache), Err(Some(older))) => {
-                let extended = extend(db, &rtxn, *older, (&name, &def, &text), &source, graphs)?;
-                extended.map(|mut built| {
+                let updated = update(db, &rtxn, *older, (&name, &def, &text), &source, graphs)?;
+                updated.map(|mut built| {
                     if built.bytes > cache.cap() {
                         built.forget_ids();
                     }
@@ -623,7 +628,7 @@ pub(super) fn build(
                             Arc::clone(blocks.entry(table).or_insert(Arc::new(block)))
                         }
                     };
-                    sizes.push((block.bytes(), block.largest_row().unwrap_or(0)));
+                    sizes.push(block.row_sizes().collect());
                 }
                 let (copies, largest_built_row) = costs_of(&text, &sizes);
                 State::ToBuild {
@@ -662,40 +667,38 @@ pub(super) fn build(
     drop(rtxn);
 
     let catalog = SnapshotCatalog::new(db, graphs, blocks)?;
-    wanted
+    let built = wanted
         .into_iter()
         .map(|graph| Ok((graph.id, graph.get(db, &catalog, graphs)?)))
-        .collect()
+        .collect();
+    if let (Some(cache), true) = (graphs.cache(), changed) {
+        cache.keep_changes(db);
+    }
+    built
 }
 
 /// [`BuildCost::copies`] and [`BuildCost::largest_built_row`] of a graph with the definition `text`
 /// over tables of `sizes`, see [`Parts::sizes`].
-fn costs_of(text: &str, sizes: &[(usize, usize)]) -> (Vec<usize>, usize) {
-    let copies = sizes.iter().map(|(bytes, _)| row_units(*bytes)).collect();
-    let largest_row = sizes.iter().map(|(_, largest)| *largest).max();
+fn costs_of(text: &str, sizes: &[RowSizes]) -> (Vec<usize>, usize) {
+    let copies = sizes.iter().map(|rows| row_units(rows.bytes())).collect();
+    let largest_row = sizes.iter().map(RowSizes::largest).max();
     (copies, built_bytes(text, largest_row.unwrap_or(0)))
 }
 
-/// Whether `older` can be extended to a graph of `source`: this process made every write between
-/// them, and each only added rows. No more rows may be new than were there, so that the kept graph is
-/// a good part of the new one.
-fn can_extend(db: &HeedDB, older: &BuiltGraph, source: &GraphSource) -> bool {
-    let tables = || older.source.tables.iter().zip(&source.tables);
-    let rows = |tables: &[(String, TableVersion)]| -> u64 {
-        tables.iter().map(|(_, version)| version.rows()).sum()
-    };
-    let (had, has) = (rows(&older.source.tables), rows(&source.tables));
+/// Whether [`update`] may make a graph of `source` from `older`: this process made every write
+/// between them, and noted what it did.
+fn can_update(db: &HeedDB, older: &BuiltGraph, source: &GraphSource) -> bool {
+    let mut tables = older.source.tables.iter().zip(&source.tables);
     older.parts.is_some()
         && older.source.definition == source.definition
         && older.source.tables.len() == source.tables.len()
-        && has.saturating_sub(had) <= had
-        && tables().all(|((a, from), (b, to))| a == b && db.only_appended(a, from, to))
+        && tables.all(|((a, from), (b, to))| a == b && db.knows_changes(a, from, to))
 }
 
-/// The graph of `source` made from `older` and the rows that were added since, or `None` if it has
+/// The graph of `source` made from `older` and the rows that have changed since, or `None` if it has
 /// to be built from all rows. That also finds the error, if the new rows have one. The graph and its
 /// cost are the same either way, and nothing is charged here.
-fn extend(
+fn update(
     db: &Arc<HeedDB>,
     rtxn: &heed::RoTxn<'_>,
     older: BuiltGraph,
@@ -703,44 +706,60 @@ fn extend(
     source: &GraphSource,
     graphs: &Arc<GraphRead>,
 ) -> Result<Option<BuiltGraph>> {
-    if !can_extend(db, &older, source) || graphs.left() < older.cost.needed {
+    if !can_update(db, &older, source) || graphs.left() < older.cost.needed {
         return Ok(None);
     }
     let Some(mut parts) = older.parts else {
         return Ok(None);
     };
-    let mut blocks = Vec::with_capacity(source.tables.len());
-    let mut room = graphs.left().saturating_mul(ROW_BYTES_PER_UNIT);
-    let versions = older.source.tables.iter().zip(&source.tables);
-    for (((_, from), (table, to)), (bytes, largest)) in versions.zip(&mut parts.sizes) {
-        let block = match from == to {
-            true => RowBlock::default(),
-            false => {
-                let copied = RowBlock::copy_after(db, rtxn, table, from.last_key(), |row| {
-                    room = room.checked_sub(row).ok_or(TooMuch)?;
-                    Ok::<_, TooMuch>(())
-                });
-                let Ok(block) = copied else {
-                    return Ok(None);
-                };
-                block
-            }
-        };
-        if to.rows().checked_sub(from.rows()) != u64::try_from(block.len()).ok() {
-            return Ok(None);
-        }
-        *bytes += block.bytes();
-        *largest = (*largest).max(block.largest_row().unwrap_or(0));
-        blocks.push((table.clone(), Arc::new(block)));
+    let versions = || older.source.tables.iter().zip(&source.tables);
+    let changes = versions().map(|((_, from), (table, to))| db.changes(table, from, to));
+    let Some(changes) = changes.collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    // Changed rows are found one by one, which takes longer than reading all rows in a row once they
+    // are about half of them. New rows and deleted ones have no such limit
+    let had: u64 = versions().map(|((_, from), _)| from.rows()).sum();
+    let changed = changes.iter().flat_map(|of_table| &of_table.changed);
+    if changed.filter(|row| !row.deleted).count() as u64 > had / 2 {
+        return Ok(None);
     }
-    let added = SnapshotCatalog::new(db, graphs, blocks)?;
+    let mut room = graphs.left().saturating_mul(ROW_BYTES_PER_UNIT);
+    let mut blocks = Vec::with_capacity(source.tables.len());
+    let mut edits = HashMap::new();
+    let tables = versions().zip(changes).zip(&mut parts.sizes);
+    for ((((_, from), (table, to)), changes), sizes) in tables {
+        let Some((block, edit)) = read_changes(db, rtxn, (table, from, to), &changes, |row| {
+            room = room.checked_sub(row).ok_or(TooMuch)?;
+            Ok(())
+        }) else {
+            return Ok(None);
+        };
+        for row in changes.changed.iter().chain(&changes.gone) {
+            if sizes.remove(row.old_bytes as usize).is_none() {
+                return Ok(None);
+            }
+        }
+        block.row_sizes().for_each(|size| sizes.add(size));
+        blocks.push((table.clone(), Arc::new(block)));
+        edits.insert(table.clone(), edit);
+    }
+    let rows = SnapshotCatalog::new(db, graphs, blocks)?;
     let (left, threads) = (graphs.left(), graphs.build_threads());
-    let built = graph_rows::extend(def, &added, older.graph, parts.elements, left, threads);
+    let built = graph_rows::update(
+        def,
+        &rows,
+        &edits,
+        older.graph,
+        parts.elements,
+        left,
+        threads,
+    );
     let Some(built) = built.map_err(|Bug| build_bug(name))? else {
         return Ok(None);
     };
     #[cfg(test)]
-    EXTENDED.set(EXTENDED.get() + 1);
+    UPDATED.set(UPDATED.get() + 1);
     let (copies, largest_built_row) = costs_of(text, &parts.sizes);
     let parts = Parts {
         elements: built.tables,
@@ -760,7 +779,42 @@ fn extend(
     }))
 }
 
-/// The rows to add cannot be read within the statement's budget.
+/// The rows of `table` in `rtxn`, which has its version `to`, that are not as in the version `from`,
+/// and what became of those of `from`. `None` if `changes` does not fit the table, or if `admit`,
+/// which gets the bytes of each row before it is copied, refuses one.
+fn read_changes(
+    db: &HeedDB,
+    rtxn: &heed::RoTxn<'_>,
+    (table, from, to): (&str, &TableVersion, &TableVersion),
+    changes: &Changes,
+    admit: impl FnMut(usize) -> std::result::Result<(), TooMuch>,
+) -> Option<(RowBlock, Edits)> {
+    let had = usize::try_from(from.rows()).ok()?;
+    let end = had.checked_sub(changes.gone.len())?;
+    if from == to {
+        let changed = vec![];
+        return Some((RowBlock::default(), Edits { changed, end }));
+    }
+    let keys = changes.changed.iter().map(|row| row.key);
+    let copied = RowBlock::copy_changes(db, rtxn, table, keys, changes.last, admit);
+    let (block, there) = copied.ok()?;
+    // Without the changed rows and the gone ones, all others are as they were
+    let same = end.checked_sub(there.len())?;
+    if u64::try_from(same + block.len()) != Ok(to.rows()) {
+        return None;
+    }
+    let positions = changes
+        .changed
+        .iter()
+        .map(|row| usize::try_from(row.position));
+    let changed = positions
+        .zip(there)
+        .map(|(at, there)| Some((at.ok()?, there)));
+    let changed = changed.collect::<Option<_>>()?;
+    Some((block, Edits { changed, end }))
+}
+
+/// The changed rows cannot be read, or not within the statement's budget.
 struct TooMuch;
 
 impl From<StorageError> for TooMuch {
@@ -772,8 +826,8 @@ impl From<StorageError> for TooMuch {
 
 #[cfg(test)]
 thread_local! {
-    /// How many graphs [`extend`] made on this thread.
-    static EXTENDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many graphs [`update`] made on this thread.
+    static UPDATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A property graph and what it was built from, for a caller that holds on to it. The cache does
@@ -798,7 +852,7 @@ pub enum GraphNow {
     Gone,
 }
 
-/// The property graph `name`: `held` or the kept one if it is still right or can be extended, or
+/// The property graph `name`: `held` or the kept one if it is still right or can be updated, or
 /// else built here if its tables have at most `max_rows` rows together. The graph is built as a
 /// statement builds it, and the cache keeps it if it can. The cache never keeps one that reads the clock, but
 /// `held` stays right until the date changes, since the date is all that a definition reads.
@@ -835,7 +889,7 @@ pub(super) fn now(
         if let Some(held) = held.filter(right) {
             return Ok(GraphNow::Ready(held.clone()));
         }
-        let at_hand = |built: &BuiltGraph| built.source == source || can_extend(db, built, &source);
+        let at_hand = |built: &BuiltGraph| built.source == source || can_update(db, built, &source);
         let all_rows = match rows > max_rows {
             true if !cache.has_built(db.id(), name, at_hand) => return Ok(GraphNow::Changed),
             true => AllRows::Refuse,
@@ -906,6 +960,7 @@ impl Wanted {
         // stored graphs in its rows charges depends on the rest of the statement
         let same_charge = graphs.stored_reads() == stored_reads;
         if let (Some(cache), true) = (graphs.cache(), keep && same_charge) {
+            let parts = elements.map(|elements| Parts { sizes, elements });
             let built = BuiltGraph {
                 graph: Arc::clone(&graph),
                 source: self.source,
@@ -915,8 +970,8 @@ impl Wanted {
                     units,
                     needed,
                 },
-                bytes: graph.heap_bytes(),
-                parts: elements.map(|elements| Parts { sizes, elements }),
+                bytes: graph.heap_bytes() + parts.as_ref().map_or(0, Parts::heap_bytes),
+                parts,
             };
             cache.insert_built(db.id(), name, Arc::new(built));
         }
@@ -981,7 +1036,7 @@ fn build_bug(name: &str) -> Box<dyn std::error::Error> {
 }
 
 /// Builds the property graph `name`. Also returns the units that had to be left at the start, and
-/// the elements of each table if [`graph_rows::extend`] can add to them.
+/// the elements of each table if [`graph_rows::update`] can change them.
 fn build_one(
     name: &str,
     def: &PropertyGraphDef,
@@ -1069,7 +1124,7 @@ fn build_with_engine(
 mod tests {
     use super::*;
     use crate::session::{render_query_text, Commands, DebugFlags, PqliteSession, RunOutcome};
-    use crate::storage::PROPERTY_GRAPH_SCHEMA_VERSION;
+    use crate::storage::{RowChange, PROPERTY_GRAPH_SCHEMA_VERSION};
     use partiql_parser::Parser;
     use partiql_value::{DateTime, GElemRef};
     use std::collections::BTreeMap;
@@ -2719,17 +2774,21 @@ mod tests {
         let mut text = None;
         let cache = session.graphs.graph_cache();
         cache.has_built(db(session).id(), "g", |built| {
-            let sizes = built.parts.as_ref().map(|parts| &parts.sizes);
+            let parts = built.parts.as_ref().map(|parts| {
+                let elements: Vec<_> = parts.elements.iter().map(Elements::costs).collect();
+                format!("{:?} {elements:?}", parts.sizes)
+            });
             let cost = &built.cost;
             let graph = shown(&built.graph, cost.units, cost.needed);
             let index = format!("{:?}", built.graph.topology().index());
-            text = Some(format!("{graph:?} {index} {cost:?} {sizes:?}"));
+            text = Some(format!("{graph:?} {index} {cost:?} {parts:?}"));
             true
         });
         text
     }
 
-    /// A session of the same open database that has built nothing.
+    /// A session that has built nothing, with a new open database of the same file. So it shares
+    /// neither the kept graphs nor the noted changes.
     fn another(session: &PqliteSession, threads: usize) -> PqliteSession {
         let path = db(session).path().to_path_buf();
         let session = PqliteSession::open(&path, DebugFlags::default()).unwrap();
@@ -2737,21 +2796,21 @@ mod tests {
     }
 
     /// Runs a query of `g` in the session and in a new one, which must agree on the result or the
-    /// error, and on all that they keep. Returns whether the session extended its graph.
+    /// error, and on all that they keep. Returns whether the session updated its graph.
     fn agrees_with_a_rebuild(session: &PqliteSession, after: &str) -> bool {
         let query = "SELECT * FROM (g MATCH (a)-[e]->(b)) AS m";
         let result = |session: &PqliteSession| match run(session, query) {
             Ok(_) => Ok(rows(session, query)),
             Err(e) => Err(e),
         };
-        let before = EXTENDED.get();
+        let before = UPDATED.get();
         let ours = result(session);
-        let extended = EXTENDED.get() > before;
+        let updated = UPDATED.get() > before;
         let new = another(session, 1);
         // not `assert_eq`, whose message would be the graph
         assert!(ours == result(&new), "{after}");
         assert!(kept(session) == kept(&new), "{after}");
-        extended
+        updated
     }
 
     /// Vertices of two tables, one with keys of two columns, and edges within and between them.
@@ -2788,7 +2847,7 @@ mod tests {
     }
 
     #[test]
-    fn inserts_extend_the_graph() {
+    fn inserts_update_the_graph() {
         let (_dir, session) = open_mixed();
         for statement in [
             "INSERT INTO v << {'id': 10, 'n': 'new'} >>",
@@ -2814,6 +2873,169 @@ mod tests {
         assert!(agrees_with_a_rebuild(&session, "three inserts"));
     }
 
+    #[test]
+    fn updates_and_deletes_update_the_graph() {
+        let long = format!("UPDATE v SET n = '{}' WHERE id = 1", "long".repeat(500));
+        for statements in [
+            // properties only, of vertices and of edges
+            &["UPDATE v SET n = 'new' WHERE id = 1"][..],
+            &["UPDATE v SET n = 'new', other = [1, 2]"],
+            &["UPDATE e SET n = id, more = 'more'"],
+            // the largest row grows, and shrinks again
+            &[&long, "UPDATE v SET n = 1 WHERE id = 1"],
+            // one row is changed twice, and one changed and then deleted
+            &[
+                "UPDATE v SET n = 2 WHERE id = 1",
+                "UPDATE v SET n = 3 WHERE id < 3",
+            ],
+            &[
+                "UPDATE e SET n = 2 WHERE id < 3",
+                "DELETE FROM e WHERE id = 1",
+            ],
+            // edge ends
+            &["UPDATE e SET d = 5 WHERE id = 2"],
+            &["UPDATE e SET s = d, d = s"],
+            &["UPDATE f SET s = 7, d = 7 WHERE id > 2 AND id < 5"],
+            // edge keys
+            &["UPDATE e SET id = id + 100"],
+            &["UPDATE e SET id = 8 - id"],
+            &["UPDATE f SET id = 'text' WHERE id = 3"],
+            // vertex keys: of a vertex with no edge, and of two that change places
+            &[
+                "DELETE FROM f WHERE d = 3",
+                "UPDATE w SET id = 30 WHERE id = 3",
+            ],
+            &["UPDATE v SET id = 8 - id"],
+            &[
+                "UPDATE v SET id = 30 WHERE id = 3",
+                "UPDATE e SET s = 30 WHERE s = 3",
+            ],
+            // rows go from the start, the middle and the end
+            &["DELETE FROM e WHERE id = 0"],
+            &["DELETE FROM e WHERE id = 4 OR id = 6 OR id = 8"],
+            &["DELETE FROM e"],
+            &[
+                "DELETE FROM e WHERE s = 4 OR d = 4",
+                "DELETE FROM v WHERE id = 4",
+            ],
+            &["DELETE FROM f WHERE d >= 7", "DELETE FROM w WHERE id >= 7"],
+            &["DELETE FROM e", "DELETE FROM f", "DELETE FROM v"],
+            // a new row has the key of one that is gone, with edges that name it
+            &[
+                "DELETE FROM v WHERE id = 3",
+                "INSERT INTO v << {'n': 'new', 'id': 3} >>",
+            ],
+            &[
+                "DELETE FROM v WHERE id = 8",
+                "INSERT INTO v << {'n': 'new', 'id': 8} >>",
+            ],
+            // many more rows than there were
+            &["INSERT INTO v SELECT VALUE {'id': r.id * 10 + 50 + s.id} FROM v AS r, w AS s"],
+            // rows come and go before the graph is read again
+            &[
+                "INSERT INTO v << {'id': 100} >>",
+                "DELETE FROM v WHERE id = 100",
+            ],
+            &[
+                "INSERT INTO v << {'id': 100}, {'id': 101} >>",
+                "UPDATE v SET n = 'new' WHERE id > 6",
+                "DELETE FROM v WHERE id = 100",
+                "INSERT INTO e << {'id': 100, 's': 101, 'd': 1} >>",
+                "UPDATE e SET d = 101 WHERE id > 7",
+            ],
+            &[
+                "DELETE FROM e WHERE id > 5",
+                "INSERT INTO e << {'id': 80, 's': 1, 'd': 1} >>",
+                "UPDATE e SET n = 'new' WHERE id > 4",
+                "DELETE FROM e WHERE id = 80",
+                "INSERT INTO e << {'id': 81, 's': 1, 'd': 1}, {'id': 82, 's': 1, 'd': 2} >>",
+            ],
+        ] {
+            let (_dir, session) = open_mixed();
+            run_each(&session, statements);
+            let after = statements.join("; ");
+            assert!(agrees_with_a_rebuild(&session, &after), "{after}");
+            assert!(kept(&session).is_some(), "{after}");
+            // What an update leaves behind is good for the next one
+            run_each(
+                &session,
+                &[
+                    "INSERT INTO v << {'id': 200} >>",
+                    "INSERT INTO w << {'id': 200, 'k': 'k'} >>",
+                    "INSERT INTO e << {'id': 200, 's': 200, 'd': 200} >>",
+                    "INSERT INTO f << {'id': 200, 's': 200, 'd': 200, 'k': 'k'} >>",
+                    "UPDATE v SET n = 'last' WHERE id < 50",
+                    "DELETE FROM e WHERE id = 7",
+                ],
+            );
+            assert!(agrees_with_a_rebuild(&session, &after), "{after}, again");
+        }
+        let (_dir, session) = open_mixed();
+        let all = ["e", "f", "v", "w"].map(|table| format!("DELETE FROM {table}"));
+        run_each(&session, &all.each_ref().map(String::as_str));
+        assert!(agrees_with_a_rebuild(&session, "no rows are left"));
+    }
+
+    /// A statement that fails or that a Ctrl-C stops changes nothing, and the next one is followed.
+    #[test]
+    fn a_failed_change_is_not_followed() {
+        let (_dir, session) = open_mixed();
+        let version = || {
+            let rtxn = db(&session).read_txn().unwrap();
+            db(&session).table_version(&rtxn, "v").unwrap()
+        };
+        let stops = |i: usize, _: &[u8], _: &mut Vec<u8>| match i {
+            0 => Ok(RowChange::Delete),
+            _ => Err(StorageError::CannotChange("stopped".to_string())),
+        };
+        let stopped = db(&session).change_rows("v", &version(), vec![0, 1], 0, stops);
+        assert!(stopped.is_err());
+        assert_eq!(db(&session).log_bytes(), 0);
+        assert!(!agrees_with_a_rebuild(&session, "a write that rolled back"));
+        assert_eq!(lookups(&session).1, 1);
+        run(&session, "UPDATE v SET n = 5 WHERE id = 5").unwrap();
+        assert!(agrees_with_a_rebuild(&session, "a write after it"));
+    }
+
+    /// The changes count against the cache's cap, and they go when no graph needs them.
+    #[test]
+    fn changes_are_kept_for_the_kept_graphs() {
+        let (_dir, session) = open_mixed();
+        let cache = session.graphs.graph_cache();
+        let of_graph = cache.bytes();
+        run(&session, "UPDATE v SET n = 5 WHERE id > 5").unwrap();
+        let changes = db(&session).log_bytes();
+        assert!(changes > 0);
+        assert_eq!(cache.bytes(), of_graph + changes);
+        assert!(agrees_with_a_rebuild(&session, "an update"));
+        assert_eq!(db(&session).log_bytes(), 0);
+        // No graph reads the table, and then there is no graph
+        run_each(
+            &session,
+            &["CREATE TABLE z", "INSERT INTO z << 1 >>", "DELETE FROM z"],
+        );
+        assert_eq!(db(&session).log_bytes(), 0);
+        run_each(
+            &session,
+            &[
+                "DROP PROPERTY GRAPH g RESTRICT",
+                "UPDATE v SET n = 6 WHERE id > 5",
+            ],
+        );
+        assert_eq!((db(&session).log_bytes(), cache.bytes()), (0, 0));
+
+        // A cache with room for the graph and not for the changes keeps the graph
+        run(&session, CREATE_MIXED).unwrap();
+        let small = PqliteSession::open(db(&session).path(), DebugFlags::default()).unwrap();
+        let settings = GraphSettings::default().with_graph_cache_bytes(of_graph + 10);
+        let small = small.with_graph_settings(settings);
+        assert!(run(&small, MATCH_G).is_ok());
+        run(&small, "UPDATE v SET n = 7 WHERE id > 5").unwrap();
+        assert_eq!(db(&small).log_bytes(), 0);
+        assert_eq!(small.graphs.graph_cache().len(), 1);
+        assert!(!agrees_with_a_rebuild(&small, "a change without a record"));
+    }
+
     /// These build the graph from all rows, or give the error that doing so gives.
     #[test]
     fn other_changes_build_the_graph_again() {
@@ -2830,23 +3052,37 @@ mod tests {
             (&["INSERT INTO v << {'n': 1} >>"], false),
             (&["INSERT INTO v << 1 >>"], false),
             (&["INSERT INTO v << {'id': 200}, {'id': 200} >>"], false),
+            // vertices that edges still name, by a DELETE and by an UPDATE of the key
+            (&["DELETE FROM v WHERE id = 3"], false),
+            (&["DELETE FROM w WHERE id = 8"], false),
+            (&["UPDATE v SET id = 30 WHERE id = 3"], false),
+            (&["UPDATE w SET k = 'z' WHERE id = 3"], false),
+            (&["UPDATE v SET id = 4 WHERE id = 3"], false),
+            (&["UPDATE e SET id = 4 WHERE id = 3"], false),
+            (&["UPDATE e SET d = 30 WHERE id = 3"], false),
+            (&["UPDATE e SET d = NULL WHERE id = 3"], false),
+            (&["UPDATE v SET id = NULL WHERE id = 3"], false),
             // a key of another type
             (&["INSERT INTO v << {'id': 1.5} >>"], true),
-            (&["UPDATE v SET n = 2 WHERE id = 1"], true),
-            (&[add, "UPDATE v SET n = 2 WHERE id = 1"], true),
-            (&["UPDATE v SET n = 2 WHERE id = 1", add], true),
-            (&["DELETE FROM e WHERE id = 1", add], true),
-            // the new row gets the key of the deleted one, and as many rows are there
+            (&["UPDATE e SET id = 1.5 WHERE id = 3"], true),
+            // more rows change than the log has
             (
                 &[
-                    "DELETE FROM e WHERE id = 8",
-                    "INSERT INTO e << {'id': 80, 's': 1, 'd': 1} >>",
+                    "INSERT INTO w SELECT VALUE {'id': r.id + 10 * s.id + 10, 'k': 'k'} \
+                     FROM v AS r, v AS s",
+                    "UPDATE w SET n = 1",
+                    "UPDATE w SET n = 2",
                 ],
                 true,
             ),
-            // more rows than there were
+            // more than half of the rows
             (
-                &["INSERT INTO v SELECT VALUE {'id': r.id * 10 + 50 + s.id} FROM v AS r, w AS s"],
+                &[
+                    "UPDATE v SET n = 1",
+                    "UPDATE w SET n = 1",
+                    "UPDATE e SET n = 1",
+                    "UPDATE f SET n = 1",
+                ],
                 true,
             ),
             (&["DROP PROPERTY GRAPH g RESTRICT", CREATE_MIXED, add], true),
@@ -2880,7 +3116,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_committed_insert_extends_the_graph() {
+    fn only_a_committed_insert_updates_the_graph() {
         let (_dir, session) = open_mixed();
         let row = row_of(vec![("id", 30)]);
         let mut writer = db(&session).open_table_for_append("v").unwrap();
@@ -2894,7 +3130,7 @@ mod tests {
 
     /// Two graphs that read one table, each kept at its own version of it.
     #[test]
-    fn graphs_at_two_versions_are_both_extended() {
+    fn graphs_at_two_versions_are_both_updated() {
         let (_dir, session) = open_mixed();
         run(
             &session,
@@ -2909,10 +3145,25 @@ mod tests {
         add(40);
         assert!(agrees_with_a_rebuild(&session, "40"));
         add(41);
-        let before = EXTENDED.get();
+        let before = UPDATED.get();
         assert_eq!(rows(&session, of_h), "<< 11 >>");
-        assert_eq!(EXTENDED.get(), before + 1);
+        assert_eq!(UPDATED.get(), before + 1);
         assert!(agrees_with_a_rebuild(&session, "41"));
+        // `g` follows four writes and `h` none, and then `h` follows all of them
+        for statement in [
+            "UPDATE v SET n = 'new' WHERE id = 2",
+            "DELETE FROM v WHERE id >= 40",
+            "INSERT INTO v << {'id': 42} >>",
+            "UPDATE v SET n = 'newer' WHERE id = 42",
+        ] {
+            run(&session, statement).unwrap();
+            assert!(agrees_with_a_rebuild(&session, statement), "{statement}");
+        }
+        let before = UPDATED.get();
+        assert_eq!(rows(&session, of_h), "<< 10 >>");
+        assert_eq!(UPDATED.get(), before + 1);
+        // Both have what they need, so nothing is left to keep
+        assert_eq!(db(&session).log_bytes(), 0);
     }
 
     /// A reader keeps the graph that it has.
@@ -2930,24 +3181,33 @@ mod tests {
         let new = held();
         assert!(shown(&old, 0, 0) == before);
         assert_eq!(new.topology().node_count(), old.topology().node_count() + 2);
-        assert!(!agrees_with_a_rebuild(&session, "the page extended it"));
-        run(&session, "DELETE FROM v WHERE id = 50").unwrap();
+        assert!(!agrees_with_a_rebuild(&session, "the page updated it"));
+        // Only a property changes, so both graphs have one topology
+        run(&session, "UPDATE v SET n = 'new' WHERE id = 50").unwrap();
+        let before = shown(&new, 0, 0);
+        let newer = held();
+        assert!(shown(&new, 0, 0) == before);
+        assert!(shown(&newer, 0, 0) != before);
+        assert!(Arc::ptr_eq(newer.topology(), new.topology()));
         let changed = || {
             let now = session.property_graph("g", 0, None).unwrap();
             assert!(matches!(now, GraphNow::Changed));
         };
-        changed();
         // Only a build from all rows has the error for a row that does not fit
         let kept = run(&session, MATCH_G);
         run(&session, "INSERT INTO v << {'id': 1.5} >>").unwrap();
         changed();
         run(&session, "DELETE FROM v WHERE id = 1.5").unwrap();
         assert_eq!(run(&session, MATCH_G), kept);
+        // A write that no one noted
+        let other = another(&session, 1);
+        run(&other, "DELETE FROM v WHERE id = 50").unwrap();
+        changed();
     }
 
-    /// A graph that fits the cache only without the ids for the next extension is kept without them.
+    /// A graph that fits the cache only without the ids for the next update is kept without them.
     #[test]
-    fn an_extended_graph_is_kept_without_its_ids_if_they_do_not_fit() {
+    fn an_updated_graph_is_kept_without_its_ids_if_they_do_not_fit() {
         let (_dir, session) = open_mixed();
         let bytes_of = |session: &PqliteSession| {
             let mut bytes = None;
@@ -2963,9 +3223,9 @@ mod tests {
                 .with_graph_settings(GraphSettings::default().with_graph_cache_bytes(cap));
             run(&small, MATCH_G).unwrap();
             run(&small, "INSERT INTO v << {'id': 70} >>").unwrap();
-            let before = EXTENDED.get();
+            let before = UPDATED.get();
             run(&small, MATCH_G).unwrap();
-            assert_eq!(EXTENDED.get(), before + 1);
+            assert_eq!(UPDATED.get(), before + 1);
             let bytes = bytes_of(&small);
             run(&small, "DELETE FROM v WHERE id = 70").unwrap();
             bytes
@@ -2977,9 +3237,9 @@ mod tests {
         assert_eq!(kept_in(without - 1), None);
     }
 
-    /// A budget that a rebuild fails at fails an extended graph too, with the same error.
+    /// A budget that a rebuild fails at fails an updated graph too, with the same error.
     #[test]
-    fn an_extended_graph_needs_the_budget_of_a_rebuild() {
+    fn an_updated_graph_needs_the_budget_of_a_rebuild() {
         let (_dir, session) = open_mixed();
         let all = with_budget(&session, 1_000_000);
         let mut least = 0;
@@ -2991,25 +3251,26 @@ mod tests {
                 least = cost.copies.iter().sum::<usize>() + cost.needed.max(cost.units);
                 true
             });
-        let before = EXTENDED.get();
-        for budget in least - 5..least + 40 {
-            let (_dir, session) = open_mixed();
-            let small = with_budget(&session, budget);
-            let first = run(&small, MATCH_G);
-            assert_eq!(first.is_ok(), budget >= least, "{budget}");
-            run(
-                &session,
-                "INSERT INTO v << {'id': 60, 'n': 'twenty bytes of text'} >>",
-            )
-            .unwrap();
-            let after = run(&small, MATCH_G);
-            assert_eq!(
-                after,
-                run(&with_budget(&session, budget), MATCH_G),
-                "{budget}"
-            );
+        for statement in [
+            "INSERT INTO v << {'id': 60, 'n': 'twenty bytes of text'} >>",
+            "UPDATE v SET n = 'more than sixty-four bytes of text, so the row takes more units' \
+             WHERE id = 4",
+            "UPDATE e SET n = 1 WHERE id = 4",
+            "DELETE FROM e WHERE id < 4",
+        ] {
+            let before = UPDATED.get();
+            for budget in least - 5..least + 40 {
+                let (_dir, session) = open_mixed();
+                let small = with_budget(&session, budget);
+                let first = run(&small, MATCH_G);
+                assert_eq!(first.is_ok(), budget >= least, "{budget}");
+                run(&small, statement).unwrap();
+                let after = run(&small, MATCH_G);
+                let new = run(&with_budget(&session, budget), MATCH_G);
+                assert_eq!(after, new, "{budget} {statement}");
+            }
+            assert!(UPDATED.get() > before, "{statement}");
         }
-        assert!(EXTENDED.get() > before);
     }
 
     /// Random batches of statements: rows added to every table, some of them wrong and then taken
@@ -3025,13 +3286,13 @@ mod tests {
             (state >> 33) % n
         };
         let mut next = 1000u64;
-        let (mut extended, mut failed) = (0, 0);
-        for round in 0..150 {
+        let (mut updated, mut failed) = (0, 0);
+        for round in 0..400 {
             let mut batch = vec![];
             for _ in 0..1 + random(3) {
                 next += 2;
                 let (id, some) = (next, random(9));
-                batch.push(match random(24) {
+                batch.push(match random(40) {
                     0..=6 => format!(
                         "INSERT INTO v << {{'id': {id}, 'n': {some}}}, {{'id': {}}} >>",
                         id + 1
@@ -3050,7 +3311,17 @@ mod tests {
                     20 => format!("UPDATE v SET n = {id} WHERE id = {some}"),
                     21 => format!("DELETE FROM e WHERE id = {some} OR id > {}", id - 6),
                     22 => format!("INSERT INTO e << {{'id': {some}, 's': {some}, 'd': {id}}} >>"),
-                    _ => format!("INSERT INTO v << {{'id': {some}, 'bad': true}} >>"),
+                    23 => format!("INSERT INTO v << {{'id': {some}, 'bad': true}} >>"),
+                    24..=26 => format!("UPDATE v SET n = {id} WHERE id > {}", id - 9),
+                    27 | 28 => format!("UPDATE v SET id = {id} WHERE id = {}", id - 5),
+                    29 => format!("UPDATE e SET s = d, d = s WHERE id > {}", id - 30),
+                    30 => format!("UPDATE e SET s = {some}, n = 'n' WHERE d = {}", random(9)),
+                    31 | 32 => format!("UPDATE w SET n = [{id}, 'n'] WHERE id > {}", id - 20),
+                    33 => format!("UPDATE f SET d = {some}, k = 'k' WHERE s = {}", random(9)),
+                    34 => format!("DELETE FROM f WHERE s = {some} AND d = {}", random(9)),
+                    35 => format!("DELETE FROM e WHERE id > {}", id - 40),
+                    36 | 37 => format!("DELETE FROM w WHERE id > {}", id - 9),
+                    _ => format!("DELETE FROM v WHERE id > {}", id - 5),
                 });
             }
             run_each(
@@ -3058,7 +3329,7 @@ mod tests {
                 &batch.iter().map(String::as_str).collect::<Vec<_>>(),
             );
             let after = format!("round {round}: {}", batch.join("; "));
-            extended += usize::from(agrees_with_a_rebuild(&session, &after));
+            updated += usize::from(agrees_with_a_rebuild(&session, &after));
             if kept(&session).is_none() {
                 failed += 1;
                 run_each(
@@ -3072,6 +3343,6 @@ mod tests {
                 assert!(kept(&session).is_some(), "{after}");
             }
         }
-        assert!(extended > 50 && failed > 5, "{extended} {failed}");
+        assert!(updated > 200 && failed > 5, "{updated} {failed}");
     }
 }

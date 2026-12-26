@@ -2,6 +2,7 @@
 use partiql_parser::{MAX_CHAIN, MAX_NESTING};
 
 mod catalog;
+mod change_log;
 mod common;
 pub mod graph_cache;
 mod graph_codec;
