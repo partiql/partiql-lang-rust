@@ -1006,7 +1006,7 @@ mod parity {
         );
         assert_eq!(
             agree("SELECT VALUE x.a FROM <<JSON(NULL), {'a': 1}>> AS x")[0],
-            "<<INTEGER:1, MISSING>>"
+            "<<INTEGER:1, NULL>>"
         );
     }
 
@@ -1589,7 +1589,7 @@ mod comparisons {
         for (j, _) in SHAPES {
             for (query, expected) in [
                 (format!("{j} = NULL"), "NULL"),
-                (format!("MISSING = {j}"), "MISSING"),
+                (format!("MISSING = {j}"), "NULL"),
                 (format!("NULL < {j}"), "NULL"),
                 (format!("{j} IN [NULL]"), "NULL"),
                 (format!("NULL IN [{j}]"), "NULL"),

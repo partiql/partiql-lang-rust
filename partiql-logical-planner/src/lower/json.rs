@@ -605,15 +605,15 @@ impl Lowerer<'_> {
             _ => return Err(super::nyi("JSON operator")),
         };
         // Apart from the rest, so that an operator nested in an operand does not hold it
-        let input = self.lower_expr(input, cx.coerce(true))?;
+        let input = self.lower_expr(input, cx)?;
         let mut others = vec![];
         for p in common.map_or(&[][..], |common| &common.passing) {
-            others.push(self.lower_expr(&p.value, cx.coerce(true))?);
+            others.push(self.lower_expr(&p.value, cx)?);
         }
         if let ast::JsonExpr::Value(v) = json {
             for behavior in [&v.on_empty, &v.on_error] {
                 if let Some(ast::JsonValueBehavior::Default(e)) = behavior {
-                    others.push(self.lower_expr(e, cx.coerce(true))?);
+                    others.push(self.lower_expr(e, cx)?);
                 }
             }
         }

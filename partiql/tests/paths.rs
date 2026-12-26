@@ -128,13 +128,9 @@ fn a_base_that_is_not_a_tuple_or_an_array() {
     }
 }
 
+/// `null_and_missing.rs` has the values of steps on NULL.
 #[test]
-fn a_step_on_null_is_missing_in_both_modes() {
-    // A NULL base, as an outer join pads a variable with, gives MISSING with no error.
-    for query in ["(NULL).b", "(NULL)[0]"] {
-        assert_eq!(permissive(query), Value::Missing, "{query}");
-        assert_eq!(strict(query), Value::Missing, "{query}");
-    }
+fn a_column_of_an_unmatched_row_is_no_error() {
     let query = "SELECT VALUE r.x FROM << {'a': 1} >> AS l LEFT JOIN << {'a': 2, 'x': 9} >> AS r ON l.a = r.a";
     assert_eq!(permissive(query), strict(query));
 }

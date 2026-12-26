@@ -7,19 +7,17 @@ pub trait Comparable {
 }
 
 impl Comparable for Value {
-    /// Returns true if and only if `self` is comparable to `rhs`
+    /// Whether `<`, `<=`, `>` and `>=` order `self` and `rhs`. They order no two collections or tuples
+    /// (SQL:2023 part 2, 9.14 CR 3).
     fn is_comparable_to(&self, rhs: &Self) -> bool {
         match (self, rhs) {
             // Null/Missing compare to anything
             (Value::Missing | Value::Null, _)
             | (_, Value::Missing | Value::Null)
-            // Everything compares to its own type
+            // Every other scalar compares to its own type
             | (Value::Boolean(_), Value::Boolean(_))
             | (Value::String(_), Value::String(_))
             | (Value::Blob(_), Value::Blob(_))
-            | (Value::List(_), Value::List(_))
-            | (Value::Bag(_), Value::Bag(_))
-            | (Value::Tuple(_), Value::Tuple(_))
             // Numerics compare to each other
             | (
                 Value::Integer(_) | Value::Real(_) | Value::Decimal(_),

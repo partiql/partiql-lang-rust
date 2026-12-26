@@ -237,7 +237,7 @@ impl<'a> Lowerer<'a> {
         scope.bind(as_key, false, BindingKind::FromAs);
 
         if let Some(condition) = condition {
-            let cx = Cx::new(&scope, Clause::Where).coerce(true);
+            let cx = Cx::new(&scope, Clause::Where);
             ops.push(self.lower_filter(condition, cx)?);
         }
         let position = ValueExpr::VarRef(
@@ -248,7 +248,7 @@ impl<'a> Lowerer<'a> {
             None => BindingsOp::ProjectValue(logical::ProjectValue { expr: position }),
             Some(assignments) => {
                 let mut exprs = vec![("0".to_string(), position)];
-                let cx = Cx::new(&scope, Clause::Set).coerce(true);
+                let cx = Cx::new(&scope, Clause::Set);
                 for (i, assignment) in assignments.iter().enumerate() {
                     let value = self.lower_expr(&assignment.value, cx)?;
                     exprs.push(((i + 1).to_string(), value));
@@ -333,7 +333,7 @@ impl<'a> Lowerer<'a> {
             QuerySet::BagOp(bag_op) => self.lower_bag_op(&bag_op.node, outer),
             QuerySet::Expr(expr) => {
                 let scope = Scope::new(outer);
-                let expr = self.lower_expr(expr, Cx::new(&scope, Clause::Value))?;
+                let expr = self.lower_collection(expr, Cx::new(&scope, Clause::Value))?;
                 Ok(self
                     .plan
                     .add_operator(BindingsOp::ExprQuery(logical::ExprQuery { expr })))
@@ -431,7 +431,7 @@ impl<'a> Lowerer<'a> {
         }
 
         if let Some(where_clause) = &select.where_clause {
-            let cx = Cx::new(&scope, Clause::Where).coerce(true);
+            let cx = Cx::new(&scope, Clause::Where);
             let op = self.lower_filter(&where_clause.node.expr, cx)?;
             clauses.ops.push(op);
         }
@@ -507,9 +507,7 @@ impl<'a> Lowerer<'a> {
         }
 
         if let Some(having) = &select.having {
-            let cx = Cx::new(scope, Clause::Having)
-                .coerce(true)
-                .aggregates_over(pre_group);
+            let cx = Cx::new(scope, Clause::Having).aggregates_over(pre_group);
             clauses.having = Some(self.lower_expr(&having.node.expr, cx)?);
         }
         Ok(())
@@ -612,8 +610,7 @@ impl<'a> Lowerer<'a> {
             (FromLetKind::GraphTable, _) => Err(AstTransformError::IllegalState(
                 "GRAPH_TABLE over an expression that is not a graph match".into(),
             )),
-            (_, Expr::Query(query)) => self.lower_subquery(&query.node, scope),
-            (_, expr) => self.lower_expr(expr, Cx::new(scope, Clause::From)),
+            (_, expr) => self.lower_collection(expr, Cx::new(scope, Clause::From)),
         }
     }
 
@@ -735,7 +732,7 @@ impl<'a> Lowerer<'a> {
 
         // Keys see the FROM names but not each other. A key is a single value (spec section 9.1).
         let pre_group = scope.prefix(scope.len());
-        let key_cx = Cx::new(&pre_group, Clause::GroupBy).coerce(true);
+        let key_cx = Cx::new(&pre_group, Clause::GroupBy);
         let keys: Vec<_> = group_by.keys.iter().map(|key| &key.node).collect();
         let mut columns = vec![];
         let mut names = vec![];
@@ -857,7 +854,7 @@ impl<'a> Lowerer<'a> {
             };
             let expr = match grouped.iter().find(|(grouped, _)| *grouped == i) {
                 Some((_, key)) => key_ref(key),
-                None => self.lower_select_item(&item.expr, cx.coerce(true))?,
+                None => self.lower_select_item(&item.expr, cx)?,
             };
             let alias = item
                 .as_alias
@@ -896,7 +893,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Lowers a sort key, a single-value context (spec section 9.1). A key that is one name and a
+    /// Lowers a sort key. A key that is one name and a
     /// SELECT alias stands for the projected expression, even where a variable or a GROUP BY key
     /// has that name: `SELECT e AS a ... ORDER BY a` is `ORDER BY e` (spec, "Use of `SELECT`
     /// variables in `ORDER BY`"). `@a` names the variable or key `a`, if there is one.
@@ -908,7 +905,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        self.lower_expr(key, cx.coerce(true))
+        self.lower_expr(key, cx)
     }
 
     fn lower_order_by(&mut self, order_by: &OrderByExpr, cx: Cx<'_>) -> Result<BindingsOp> {
@@ -944,8 +941,6 @@ impl<'a> Lowerer<'a> {
         limit_offset: &LimitOffsetClause,
         cx: Cx<'_>,
     ) -> Result<BindingsOp> {
-        // `LIMIT` and `OFFSET` operands are single-value contexts (spec section 9.1).
-        let cx = cx.coerce(true);
         let limit = match &limit_offset.limit {
             Some(limit) => Some(self.lower_expr(limit, cx)?),
             None => None,

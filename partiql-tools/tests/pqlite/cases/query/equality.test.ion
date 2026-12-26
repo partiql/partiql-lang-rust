@@ -32,7 +32,7 @@
   sql: '''
     MISSING = [1]
   ''',
-  expect: { rows: $missing::null }
+  expect: { rows: null }
 }
 
 // Numbers compare exactly: the float 0.1 is 0.1000000000000000055…, above the decimal 0.1;
@@ -53,25 +53,22 @@
   expect: { rows: [true, true, null] }
 }
 
-// <, <=, >, >= and BETWEEN order numbers, strings, booleans and blobs, and lists, bags and
-// tuples (as ORDER BY does); <= is < or =, without evaluating its operands twice
+// <, <=, >, >= and BETWEEN order numbers, strings, booleans and blobs; <= is < or =, without
+// evaluating its operands twice
 {
   sql: '''
-    [[1] >= [1], [1] >= [2], [1] <= [0], {'a': 1} >= {'a': 1}, [1] BETWEEN [1] AND [1],
-     true > false, true >= true, 'b' BETWEEN 'a' AND 'c', 2 BETWEEN 1.5 AND `2e0`]
+    [true > false, true >= true, 'b' BETWEEN 'a' AND 'c', 2 BETWEEN 1.5 AND `2e0`]
   ''',
-  expect: { rows: [true, false, false, true, true, true, true, true, true] }
+  expect: { rows: [true, true, true, true] }
 }
 
-// Collections order by their `eqg` keys, so <= is < or = nested too: NULL and MISSING are one
-// value; one holding an Ion value the VM has no type for (an int past a decimal's 96
-// bits) doesn't compare
+// Collections and tuples are equal or not, and have no order (SQL:2023 part 2, 9.14)
 {
   sql: '''
-    [[NULL] = [MISSING], [NULL] <= [MISSING], [MISSING] < [NULL],
-     [`170141183460469231731687303715884105727`] <= [1]]
+    [[NULL] = [MISSING], [NULL] <= [MISSING], [1] >= [1], <<1>> < <<2>>, {'a': 1} > {'a': 1},
+     [1] BETWEEN [1] AND [1]]
   ''',
-  expect: { rows: [true, true, false, $missing::null] }
+  expect: { rows: [true, $missing::null, $missing::null, $missing::null, $missing::null, null] }
 }
 
 // Values of types that don't compare give MISSING (an error in strict mode); BETWEEN is the AND
@@ -83,12 +80,12 @@
   expect: { rows: [$missing::null, $missing::null, null] }
 }
 
-// <> is the negation of =, NULL and MISSING passed on
+// <> is the negation of =, and NULL for a NULL or a MISSING
 {
   sql: '''
-    [NULL <> 1, 1 <> 1.0, [1] <> [2], (MISSING <> 1) IS MISSING]
+    [NULL <> 1, 1 <> 1.0, [1] <> [2], MISSING <> 1]
   ''',
-  expect: { rows: [null, false, true, true] }
+  expect: { rows: [null, false, true, null] }
 }
 
 // NULLIF and WHERE use the same `=`

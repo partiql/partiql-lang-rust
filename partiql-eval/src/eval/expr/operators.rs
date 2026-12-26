@@ -11,8 +11,8 @@ use crate::eval::EvalContext;
 use partiql_json::feature;
 
 use partiql_types::{
-    type_bool, type_datetime, type_dynamic, type_numeric, IntervalQualifier, IntervalType,
-    PartiqlNoIdShapeBuilder, PartiqlShape, ShapeBuilderExtensions, Static,
+    type_bool, type_datetime, type_dynamic, type_numeric, type_string, IntervalQualifier,
+    IntervalType, PartiqlNoIdShapeBuilder, PartiqlShape, ShapeBuilderExtensions, Static,
 };
 use partiql_value::Value::{Boolean, Missing, Null};
 use partiql_value::{
@@ -296,8 +296,54 @@ impl<const STRICT: bool, OnMissing: ArgShortCircuit> ArgChecker
     }
 }
 
-/// The `=` of this engine: MISSING if either side is MISSING, else NULL if either is NULL, and deep equality
-/// for collections (spec section 7.1.1, which has no MISSING result). NaN equals nothing, but inside a
+/// An [`ArgChecker`] for arithmetic, `&` too. The types it takes are numbers, but a datetime or an interval
+/// with a NULL is NULL, and with a MISSING is MISSING, as in PartiQL Kotlin 1.9.0 (SQL:2023 part 2, 6.42 and
+/// 6.44). Without a NULL or MISSING, one is a type mismatch unless the operator takes `DATETIMES`, as `+` and `-` do.
+///
+/// TODO: `*` and `/` of an interval and a number.
+#[derive(Debug)]
+pub(crate) struct MathArgChecker<const STRICT: bool, const DATETIMES: bool> {}
+
+impl<const STRICT: bool, const DATETIMES: bool> ArgChecker for MathArgChecker<STRICT, DATETIMES> {
+    #[inline]
+    fn arg_check<'a>(
+        typ: &PartiqlShape,
+        arg: Cow<'a, Value>,
+    ) -> ArgCheckControlFlow<Value, Cow<'a, Value>> {
+        match arg.as_ref() {
+            // Most operands, so before the check of the type
+            Value::Integer(_) | Value::Real(_) | Value::Decimal(_) => {
+                ArgCheckControlFlow::Continue(arg)
+            }
+            // The other operand decides
+            Value::DateTime(_) | Value::Interval(_) => ArgCheckControlFlow::Continue(arg),
+            _ => DefaultArgChecker::<STRICT, PropagateMissing<true>>::arg_check(typ, arg),
+        }
+    }
+
+    #[inline]
+    fn validate_args(args: Vec<Cow<'_, Value>>) -> Result<Vec<Cow<'_, Value>>, ArgValidateError> {
+        let not_a_number =
+            |arg: &&Cow<'_, Value>| matches!(arg.as_ref(), Value::DateTime(_) | Value::Interval(_));
+        if DATETIMES {
+            return Ok(args);
+        }
+        match args.iter().find(not_a_number) {
+            None => Ok(args),
+            Some(arg) => Err(ArgValidateError {
+                message: format!(
+                    "no arithmetic on a value of type `{}`",
+                    value_type_name(arg)
+                ),
+                propagate: Missing,
+                refusal: None,
+            }),
+        }
+    }
+}
+
+/// The `=` of this engine: NULL if either side is NULL or MISSING, and deep equality for collections. It
+/// is never MISSING (spec section 7.1.1), unlike `<` and the other functions. NaN equals nothing, but inside a
 /// collection it equals NaN, as a NULL there equals a NULL or a MISSING.
 ///
 /// An Ion value inside a collection is not decoded, so `` [1] = [`1e0`] `` is false here and true on
@@ -305,6 +351,7 @@ impl<const STRICT: bool, OnMissing: ArgShortCircuit> ArgChecker
 /// float, and not on partiql-vm.
 fn equal(lhs: &Value, rhs: &Value) -> Value {
     match (lhs, rhs) {
+        (Null | Missing, _) | (_, Null | Missing) => Null,
         // `OrderedFloat` has NaN equal to NaN
         (Value::Real(l), Value::Real(r)) if l.is_nan() && r.is_nan() => Boolean(false),
         _ => {
@@ -326,10 +373,9 @@ impl BindEvalExpr for EvalOpBinary {
         type ConcatCheck<const STRICT: bool> =
             JsonRefusingArgChecker<DefaultArgChecker<STRICT, PropagateMissing<true>>, ConcatJson>;
         type EqCheck<const STRICT: bool> =
-            JsonComparisonArgChecker<DefaultArgChecker<STRICT, PropagateMissing<false>>>;
+            JsonComparisonArgChecker<DefaultArgChecker<STRICT, PropagateNull<false>>>;
         type CompCheck<const STRICT: bool> =
             JsonComparisonArgChecker<ComparisonArgChecker<STRICT, PropagateMissing<true>>>;
-        type MathCheck<const STRICT: bool> = DefaultArgChecker<STRICT, PropagateMissing<true>>;
 
         // use DummyShapeBuilder, as we don't care about shape Ids for evaluation dispatch
         let mut bld = PartiqlNoIdShapeBuilder::default();
@@ -369,7 +415,7 @@ impl BindEvalExpr for EvalOpBinary {
         macro_rules! math {
             ($f:expr) => {{
                 let nums = type_numeric!(&mut bld);
-                create!(MathCheck<STRICT>, [nums.clone(), nums], $f)
+                create!(MathArgChecker<STRICT, false>, [nums.clone(), nums], $f)
             }};
         }
 
@@ -384,7 +430,7 @@ impl BindEvalExpr for EvalOpBinary {
                     bld.new_static(Static::Interval(interval)),
                 ]
                 .into_union(&mut bld);
-                EvalExprWrapper::create_checked::<{ STRICT }, 2, MathCheck<STRICT>>(
+                EvalExprWrapper::create_checked::<{ STRICT }, 2, MathArgChecker<STRICT, true>>(
                     BinaryValueExpr::default(),
                     [types.clone(), types],
                     args,
@@ -409,10 +455,7 @@ impl BindEvalExpr for EvalOpBinary {
             EvalOpBinary::Or { skip: true } => logical!(OrCheck<true>, BinaryOr::or),
             EvalOpBinary::Or { skip: false } => logical!(OrCheck<false>, BinaryOr::or),
             EvalOpBinary::Eq => equality!(equal),
-            EvalOpBinary::Neq => equality!(|lhs, rhs| match equal(lhs, rhs) {
-                Missing => Missing,
-                eq => !eq,
-            }),
+            EvalOpBinary::Neq => equality!(|lhs, rhs| !equal(lhs, rhs)),
             EvalOpBinary::Gt => comparison!(NullableOrd::gt),
             EvalOpBinary::Gteq => comparison!(NullableOrd::gteq),
             EvalOpBinary::Lt => comparison!(NullableOrd::lt),
@@ -430,7 +473,7 @@ impl BindEvalExpr for EvalOpBinary {
                 // to a BIGINT (a DECIMAL rounded half to even, out of range an error) and AND the
                 // BIGINTs; until a case pins that, such an operand is not implemented.
                 let nums = type_numeric!(&mut bld);
-                EvalExprWrapper::create_checked::<{ STRICT }, 2, MathCheck<STRICT>>(
+                EvalExprWrapper::create_checked::<{ STRICT }, 2, MathArgChecker<STRICT, false>>(
                     BinaryValueExpr::default(),
                     [nums.clone(), nums],
                     args,
@@ -503,20 +546,11 @@ impl BindEvalExpr for EvalOpBinary {
             EvalOpBinary::Concat => {
                 create!(
                     ConcatCheck<STRICT>,
-                    [PartiqlShape::Dynamic, PartiqlShape::Dynamic],
-                    |lhs, rhs| {
-                        // TODO non-naive concat (i.e., don't just use debug print for non-strings).
-                        let lhs = if let Value::String(s) = lhs {
-                            s.as_ref().clone()
-                        } else {
-                            format!("{lhs:?}")
-                        };
-                        let rhs = if let Value::String(s) = rhs {
-                            s.as_ref().clone()
-                        } else {
-                            format!("{rhs:?}")
-                        };
-                        Value::String(Box::new(format!("{lhs}{rhs}")))
+                    [type_string!(bld), type_string!(bld)],
+                    |lhs, rhs| match (lhs, rhs) {
+                        (Value::String(l), Value::String(r)) => Value::from(format!("{l}{r}")),
+                        // The check lets no other value through
+                        _ => Missing,
                     }
                 )
             }
@@ -538,7 +572,8 @@ impl JsonOperands for InJson {
 }
 
 /// The [`ArgChecker`] of `x IN c`. A NULL or MISSING `x` is passed on, as the result then depends on whether `c` is
-/// empty. A `c` that is NULL, MISSING or no collection gives NULL.
+/// empty. A `c` that is NULL or MISSING gives NULL. Any other `c` that is no collection is a type mismatch,
+/// whatever `x` is: MISSING, or an error in strict mode.
 #[derive(Debug)]
 pub(crate) struct InArgChecker<const STRICT: bool>;
 
@@ -551,7 +586,10 @@ impl<const STRICT: bool> ArgChecker for InArgChecker<STRICT> {
         match typ {
             // `x`: the collection operand is the one with an expected type.
             PartiqlShape::Dynamic => ArgCheckControlFlow::Continue(arg),
-            _ => DefaultArgChecker::<{ STRICT }, PropagateNull<false>>::arg_check(typ, arg),
+            _ => match arg.as_ref() {
+                Missing => ArgCheckControlFlow::Propagate(Null),
+                _ => DefaultArgChecker::<{ STRICT }, PropagateMissing<true>>::arg_check(typ, arg),
+            },
         }
     }
 }
@@ -638,12 +676,18 @@ impl BindEvalExpr for EvalFnExists {
         self,
         args: Vec<Box<dyn EvalExpr>>,
     ) -> Result<Box<dyn EvalExpr>, BindError> {
-        UnaryValueExpr::create_with_any::<{ STRICT }, _>(args, |v| {
-            Value::from(match v.category() {
-                DatumCategoryRef::Tuple(tuple) => !tuple.is_empty(),
-                DatumCategoryRef::Sequence(seq) => !seq.is_empty(),
-                _ => false,
-            })
+        // use DummyShapeBuilder, as we don't care about shape Ids for evaluation dispatch
+        let mut bld = PartiqlNoIdShapeBuilder::default();
+        let collections = [
+            bld.new_array_of_dyn(),
+            bld.new_bag_of_dyn(),
+            bld.new_struct_of_dyn(),
+        ]
+        .into_any_of(&mut bld);
+        UnaryValueExpr::create_typed::<{ STRICT }, _>([collections], args, |v| match v.category() {
+            DatumCategoryRef::Tuple(tuple) => Value::from(!tuple.is_empty()),
+            DatumCategoryRef::Sequence(seq) => Value::from(!seq.is_empty()),
+            _ => Missing,
         })
     }
 }
@@ -790,7 +834,8 @@ fn row_equal<'a>(
 /// single tuple with a single attribute coerces to that attribute's value. An empty collection
 /// coerces to `NULL`, as SQL:2023 part 2, 7.19 GR 3b says; the PartiQL spec says `MISSING`. Every
 /// other input (multiple elements, an element that is not a single-attribute tuple, or a
-/// non-collection) produces `MISSING`. It never fails.
+/// non-collection) is `MISSING`, or an error in strict mode (SQL:2023 part 2, 7.19 GR 3a: a cardinality
+/// violation).
 #[derive(Debug, Default, Clone)]
 pub(crate) struct EvalFnCollToScalar {}
 
@@ -801,10 +846,10 @@ impl BindEvalExpr for EvalFnCollToScalar {
     ) -> Result<Box<dyn EvalExpr>, BindError> {
         // `NullArgChecker` so NULL/MISSING reach the closure and coerce to MISSING rather than
         // propagating NULL.
-        UnaryValueExpr::create_checked::<{ STRICT }, NullArgChecker, _>(
+        UnaryValueExpr::create_checked_with_ctx::<{ STRICT }, NullArgChecker, _>(
             [PartiqlShape::Dynamic; 1],
             args,
-            |v| {
+            |v, ctx| {
                 let elem = match v {
                     Value::List(l) if l.is_empty() => return Null,
                     Value::Bag(b) if b.is_empty() => return Null,
@@ -812,12 +857,19 @@ impl BindEvalExpr for EvalFnCollToScalar {
                     Value::Bag(b) if b.len() == 1 => b.iter().next(),
                     _ => None,
                 };
-                match elem {
-                    Some(Value::Tuple(t)) if t.len() == 1 => {
-                        t.values().next().cloned().unwrap_or(Missing)
+                if let Some(Value::Tuple(t)) = elem {
+                    if t.len() == 1 {
+                        return t.values().next().cloned().unwrap_or(Missing);
                     }
-                    _ => Missing,
                 }
+                // One error is enough to fail the query, however many rows it has
+                if STRICT && !ctx.has_errors() {
+                    ctx.add_error(EvaluationError::IllegalState(
+                        "a scalar subquery gives more than one row, or a row that is not one value"
+                            .into(),
+                    ));
+                }
+                Missing
             },
         )
     }

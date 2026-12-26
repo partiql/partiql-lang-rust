@@ -17,6 +17,7 @@ use crate::expr::{
 };
 use crate::field_resolver::{CompileContext, ExprFieldExtractor};
 use crate::graph_match::{SeedHint, VarRead};
+use crate::hash_table::KeyForm;
 use crate::plan::{
     CursorInfo, EvaluationMode, ObjectId, ScanId, ScanMetadata, SortKeys, SortOrder,
     SorterMetadata, TableFnScanMetadata,
@@ -69,8 +70,8 @@ pub(crate) struct Query {
     /// reads, so all that call it have a higher id, or are the query itself. The emitter relies on
     /// this order. Each one but a catalog object is read in one place.
     pub(crate) subqueries: Vec<Subquery>,
-    /// How many hash tables the operators use.
-    pub(crate) hash_tables: usize,
+    /// The keys of each hash table the operators use.
+    pub(crate) hash_tables: Vec<KeyForm>,
     /// How many subqueries are hash joins, and how many [`Batch`]es give their outer rows.
     pub(crate) joins: usize,
     /// How many joins of FROM clauses are hash joins.
@@ -297,8 +298,6 @@ pub(crate) struct ScanLoop {
     pub(crate) open: Open,
     /// The registers the cursor writes each row into.
     pub(crate) window: Range<SlotId>,
-    /// The scan loads whole rows (rather than only the fields the query reads).
-    pub(crate) whole_row: bool,
     /// `AT`: the register each row's position is written into.
     pub(crate) position: Option<SlotId>,
 }
@@ -536,7 +535,7 @@ pub(crate) fn lower(
         sorters: Vec::new(),
         ordered_scans: FxHashSet::default(),
         subqueries: Vec::new(),
-        hash_tables: 0,
+        hash_tables: vec![],
         scopes: Vec::new(),
         globals: FxHashMap::default(),
         graph_scopes: Vec::new(),
@@ -585,7 +584,7 @@ pub(crate) fn lower(
         table_fn_scans,
         sorters: lowerer.sorters,
         subqueries: lowerer.subqueries,
-        hash_tables: lowerer.hash_tables as usize,
+        hash_tables: lowerer.hash_tables,
         joins: lowerer.joins as usize,
         row_joins: lowerer.row_joins as usize,
         batches: lowerer.batches as usize,
@@ -699,7 +698,7 @@ struct Lowerer<'a> {
     /// that is a list, a list literal); any other's order is known when its cursor opens.
     ordered_scans: FxHashSet<ScanId>,
     subqueries: Vec<Subquery>,
-    hash_tables: u16,
+    hash_tables: Vec<KeyForm>,
     /// While lowering a subquery: the scopes of the queries around it, outermost first.
     scopes: Vec<OuterScope>,
     /// The catalog objects the query names in its expressions, read at most once per run
@@ -837,7 +836,6 @@ struct ScanSlots<'p> {
     binding: PipelineSlotResolver,
     cursor: u16,
     window: Range<SlotId>,
-    whole_row: bool,
     position: Option<SlotId>,
     /// The scan's graph match may run as reachability.
     reach: bool,
@@ -864,11 +862,10 @@ impl<'a> Lowerer<'a> {
         Ok(self.alloc(1)?.start)
     }
 
-    fn add_hash_table(&mut self) -> Result<u16> {
-        let table = self.hash_tables;
-        self.hash_tables = table
-            .checked_add(1)
-            .ok_or(EngineError::TooLarge("hash tables"))?;
+    fn add_hash_table(&mut self, form: KeyForm) -> Result<u16> {
+        let table = u16::try_from(self.hash_tables.len())
+            .map_err(|_| EngineError::TooLarge("hash tables"))?;
+        self.hash_tables.push(form);
         Ok(table)
     }
 
@@ -1062,10 +1059,10 @@ impl<'a> Lowerer<'a> {
                 let shape = shape.ok_or_else(|| {
                     EngineError::InvalidPlan("DISTINCT without a projection".to_string())
                 })?;
-                let (input, key) = self.row_key(input, shape.row_shape())?;
+                let (input, key, form) = self.row_key(input, shape.row_shape())?;
                 let distinct = Distinct {
                     input,
-                    table: self.add_hash_table()?,
+                    table: self.add_hash_table(form)?,
                     key,
                     new: self.alloc_reg()?,
                 };
@@ -1299,7 +1296,7 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Lowered> {
         let table = match (kind, distinct) {
             (SetOpKind::Union, false) => None,
-            _ => Some(self.add_hash_table()?),
+            _ => Some(self.add_hash_table(KeyForm::Values)?),
         };
         let set_op = SetOp {
             kind,
@@ -1354,7 +1351,6 @@ impl<'a> Lowerer<'a> {
                 borrow: false,
             },
             window: row..row + 1,
-            whole_row: true,
             position: None,
         }))
     }
@@ -1385,7 +1381,6 @@ impl<'a> Lowerer<'a> {
             cursor: self.add_cursor(scan_id, row..row + 1, None)?,
             open: Open::Bound,
             window: row..row + 1,
-            whole_row: true,
             position: None,
         })))
     }
@@ -1393,16 +1388,21 @@ impl<'a> Lowerer<'a> {
     /// The registers that tell a projection's rows apart: those of its values when its
     /// attribute names are fixed and distinct (so rows are equal exactly when they are), else
     /// the row made into one value (by a projection added to `input`).
-    fn row_key(&mut self, input: Op, row: &RowShape) -> Result<(Op, Vec<SlotId>)> {
+    fn row_key(&mut self, input: Op, row: &RowShape) -> Result<(Op, Vec<SlotId>, KeyForm)> {
         if let Some(regs) = fixed_row_registers(row) {
-            return Ok((input, regs));
+            let form = match row {
+                RowShape::Register(..) => KeyForm::Values,
+                RowShape::Struct(_) => KeyForm::Attributes,
+            };
+            return Ok((input, regs, form));
         }
         let dst = self.alloc_reg()?;
         let outputs = vec![Output::Eval {
             dst,
             expr: row_value(row),
         }];
-        Ok((Op::Project(Box::new(Project { input, outputs })), vec![dst]))
+        let project = Op::Project(Box::new(Project { input, outputs }));
+        Ok((project, vec![dst], KeyForm::Values))
     }
 
     /// Lay out a FROM subtree: compile its scans, give each a cursor and a window of
@@ -1444,7 +1444,6 @@ impl<'a> Lowerer<'a> {
             binding: binding.clone(),
             cursor: self.add_cursor(scan_id, window.clone(), binding.row_present)?,
             window,
-            whole_row: binding.base_row_slot.is_some(),
             position,
             reach: self
                 .reach_scans
@@ -1525,7 +1524,6 @@ impl<'a> Lowerer<'a> {
             cursor: scan.cursor,
             open,
             window: scan.window.clone(),
-            whole_row: scan.whole_row,
             position: scan.position,
         }))
     }
@@ -1962,7 +1960,6 @@ impl<'a> Lowerer<'a> {
             cursor: self.add_cursor(scan_id, window.clone(), None)?,
             open: Open::Bound,
             window,
-            whole_row: true,
             position: None,
         });
         let rows = self.alloc_reg()?;
@@ -2073,7 +2070,6 @@ impl<'a> Lowerer<'a> {
                     cursor,
                     open: Open::Bound,
                     window: row..row + 1,
-                    whole_row: true,
                     position: None,
                 }),
                 sorter,
@@ -2337,7 +2333,7 @@ impl<'a> Lowerer<'a> {
             // still tells the inputs apart, so a value of type JSON is refused there too, as in partiql-eval
             let distinct = match agg.setq == SetQuantifier::Distinct {
                 true => Some(GroupDistinct {
-                    table: self.add_hash_table()?,
+                    table: self.add_hash_table(KeyForm::Values)?,
                     new: self.alloc_reg()?,
                 }),
                 false => None,

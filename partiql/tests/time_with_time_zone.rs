@@ -149,10 +149,6 @@ fn nested_in_lists() {
         &format!("{} = {}", l("10:00:00+01:00"), l("10:00:00+00:00")),
         Value::from(false),
     );
-    assert_eval(
-        &format!("{} < {}", l("10:00:00+01:00"), l("09:30:00+00:00")),
-        Value::from(true),
-    );
     let distinct =
         |a: &str, b: &str| format!("SELECT DISTINCT VALUE x FROM <<{}, {}>> AS x", l(a), l(b));
     assert_rows(&distinct("10:00:00+01:00", "09:00:00+00:00"), 1);
