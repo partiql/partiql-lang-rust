@@ -9,7 +9,7 @@
 use partiql_ast::ast::{CaseSensitivity, Expr, ScopeQualifier, SymbolPrimitive, VarRef};
 use partiql_ast_passes::error::AstTransformError;
 use partiql_ast_passes::graph::find_graph_name;
-use partiql_logical::{Lit, PathComponent, ValueExpr, VarRefType};
+use partiql_logical::{Lit, ValueExpr, VarRefType};
 use partiql_value::BindingsName;
 use std::rc::Rc;
 
@@ -794,94 +794,86 @@ impl Lowerer<'_> {
         }
     }
 
-    /// [`VarRefResolution::Dynamic`]: a [`ValueExpr::DynamicLookup`] of every candidate, in
-    /// order; the evaluator uses the first that is not `MISSING`. The evaluator binds enclosing
-    /// queries' variables as globals, so the candidates are of the current query level, or, when
-    /// nothing there can have the name, attributes of an enclosing query's row.
+    /// [`VarRefResolution::Dynamic`]: a variable is a reference to it. Anything else is a
+    /// [`ValueExpr::DynamicLookup`] of what `source` may be in a row; the evaluator uses the first that
+    /// is not `MISSING`. The evaluator binds enclosing queries' variables as globals.
     /// A [`partiql_logical::DBRef`] candidate is only the catalog's object.
     fn resolve_dynamic(&self, var: &VarRef, source: &Source, cx: &Cx<'_>) -> Result<ValueExpr> {
         let name = &var.name;
-        let binding = symprim_to_binding(name)?;
-        let mut lookups: Vec<ValueExpr> = vec![];
-
-        let locals_first = match var.qualifier {
-            ScopeQualifier::Unqualified => cx.clause != Clause::From,
-            ScopeQualifier::Qualified => true,
-            _ => {
-                return Err(AstTransformError::NotYetImplemented(
-                    "scope qualifier".into(),
-                ))
+        let other = self.if_no_table(name, source, cx)?;
+        let own_level = cx.scope.level();
+        let variable = match other.as_ref().unwrap_or(source) {
+            source @ Source::Binding { level, .. } => {
+                let name = source.graph_variable().map_or(name, |(name, _)| name);
+                Some(match *level == own_level {
+                    true => local(name)?,
+                    false => global(name)?,
+                })
             }
+            _ => None,
         };
-        let is_column = cx.scope.names_several_keys(name);
-        let level = cx.scope.level();
-        let (own, enclosing) = match source.graph_variable() {
-            Some((variable, l)) if l == level => (Some(variable), None),
-            // `name` can be another of its spellings
-            Some((variable, _)) => (None, Some(variable)),
-            None => (None, None),
+        let table_first = cx.clause == Clause::From && var.qualifier == ScopeQualifier::Unqualified;
+        // An enclosing query's `t` is a global too, which `t` as a table does not read
+        let table = match cx.scope.enclosing_query_binds(name) {
+            true => self.catalog_object(symprim_to_binding(name)?),
+            false => global(name)?,
         };
-        let add_global = |lookups: &mut Vec<ValueExpr>| -> Result<()> {
-            if let Some(variable) = enclosing.filter(|v| !names_match(name, &v.value)) {
-                push_unique(lookups, global(variable)?);
-            }
-            // The evaluator would find one of the keys
-            let global = match is_column {
-                true => self.catalog_object(binding.clone()),
-                false => global(name)?,
-            };
-            push_unique(lookups, global);
-            Ok(())
-        };
-        if !locals_first {
-            // The evaluator binds an enclosing query's `t` as a global too, but `FROM t` reads
-            // the table `t` before it
-            if cx.scope.enclosing_query_binds(name) {
-                lookups.push(self.catalog_object(binding.clone()));
-            }
-            add_global(&mut lookups)?;
+        let mut lookups = vec![];
+        if table_first {
+            lookups.push(table.clone());
         }
-
-        let mut bindings = cx.scope.query_level_bindings();
-        bindings.retain(|b| !is_column || !names_match(name, &b.name.value));
-        if let Some(variable) = own {
-            lookups.push(local(variable)?);
-        } else if bindings.iter().any(|b| b.is_named(name)) {
-            lookups.push(local(name)?);
-        } else {
-            let mut owners = attribute_owners(name, bindings);
-            let mut kind = VarRefType::Local;
-            let other = self.if_no_table(name, source, cx)?;
-            let read = other.as_ref().unwrap_or(source);
-            if owners.is_empty() && matches!(read, Source::Attribute { .. }) {
-                // The level of `source` is an enclosing query's, since nothing here can have it
-                owners = cx
-                    .scope
-                    .owners_of(name)
-                    .map_or(vec![], |(_, owners)| owners);
-                kind = VarRefType::Global;
+        match variable {
+            Some(variable) if !table_first => return Ok(variable),
+            Some(variable) => lookups.push(variable),
+            None => {
+                let enclosing = matches!(
+                    other.as_ref().unwrap_or(source),
+                    Source::Attribute { level, .. } if *level != own_level
+                );
+                for owner in self.attributes(name, enclosing, cx)? {
+                    push_unique(&mut lookups, owner);
+                }
+                if !table_first {
+                    push_unique(&mut lookups, table);
+                }
             }
-            for b in owners {
-                let expr = if !b.generated && self.catalog.resolve_binding_type(&binding).is_some()
-                {
-                    global(name)?
-                } else {
-                    let var = match b.generated {
-                        true => BindingsName::CaseInsensitive(b.name.value.clone().into()),
-                        false => symprim_to_binding(&b.name)?,
-                    };
-                    ValueExpr::Path(
-                        Box::new(ValueExpr::VarRef(var, kind.clone())),
-                        vec![PathComponent::Key(binding.clone())],
-                    )
-                };
-                push_unique(&mut lookups, expr);
-            }
-        }
-
-        if locals_first {
-            add_global(&mut lookups)?;
         }
         Ok(ValueExpr::DynamicLookup(Box::new(lookups)))
+    }
+
+    /// `name` as an attribute of each variable that may have it: those of the innermost enclosing
+    /// query that has any if `enclosing`, else those of this one.
+    fn attributes(
+        &self,
+        name: &SymbolPrimitive,
+        enclosing: bool,
+        cx: &Cx<'_>,
+    ) -> Result<Vec<ValueExpr>> {
+        let binding = symprim_to_binding(name)?;
+        if self.catalog.resolve_binding_type(&binding).is_some() {
+            return Ok(vec![global(name)?]);
+        }
+        let (kind, owners) = match enclosing {
+            true => {
+                let owners = cx.scope.owners_of(name);
+                (VarRefType::Global, owners.map_or(vec![], |(_, all)| all))
+            }
+            false => {
+                let owners = attribute_owners(name, cx.scope.query_level_bindings());
+                (VarRefType::Local, owners)
+            }
+        };
+        let path = |owner: &Binding| {
+            let variable = match owner.generated {
+                true => BindingsName::CaseInsensitive(owner.name.value.clone().into()),
+                // Another key can have the name
+                false if cx.scope.names_several_keys(&owner.name) => {
+                    BindingsName::CaseSensitive(owner.name.value.clone().into())
+                }
+                false => symprim_to_binding(&owner.name)?,
+            };
+            attribute(ValueExpr::VarRef(variable, kind.clone()), name)
+        };
+        owners.into_iter().map(path).collect()
     }
 }

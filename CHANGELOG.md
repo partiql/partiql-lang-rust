@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-logical-planner, partiql-eval: in a subquery, a bare name reads a variable of an enclosing query before an attribute of the subquery's rows, as in partiql-vm and PartiQL Kotlin. For the attribute, write `y.e`.
 - pqlite (EXPERIMENTAL): a property graph whose properties are expressions, or whose element tables are queries of one table with `WHERE`, is built on several threads, and a write updates it from the changed rows. Results and `used()` are unchanged ([#1045](https://github.com/partiql/partiql-lang-rust/pull/1045)).
 - pqlite (EXPERIMENTAL): a query that fails on the changed rows of a property graph keeps the graph of before, so the query after the correction is fast. A graph that can read today's date is kept for that day, and an updated graph keeps its index of names ([#1045](https://github.com/partiql/partiql-lang-rust/pull/1045)).
 - partiql-vm (EXPERIMENTAL): `FROM t, s WHERE t.a = s.a`, and `FULL JOIN` with an equality in the `ON`, use a hash join, as the other joins do ([#1037](https://github.com/partiql/partiql-lang-rust/pull/1037)).

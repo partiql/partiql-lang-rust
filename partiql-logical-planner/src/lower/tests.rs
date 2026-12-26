@@ -252,16 +252,10 @@ fn test_plan_type_entry_in_catalog() {
     // Expected Logical Plan
     let mut expected_logical = LogicalPlan::new();
     let my_id = ValueExpr::Path(
-        Box::new(ValueExpr::DynamicLookup(Box::new(vec![
-            ValueExpr::VarRef(
-                BindingsName::CaseInsensitive("c".to_string().into()),
-                VarRefType::Local,
-            ),
-            ValueExpr::VarRef(
-                BindingsName::CaseInsensitive("c".to_string().into()),
-                VarRefType::Global,
-            ),
-        ]))),
+        Box::new(ValueExpr::VarRef(
+            BindingsName::CaseInsensitive("c".to_string().into()),
+            VarRefType::Local,
+        )),
         vec![PathComponent::Key(BindingsName::CaseInsensitive(
             "id".to_string().into(),
         ))],

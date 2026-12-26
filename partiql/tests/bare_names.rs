@@ -167,3 +167,52 @@ fn a_from_reads_no_attribute_of_a_grouped_row() {
         "<<1>>",
     );
 }
+
+/// A variable comes before an attribute, also one of an enclosing query before one of the inner row.
+#[test]
+fn a_variable_comes_before_an_attribute() {
+    let inner = "FROM <<{'e': 1}, {'e': 0}>> AS y";
+    for (query, expected) in [
+        ("SELECT VALUE e {}", "<<2, 2>>"),
+        ("SELECT VALUE E {}", "<<2, 2>>"),
+        ("SELECT VALUE [e, y.e] {} WHERE e = 2", "<<[2, 1], [2, 0]>>"),
+        ("SELECT VALUE y.e {} ORDER BY e", "[1, 0]"),
+        ("SELECT VALUE SUM(e) {}", "<<4>>"),
+        ("SELECT VALUE COUNT(*) {} GROUP BY e", "<<2>>"),
+        (
+            "SELECT VALUE COUNT(*) {} GROUP BY y.e AS k HAVING e = 2",
+            "<<1, 1>>",
+        ),
+        ("SELECT VALUE 1 {} JOIN <<1>> AS z ON e = 1", "<<>>"),
+        (
+            "SELECT VALUE (SELECT VALUE e FROM <<{'e': 5}>> AS z) {}",
+            "<<<<2>>, <<2>>>>",
+        ),
+    ] {
+        let query = query.replace("{}", inner);
+        is(
+            &format!("SELECT VALUE ({query}) FROM <<2>> AS e"),
+            &format!("<<{expected}>>"),
+        );
+    }
+    is(
+        "SELECT VALUE e FROM <<2>> AS e WHERE EXISTS(SELECT 1 FROM <<{'e': 1}>> AS y WHERE e = 1)",
+        "<<>>",
+    );
+    is("SELECT VALUE E FROM <<{'e': 1}>> AS y, <<2>> AS e", "<<2>>");
+    // The key of a GROUP BY hides the variable of the enclosing query
+    is(
+        "SELECT VALUE (SELECT VALUE e FROM <<{'e': 1}>> AS y GROUP BY y.e AS e) FROM <<2>> AS e",
+        "<<<<1>>>>",
+    );
+}
+
+/// A variable that is MISSING does not read the table of its name.
+#[test]
+fn a_missing_variable_is_no_table() {
+    is("SELECT VALUE g FROM <<MISSING>> AS g", "<<MISSING>>");
+    is(
+        "SELECT VALUE (SELECT VALUE g FROM <<1>> AS y) FROM <<MISSING>> AS g",
+        "<<<<MISSING>>>>",
+    );
+}
