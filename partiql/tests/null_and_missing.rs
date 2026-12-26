@@ -531,3 +531,13 @@ fn a_strict_extract_reads_a_field_the_value_has() {
         fails("EXTRACT(YEAR FROM 1)"),
     ]);
 }
+
+/// An Ion string or symbol names an attribute, as in PartiQL Kotlin.
+#[test]
+fn an_ion_string_names_an_attribute() {
+    let tuple = "SELECT VALUE {v: 1} FROM `[a, \"b\"]` AS v";
+    assert_engines(&[same(tuple, "<<{ 'a': 1 }, { 'b': 1 }>>")]);
+    // TODO: partiql-vm has no PIVOT.
+    let pivot = "PIVOT 1 AT v FROM `[a, \"b\"]` AS v";
+    assert_values(&BOTH, &[(pivot, "{ 'a': 1, 'b': 1 }")]);
+}
