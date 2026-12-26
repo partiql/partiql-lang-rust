@@ -2542,7 +2542,7 @@ impl<'a> Lowerer<'a> {
             record_exprs.push(self.lower_expr(&agg.expr, resolver)?);
         }
         if group_by.group_as_alias.is_some() {
-            record_exprs.push(group_as_row(resolver)?);
+            record_exprs.push(group_as_row(resolver, &group_by.group_as_names)?);
         }
         let sorter = count_u16(self.sorters.len(), "GROUP BY clauses")?;
         self.sorters.push(SorterMetadata {
@@ -2603,6 +2603,7 @@ impl<'a> Lowerer<'a> {
             column_slots.insert(agg.name.clone(), lowered.accum);
         }
         if let (Some(name), Some(group_as)) = (&group_by.group_as_alias, &group_as) {
+            // The planner gives such a key another name, so only a plan from elsewhere has this
             if keys.iter().any(|(key, _)| *key == name) {
                 return Err(EngineError::InvalidPlan(format!(
                     "GROUP AS {name} names a GROUP BY key too"
@@ -2946,7 +2947,14 @@ fn unbound_object_id() -> ObjectId {
 }
 
 /// GROUP AS's tuple of an input row: each FROM variable's value, named by the variable.
-fn group_as_row(resolver: &ResolverKind) -> Result<Expr> {
+///
+/// `names` has the variables whose name in the input is another one.
+fn group_as_row(resolver: &ResolverKind, names: &[(String, String)]) -> Result<Expr> {
+    let name = |row_name: &String| {
+        let other = names.iter().find(|(name, _)| name == row_name);
+        let name = other.map_or(row_name, |(_, name)| name);
+        Expr::Literal(ValueOwned::String(name.clone()))
+    };
     let bindings = match resolver {
         ResolverKind::Pipeline(binding) => std::slice::from_ref(binding),
         ResolverKind::Multi(bindings) => bindings.as_slice(),
@@ -2961,16 +2969,14 @@ fn group_as_row(resolver: &ResolverKind) -> Result<Expr> {
                 binding.scan_alias
             ))
         })?;
-        attrs.push(Expr::Literal(ValueOwned::String(
-            binding.scan_alias.clone(),
-        )));
+        attrs.push(name(&binding.scan_alias));
         values.push(Expr::SlotRef(row));
         // ... and its `AT` variable
         if let Some(at) = &binding.at_alias {
             let slot = binding.at_slot.ok_or_else(|| {
                 EngineError::InvalidPlan(format!("the AT variable {at} without a register"))
             })?;
-            attrs.push(Expr::Literal(ValueOwned::String(at.clone())));
+            attrs.push(name(at));
             values.push(Expr::SlotRef(slot));
         }
     }

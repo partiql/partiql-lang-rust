@@ -3473,28 +3473,16 @@ impl<'a, R: SlotResolver> LogicalExprCompiler<'a, R> {
             })
     }
 
+    /// A catalog object. A variable with its name is not one.
     fn lower_db_ref(&self, db_ref: &DBRef) -> Result<Expr> {
-        // A catalog object: what reads it, else the first component of its path as a
-        // global variable a resolver answers
-        if let Some(global) = self.global(db_ref) {
-            return Ok(global);
-        }
-        if let Some(name) = db_ref.path.first() {
-            self.resolver
-                .resolve_var(name, VarRefType::Global)
-                .map(Expr::SlotRef)
-                .ok_or_else(|| {
-                    EngineError::UnsupportedExpr(format!(
-                        "unresolved DB object {}.{}",
-                        db_ref.catalog,
-                        bindings_name_to_string(name)
-                    ))
-                })
-        } else {
-            Err(EngineError::UnsupportedExpr(
-                "DBRef with empty path".to_string(),
+        self.global(db_ref).ok_or_else(|| {
+            let name = db_ref.path.first().map(bindings_name_to_string);
+            EngineError::UnsupportedExpr(format!(
+                "unresolved DB object {}.{}",
+                db_ref.catalog,
+                name.unwrap_or_default()
             ))
-        }
+        })
     }
 
     fn lower_lookup(&self, lookups: &[ValueExpr]) -> Result<Expr> {

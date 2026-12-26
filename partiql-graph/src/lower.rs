@@ -556,6 +556,7 @@ pub fn counted_graph_match<'p>(
         exprs,
         aggregate_exprs,
         group_as_alias: None,
+        ..
     }) = group
     else {
         return None;
@@ -667,6 +668,7 @@ pub fn grouped_graph_match(
         exprs,
         aggregate_exprs,
         group_as_alias: None,
+        ..
     }) = group
     else {
         return None;
@@ -816,6 +818,7 @@ pub fn distinct_graph_match<'e>(
         exprs: keys.map(|(i, e)| (i.to_string(), e.clone())).collect(),
         aggregate_exprs: vec![],
         group_as_alias: None,
+        group_as_names: vec![],
     });
     grouped_graph_match(scan, &group, strict)
 }

@@ -404,6 +404,7 @@ impl<'c> EvaluatorPlanner<'c> {
                 exprs,
                 aggregate_exprs,
                 group_as_alias,
+                group_as_names,
             }) => {
                 let weight = self.weight_next.take();
                 // A row with no number of matches counts as one, which is no error in either mode
@@ -463,6 +464,7 @@ impl<'c> EvaluatorPlanner<'c> {
                     aggs,
                     distinct_aggs,
                     group_as_alias,
+                    group_as_names.clone(),
                 );
                 Box::new(group_by.with_weight(weight))
             }
@@ -1384,20 +1386,25 @@ impl<const STRICT: bool> WhereLowering for EvalWheres<'_, '_, STRICT> {
 
 /// The name that the `candidates` of a lookup are for, if it is an error that none of them has it. A
 /// variable can be MISSING, which is no error. It is a candidate only in a `FROM`: as a local, or, for
-/// one of an enclosing query, as a global after the table.
+/// one of an enclosing query, as a global after the table. A name of several GROUP BY keys has only
+/// attributes as candidates.
 fn required_name(candidates: &[ValueExpr]) -> Option<BindingsName<'static>> {
-    let (mut table, mut global) = (None, None);
+    let (mut table, mut global, mut attribute) = (None, None, None);
     for candidate in candidates {
         match candidate {
             ValueExpr::VarRef(_, VarRefType::Local) => return None,
             ValueExpr::VarRef(name, VarRefType::Global) => global = Some(name),
             ValueExpr::DBRef(db_ref) => table = db_ref.path.last(),
+            ValueExpr::Path(_, steps) => match &steps[..] {
+                [PathComponent::Key(name)] => attribute = Some(name),
+                _ => {}
+            },
             _ => {}
         }
     }
     match (table, global) {
         (Some(_), Some(_)) => None,
-        (table, global) => table.or(global).cloned(),
+        (table, global) => table.or(global).or(attribute).cloned(),
     }
 }
 

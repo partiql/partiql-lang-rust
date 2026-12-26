@@ -137,6 +137,7 @@ where
     ///     exprs: Default::default(),
     ///     aggregate_exprs: vec![],
     ///     group_as_alias: None,
+    ///     group_as_names: vec![],
     /// }));
     ///
     /// p.add_flow(a, b);
@@ -436,6 +437,9 @@ pub struct GroupBy {
     pub exprs: FxHashMap<String, ValueExpr>,
     pub aggregate_exprs: Vec<AggregateExpression>,
     pub group_as_alias: Option<String>,
+    /// The variables whose name in a row of the input is not their name in a row of `GROUP AS`: the
+    /// first name, then the second.
+    pub group_as_names: Vec<(String, String)>,
 }
 
 /// Grouping qualifier: ALL or PARTIAL
@@ -1517,6 +1521,7 @@ mod tests {
             exprs: Default::default(),
             aggregate_exprs: vec![],
             group_as_alias: None,
+            group_as_names: vec![],
         }));
         p.add_flow(a, b);
         p.add_flow(a, c);

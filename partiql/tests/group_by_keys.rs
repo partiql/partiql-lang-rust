@@ -3,13 +3,14 @@
 //! comment says otherwise.
 
 use itertools::Itertools;
+use partiql_catalog::catalog::PartiqlCatalog;
+use partiql_eval::env::basic::MapBindings;
 use partiql_eval::plan::EvaluationMode;
-use partiql_value::Value;
+use partiql_value::{bag, tuple, Value};
 use vm_runner::run_vm;
 
 #[allow(dead_code)]
 mod common;
-use common::TestError;
 #[allow(dead_code)]
 mod vm_runner;
 
@@ -19,21 +20,54 @@ const BOTH: [bool; 2] = [false, true];
 /// The results of `query` on partiql-eval and on partiql-vm, printed. The rows of a bag are sorted, as their order is open.
 #[track_caller]
 fn run(query: &str, strict: bool) -> [String; 2] {
+    let vm = run_vm(&Value::Missing, strict, usize::MAX, query).result;
+    [
+        run_eval(query, strict, MapBindings::default()),
+        vm.map_or_else(|_| "error".to_string(), |value| print(&value)),
+    ]
+}
+
+#[track_caller]
+fn run_eval(query: &str, strict: bool, tables: MapBindings<Value>) -> String {
     let mode = if strict {
         EvaluationMode::Strict
     } else {
         EvaluationMode::Permissive
     };
-    let eval = match common::eval_query(query, mode).map(|evaluated| evaluated.result) {
-        Ok(value) => print(&value),
-        Err(TestError::Eval(_)) => "error".to_string(),
-        Err(err) => panic!("{query}: {err}"),
-    };
-    let vm = run_vm(&Value::Missing, strict, usize::MAX, query).result;
-    [
-        eval,
-        vm.map_or_else(|_| "error".to_string(), |value| print(&value)),
-    ]
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let parsed = common::parse(query).expect("parse");
+    let logical = common::lower(&catalog, &parsed).expect("lower");
+    let plan = common::compile(mode, &catalog, logical).expect("compile");
+    match common::evaluate(plan, tables) {
+        Ok(evaluated) => print(&evaluated.result),
+        Err(_) => "error".to_string(),
+    }
+}
+
+/// The message of the `AstTransformError::AmbiguousGroupKey` for `name`.
+fn ambiguous(name: &str, candidates: &[&str]) -> String {
+    format!(
+        "Ambiguous reference `{name}`: it names a GROUP BY key and could be any of {candidates:?}"
+    )
+}
+
+/// `name` in `query` is ambiguous on partiql-vm. On partiql-eval it is MISSING, which gives `expected`,
+/// or an error in strict mode, as in PartiQL Kotlin.
+#[track_caller]
+fn assert_ambiguous(query: &str, expected: &str, name: &str, candidates: &[&str]) {
+    for (strict, expected) in [(false, expected), (true, "error")] {
+        assert_eq!(
+            run_eval(query, strict, MapBindings::default()),
+            expected,
+            "{query}, strict {strict}"
+        );
+        let vm = run_vm(&Value::Missing, strict, usize::MAX, query).result;
+        assert_eq!(
+            vm,
+            Err(ambiguous(name, candidates)),
+            "{query}, strict {strict}"
+        );
+    }
 }
 
 fn print(value: &Value) -> String {
@@ -211,27 +245,72 @@ fn keys_with_one_name() {
     }
 }
 
-/// `a` is none of the keys that have the name `a`, as in PartiQL Kotlin. SQL refuses it. partiql-vm refuses a name that nothing
-/// has in both modes.
+/// `a` is none of the keys that have the name `a`, as in PartiQL Kotlin. SQL refuses it.
 #[test]
 fn a_name_of_several_keys() {
     let from = "FROM [{'a': 1, 'b': {'c': 3}}] AS t, [{'a': 2}] AS u";
     let cases = [
-        ("SELECT VALUE a", "t.a, u.a", "<<MISSING>>"),
-        ("SELECT VALUE @a", "t.a, u.a", "<<MISSING>>"),
-        ("SELECT VALUE a", "t.a, u.a GROUP AS a", "<<MISSING>>"),
-        ("SELECT VALUE k", "t.a AS k, u.a AS K", "<<MISSING>>"),
-        ("SELECT VALUE COUNT(*)", "t.a, u.a HAVING a = 2", "<<>>"),
-        ("SELECT VALUE a.c", "t.b AS a, u.a", "<<MISSING>>"),
+        (
+            "SELECT VALUE a",
+            "t.a, u.a",
+            "<<MISSING>>",
+            "a",
+            &["t.a", "u.a"][..],
+        ),
+        (
+            "SELECT VALUE @a",
+            "t.a, u.a",
+            "<<MISSING>>",
+            "a",
+            &["t.a", "u.a"],
+        ),
+        (
+            "SELECT VALUE a",
+            "t.a, u.a GROUP AS a",
+            "<<MISSING>>",
+            "a",
+            &["t.a", "u.a", "GROUP AS a"],
+        ),
+        (
+            "SELECT VALUE k",
+            "t.a AS k, u.a AS K",
+            "<<MISSING>>",
+            "k",
+            &["t.a AS k", "u.a AS K"],
+        ),
+        (
+            "SELECT VALUE COUNT(*)",
+            "t.a, u.a HAVING a = 2",
+            "<<>>",
+            "a",
+            &["t.a", "u.a"],
+        ),
+        (
+            "SELECT VALUE a.c",
+            "t.b AS a, u.a",
+            "<<MISSING>>",
+            "a",
+            &["t.b AS a", "u.a"],
+        ),
         (
             "SELECT VALUE (SELECT VALUE x FROM a AS x)",
             "t.a, u.a",
             "<<<<MISSING>>>>",
+            "a",
+            &["t.a", "u.a"],
+        ),
+        // The first spelling of a key
+        (
+            "SELECT VALUE a",
+            "t.a, t.A, u.a",
+            "<<MISSING>>",
+            "a",
+            &["t.a", "u.a"],
         ),
     ];
-    for (select, keys, expected) in cases {
+    for (select, keys, expected, name, candidates) in cases {
         let query = format!("{select} {from} GROUP BY {keys}");
-        assert_eq!(run(&query, false), [expected, "error"], "{query}");
+        assert_ambiguous(&query, expected, name, candidates);
     }
     // A name in quotes has one key, and so has `a` where it is a column that is a key
     let cases = [
@@ -253,6 +332,111 @@ fn a_name_of_several_keys() {
     let query = "SELECT VALUE (SELECT VALUE a FROM [{'a': 5}] AS x) FROM [{'a': 1, 'b': 2}] AS t \
                  GROUP BY t.a AS a, t.b AS a";
     assert_values(&BOTH, &[(query, "<<<<5>>>>")]);
+}
+
+/// The name of a key and of the `GROUP AS` is neither of them, as in PartiQL Kotlin.
+#[test]
+fn a_key_with_the_name_of_the_group_as() {
+    let from = "FROM [{'k': 1}] AS t GROUP BY";
+    let query = format!("SELECT VALUE g {from} t.k AS g GROUP AS g");
+    assert_ambiguous(&query, "<<MISSING>>", "g", &["t.k AS g", "GROUP AS g"]);
+    let query = format!("SELECT VALUE g {from} t.k AS G GROUP AS g");
+    assert_ambiguous(&query, "<<MISSING>>", "g", &["t.k AS G", "GROUP AS g"]);
+    let query = format!("SELECT VALUE COLL_COUNT(g) {from} t.k AS g GROUP AS g");
+    assert_ambiguous(&query, "<<MISSING>>", "g", &["t.k AS g", "GROUP AS g"]);
+    let query = format!("SELECT VALUE [t.k, COUNT(*)] {from} t.k AS g GROUP AS g");
+    assert_values(&BOTH, &[(&query, "<<[1, 1]>>")]);
+    let query =
+        format!("SELECT VALUE [t.k, \"G\", COLL_COUNT(\"g\")] {from} t.k AS \"G\" GROUP AS \"g\"");
+    assert_values(&BOTH, &[(&query, "<<[1, 1, 1]>>")]);
+}
+
+/// A name of several keys is no table either. After FROM a table comes before a key.
+#[test]
+fn a_table_with_the_name_of_several_keys() {
+    let table: Value = bag![tuple![("h", 9)]].into();
+    let from = "FROM [{'g': 1}] AS t, [{'g': 2}] AS u GROUP BY t.g, u.g";
+    for strict in BOTH {
+        let run = |query: &str| {
+            let mut tables = MapBindings::default();
+            tables.insert("g", table.clone());
+            let vm = run_vm(&table, strict, usize::MAX, query).result;
+            (run_eval(query, strict, tables), vm)
+        };
+        let (eval, vm) = run(&format!("SELECT VALUE g {from}"));
+        let expected = if strict { "error" } else { "<<MISSING>>" };
+        assert_eq!(eval, expected, "strict {strict}");
+        assert_eq!(vm, Err(ambiguous("g", &["t.g", "u.g"])), "strict {strict}");
+        let (eval, vm) = run(&format!(
+            "SELECT VALUE (SELECT VALUE x.h FROM g AS x) {from}"
+        ));
+        assert_eq!(eval, "<<<<9>>>>", "strict {strict}");
+        assert_eq!(vm.map(|v| print(&v)), Ok(eval), "strict {strict}");
+    }
+}
+
+/// Two keys are one only if they are the same column or expression.
+#[test]
+fn repeated_keys() {
+    let from = "FROM [{'a': 1, 'b': 2}] AS t, [{'c': 3}] AS u GROUP BY";
+    let cases = [
+        (
+            "SELECT VALUE [a, \"a\", \"A\"]",
+            "t.a, t.A",
+            "<<[1, 1, 1]>>",
+        ),
+        ("SELECT VALUE a", "t.a, t.A, T.a", "<<1>>"),
+        ("SELECT VALUE k", "t.a + 1 AS k, t.a + 1 AS K", "<<2>>"),
+        (
+            "SELECT VALUE [t.a, t.b]",
+            "t.a, t.b AS a, t.b AS a",
+            "<<[1, 2]>>",
+        ),
+        ("SELECT t.a + 1 AS x", "x, x HAVING x = 2", "<<{ 'x': 2 }>>"),
+    ];
+    for (select, keys, expected) in cases {
+        assert_values(&BOTH, &[(&format!("{select} {from} {keys}"), expected)]);
+    }
+    // The aliases `x` and `y` are no columns
+    let select = "SELECT t.a AS x, t.b AS y, k FROM [{'a': 1, 'b': 2}] AS t";
+    let query = format!("{select}, [{{'c': 3}}] AS u GROUP BY x AS k, y AS k");
+    assert_eq!(run(&query, false), ["<<{}>>", "error"]);
+    let query = format!("{select} GROUP BY x AS k, y AS k");
+    assert_eq!(run(&query, false), ["<<{}>>", "error"]);
+    let vm = run_vm(&Value::Missing, false, usize::MAX, &query).result;
+    assert_eq!(vm, Err(ambiguous("k", &["x AS k", "y AS k"])));
+}
+
+/// The name that the planner gives to a key is none that a query can read. partiql-vm has no `SELECT *` after GROUP BY.
+#[test]
+fn the_row_name_of_a_key_is_hidden() {
+    let from = "FROM [{'a': 1}] AS t, [{'a': 2}] AS u GROUP BY";
+    let cases = [
+        ("SELECT *", "t.a, u.a", "<<{ '_1': 1, '_1': 2 }>>"),
+        ("SELECT *", "t.a, u.a, u.a", "<<{ '_1': 1, '_1': 2 }>>"),
+        ("SELECT *", "t.a, t.a", "<<{ '_1': 1 }>>"),
+        ("SELECT *", "t.a, t.A", "<<{ '_1': 1, '_1': 1 }>>"),
+    ];
+    for (select, keys, expected) in cases {
+        for strict in BOTH {
+            let query = format!("{select} {from} {keys}");
+            assert_eq!(run(&query, strict), [expected, "error"], "{query}");
+        }
+    }
+    let query = format!("SELECT VALUE [_1, _2, _3] {from} t.a, u.a");
+    assert_eq!(
+        run(&query, false),
+        ["<<[MISSING, MISSING, MISSING]>>", "error"]
+    );
+    assert_eq!(run(&query, true), ["error", "error"]);
+    let query = format!("SELECT VALUE (SELECT * FROM [3]) {from} t.a, u.a");
+    assert_values(&BOTH, &[(&query, "<<3>>")]);
+    let query = format!("SELECT * FROM (SELECT t.a, u.a {from} t.a, u.a), [3]");
+    for strict in BOTH {
+        let [eval, vm] = run(&query, strict);
+        assert_eq!(eval, "<<{ '_1': 3, 'a': 1, 'a': 2 }>>");
+        assert_eq!(vm, "<<{ 'a': 1, 'a': 2, '_1': 3 }>>");
+    }
 }
 
 /// A column that is no key is not in the group, also if a key has its name. SQL refuses it.

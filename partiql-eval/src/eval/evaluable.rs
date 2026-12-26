@@ -1002,6 +1002,8 @@ pub(crate) struct EvalGroupBy {
     pub(crate) aggs: Vec<AggregateExpression>,
     pub(crate) distinct_aggs: Vec<AggregateExpression>,
     pub(crate) group_as_alias: Option<String>,
+    /// The names that a row of `GROUP AS` has another name for, and those names.
+    pub(crate) group_as_names: Vec<(String, String)>,
     /// How many input rows a row stands for, when a graph match gives one row for many. Each of
     /// `aggs` takes its input that many times.
     pub(crate) weight: Option<Box<dyn EvalExpr>>,
@@ -1031,6 +1033,7 @@ impl EvalGroupBy {
         aggs: Vec<AggregateExpression>,
         distinct_aggs: Vec<AggregateExpression>,
         group_as_alias: Option<String>,
+        group_as_names: Vec<(String, String)>,
     ) -> Self {
         Self {
             strategy,
@@ -1039,6 +1042,7 @@ impl EvalGroupBy {
             aggs,
             distinct_aggs,
             group_as_alias,
+            group_as_names,
             weight: None,
         }
     }
@@ -1047,6 +1051,14 @@ impl EvalGroupBy {
     pub(crate) fn with_weight(mut self, weight: Option<Box<dyn EvalExpr>>) -> Self {
         self.weight = weight;
         self
+    }
+
+    /// The name in a row of `GROUP AS` of the variable that is `name` in a row of the input.
+    fn group_as_name(&self, name: String) -> String {
+        let mut names = self.group_as_names.iter();
+        names
+            .find(|(row_name, _)| *row_name == name)
+            .map_or(name, |(_, name)| name.clone())
     }
 
     #[inline]
@@ -1149,7 +1161,14 @@ impl Evaluable for EvalGroupBy {
 
                     // Add tuple to `GROUP AS` if applicable
                     if let Some(ref mut tuples) = group_as {
-                        tuples.push(Value::from(v.coerce_into_tuple()));
+                        let row = v.coerce_into_tuple();
+                        tuples.push(Value::from(match self.group_as_names.is_empty() {
+                            true => row,
+                            false => row
+                                .into_pairs()
+                                .map(|(k, v)| (self.group_as_name(k), v))
+                                .collect(),
+                        }));
                     }
                 }
 

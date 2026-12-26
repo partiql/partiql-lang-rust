@@ -269,10 +269,6 @@ fn a_name_of_two_variables_is_neither() {
             format!("SELECT VALUE (SELECT VALUE e {from}) FROM <<9>> AS e"),
             "<<<<MISSING>>>>",
         ),
-        (
-            "SELECT VALUE e FROM <<1>> AS e, <<2>> AS e".into(),
-            "<<MISSING>>",
-        ),
     ] {
         let [eval, vm] = run(&query, false);
         assert_eq!(eval, run(expected, false)[0], "{query}");
@@ -314,6 +310,118 @@ fn a_name_of_two_variables_can_be_an_attribute() {
             run(query, true),
             [run(expected, true)[0].clone(), None],
             "{query}"
+        );
+    }
+}
+
+/// Neither of two FROM variables with exactly one name is found by it, as in PartiQL Kotlin 1.9.0. SQL
+/// refuses such a FROM. In the PartiQL specification the later one hides the other, which would hide
+/// the mistake.
+#[test]
+fn two_variables_with_one_name() {
+    let at = "FROM [5, 6] AS x AT x";
+    is_absent(&format!("SELECT VALUE x {at}"), "<<MISSING, MISSING>>");
+    is_absent(
+        &format!("SELECT VALUE [\"x\"] {at}"),
+        "<<[MISSING], [MISSING]>>",
+    );
+    is_absent(&format!("SELECT x {at} ORDER BY x"), "[{}, {}]");
+    is_absent(&format!("SELECT VALUE 1 {at} WHERE x = 0"), "<<>>");
+    is_absent(
+        &format!("SELECT COUNT(*) AS c {at} GROUP BY x"),
+        "<<{'c': 2}>>",
+    );
+    is_absent("SELECT VALUE x.k FROM [{'k': 7}] AS x AT x", "<<MISSING>>");
+    is_absent("SELECT VALUE y FROM [[5]] AS x AT x, x AS y", "<<MISSING>>");
+    is_absent(
+        "SELECT VALUE y FROM [[5]] AS x AT x, @x AS y",
+        "<<MISSING>>",
+    );
+    is_absent(
+        "SELECT VALUE y FROM [[5]] AS e, [[6]] AS e, e AS y",
+        "<<MISSING>>",
+    );
+    for query in [
+        "SELECT VALUE (SELECT VALUE y FROM x AS y) FROM [[5]] AS x AT x",
+        "SELECT VALUE (SELECT VALUE x FROM [0] AS y) FROM [5] AS x AT x",
+        "SELECT VALUE (SELECT VALUE x FROM [5] AS x AT x) FROM [9] AS x",
+        "SELECT VALUE (SELECT VALUE e FROM [0] AS y) FROM [5] AS e, [6] AS e",
+    ] {
+        is_absent(query, "<<<<MISSING>>>>");
+    }
+    // partiql-vm refuses a name that may be an attribute of several items in both modes
+    for query in [
+        "SELECT VALUE e FROM <<1>> AS e, <<2>> AS e",
+        "SELECT VALUE \"e\" FROM <<1>> AS e, <<2>> AS e",
+        "SELECT VALUE e FROM <<1>> AS e JOIN <<2>> AS e ON TRUE",
+    ] {
+        assert_eq!(
+            run(query, false),
+            [run("<<MISSING>>", false)[0].clone(), None],
+            "{query}"
+        );
+        assert_eq!(run(query, true), [None, None], "strict: {query}");
+    }
+}
+
+/// Each of the two is a value of its own all the same.
+#[test]
+fn two_variables_with_one_name_keep_their_values() {
+    for (query, expected) in [
+        ("SELECT VALUE x FROM [{'x': 7}] AS x AT x", "<<7>>"),
+        ("SELECT VALUE k FROM [{'k': 7}] AS x AT x", "<<7>>"),
+        (
+            "SELECT VALUE y FROM [{'x': [3]}] AS x AT x, x AS y",
+            "<<3>>",
+        ),
+        (
+            "SELECT VALUE g FROM [1] AS g, [2] AS g",
+            "<< <<{'a': 1}>> >>",
+        ),
+        ("SELECT VALUE COUNT(*) FROM [1, 2] AS e, [2] AS e", "<<2>>"),
+        (
+            "SELECT VALUE (SELECT VALUE x FROM [9] AS x) FROM [5] AS x AT x",
+            "<<<<9>>>>",
+        ),
+        (
+            "SELECT VALUE e FROM (SELECT VALUE e FROM [4] AS e) AS e",
+            "<<4>>",
+        ),
+        (
+            "SELECT VALUE g FROM [5] AS x AT x GROUP BY 1 AS k GROUP AS g",
+            "<<<<{'x': 5, 'x': 0}>>>>",
+        ),
+    ] {
+        is(query, expected);
+    }
+    // The order of the attributes is open
+    for (query, expected) in [
+        (
+            "SELECT * FROM [1] AS e, [2] AS e",
+            ["<<{'_1': 2, '_1': 1}>>", "<<{'_1': 1, '_1': 2}>>"],
+        ),
+        (
+            "SELECT VALUE g FROM [1] AS e, [2] AS e GROUP BY 1 AS k GROUP AS g",
+            ["<<<<{'e': 2, 'e': 1}>>>>", "<<<<{'e': 1, 'e': 2}>>>>"],
+        ),
+    ] {
+        for strict in [false, true] {
+            let either = expected.map(|e| format!("{:?}", run(e, strict)[0]));
+            for result in run(query, strict) {
+                let result = format!("{result:?}");
+                assert!(
+                    either.contains(&result),
+                    "{query}, strict {strict}: {result}"
+                );
+            }
+        }
+    }
+    // Only partiql-eval reads an attribute that several variables may have
+    let query = "SELECT VALUE [k, j] FROM [{'k': 1}] AS e, [{'j': 2}] AS e";
+    for strict in [false, true] {
+        assert_eq!(
+            run(query, strict),
+            [run("<<[1, 2]>>", strict)[0].clone(), None]
         );
     }
 }

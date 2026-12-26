@@ -8,7 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
-- *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): `e` after `FROM t AS "E", s AS e` is neither variable, as in PartiQL Kotlin: MISSING, or an error in strict mode and on partiql-vm. Write `"E"` or `"e"`.
+- *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): a bare name that two FROM variables have, as in `FROM t AS e, s AS e`, `FROM t AS "E", s AS e` and `FROM t AS x AT x`, is neither, as in PartiQL Kotlin: MISSING, or an error in strict mode. partiql-vm refuses it over two FROM items.
+- *BREAKING* partiql-logical (EXPERIMENTAL): `GroupBy` has the field `group_as_names`, the names that a `GROUP AS` row gives its variables.
 - *BREAKING* partiql-eval: in strict mode, a bare name that is no variable, table or attribute is an error, as `t.a` is and as in partiql-vm and PartiQL Kotlin. It was MISSING.
 - *BREAKING* partiql-logical-planner, partiql-eval: in a subquery, a bare name reads a variable of an enclosing query before an attribute of the subquery's rows, as in partiql-vm and PartiQL Kotlin. For the attribute, write `y.e`.
 - pqlite (EXPERIMENTAL): a property graph whose properties are expressions, or whose element tables are queries of one table with `WHERE`, is built on several threads, and a write updates it from the changed rows. Results and `used()` are unchanged ([#1045](https://github.com/partiql/partiql-lang-rust/pull/1045)).
@@ -381,9 +382,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-value: `SimpleGraph::from_spec`, which panics on invalid input; use `SimpleGraph::try_from_spec` ([#843](https://github.com/partiql/partiql-lang-rust/pull/843)).
 
 ### Fixed
-- *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): each key of `GROUP BY t.a, u.a` keeps its own value. They all had the value of the last one. A bare `a` that is the name of several keys is none of them (`AstTransformError::AmbiguousGroupKey` with static resolution).
-- *BREAKING* partiql-vm (EXPERIMENTAL): after `GROUP BY u.b`, a column `t.b` that is no key is an error. It was the value of `u.b`.
 - partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): in `FROM t AS m, k` and in a subquery's `FROM k`, `k` is the attribute `m.k` when there is no table or variable `k`, as in PartiQL Kotlin. It was MISSING, or an error in strict mode.
+- *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): each key of `GROUP BY t.a, u.a` keeps its own value. They all had the value of the last one. A bare `a` that names several keys is MISSING in partiql-eval and an `AstTransformError::AmbiguousGroupKey` in partiql-vm ([#1047](https://github.com/partiql/partiql-lang-rust/pull/1047)).
+- *BREAKING* partiql-eval, partiql-vm (EXPERIMENTAL): after `GROUP BY t.k AS g GROUP AS g`, a bare `g` is neither the key nor the group. partiql-eval gave the key. partiql-vm refused every such query and now runs those without a bare `g` ([#1047](https://github.com/partiql/partiql-lang-rust/pull/1047)).
+- *BREAKING* partiql-vm (EXPERIMENTAL): after `GROUP BY u.b`, reading `t.b`, which is not a key, is an error. It gave the value of `u.b` ([#1047](https://github.com/partiql/partiql-lang-rust/pull/1047)).
 - *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): a `SELECT` subquery as a `GROUP BY` key is its single value, not a bag of rows ([#1023](https://github.com/partiql/partiql-lang-rust/pull/1023)).
 - partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): `GROUP BY x` groups by the aliased expression of `SELECT e AS x` when the query is not valid SQL without the alias ([#1023](https://github.com/partiql/partiql-lang-rust/pull/1023)).
 - *BREAKING* partiql-eval: a name that differs from a FROM variable only in case, such as `t` with `AS T`, reads the variable before an attribute of another FROM item, as in partiql-vm. It read the attribute, also in queries without a graph ([#1045](https://github.com/partiql/partiql-lang-rust/pull/1045)).
