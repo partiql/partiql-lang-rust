@@ -9,6 +9,7 @@ use crate::json;
 use crate::overlaps;
 use crate::source::api::{matches_any_case, owned_name};
 use crate::value::{variant, ValueOwned, ValueRef};
+use partiql_common::list_index::ListIndex;
 use partiql_common::quote::quoted_name;
 use partiql_json::{feature, JsonError};
 use partiql_logical::{
@@ -21,6 +22,7 @@ use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 use std::fmt::{self, Write};
 use std::mem::replace;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub enum Expr {
@@ -340,6 +342,8 @@ pub enum Inst {
         value: u16,
         collection: u16,
         strict: bool,
+        /// The index of a literal collection.
+        index: Option<Arc<ListIndex>>,
     },
     /// `a AND b`. An operand that is no boolean gives MISSING, or in `strict` mode an error, whatever
     /// the other is; so do OR and NOT.
@@ -1784,6 +1788,7 @@ impl Program {
                 value,
                 collection,
                 strict,
+                index,
             } => {
                 let val = regs[*value as usize];
                 let coll = regs[*collection as usize];
@@ -1810,19 +1815,7 @@ impl Program {
                         // NULL (an element was absent: it might have been equal);
                         // else false (SQL:2023 part 2, 8.4 SR 5 and 8.9 GR 2)
                         ValueRef::List(items) | ValueRef::Bag(items) => {
-                            let val = compare::EqOperand::new(val, arena)?;
-                            let mut result = ValueRef::Bool(false);
-                            for item in items.iter() {
-                                match val.eq(*item, arena)? {
-                                    ValueRef::Bool(true) => {
-                                        result = ValueRef::Bool(true);
-                                        break;
-                                    }
-                                    ValueRef::Null => result = ValueRef::Null,
-                                    _ => {}
-                                }
-                            }
-                            result
+                            in_items(val, items, index.as_deref(), arena)?
                         }
                         _ => ValueRef::Null,
                     };
@@ -2812,12 +2805,16 @@ impl ExprCompiler<'_> {
             }),
             Expr::BitwiseAnd(..) => self.emit(|dst| Inst::BitwiseAnd { dst, a, b, strict }),
             Expr::Concat(..) => self.emit(|dst| Inst::ConcatDynamic { dst, a, b, strict }),
-            Expr::In(..) => self.emit(|dst| Inst::InDynamic {
-                dst,
-                value: a,
-                collection: b,
-                strict,
-            }),
+            Expr::In(_, list) => {
+                let index = literal_index(list);
+                self.emit(|dst| Inst::InDynamic {
+                    dst,
+                    value: a,
+                    collection: b,
+                    strict,
+                    index,
+                })
+            }
             Expr::InRows(..) => self.emit(|dst| Inst::InRows {
                 dst,
                 row: a,
@@ -3705,6 +3702,75 @@ fn operands(expr: &Expr) -> Option<(&Expr, &Expr)> {
         | Expr::InRows(left, right) => Some((left, right)),
         _ => None,
     }
+}
+
+/// The index of the right side of `x IN [1, 2, 3]`, if it is a literal list or bag that is worth one. A list with
+/// any other element, such as a name or `1 + 1`, is made for each row, so it gets none.
+fn literal_index(list: &Expr) -> Option<Arc<ListIndex>> {
+    match list {
+        Expr::Literal(ValueOwned::List(elements) | ValueOwned::Bag(elements)) => {
+            ListIndex::new(elements.len()).map(Arc::new)
+        }
+        _ => None,
+    }
+}
+
+/// `value IN items`, for a `value` that is neither NULL nor MISSING, with the `index` of a literal list.
+fn in_items<'a>(
+    value: ValueRef<'a>,
+    items: &[ValueRef<'a>],
+    index: Option<&ListIndex>,
+    arena: &'a Arena,
+) -> Result<ValueRef<'a>> {
+    let value = compare::EqOperand::new(value, arena)?;
+    if let Some(index) = index {
+        if let Some(found) = in_index(&value, items, index, arena)? {
+            return Ok(found);
+        }
+    }
+    let mut found = ValueRef::Bool(false);
+    let mut compared = items.len();
+    for (position, item) in items.iter().enumerate() {
+        match value.eq(*item, arena)? {
+            ValueRef::Bool(true) => {
+                found = ValueRef::Bool(true);
+                compared = position + 1;
+                break;
+            }
+            ValueRef::Null => found = ValueRef::Null,
+            _ => {}
+        }
+    }
+    if let Some(index) = index {
+        index.add_compared(compared);
+    }
+    Ok(found)
+}
+
+/// `value IN items` by their `index`. `None` if it isn't made, or if only a comparison with each item can tell.
+#[inline(never)]
+fn in_index<'a>(
+    value: &compare::EqOperand<'a>,
+    items: &[ValueRef<'a>],
+    index: &ListIndex,
+    arena: &'a Arena,
+) -> Result<Option<ValueRef<'a>>> {
+    let hash = |item: &ValueRef<'a>| compare::EqOperand::new(*item, arena).ok()?.hash();
+    let Some(hashes) = index.get(|| items.iter().map(hash)) else {
+        return Ok(None);
+    };
+    let Some(Some(hash)) = value.hash() else {
+        return Ok(None);
+    };
+    for position in hashes.candidates(hash) {
+        if let ValueRef::Bool(true) = value.eq(items[position], arena)? {
+            return Ok(Some(ValueRef::Bool(true)));
+        }
+    }
+    Ok(Some(match hashes.has_absent() {
+        true => ValueRef::Null,
+        false => ValueRef::Bool(false),
+    }))
 }
 
 /// The left operand of a binary operator, or `None` for any other expression.

@@ -316,9 +316,9 @@ fn custom_returning(
     }))
 }
 
-/// The value of a `DEFAULT` that is a literal, or a sign on a numeric literal, as PLK's `literalOf` reads it
+/// The value of an expression that is a literal, or a sign on a numeric literal, as PLK's `literalOf` reads it
 /// (`RexConverter.kt:1209-1230`); `None` for any other expression.
-fn literal_of(e: &ValueExpr) -> Option<Lit> {
+pub(super) fn literal_of(e: &ValueExpr) -> Option<Lit> {
     match e {
         ValueExpr::Lit(l) => Some(l.as_ref().clone()),
         ValueExpr::UnExpr(op @ (UnaryOp::Neg | UnaryOp::Pos), operand) => {
