@@ -350,10 +350,8 @@ The bytecode engine, `partiql-vm`, runs the same queries with the same matcher, 
 the same rows and spends the same graph work, except in an `EXISTS`, `IN` or join that it runs
 as a hash join (see [the budget](#the-work-budget)). Register the graph as a catalog object that is
 a single value, and set the budget with `ExecutionContext::with_max_graph_bindings`. pqlite
-runs graph queries this way. Three gaps of the VM that are not about graphs remain:
+runs graph queries this way. Two gaps of the VM that are not about graphs remain:
 
-- Its general path step reads an absent field as MISSING in `Strict` mode, so a query that
-  reads a missing field of a `FROM` row can differ there.
 - The static name resolution it needs cannot place a name of a `(g MATCH ...)` row next to
   another `FROM` item, as in `FROM t, (g MATCH (x) WHERE x.owner = t.o)`. The VM reports an
   ambiguous reference.

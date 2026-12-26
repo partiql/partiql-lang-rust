@@ -440,3 +440,89 @@ fn collections_and_tuples_are_not_ordered() {
         assert_engines(&[same(&format!("[1] {op} NULL"), "NULL")]);
     }
 }
+
+/// Specification section 5.1.1: a `FROM` item that is no collection, or `AT` over one that is no list.
+#[test]
+fn strict_from_takes_only_a_collection() {
+    let cases = |from: &str, value: &str| {
+        let query = format!("SELECT VALUE x FROM {from} AS x");
+        assert_engines(&[(&query, &format!("<<{value}>>"), "error")]);
+    };
+    cases("NULL", "NULL");
+    cases("MISSING", "MISSING");
+    cases("1", "1");
+    cases("{'a': 1}", "{ 'a': 1 }");
+    assert_engines(&[
+        same("SELECT VALUE x FROM [1] AS x", "<<1>>"),
+        same("SELECT VALUE x FROM <<1>> AS x", "<<1>>"),
+        same("SELECT VALUE [x, i] FROM [1] AS x AT i", "<<[1, 0]>>"),
+        (
+            "SELECT VALUE [x, i] FROM <<1>> AS x AT i",
+            "<<[1, MISSING]>>",
+            "error",
+        ),
+        (
+            "SELECT VALUE [x, i] FROM 1 AS x AT i",
+            "<<[1, MISSING]>>",
+            "error",
+        ),
+    ]);
+    // An Ion list or s-expression is a collection
+    for ion in ["`[1]`", "`(1)`"] {
+        assert_engines(&[same(
+            &format!("SELECT VALUE x + 1 FROM {ion} AS x"),
+            "<<2>>",
+        )]);
+    }
+}
+
+/// PartiQL Kotlin gives a row for a NULL or MISSING operand in permissive mode. RFC 0007 has no row for it.
+#[test]
+fn a_strict_set_operator_takes_only_collections() {
+    assert_engines(&[
+        ("1 OUTER UNION 2", "<<1, 2>>", "error"),
+        ("<<1>> OUTER UNION NULL", "<<1>>", "error"),
+        ("<<1>> OUTER UNION MISSING", "<<1>>", "error"),
+        ("NULL OUTER INTERSECT <<1>>", "<<>>", "error"),
+        ("<<1>> OUTER EXCEPT 1", "<<>>", "error"),
+        same("`[1]` OUTER EXCEPT `[1]`", "<<>>"),
+    ]);
+}
+
+// TODO: partiql-vm has no UNPIVOT and no PIVOT.
+#[test]
+fn strict_unpivot_and_pivot_take_only_a_tuple_and_a_name() {
+    let unpivot = |from: &str| format!("SELECT VALUE v FROM UNPIVOT {from} AS v");
+    for (from, permissive, strict) in [
+        ("NULL", "<<NULL>>", "error"),
+        ("MISSING", "<<>>", "error"),
+        ("1", "<<1>>", "error"),
+        ("[1]", "<<[1]>>", "error"),
+        ("{'a': 1}", "<<1>>", "<<1>>"),
+    ] {
+        assert_values(&[false], &[(&unpivot(from), permissive)]);
+        assert_values(&[true], &[(&unpivot(from), strict)]);
+    }
+    let ion = "SELECT VALUE a FROM UNPIVOT `{a: 1}` AS v AT a";
+    assert_values(&BOTH, &[(ion, "<<'a'>>")]);
+    let pivot = |name: &str| format!("PIVOT v.a AT v.b FROM <<{{'a': 1, 'b': {name}}}>> AS v");
+    for (name, permissive, strict) in [
+        ("'x'", "{ 'x': 1 }", "{ 'x': 1 }"),
+        ("2", "{}", "error"),
+        ("NULL", "{}", "error"),
+    ] {
+        assert_values(&[false], &[(&pivot(name), permissive)]);
+        assert_values(&[true], &[(&pivot(name), strict)]);
+    }
+}
+
+#[test]
+fn a_strict_extract_reads_a_field_the_value_has() {
+    assert_engines(&[
+        same("EXTRACT(YEAR FROM DATE '2020-01-02')", "2020"),
+        same("EXTRACT(YEAR FROM NULL)", "NULL"),
+        same("EXTRACT(YEAR FROM MISSING)", "MISSING"),
+        fails("EXTRACT(YEAR FROM TIME '01:23:45')"),
+        fails("EXTRACT(YEAR FROM 1)"),
+    ]);
+}

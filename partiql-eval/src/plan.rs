@@ -297,7 +297,11 @@ impl<'c> EvaluatorPlanner<'c> {
             },
             Err(error) => GraphCountSource::Expr(error),
         };
-        Some(Box::new(eval::evaluable::EvalGraphCount { source, names }))
+        Some(Box::new(eval::evaluable::EvalGraphCount {
+            source,
+            names,
+            strict: STRICT,
+        }))
     }
 
     fn get_eval_node<const STRICT: bool>(&mut self, be: &BindingsOp) -> Box<dyn Evaluable> {
@@ -351,20 +355,21 @@ impl<'c> EvaluatorPlanner<'c> {
             BindingsOp::Distinct => Box::new(eval::evaluable::EvalDistinct::new()),
             BindingsOp::Sink => Box::new(eval::evaluable::EvalSink {}),
             BindingsOp::Pivot(logical::Pivot { key, value }) => {
-                Box::new(eval::evaluable::EvalPivot::new(
-                    self.plan_value::<{ STRICT }>(key),
-                    self.plan_value::<{ STRICT }>(value),
-                ))
+                Box::new(eval::evaluable::EvalPivot {
+                    key: self.plan_value::<{ STRICT }>(key),
+                    value: self.plan_value::<{ STRICT }>(value),
+                    strict: STRICT,
+                })
             }
             BindingsOp::Unpivot(logical::Unpivot {
                 expr,
                 as_key,
                 at_key,
-            }) => Box::new(eval::evaluable::EvalUnpivot::new(
-                self.plan_value::<{ STRICT }>(expr),
-                as_key,
-                at_key.clone(),
-            )),
+            }) => {
+                let expr = self.plan_value::<{ STRICT }>(expr);
+                let unpivot = eval::evaluable::EvalUnpivot::new(expr, as_key, at_key.clone());
+                Box::new(unpivot.with_strict(STRICT))
+            }
             BindingsOp::Join(logical::Join {
                 kind,
                 left,

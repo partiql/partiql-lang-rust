@@ -1,7 +1,8 @@
 use crate::error::EvaluationError;
 use crate::eval::duplicates::{without_missing, Row};
 use crate::eval::expr::{
-    json_array_elements, refuse_json, value_type_name, CountRows, EvalExpr, RowCount,
+    attribute_name, json_array_elements, refuse_json, value_type_name, CountRows, EvalExpr,
+    RowCount,
 };
 use crate::eval::{EvalContext, EvalPlan, NestedContext};
 use itertools::Itertools;
@@ -21,7 +22,10 @@ use std::collections::hash_map::Entry;
 use std::fmt::{Debug, Formatter};
 
 use crate::env::basic::MapBindings;
-use partiql_value::datum::{Datum, DatumLower, DatumLowerResult, DatumTupleRef, RefTupleView};
+use partiql_value::datum::{
+    Datum, DatumCategory, DatumCategoryRef, DatumLower, DatumLowerResult, DatumTupleRef,
+    RefTupleView,
+};
 use std::rc::Rc;
 
 #[macro_export]
@@ -65,8 +69,8 @@ pub(crate) struct EvalScan {
     pub(crate) expr: Box<dyn EvalExpr>,
     pub(crate) as_key: String,
     pub(crate) at_key: Option<String>,
-    /// Whether the plan runs in strict mode, where `FROM` over a value of type JSON that is not an array is an
-    /// error.
+    /// Whether the plan runs in strict mode, where `FROM` over a value that is no collection and `AT` over one that
+    /// is no list are errors (specification section 5.1.1).
     pub(crate) strict: bool,
 
     // cached values
@@ -122,6 +126,32 @@ impl EvalScan {
 /// The types a strict `FROM` takes, as PLK's `collectionExpectedException` names them.
 const COLLECTION_TYPES: &[&str] = &["BAG", "ARRAY"];
 
+/// Whether `v` is a list or a bag, or an Ion one.
+fn is_collection(v: &Value) -> bool {
+    matches!(v.category(), DatumCategoryRef::Sequence(_))
+}
+
+/// Records the strict mode error for the value `v`, where `site` takes only `expected`. After another error the
+/// query fails already, and that error may be why `v` is MISSING.
+fn wrong_type(ctx: &dyn EvalContext, site: &str, expected: &str, v: &Value) {
+    if !ctx.has_errors() {
+        ctx.add_error(EvaluationError::IllegalState(format!(
+            "{site} expects {expected}, found `{}`",
+            value_type_name(v)
+        )));
+    }
+}
+
+/// Whether `FROM` refuses `v`, which this records: in strict mode it takes only a collection (specification section
+/// 5.1.1).
+fn from_refuses(v: &Value, strict: bool, ctx: &dyn EvalContext) -> bool {
+    let refuses = strict && !is_collection(v);
+    if refuses {
+        wrong_type(ctx, "FROM", "a collection", v);
+    }
+    refuses
+}
+
 impl Evaluable for EvalScan {
     fn evaluate(&self, mut inputs: [Option<Value>; 2], ctx: &dyn EvalContext) -> Value {
         let input_value = inputs[0].take().unwrap_or(Missing);
@@ -137,8 +167,7 @@ impl Evaluable for EvalScan {
             let v = self.expr.evaluate(&binding_tuple, ctx).into_owned();
             // An SQL/JSON array is iterated in both modes, one row per element, with `AT` from 0, as PLK does
             // (`RelOpScan.kt:23`, `RelOpScanPermissive.kt:22`). Any other value of type JSON is TYPE_UNEXPECTED in
-            // strict mode, as in PLK, and one row in permissive mode. PLK's strict scan rejects every value that
-            // is not a collection; this checks only values of type JSON, and other values keep this engine's rule.
+            // strict mode, as in PLK, and one row in permissive mode.
             let v = match json_array_elements(&v) {
                 Some(Ok(elements)) => Value::from(List::from(elements)),
                 Some(Err(e)) => {
@@ -150,6 +179,11 @@ impl Evaluable for EvalScan {
                         "JSON",
                         COLLECTION_TYPES,
                     )));
+                    return;
+                }
+                None if from_refuses(&v, self.strict, ctx) => return,
+                None if self.strict && self.at_key.is_some() && !v.is_ordered() => {
+                    wrong_type(ctx, "AT", "a list", &v);
                     return;
                 }
                 None => v,
@@ -201,6 +235,8 @@ pub(crate) struct EvalGraphCount {
     pub(crate) source: GraphCountSource,
     /// The name of each `COUNT`, in order.
     pub(crate) names: Vec<String>,
+    /// Whether the plan runs in strict mode, for the scan's errors.
+    pub(crate) strict: bool,
 }
 
 /// What [`EvalGraphCount`] scans.
@@ -227,6 +263,7 @@ impl Evaluable for EvalGraphCount {
             let found = match &self.source {
                 GraphCountSource::Count(count) => match count.count_rows(&binding, ctx) {
                     RowCount::Rows(n) => n,
+                    RowCount::Value(v) if from_refuses(&v, self.strict, ctx) => 0,
                     RowCount::Value(v) => v.into_iter().count(),
                 },
                 GraphCountSource::Expr(expr) => expr
@@ -1176,12 +1213,7 @@ impl Evaluable for EvalGroupBy {
 pub(crate) struct EvalPivot {
     pub(crate) key: Box<dyn EvalExpr>,
     pub(crate) value: Box<dyn EvalExpr>,
-}
-
-impl EvalPivot {
-    pub(crate) fn new(key: Box<dyn EvalExpr>, value: Box<dyn EvalExpr>) -> Self {
-        EvalPivot { key, value }
-    }
+    pub(crate) strict: bool,
 }
 
 impl Evaluable for EvalPivot {
@@ -1193,12 +1225,9 @@ impl Evaluable for EvalPivot {
             .filter_map(|binding| {
                 let binding = binding.as_datum_tuple_ref();
                 let key = self.key.evaluate(&binding, ctx);
-                if let Value::String(s) = key.as_ref() {
-                    let value = self.value.evaluate(&binding, ctx);
-                    Some((s.to_string(), value.into_owned()))
-                } else {
-                    None
-                }
+                let name = attribute_name(key, self.strict, ctx)?;
+                let value = self.value.evaluate(&binding, ctx);
+                Some((name, value.into_owned()))
             })
             .collect();
         Value::from(tuple)
@@ -1213,6 +1242,8 @@ pub(crate) struct EvalUnpivot {
     pub(crate) expr: Box<dyn EvalExpr>,
     pub(crate) as_key: String,
     pub(crate) at_key: Option<String>,
+    /// Whether the plan runs in strict mode, where a value that is no tuple is an error.
+    strict: bool,
 
     // cached values
     attrs: Vec<String>,
@@ -1230,9 +1261,16 @@ impl EvalUnpivot {
             expr,
             as_key: as_key.to_string(),
             at_key,
+            strict: false,
 
             attrs,
         }
+    }
+
+    /// This operator, in strict mode when `strict` is set.
+    pub(crate) fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
     }
 }
 
@@ -1246,6 +1284,10 @@ impl Evaluable for EvalUnpivot {
                 return Value::from(Bag::default());
             }
             Value::Tuple(tuple) => *tuple,
+            other if self.strict && !matches!(other.category(), DatumCategoryRef::Tuple(_)) => {
+                wrong_type(ctx, "UNPIVOT", "a tuple", &other);
+                return Value::from(Bag::default());
+            }
             other => other.coerce_into_tuple(),
         };
 
@@ -1784,6 +1826,7 @@ impl EvalExpr for EvalSubQueryExpr {
 /// - `F(array_value`)  -> `bag_value`          # discard ordering
 /// - `F(bag_value`)    -> `bag_value`          # identity
 ///
+/// In strict mode a value that is no collection is an error, as in PLK.
 #[inline]
 fn bagop_iter(v: Value, strict: bool, ctx: &dyn EvalContext) -> ValueIntoIterator {
     // An SQL/JSON array is iterated, as `FROM` iterates it, and any other value of type JSON is TYPE_UNEXPECTED
@@ -1797,7 +1840,6 @@ fn bagop_iter(v: Value, strict: bool, ctx: &dyn EvalContext) -> ValueIntoIterato
         None => {}
     }
     match v {
-        Value::Null | Value::Missing => ValueIntoIterator::Single(None),
         Value::Json(_) if strict => {
             ctx.add_error(EvaluationError::Json(JsonError::type_unexpected(
                 "JSON",
@@ -1805,6 +1847,11 @@ fn bagop_iter(v: Value, strict: bool, ctx: &dyn EvalContext) -> ValueIntoIterato
             )));
             ValueIntoIterator::Single(None)
         }
+        v if strict && !is_collection(&v) => {
+            wrong_type(ctx, "a set operator", "a collection", &v);
+            ValueIntoIterator::Single(None)
+        }
+        Value::Null | Value::Missing => ValueIntoIterator::Single(None),
         other => other.into_iter(),
     }
 }
