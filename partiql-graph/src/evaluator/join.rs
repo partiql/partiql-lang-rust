@@ -337,7 +337,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             while paths.get(at).is_some_and(|p| p.head == path.head) {
                 at += 1;
             }
-            if let Some(node) = nodes.get_index_of(&path.head) {
+            if let Some(node) = nodes.get_index_of(path.head) {
                 ranges[node] = self.row_index(from)?..self.row_index(at)?;
             }
         }

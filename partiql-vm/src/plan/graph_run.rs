@@ -255,7 +255,7 @@ impl QueryIterator<'_> {
                 let mut add = |named: &[(&str, GraphElement<'_, StoreTypes<S>>)],
                                groups: &[(&str, Vec<GraphElement<'_, StoreTypes<S>>>)],
                                lengths: &[Option<usize>],
-                               paths: &[Option<&PathPatternNodes<StoreTypes<S>>>],
+                               paths: &[Option<PathPatternNodes<'_, StoreTypes<S>>>],
                                matches: Option<(&str, i64)>| {
                     if host.failed.get() {
                         return;
@@ -718,7 +718,7 @@ impl Cx<'_, '_> {
         named: &[(&str, GraphElement<'_, StoreTypes<S>>)],
         groups: &[(&str, Vec<GraphElement<'_, StoreTypes<S>>>)],
         lengths: &[Option<usize>],
-        paths: &[Option<&PathPatternNodes<StoreTypes<S>>>],
+        paths: &[Option<PathPatternNodes<'_, StoreTypes<S>>>],
         matches: Option<(&str, i64)>,
     ) -> Result<ValueRef<'static>> {
         let groups: Vec<(&str, Vec<ElemKey>)> = groups

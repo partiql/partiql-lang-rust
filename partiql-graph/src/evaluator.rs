@@ -1,7 +1,7 @@
 use crate::engine::{kept_path_cost, GraphEngine, Steps, Stop};
 use crate::kernel::{CmpOp, Operable, Operand};
 use crate::result::{
-    GraphElement, Item, PathPatternBinding, PathPatternNodes, RepetitionTest, Slot,
+    Bound, GraphElement, Item, PathPatternBinding, PathPatternNodes, Paths, RepetitionTest, Slot,
 };
 use partiql_logical::graph::bind_name::BindNameExt;
 
@@ -132,7 +132,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             &[(&str, GraphElement<'_, GT>)],
             &[(&str, Vec<GraphElement<'_, GT>>)],
             &[Option<usize>],
-            &[Option<&PathPatternNodes<GT>>],
+            &[Option<PathPatternNodes<'_, GT>>],
         ),
     {
         let matcher = self.graph.convert_pathpattern_match(matcher);
@@ -288,7 +288,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             &[(&str, GraphElement<'_, GT>)],
             &[(&str, Vec<GraphElement<'_, GT>>)],
             &[Option<usize>],
-            &[Option<&PathPatternNodes<GT>>],
+            &[Option<PathPatternNodes<'_, GT>>],
         ),
     {
         // decode binders to tuple keys for result tuples, path pattern by path pattern
@@ -317,14 +317,25 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         // The number of edges of each path pattern's path in a row: the length of its stored
         // path, read in O(1). A path's edges were charged when it was stored.
         let mut lengths: Vec<Option<usize>> = vec![None; matches.paths.len()];
-        let mut whole: Vec<Option<&PathPatternNodes<GT>>> = vec![None; matches.paths.len()];
+        let mut whole: Vec<Option<PathPatternNodes<'_, GT>>> = vec![None; matches.paths.len()];
         if matches.paths.iter().any(|p| p.slots.is_some()) {
             // A searched path pattern binds its variables by slot, not by position.
-            let mut singles = vec![];
-            let mut groups = vec![];
+            // For each slot, whether its variable has a name, and whether an earlier slot has the
+            // same one: only then may a row have the variable already.
+            let first = |p, pos| firsts.iter().any(|(q, at, _)| (*q, *at) == (p, pos));
+            let places: Vec<Vec<(bool, bool)>> = (keys.iter().enumerate())
+                .map(|(p, keys)| {
+                    (keys.iter().enumerate())
+                        .map(|(pos, key)| (!key.is_anon(), !first(p, pos)))
+                        .collect()
+                })
+                .collect();
+            let mut bound = Bound::default();
+            let mut named: Vec<(&str, GraphElement<'_, GT>)> = vec![];
+            let mut grouped: Vec<(&str, Vec<GraphElement<'_, GT>>)> = vec![];
             for match_row in &matches.rows {
-                let mut named: Vec<(&str, GraphElement<'_, GT>)> = vec![];
-                let mut grouped: Vec<(&str, Vec<GraphElement<'_, GT>>)> = vec![];
+                named.clear();
+                grouped.clear();
                 for (p, (path, row)) in matches.paths.iter().zip(match_row).enumerate() {
                     lengths[p] = None;
                     whole[p] = None;
@@ -333,8 +344,6 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     };
                     lengths[p] = Some(nodes.tail.len());
                     whole[p] = (!self.ends_only).then_some(nodes);
-                    singles.clear();
-                    groups.clear();
                     // Sorting the path's names into variables reads each one: charged first.
                     self.graph.set_pattern(p, matches.paths.len());
                     let reading = nodes
@@ -344,28 +353,28 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     if self.graph.charge(reading).is_err() {
                         return Err(Stop);
                     }
-                    if let Err(what) = path.bound(nodes, &mut singles, &mut groups) {
+                    if let Err(what) = path.bind(nodes, &mut bound) {
                         let _ = self.graph.invalid_plan(what);
                         return Err(Stop);
                     }
-                    for (index, element) in singles.drain(..) {
+                    for (index, element) in bound.singles.drain(..) {
                         let name = keys[p][index].as_str();
-                        if !name.is_anon() && named.iter().all(|(n, _)| *n != name) {
+                        let (is_named, again) = places[p][index];
+                        if is_named && !(again && named.iter().any(|(n, _)| *n == name)) {
                             named.push((name, element));
                         }
                     }
                     // Each list of a group variable is read once per row, to aggregate it or
                     // list its payloads, so it costs its length.
-                    let entries = groups
-                        .iter()
-                        .fold(0usize, |n, (_, e)| n.saturating_add(e.len()));
+                    let entries =
+                        (bound.groups.iter()).fold(0usize, |n, (_, e)| n.saturating_add(e.len()));
                     if entries > 0 {
                         self.graph.set_pattern(p, matches.paths.len());
                         if self.graph.charge(entries).is_err() {
                             return Err(Stop);
                         }
                     }
-                    for (index, elements) in groups.drain(..) {
+                    for (index, elements) in bound.groups.drain(..) {
                         grouped.push((keys[p][index].as_str(), elements));
                     }
                 }
@@ -377,6 +386,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             return Ok(());
         }
         let mut elements: Vec<Vec<GraphElement<'_, GT>>> = vec![vec![]; matches.paths.len()];
+        let mut named: Vec<(&str, GraphElement<'_, GT>)> = vec![];
         for match_row in &matches.rows {
             for (p, ((path, row), elements)) in matches
                 .paths
@@ -395,10 +405,12 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     whole[p] = (!self.ends_only).then_some(nodes);
                 }
             }
-            let named: Vec<(&str, GraphElement<'_, GT>)> = firsts
-                .iter()
-                .filter_map(|(p, pos, name)| elements[*p].get(*pos).map(|e| (*name, e.clone())))
-                .collect();
+            named.clear();
+            named.extend(
+                firsts.iter().filter_map(|(p, pos, name)| {
+                    elements[*p].get(*pos).map(|e| (*name, e.clone()))
+                }),
+            );
             row(&named, &[], &lengths, &whole);
         }
         Ok(())
@@ -515,8 +527,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         }
         if let ValueFilter::Filter(_) = filter {
             // §10.4 GR 9b: the graph pattern's WHERE sees every variable of the match.
-            let mut singles_at = vec![];
-            let mut groups_at = vec![];
+            let mut bound = Bound::default();
             let mut stopped = false;
             rows.retain(|row| {
                 let mut singles: Vec<(&BindSpec<GT>, GraphElement<'_, GT>)> = vec![];
@@ -525,8 +536,6 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     let Some(path) = path_of(row, p) else {
                         continue;
                     };
-                    singles_at.clear();
-                    groups_at.clear();
                     let reading = path
                         .names
                         .len()
@@ -535,13 +544,23 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                         stopped = true;
                         return false;
                     }
-                    if let Err(what) = binding.bound(path, &mut singles_at, &mut groups_at) {
+                    if let Err(what) = binding.bind(path, &mut bound) {
                         let _ = self.graph.invalid_plan(what);
                         stopped = true;
                         return false;
                     }
-                    singles.extend(singles_at.drain(..).map(|(i, e)| (&binding.binders[i], e)));
-                    groups.extend(groups_at.drain(..).map(|(i, e)| (&binding.binders[i], e)));
+                    singles.extend(
+                        bound
+                            .singles
+                            .drain(..)
+                            .map(|(i, e)| (&binding.binders[i], e)),
+                    );
+                    groups.extend(
+                        bound
+                            .groups
+                            .drain(..)
+                            .map(|(i, e)| (&binding.binders[i], e)),
+                    );
                 }
                 self.graph.filter_bound(&singles, &groups, &filter)
             });
@@ -652,20 +671,15 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 self.eval_selective(prefix, group, different_edges, heads, self.ends_only)
             }
             PathPatternMatch::Node(n) => {
-                let binding = self.heads(&n, heads)?;
+                let mut bindings = Paths::new(0);
+                for head in self.heads(&n, heads)? {
+                    bindings.end_path(head);
+                }
                 Ok(PathPatternBinding {
                     slots: None,
                     waiting: None,
                     binders: vec![n.binder],
-                    bindings: binding
-                        .into_iter()
-                        .map(|head| PathPatternNodes {
-                            head,
-                            tail: vec![],
-                            names: vec![],
-                            firsts: vec![],
-                        })
-                        .collect(),
+                    bindings,
                 })
             }
             PathPatternMatch::Match(m) => {
@@ -736,7 +750,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             };
             self.graph.charge(binding.bindings.len())?;
             let mut seeds: FxIndexSet<&GT::NodeId> = FxIndexSet::default();
-            for path in &binding.bindings {
+            for path in binding.bindings.iter() {
                 if let Some(GraphElement::Node(node)) = binding.first_element(path, index) {
                     seeds.insert(node);
                 }
@@ -776,7 +790,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         let Some(first) = steps.first() else {
             return Ok(PathPatternBinding {
                 binders: vec![],
-                bindings: Default::default(),
+                bindings: Paths::new(0),
                 slots: None,
                 waiting: None,
             });
@@ -830,7 +844,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     self.add_count(count, None, found?)?;
                     return Ok(PathPatternBinding {
                         binders,
-                        bindings: Default::default(),
+                        bindings: Paths::new(0),
                         slots: None,
                         waiting: None,
                     });
@@ -841,12 +855,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         let heads = self
             .heads(&head, heads)?
             .into_iter()
-            .map(|head| PathPatternNodes {
-                head,
-                tail: vec![],
-                names: vec![],
-                firsts: vec![],
-            })
+            .map(|head| OpenPath { head, tail: vec![] })
             .collect();
         let series = Series {
             steps: &steps,
@@ -879,12 +888,12 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
     fn extend_series(
         &self,
         series: &Series<'_, GT>,
-        heads: Vec<PathPatternNodes<GT>>,
+        heads: Vec<OpenPath<GT>>,
         binders: &[BindSpec<GT>],
         filters: &[ValueFilter],
         grouped: Option<usize>,
         mut count: Option<&mut Count<'_, GT>>,
-    ) -> Result<Vec<PathPatternNodes<GT>>, Stop> {
+    ) -> Result<Paths<GT>, Stop> {
         let (steps, last_step) = (series.steps, series.steps.len() - 1);
         let last_where = steps.iter().rposition(|step| !step.has_no_where());
         let start = last_where.map_or(0, |k| k + 1).min(last_step);
@@ -893,7 +902,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         for (k, step) in steps.iter().enumerate().take(start) {
             let mut extended = vec![];
             for path in &paths {
-                let from = path.nodes().last().unwrap_or(&path.head);
+                let from = path.view().last();
                 for (e, n) in self.graph.expand(from, step)? {
                     if !series.extends(path, k, &e, &n) {
                         continue;
@@ -930,7 +939,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
 
         // The paths found, when they are not counted, and the whole paths that wait for a WHERE
         // that is evaluated: all of them, or those from the first whose test may record an error.
-        let (mut kept, mut waiting) = (vec![], vec![]);
+        let (mut kept, mut waiting) = (Paths::new(0), Paths::new(0));
         // The whole paths tested in place.
         let mut tested = 0usize;
         // The steps found at each step of the path being followed, and the next one to take.
@@ -953,14 +962,14 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                     arrived = false;
                     found.clear();
                     *next = 0;
-                    let from = path.nodes().last().unwrap_or(&path.head);
+                    let from = path.view().last();
                     let counted = match factored && k == last_step {
                         true => self.graph.count_steps(from, &steps[k]).transpose()?,
                         false => None,
                     };
                     match (counted, count.as_deref_mut(), series.target(&path, k)) {
                         (Some(steps), Some(count), _) => {
-                            let element = grouped.and_then(|p| path.element(p));
+                            let element = grouped.and_then(|p| path.view().element(p));
                             self.add_count(count, element, steps)?;
                         }
                         (_, count, Some(to)) => {
@@ -1003,16 +1012,16 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 }
                 if k == last_step {
                     if untested || unsure.is_some() || !waiting.is_empty() {
-                        waiting.push(path.clone());
+                        waiting.push(&path.head, &path.tail);
                     } else {
                         tested += 1;
                         match (pass, count.as_deref_mut()) {
                             (false, _) => {}
                             (true, Some(count)) => {
-                                let element = grouped.and_then(|p| path.element(p));
+                                let element = grouped.and_then(|p| path.view().element(p));
                                 self.add_count(count, element, 1)?;
                             }
-                            (true, None) => kept.push(path.clone()),
+                            (true, None) => kept.push(&path.head, &path.tail),
                         }
                     }
                 }
@@ -1028,7 +1037,10 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         // nor the binding needs a set. Tests compare counted and built rows over self-loops,
         // parallel edges and edges with two labels.
         debug_assert!(
-            kept.iter().chain(&waiting).collect::<FxHashSet<_>>().len()
+            kept.iter()
+                .chain(waiting.iter())
+                .collect::<FxHashSet<_>>()
+                .len()
                 == kept.len() + waiting.len(),
             "a series yielded a path twice"
         );
@@ -1036,14 +1048,32 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             waiting = self.graph.filter_path_nodes(binders, filter, waiting);
         }
         let Some(count) = count else {
-            kept.append(&mut waiting);
+            kept.append(waiting);
             return Ok(kept);
         };
-        for path in &waiting {
+        for path in waiting.iter() {
             let element = grouped.and_then(|p| path.element(p));
             self.add_count(count, element, 1)?;
         }
-        Ok(Default::default())
+        Ok(Paths::new(0))
+    }
+}
+
+/// A path that a series of steps is extending.
+#[derive(Debug, Clone)]
+struct OpenPath<GT: GraphTypes> {
+    head: GT::NodeId,
+    tail: Vec<(GT::EdgeId, GT::NodeId)>,
+}
+
+impl<GT: GraphTypes> OpenPath<GT> {
+    fn view(&self) -> PathPatternNodes<'_, GT> {
+        PathPatternNodes {
+            head: &self.head,
+            tail: &self.tail,
+            names: &[],
+            firsts: &[],
+        }
     }
 }
 
@@ -1059,15 +1089,9 @@ impl<GT: GraphTypes> Series<'_, GT> {
     /// Whether `path`, of `k` steps, and the step `(e, n)` that step `k` found are a path: each
     /// variable binds one element, and the path mode holds.
     #[inline]
-    fn extends(
-        &self,
-        path: &PathPatternNodes<GT>,
-        k: usize,
-        e: &GT::EdgeId,
-        n: &GT::NodeId,
-    ) -> bool {
+    fn extends(&self, path: &OpenPath<GT>, k: usize, e: &GT::EdgeId, n: &GT::NodeId) -> bool {
         let same = |position: usize, element: GraphElement<'_, GT>| match self.earlier[position] {
-            Some(p) => path.element(p) == Some(element),
+            Some(p) => path.view().element(p) == Some(element),
             None => true,
         };
         if !same(2 * k + 1, GraphElement::Edge(e)) || !same(2 * k + 2, GraphElement::Node(n)) {
@@ -1078,10 +1102,10 @@ impl<GT: GraphTypes> Series<'_, GT> {
             // No repeated edges.
             PathMode::Trail => path.tail.iter().all(|(pe, _)| pe != e),
             // No repeated nodes.
-            PathMode::Acyclic => !path.nodes().any(|pn| pn == n),
+            PathMode::Acyclic => !path.view().nodes().any(|pn| pn == n),
             // No repeated nodes, except that the last may be the first.
             PathMode::Simple => {
-                !path.nodes().any(|pn| pn == n)
+                !path.view().nodes().any(|pn| pn == n)
                     || (k == self.steps.len() - 1
                         && path.head == *n
                         && !path.tail.iter().any(|(_, tn)| tn == n))
@@ -1090,8 +1114,9 @@ impl<GT: GraphTypes> Series<'_, GT> {
     }
 
     /// The node that step `k` must reach from `path`, of `k` steps, when its variable is bound.
-    fn target<'p>(&self, path: &'p PathPatternNodes<GT>, k: usize) -> Option<&'p GT::NodeId> {
-        match path.element(self.earlier[2 * k + 2]?)? {
+    fn target<'p>(&self, path: &'p OpenPath<GT>, k: usize) -> Option<&'p GT::NodeId> {
+        let earlier = self.earlier[2 * k + 2]?;
+        match path.view().element(earlier)? {
             GraphElement::Node(n) => Some(n),
             GraphElement::Edge(_) => None,
         }
@@ -1159,12 +1184,14 @@ impl<'f> PathTest<'f> {
     fn answer<GT: GraphTypes, G: GraphEngine<GT>>(
         &self,
         graph: &G,
-        path: &PathPatternNodes<GT>,
+        path: &OpenPath<GT>,
     ) -> Option<bool> {
         let mut pass = true;
         for (left, op, right) in &self.all {
             let read = |side: &TestSide<'f>| match side {
-                TestSide::At(position, key) => graph.property(&path.element(*position)?, key),
+                TestSide::At(position, key) => {
+                    graph.property(&path.view().element(*position)?, key)
+                }
                 TestSide::Literal(lit) => Some(*lit),
             };
             pass &= op.compare(read(left)?, read(right)?)?;

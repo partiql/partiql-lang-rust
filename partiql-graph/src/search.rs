@@ -15,18 +15,13 @@ use crate::plan::{
     BindSpec, EdgeStep, LabelFilter, NodeFilter, NodeMatch, PathElement, PathGroup, PathMode,
     SearchKind, SearchPrefix, TripleFilter, TripleStepFilter, TripleStepMatch, ValueFilter,
 };
-use crate::result::{
-    Item, PathPatternBinding, PathPatternNodes, PathSlots, RepetitionTest, WaitingTests,
-};
+use crate::result::{Item, PathPatternBinding, PathSlots, Paths, RepetitionTest, WaitingTests};
 use crate::types::GraphTypes;
-use indexmap::IndexSet;
 use partiql_common::MAX_GRAPH_GROUP_DEPTH;
 use partiql_logical::graph::bind_name::BindNameExt;
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use smallvec::SmallVec;
 use std::hash::{Hash, Hasher};
-
-type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 
 mod msbfs;
 
@@ -596,9 +591,10 @@ pub(crate) struct Search<'p, GT: GraphTypes, G: GraphEngine<GT>> {
     frames: Vec<Frame<GT>>,
     /// The steps of every [`Resume::Edge`], the last one's at the end.
     steps: Steps<GT>,
-    rows: Vec<PathPatternNodes<GT>>,
-    /// The paths found, instead of `rows`, when the program may give one twice.
-    distinct: FxIndexSet<PathPatternNodes<GT>>,
+    /// The paths found.
+    rows: Paths<GT>,
+    /// The places in `rows` of the paths with each hash, when the program may give a path twice.
+    distinct: FxHashMap<u64, SmallVec<[usize; 1]>>,
     /// For each row, its tests that wait for the join ([`WaitingTests::ways`]). Empty when the
     /// program has none.
     ways: Vec<Vec<Vec<RepetitionTest<GT>>>>,
@@ -628,8 +624,8 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
             undo: vec![],
             frames: vec![],
             steps: vec![],
-            rows: vec![],
-            distinct: FxIndexSet::default(),
+            rows: Paths::new(program.binders.len()),
+            distinct: FxHashMap::default(),
             ways: vec![],
             hashes: vec![],
             select: None,
@@ -657,13 +653,27 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
         Ok(self.binding())
     }
 
-    /// Adds a path found, and returns its place and whether it is new.
-    fn add(&mut self, row: PathPatternNodes<GT>) -> (usize, bool) {
-        if self.program.repeats {
-            return self.distinct.insert_full(row);
+    /// The place of the path that was just added to [`Self::rows`], and whether it is new. A path
+    /// that is there already is removed again.
+    fn placed(&mut self) -> (usize, bool) {
+        let last = self.rows.len().saturating_sub(1);
+        let (true, Some(row)) = (self.program.repeats, self.rows.get(last)) else {
+            return (last, true);
+        };
+        let mut hasher = FxHasher::default();
+        row.hash(&mut hasher);
+        let places = self.distinct.entry(hasher.finish()).or_default();
+        match places.iter().find(|at| self.rows.get(**at) == Some(row)) {
+            Some(at) => {
+                let at = *at;
+                self.rows.pop();
+                (at, false)
+            }
+            None => {
+                places.push(last);
+                (last, true)
+            }
         }
-        self.rows.push(row);
-        (self.rows.len() - 1, true)
     }
 
     /// Starts a path at `head`.
@@ -1185,15 +1195,15 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
     /// with the named variables bound there (§9.6 GR 13c, GR 14). Storing costs one unit for
     /// each node and edge copied.
     fn store(&mut self) -> Result<(), Stop> {
-        let Some(row) = self.reduced_row()? else {
+        if !self.reduced_row()? {
             return Ok(());
-        };
+        }
         if !self.program.waits_for_join() {
-            self.add(row);
+            self.placed();
             return Ok(());
         }
         let tests = self.waiting_tests()?;
-        let (index, _) = self.add(row);
+        let (index, _) = self.placed();
         match self.ways.get_mut(index) {
             None => self.ways.push(vec![tests]),
             Some(ways) => {
@@ -1206,25 +1216,23 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
         Ok(())
     }
 
-    /// The path found, reduced, as [`Self::store`] stores it, with its cost charged.
-    fn reduced_row(&mut self) -> Result<Option<PathPatternNodes<GT>>, Stop> {
+    /// Adds the path found to [`Self::rows`], reduced, with its cost charged. `false` when there is
+    /// none.
+    fn reduced_row(&mut self) -> Result<bool, Stop> {
         // Copying the path reads every entry of the log and writes a row of its nodes, edges
         // and names, and the first position of each variable: charged before any of it.
         let entries = self.log.len().saturating_add(self.program.binders.len());
         self.graph.charge(entries)?;
         let mut head = None;
-        let mut tail = Vec::with_capacity(self.edges as usize);
-        let mut names: Vec<(u32, Slot)> = vec![];
-        let mut firsts: Vec<Option<u32>> = vec![None; self.program.binders.len()];
         let mut position: u32 = 0;
         let mut edge = None;
         for (slot, item) in &self.log {
             match item {
                 Item::Node(node) => {
                     if head.is_none() {
-                        head = Some(node.clone());
+                        head = Some(node);
                     } else if let Some(e) = edge.take() {
-                        tail.push((e, node.clone()));
+                        self.rows.push_step(e, node.clone());
                         position = position.saturating_add(1);
                     }
                 }
@@ -1236,23 +1244,18 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
             // Each elementary binding of a named variable is kept, even one at the same position
             // as the one before: a variable bound in two repetitions at one vertex binds it
             // twice (§9.6 GR 11, GR 14).
-            let s = usize::from(*slot);
-            if self.program.named[s] {
-                names.push((position, *slot));
-                firsts[s].get_or_insert(position);
+            if self.program.named[usize::from(*slot)] {
+                self.rows.push_name(position, *slot);
             }
         }
         let Some(head) = head else {
-            return Ok(None);
+            return Ok(false);
         };
+        self.rows.end_path(head.clone());
+        let steps = usize::try_from(position / 2).unwrap_or(usize::MAX);
         self.graph
-            .count_stored(1usize.saturating_add(tail.len().saturating_mul(2)));
-        Ok(Some(PathPatternNodes {
-            head,
-            tail,
-            names,
-            firsts,
-        }))
+            .count_stored(1usize.saturating_add(steps.saturating_mul(2)));
+        Ok(true)
     }
 }
 
@@ -1578,7 +1581,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
         let fast = msbfs::applies(self.program, &prefix, self.different_edges)
             .filter(|_| fast_path_allowed());
         if let Some(fast) = fast {
-            for row in msbfs::run(
+            self.rows = msbfs::run(
                 self.program,
                 self.graph,
                 prefix.kind,
@@ -1586,9 +1589,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
                 ends_only,
                 &heads,
                 select.targets.as_ref(),
-            )? {
-                self.add(row);
-            }
+            )?;
             return Ok(self.binding());
         }
         self.select = Some(select);
@@ -1645,10 +1646,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
         );
         PathPatternBinding {
             binders: self.program.binders.clone(),
-            bindings: match self.program.repeats {
-                true => self.distinct.into_iter().collect(),
-                false => self.rows,
-            },
+            bindings: self.rows,
             slots: Some(PathSlots { group }),
             waiting: self.program.waits_for_join().then(|| WaitingTests {
                 wheres: (self.program.groups.iter())
@@ -1824,10 +1822,12 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
             Some(select) if select.limit == length => {}
             _ => return Ok(false),
         }
-        let Some(row) = self.reduced_row()? else {
+        if !self.reduced_row()? {
+            return Ok(false);
+        }
+        let Some(target) = (self.rows.last()).map(|row| row.last().clone()) else {
             return Ok(false);
         };
-        let target = row.tail.last().map_or(&row.head, |(_, n)| n).clone();
         let Some(select) = &mut self.select else {
             return Ok(false);
         };
@@ -1846,10 +1846,11 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
             _ => kept.paths < select.count,
         };
         if !takes || kept.full {
+            self.rows.pop();
             return Ok(false);
         }
         // A path counts once: §9.8 GR 10 and 11 select among distinct reduced bindings.
-        if !self.add(row).1 {
+        if !self.placed().1 {
             return Ok(false);
         }
         let Some(select) = &mut self.select else {

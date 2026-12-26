@@ -9,7 +9,7 @@ use crate::plan::{
     label_filter_matches, BindSpec, DirectionFilter, EdgeFilter, GraphPlanConvert, LabelFilter,
     NodeFilter, NodeMatch, TripleFilter, TripleStepFilter, TripleStepMatch, ValueFilter, Where,
 };
-use crate::result::{GraphElement, PathPatternNodes, Triple};
+use crate::result::{GraphElement, Paths, Triple};
 use crate::stats::{product_exceeds, MatchStats, StopReason};
 use crate::store_types::StoreTypes;
 use crate::string_graph::StringGraphTypes;
@@ -905,8 +905,8 @@ impl<S: GraphStore, H: GraphHost> GraphFilter<StoreTypes<S>> for StoreEngine<'_,
         &self,
         binders: &[BindSpec<StoreTypes<S>>],
         spec: &ValueFilter,
-        mut bindings: Vec<PathPatternNodes<StoreTypes<S>>>,
-    ) -> Vec<PathPatternNodes<StoreTypes<S>>> {
+        mut bindings: Paths<StoreTypes<S>>,
+    ) -> Paths<StoreTypes<S>> {
         match spec.condition() {
             None => (),
             Some(filter) => {

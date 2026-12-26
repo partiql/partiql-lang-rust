@@ -1,6 +1,6 @@
 use crate::kernel::Operable;
 use crate::plan::{BindSpec, GraphPlanConvert, NodeMatch, TripleStepMatch, ValueFilter};
-use crate::result::{GraphElement, PathPatternNodes};
+use crate::result::{GraphElement, Paths};
 use crate::string_graph::StringGraphTypes;
 use crate::types::GraphTypes;
 use partiql_value::BindingsName;
@@ -293,8 +293,8 @@ pub trait GraphFilter<GT: GraphTypes> {
         &self,
         binders: &[BindSpec<GT>],
         spec: &ValueFilter,
-        bindings: Vec<PathPatternNodes<GT>>,
-    ) -> Vec<PathPatternNodes<GT>>;
+        bindings: Paths<GT>,
+    ) -> Paths<GT>;
 
     /// Whether `spec` is true when each binder of `singles` binds its element and each binder
     /// of `groups` binds its list of elements.
