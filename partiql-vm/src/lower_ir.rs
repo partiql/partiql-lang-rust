@@ -12,8 +12,9 @@ use crate::arena::SlotId;
 use crate::catalog::CompilationContext;
 use crate::error::{count_u16, EngineError, Result};
 use crate::expr::{
-    bindings_name_to_string, global_ref, lit_to_value, AggFunc, Coercion, Expr, GraphCallScope,
-    GraphElementVar, LogicalExprCompiler, LoweredGlobals, LoweredSubqueries, SlotResolver,
+    bindings_name_to_string, global_ref, lit_to_value, AggFunc, Coercion, Comparison, Expr,
+    GraphCallScope, GraphElementVar, LogicalExprCompiler, LoweredGlobals, LoweredSubqueries,
+    SlotResolver,
 };
 use crate::field_resolver::{CompileContext, ExprFieldExtractor};
 use crate::graph_match::{SeedHint, VarRead};
@@ -1875,7 +1876,7 @@ impl<'a> Lowerer<'a> {
             Ok((expr, reads.map(|(&first, &last)| first..=last)))
         };
         let (lowered, reads) = lower(expr)?;
-        let mut reads = vec![reads];
+        let (mut reads, mut checks) = (vec![reads], vec![lowered.clone()]);
         if let ValueExpr::BinaryExpr(op, a, b) = expr {
             let is_apart = match op {
                 BinaryOp::Eq | BinaryOp::Neq => true,
@@ -1884,15 +1885,21 @@ impl<'a> Lowerer<'a> {
                 _ => false,
             };
             if is_apart {
-                let sides = vec![lower(a)?.1, lower(b)?.1];
-                if sides.iter().all(Option::is_some) {
-                    reads = sides;
+                let (a, b) = (lower(a)?, lower(b)?);
+                if a.1.is_some() && b.1.is_some() {
+                    reads = vec![a.1, b.1];
+                    // A side that is of type JSON does not compare, not even with itself
+                    let check = |side: Expr| {
+                        Expr::Compare(Comparison::Eq, side.clone().into(), side.into())
+                    };
+                    checks = vec![check(a.0), check(b.0)];
                 }
             }
         }
         Ok(Some(Condition {
             expr: lowered,
             reads,
+            checks,
         }))
     }
 

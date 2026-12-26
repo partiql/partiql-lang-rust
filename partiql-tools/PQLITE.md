@@ -750,9 +750,13 @@ equality does not count if:
 - its right side refers to the left one, as in `FROM t, t.arr AS a`;
 - a source after its two sources is not a table of the database or a literal of constants;
 - a condition in front of it has a subquery, or computes a value from both sides or from a later
-  source and another one, such as `t.a + s.a > 3`. In strict mode, `t.a < s.a` is such a condition too.
+  source and another one, such as `t.a + s.a > 3`. In strict mode, `t.a < s.a` is such a condition too;
+- a condition of the same `AND` is no boolean by its form, such as `s.v` in `s.v AND t.a = s.a`.
 
 If a condition in front of it raises an error for some row, the join can be a nested loop as well.
+
+From about 6 outer rows on, a hash join keeps the rows of its inner side in memory. All joins of a query share
+1 GiB. Past its share, a join reads its inner side once per batch of outer rows.
 
 `stdin()`, `exec()` and `curl()` read their source only once, and replay its bytes for a later
 read: `exec()` and `curl()` within the statement, `stdin()` for the whole process. They keep up

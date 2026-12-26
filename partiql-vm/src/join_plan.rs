@@ -23,6 +23,9 @@ pub(crate) struct Condition {
     /// The sources that it reads, `None` for none. If it is a comparison of two sources whose sides are evaluated
     /// apart, those that each side reads.
     pub(crate) reads: Vec<Option<RangeInclusive<usize>>>,
+    /// For each of `reads`, an expression that reads those sources and raises an error if that part of the
+    /// condition does.
+    pub(crate) checks: Vec<Expr>,
 }
 
 /// Where a part of a condition is evaluated for the join of a level.
@@ -94,17 +97,6 @@ impl Condition {
             _ => None,
         }
     }
-
-    /// An expression that raises an error if part `part` makes the condition raise one.
-    fn check(&self, part: usize) -> Expr {
-        match &self.expr {
-            Expr::Compare(_, a, b) if self.reads.len() == 2 => {
-                let side = if part == 0 { a } else { b };
-                Expr::Compare(Comparison::Eq, side.clone(), side.clone())
-            }
-            whole => whole.clone(),
-        }
-    }
 }
 
 /// Plan the joins of the sources in `may_join`, by `conditions`: the first of the `count` conditions of an `AND`.
@@ -152,7 +144,7 @@ pub(crate) fn plan_joins(conditions: &[Condition], count: usize, may_join: &[boo
             for (part, place) in todo {
                 let check = match is_whole {
                     true => condition.expr.clone(),
-                    false => condition.check(part),
+                    false => condition.checks[part].clone(),
                 };
                 match place {
                     Place::Kept => kept.push(check),
