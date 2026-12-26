@@ -6,9 +6,8 @@ use crate::error::GraphError;
 use crate::host::GraphHost;
 use crate::kernel::Operable;
 use crate::plan::{
-    label_filter_matches, BindSpec, DirectionFilter, EdgeFilter, FilterId, GraphPlanConvert,
-    LabelFilter, NodeFilter, NodeMatch, TripleFilter, TripleStepFilter, TripleStepMatch,
-    ValueFilter,
+    label_filter_matches, BindSpec, DirectionFilter, EdgeFilter, GraphPlanConvert, LabelFilter,
+    NodeFilter, NodeMatch, TripleFilter, TripleStepFilter, TripleStepMatch, ValueFilter, Where,
 };
 use crate::result::{GraphElement, PathPatternNodes, Triple};
 use crate::stats::{product_exceeds, MatchStats, StopReason};
@@ -45,8 +44,6 @@ pub struct StoreEngine<'o, S: GraphStore, H: GraphHost> {
     stopped: Cell<Option<StopReason>>,
     /// A string interner for turning string labels into interned labels.
     pub(crate) binder: RefCell<Rodeo>,
-    /// The number of variables the pattern declares.
-    declared: usize,
     /// The engine that evaluates the pattern's WHERE clauses.
     host: &'o H,
 }
@@ -77,7 +74,6 @@ impl<'o, S: GraphStore, H: GraphHost> StoreEngine<'o, S, H> {
             pattern: Cell::new((0, 1)),
             stopped: Cell::new(None),
             binder: Rodeo::default().into(),
-            declared: host.declared_variables(),
             host,
         }
     }
@@ -185,23 +181,17 @@ impl<'o, S: GraphStore, H: GraphHost> StoreEngine<'o, S, H> {
         self.stop(StopReason::Limit { pattern, patterns })
     }
 
-    /// The work of evaluating one WHERE with no group bound: it binds every declared
-    /// variable, so it costs one unit for each, and at least one.
-    fn where_units(&self) -> usize {
-        self.declared.max(1)
-    }
-
-    /// Whether every expression of a WHERE clause is true for the elements in `bound`.
+    /// Whether `filter` is true for the elements in `bound`, none of them a group's.
     fn filter_matches<'n>(
         &'n self,
-        exprs: &[FilterId],
+        filter: &Where,
         bound: impl IntoIterator<Item = (&'n str, ElemKey)>,
     ) -> bool {
-        if self.charge(self.where_units()).is_err() {
+        if self.charge(filter.units).is_err() {
             return false;
         }
         let singles: SmallVec<[(&str, ElemKey); 4]> = bound.into_iter().collect();
-        self.host.filter(exprs, &singles, &[])
+        self.host.filter(&filter.exprs, &singles, &[])
     }
 }
 
@@ -702,8 +692,8 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
         let resolver = self.binder.borrow();
         let variable = resolver.resolve(&first.binders.2 .0);
         let mut total: Option<usize> = Some(0);
-        // The middle nodes whose WHERE is evaluated: those matching would test, the ones its
-        // label admits that some step reaches.
+        // The work of the WHERE of the middle nodes that matching would test, the ones its label
+        // admits that some step reaches.
         let mut tested: usize = 0;
         // `None` leaves the count to matching: the store counts no steps, or the host does not
         // answer the WHERE for a node.
@@ -717,15 +707,15 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
                 Ok(reached) => usize::try_from(reached).ok(),
                 Err(e) => return Some(Err(e)),
             };
-            if let ValueFilter::Filter(exprs) = &middle.filter {
-                tested += 1;
+            if let ValueFilter::Filter(filter) = &middle.filter {
+                tested = tested.saturating_add(filter.units);
                 // A WHERE the host cannot answer once per node is matched path by path, so that
                 // it records its errors where matching records them. Nothing is charged yet. The
                 // answers so far stay in the host's table, and the matching that follows reads
                 // and charges them as it tests each node. The WHERE is answered before any
                 // charge on purpose: a budget error first would drop the errors matching records
                 // before it reaches that point.
-                if !self.host.node_where(variable, exprs, m.to_u64())? {
+                if !self.host.node_where(variable, &filter.exprs, m.to_u64())? {
                     return Some(Ok(()));
                 }
             }
@@ -756,7 +746,7 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
         let nodes = self.node_count();
         let units = nodes
             .checked_mul(TWO_STEP_COUNT_COST)?
-            .checked_add(tested.checked_mul(self.where_units())?)?;
+            .checked_add(tested)?;
         MatchStats::add(&self.stats.nodes_tested, nodes);
         if let Err(stop) = self.charge(units) {
             return Some(Err(stop));
@@ -888,10 +878,10 @@ impl<S: GraphStore, H: GraphHost> GraphFilter<StoreTypes<S>> for StoreEngine<'_,
         self.host.property(element.into(), key)
     }
 
-    fn charge_where(&self, paths: usize) -> Result<(), Stop> {
-        match paths {
-            0 => Ok(()),
-            _ => self.charge(paths.saturating_mul(self.where_units())),
+    fn charge_where(&self, filter: &ValueFilter, paths: usize) -> Result<(), Stop> {
+        match (filter.condition(), paths) {
+            (None, _) | (_, 0) => Ok(()),
+            (Some(filter), _) => self.charge(paths.saturating_mul(filter.units)),
         }
     }
 
@@ -901,10 +891,9 @@ impl<S: GraphStore, H: GraphHost> GraphFilter<StoreTypes<S>> for StoreEngine<'_,
         spec: &ValueFilter,
         mut bindings: FxIndexSet<PathPatternNodes<StoreTypes<S>>>,
     ) -> FxIndexSet<PathPatternNodes<StoreTypes<S>>> {
-        match spec {
-            ValueFilter::Always => (),
-            ValueFilter::Compare(..) | ValueFilter::Filter(_) => {
-                let exprs = spec.exprs();
+        match spec.condition() {
+            None => (),
+            Some(filter) => {
                 let resolver = self.binder.borrow();
                 let names: Vec<&str> = binders.iter().map(|b| resolver.resolve(&b.0)).collect();
                 bindings.retain(|path_nodes| {
@@ -912,7 +901,7 @@ impl<S: GraphStore, H: GraphHost> GraphFilter<StoreTypes<S>> for StoreEngine<'_,
                         GraphElement::Node(node_id) => ElemKey::Node(node_id.to_u64()),
                         GraphElement::Edge(edge_id) => ElemKey::Edge(edge_id.to_u64()),
                     });
-                    self.filter_matches(exprs, names.iter().copied().zip(elements))
+                    self.filter_matches(filter, names.iter().copied().zip(elements))
                 });
             }
         }
@@ -931,15 +920,12 @@ impl<S: GraphStore, H: GraphHost> GraphFilter<StoreTypes<S>> for StoreEngine<'_,
     where
         StoreTypes<S>: 'e,
     {
-        let exprs = spec.exprs();
-        if exprs.is_empty() {
+        let Some(filter) = spec.condition() else {
             return true;
-        }
-        // Evaluating a WHERE binds every declared variable, so it costs one unit for each, and
-        // each element of a group's list one more.
+        };
         let entries = groups
             .iter()
-            .fold(self.declared.max(1), |n, (_, e)| n.saturating_add(e.len()));
+            .fold(filter.units, |n, (_, e)| n.saturating_add(e.len()));
         if self.charge(entries).is_err() {
             return false;
         }
@@ -957,7 +943,7 @@ impl<S: GraphStore, H: GraphHost> GraphFilter<StoreTypes<S>> for StoreEngine<'_,
             .zip(&lists)
             .map(|((binder, _), list)| (resolver.resolve(&binder.0), list.as_slice()))
             .collect();
-        self.host.filter(exprs, &singles, &groups)
+        self.host.filter(&filter.exprs, &singles, &groups)
     }
 }
 
@@ -976,10 +962,9 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
         spec: &ValueFilter,
         triple: &Triple<StoreTypes<S>>,
     ) -> bool {
-        match spec {
-            ValueFilter::Always => true,
-            ValueFilter::Compare(..) | ValueFilter::Filter(_) => {
-                let exprs = spec.exprs();
+        match spec.condition() {
+            None => true,
+            Some(filter) => {
                 let resolver = self.binder.borrow();
                 let (bl, be, br) = binders;
                 let Triple { lhs, e, rhs } = triple;
@@ -988,7 +973,7 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
                     (resolver.resolve(&be.0), ElemKey::Edge(e.to_u64())),
                     (resolver.resolve(&br.0), ElemKey::Node(rhs.to_u64())),
                 ];
-                self.filter_matches(exprs, bound)
+                self.filter_matches(filter, bound)
             }
         }
     }
@@ -1121,7 +1106,7 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
         binder: &BindSpec<StoreTypes<S>>,
         spec: &NodeFilter<StoreTypes<S>>,
     ) -> Option<Result<Vec<S::Node>, Stop>> {
-        let ValueFilter::Filter(exprs) = &spec.filter else {
+        let ValueFilter::Filter(filter) = &spec.filter else {
             return None;
         };
         // The scan reads the store inside its callback.
@@ -1129,9 +1114,11 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
             return None;
         }
         let resolver = self.binder.borrow();
-        let test = self.host.proven_where(resolver.resolve(&binder.0), exprs)?;
+        let test = self
+            .host
+            .proven_where(resolver.resolve(&binder.0), &filter.exprs)?;
         let (read, admitted) = self.scan_size(&spec.label)?;
-        let per_where = self.where_units();
+        let per_where = filter.units;
         let most = admitted.checked_mul(per_where.checked_add(1)?)?;
         if !self.fits(read.checked_add(most)?) {
             return None;
@@ -1221,13 +1208,12 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
         spec: &ValueFilter,
         node: &S::Node,
     ) -> bool {
-        match spec {
-            ValueFilter::Always => true,
-            ValueFilter::Compare(..) | ValueFilter::Filter(_) => {
-                let exprs = spec.exprs();
+        match spec.condition() {
+            None => true,
+            Some(filter) => {
                 let resolver = self.binder.borrow();
                 let bound = [(resolver.resolve(&binder.0), ElemKey::Node(node.to_u64()))];
-                self.filter_matches(exprs, bound)
+                self.filter_matches(filter, bound)
             }
         }
     }
@@ -1257,13 +1243,12 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
         spec: &ValueFilter,
         edge: &S::Edge,
     ) -> bool {
-        match spec {
-            ValueFilter::Always => true,
-            ValueFilter::Compare(..) | ValueFilter::Filter(_) => {
-                let exprs = spec.exprs();
+        match spec.condition() {
+            None => true,
+            Some(filter) => {
                 let resolver = self.binder.borrow();
                 let bound = [(resolver.resolve(&binder.0), ElemKey::Edge(edge.to_u64()))];
-                self.filter_matches(exprs, bound)
+                self.filter_matches(filter, bound)
             }
         }
     }
@@ -1282,25 +1267,28 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
         if let Some(heads) = self.store_heads(binder, spec) {
             return Some(heads);
         }
-        let ValueFilter::Filter(exprs) = &spec.filter else {
+        let ValueFilter::Filter(filter) = &spec.filter else {
             return None;
         };
-        let ([filter], false) = (exprs.as_ref(), matches!(spec.label, LabelFilter::Never)) else {
+        let ([seed], false) = (
+            filter.exprs.as_ref(),
+            matches!(spec.label, LabelFilter::Never),
+        ) else {
             return None;
         };
-        // The scan charges one unit per node, one per variable for each WHERE (at least one),
+        // The scan charges one unit per node, the units of each WHERE,
         // and one per node kept, or less when there is a label. Asking for the index only when
         // that fits keeps a small budget from paying for an index build. The scan of one label may
         // cost less than this, and it then runs where the index would have fit too.
         let nodes = self.node_count();
-        let per_where = self.where_units();
+        let per_where = filter.units;
         let tested = nodes.checked_mul(per_where.checked_add(1)?)?;
         if !self.fits(tested) {
             return None;
         }
         let found = {
             let resolver = self.binder.borrow();
-            self.host.seed(resolver.resolve(&binder.0), *filter)?
+            self.host.seed(resolver.resolve(&binder.0), *seed)?
         };
         // A list that breaks the contract, not strictly increasing or with a node the graph
         // does not have, is not used: the scan runs instead.
@@ -1361,10 +1349,13 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
         binder: &BindSpec<StoreTypes<S>>,
         spec: &NodeFilter<StoreTypes<S>>,
     ) -> Option<Result<Vec<S::Node>, Stop>> {
-        let ValueFilter::Filter(exprs) = &spec.filter else {
+        let ValueFilter::Filter(filter) = &spec.filter else {
             return None;
         };
-        let ([filter], false) = (exprs.as_ref(), matches!(spec.label, LabelFilter::Never)) else {
+        let ([seed], false) = (
+            filter.exprs.as_ref(),
+            matches!(spec.label, LabelFilter::Never),
+        ) else {
             return None;
         };
         let mut found = Heads::default();
@@ -1373,7 +1364,7 @@ impl<S: GraphStore, H: GraphHost> StoreEngine<'_, S, H> {
         let read = {
             let resolver = self.binder.borrow();
             let variable = resolver.resolve(&binder.0);
-            self.host.store_seed(variable, *filter, &mut |raw| {
+            self.host.store_seed(variable, *seed, &mut |raw| {
                 let node = match S::Node::from_u64(raw) {
                     Some(node) if last.is_none_or(|last| last < raw) => node,
                     _ => {
@@ -1413,6 +1404,7 @@ impl<N> Default for Heads<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::FilterId;
     use crate::simple_graph::engine::SimpleGraphEngine;
     use crate::test_host::TestHost;
     use partiql_value::{GNodeId, GraphBuilder};
@@ -1421,7 +1413,6 @@ mod tests {
     /// Ten nodes, and a WHERE true for nodes 3 and 7.
     fn seeded_host(limit: usize, seeded: bool) -> TestHost {
         let mut host = TestHost::new(limit);
-        host.declared = 2;
         let filter = host.add(Box::new(|singles, _| {
             matches!(singles, [(_, ElemKey::Node(3 | 7))])
         }));
@@ -1448,7 +1439,7 @@ mod tests {
             binder: engine.convert_binder(&BindSpec("a".to_string())),
             spec: NodeFilter {
                 label: engine.convert_label_filter(&label, ElemKind::Node),
-                filter: ValueFilter::Filter(Box::new([FilterId(0)])),
+                filter: ValueFilter::Filter(Where::new(Box::new([FilterId(0)]), 2)),
             },
         };
         // A WHERE past the limit is false, and the stop is noted for the caller.
@@ -1553,7 +1544,6 @@ mod tests {
     fn a_failed_host_stops_the_match_with_no_error_of_its_own() {
         // The WHERE fails the host on node 3, as a STRICT error in a host would.
         let mut host = TestHost::new(usize::MAX);
-        host.declared = 1;
         let failed = Rc::clone(&host.failed);
         host.add(Box::new(move |singles, _| {
             if matches!(singles, [(_, ElemKey::Node(3))]) {
@@ -1571,7 +1561,7 @@ mod tests {
             binder: engine.convert_binder(&BindSpec("a".to_string())),
             spec: NodeFilter {
                 label: LabelFilter::Always,
-                filter: ValueFilter::Filter(Box::new([FilterId(0)])),
+                filter: ValueFilter::Filter(Where::new(Box::new([FilterId(0)]), 1)),
             },
         };
         assert!(engine.heads(&spec).is_err());

@@ -8,7 +8,7 @@ use partiql_eval::eval::DEFAULT_MAX_GRAPH_BINDINGS;
 use partiql_extension_ion::Encoding;
 use partiql_logical::graph::PathPatternMatch;
 use partiql_logical::{BindingsOp, LogicalPlan, ValueExpr};
-use partiql_value::{bag, tuple, Bag, Graph, GraphBuilder, Value};
+use partiql_value::{bag, tuple, Bag, EdgeDirection, Graph, GraphBuilder, Value};
 
 mod common;
 mod vm_runner;
@@ -3080,4 +3080,46 @@ fn a_name_is_resolved_alike_next_to_a_graph_match() {
     let query = format!("SELECT VALUE o FROM {t} RIGHT JOIN {columns} ON true");
     let rows = vm_runner::run_vm(&graph, true, DEFAULT_MAX_GRAPH_BINDINGS, &query).result;
     assert_eq!(rows, Ok(Value::from(bag![1])));
+}
+
+#[test]
+fn a_where_costs_one_unit_for_each_variable_it_reads() {
+    let graph = GraphBuilder::new()
+        .node("x", ["N"], Some(Value::from(tuple![("n", 1)])))
+        .node("y", ["N"], Some(Value::from(tuple![("n", 2)])))
+        .edge("xy", "x", "y", ["E"], None, EdgeDirection::Directed)
+        .build()
+        .expect("graph");
+    let graph = Value::from(Graph::from(graph));
+    let used = |filter: &str| {
+        let query = format!(
+            "SELECT t.k FROM << {{'k': 1}} >> AS t WHERE EXISTS \
+             ((g MATCH (a) -[e]-> (b) WHERE {filter}))"
+        );
+        let (rows, used) = run_eval(graph.clone(), mode(false), &query, usize::MAX);
+        let vm = vm_runner::run_vm(&graph, false, usize::MAX, &query);
+        assert_eq!(rows, vm.result.map(sorted).map_err(|e| vec![e]), "{query}");
+        assert!(rows.is_ok() && used == vm.used, "{query}: {rows:?}");
+        used
+    };
+    // The one path is tested once, and a WHERE that reads nothing costs a unit.
+    let rest = used("t.k = 1") - 1;
+    for (filter, units) in [
+        ("a.n = 1", 1),
+        ("A.n = t.k AND a.n < 5", 1),
+        ("a.n < b.n", 2),
+        ("CASE WHEN a.n = 1 THEN b.n = 2 ELSE e.w END", 3),
+        ("EXISTS (SELECT 1 FROM << 1, 2 >> AS v)", 1),
+        ("EXISTS (SELECT 1 FROM << 1, 2 >> AS v WHERE v = b.n)", 1),
+        (
+            "a.n IN (SELECT VALUE v FROM << 1, 2 >> AS v WHERE v < b.n)",
+            2,
+        ),
+        (
+            "a.n = (SELECT MIN(v + b.n - 2) AS m FROM << 1, 2 >> AS v)",
+            2,
+        ),
+    ] {
+        assert_eq!(used(filter) - rest, units, "{filter}");
+    }
 }

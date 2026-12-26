@@ -953,10 +953,6 @@ impl VmHost<'_, '_, '_> {
 }
 
 impl GraphHost for VmHost<'_, '_, '_> {
-    fn declared_variables(&self) -> usize {
-        self.code.declared.len()
-    }
-
     fn max_graph_bindings(&self) -> usize {
         self.work.limit()
     }

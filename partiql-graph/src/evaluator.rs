@@ -1060,8 +1060,8 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             }
         }
 
-        if test.is_some() {
-            self.graph.charge_where(tested)?;
+        if let ([only], true) = (wheres.as_slice(), test.is_some()) {
+            self.graph.charge_where(only, tested)?;
         }
         // `expand` returns each step once, so a series yields distinct paths, which is what lets
         // `count` count them without a set. This checks it only for the paths kept. Tests
@@ -1374,7 +1374,7 @@ pub(crate) mod count_tests {
     use super::*;
     use crate::engine::{GROUP_COUNT_COST, TWO_STEP_COUNT_COST};
     use crate::plan::{
-        DirectionFilter, EdgeFilter, LabelFilter, NodeFilter, TripleFilter, TripleStepFilter,
+        DirectionFilter, EdgeFilter, LabelFilter, NodeFilter, TripleFilter, TripleStepFilter, Where,
     };
     use crate::simple_graph::engine::SimpleGraphEngine;
     use crate::test_host::TestHost;
@@ -1995,7 +1995,7 @@ pub(crate) mod count_tests {
         let mut host = TestHost::new(50_000);
         let never = host.add(Box::new(|_, _| false));
         let mut last = step(("h", "e", "t"), None, None);
-        last.spec.triple.e.filter = ValueFilter::Filter(Box::new([never]));
+        last.spec.triple.e.filter = ValueFilter::Filter(Where::new(Box::new([never]), 1));
         let matcher = path(vec![step(("s", "d", "h"), Some("Src"), None), last]);
         let (rows, stats, error) = run_with_host(g.build().expect("graph"), matcher, &host);
         assert_eq!(rows, None);

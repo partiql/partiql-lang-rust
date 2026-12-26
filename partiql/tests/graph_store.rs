@@ -8,7 +8,7 @@ use partiql_graph::evaluator::GraphEvaluator;
 use partiql_graph::plan::{
     BindSpec, DirectionFilter, EdgeFilter, EdgeStep, GraphPlanConvert, LabelFilter, NodeFilter,
     NodeMatch, PathElement, PathGroup, PathMode, PathPatternMatch, SearchKind, SearchPrefix,
-    TripleFilter, TripleStepFilter, TripleStepMatch, ValueFilter,
+    TripleFilter, TripleStepFilter, TripleStepMatch, ValueFilter, Where,
 };
 use partiql_graph::result::GraphElement;
 use partiql_graph::store_engine::StoreEngine;
@@ -1062,10 +1062,6 @@ struct Ends {
 }
 
 impl GraphHost for Ends {
-    fn declared_variables(&self) -> usize {
-        3
-    }
-
     fn max_graph_bindings(&self) -> usize {
         self.limit
     }
@@ -1096,7 +1092,7 @@ fn pair(dir: DirectionFilter, kind: SearchKind) -> PathPatternMatch<StringGraphT
             },
         })
     };
-    let is = |i| ValueFilter::Filter(Box::new([FilterId(i)]));
+    let is = |i| ValueFilter::Filter(Where::new(Box::new([FilterId(i)]), 1));
     let edge = PathElement::Edge(EdgeStep {
         binder: BindSpec("e".to_string()),
         dir,

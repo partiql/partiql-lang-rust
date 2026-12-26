@@ -278,10 +278,10 @@ pub trait GraphFilter<GT: GraphTypes> {
         None
     }
 
-    /// Charges what evaluating a WHERE over `paths` whole paths costs in
+    /// Charges what evaluating `filter` over `paths` whole paths costs in
     /// [`Self::filter_path_nodes`]. An engine that gives [`Self::property`] and has a budget
     /// must charge here. The default charges nothing.
-    fn charge_where(&self, _paths: usize) -> Result<(), Stop> {
+    fn charge_where(&self, _filter: &ValueFilter, _paths: usize) -> Result<(), Stop> {
         Ok(())
     }
 

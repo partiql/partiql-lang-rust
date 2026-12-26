@@ -224,6 +224,87 @@ fn reads_only(expr: &ValueExpr, variables: &[String], allowed: &[&str]) -> bool 
     }
 }
 
+/// How many variables of a match the expressions of one WHERE clause may read, of `variables`, its
+/// element variables, and its path variables. A subquery's own name counts when it is also a
+/// variable's.
+pub(crate) fn variables_read(exprs: &[ValueExpr], variables: &[&str]) -> usize {
+    let mut read = VariablesRead {
+        variables,
+        found: vec![],
+    };
+    match exprs.iter().all(|e| read.expr(e)) {
+        true => read.found.len(),
+        false => variables.len(),
+    }
+}
+
+struct VariablesRead<'a> {
+    variables: &'a [&'a str],
+    found: Vec<&'a str>,
+}
+
+/// Each method is false when it finds a kind of expression it does not look into, which may read
+/// any variable.
+impl<'a> VariablesRead<'a> {
+    fn add(&mut self, name: &'a str) {
+        if !self.found.contains(&name) {
+            self.found.push(name);
+        }
+    }
+
+    fn expr(&mut self, expr: &'a ValueExpr) -> bool {
+        match expr {
+            ValueExpr::VarRef(name, _) => {
+                let variables = self.variables;
+                for variable in variables.iter().filter(|v| names(name, v)) {
+                    self.add(variable);
+                }
+                true
+            }
+            ValueExpr::DBRef(_) => true,
+            ValueExpr::GraphElementCall(call) => {
+                call.args.iter().for_each(|arg| self.add(&arg.name));
+                true
+            }
+            ValueExpr::GraphGroup(group) => {
+                self.add(&group.variable.name);
+                self.expr(&group.element)
+            }
+            ValueExpr::SubQueryExpr(subquery) => {
+                subquery.plan.operators().iter().all(|op| self.op(op))
+            }
+            _ => children(expr).is_some_and(|all| all.into_iter().all(|e| self.expr(e))),
+        }
+    }
+
+    fn op(&mut self, op: &'a BindingsOp) -> bool {
+        match op {
+            BindingsOp::Scan(scan) => self.expr(&scan.expr),
+            BindingsOp::Pivot(pivot) => self.expr(&pivot.key) && self.expr(&pivot.value),
+            BindingsOp::Unpivot(unpivot) => self.expr(&unpivot.expr),
+            BindingsOp::Filter(filter) => self.expr(&filter.expr),
+            BindingsOp::Having(having) => self.expr(&having.expr),
+            BindingsOp::OrderBy(order) => order.specs.iter().all(|s| self.expr(&s.expr)),
+            BindingsOp::LimitOffset(l) => l.limit.iter().chain(&l.offset).all(|e| self.expr(e)),
+            BindingsOp::Join(join) => {
+                self.op(&join.left) && self.op(&join.right) && join.on.iter().all(|e| self.expr(e))
+            }
+            BindingsOp::Project(project) => project.exprs.iter().all(|(_, e)| self.expr(e)),
+            BindingsOp::ProjectValue(project) => self.expr(&project.expr),
+            BindingsOp::ExprQuery(query) => self.expr(&query.expr),
+            BindingsOp::GroupBy(group) => {
+                let aggregates = group.aggregate_exprs.iter().map(|a| &a.expr);
+                group.exprs.values().chain(aggregates).all(|e| self.expr(e))
+            }
+            BindingsOp::BagOp(_)
+            | BindingsOp::ProjectAll(_)
+            | BindingsOp::Distinct
+            | BindingsOp::Sink => true,
+            _ => false,
+        }
+    }
+}
+
 /// The expressions directly inside `expr`, or all the operands of a chain such as `a + b + c`, so
 /// that a long chain takes no more stack than a short one. `None` for a kind of expression this
 /// crate does not look into, such as a subquery.

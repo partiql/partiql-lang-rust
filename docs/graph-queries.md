@@ -1208,6 +1208,10 @@ Work is counted in units: nodes tested, edges read, paths kept, element `WHERE` 
 evaluated, join rows built and probed, and the lists that aggregates read. The default is 1,000,000 units
 (`partiql_eval::eval::DEFAULT_MAX_GRAPH_BINDINGS`).
 
+A `WHERE` costs one unit for each variable of the pattern that it reads, each time it is evaluated,
+and at least one. A variable that a subquery in it reads counts too. A group variable costs one unit
+more for each of its elements.
+
 A first node with one label, such as `(t:Table)`, tests only the nodes with that label, over a
 graph value or a store that lists its nodes by label. One with no label, or with a label expression
 such as `A|B` or `!A`, tests every node.

@@ -3,7 +3,7 @@
 use partiql_graph::evaluator::GraphEvaluator;
 use partiql_graph::plan::{
     BindSpec, DirectionFilter, EdgeFilter, EdgeStep, LabelFilter, NodeFilter, NodeMatch,
-    PathElement, PathGroup, PathMode, PathPatternMatch, ValueFilter,
+    PathElement, PathGroup, PathMode, PathPatternMatch, ValueFilter, Where,
 };
 use partiql_graph::simple_graph::engine::SimpleGraphEngine;
 use partiql_graph::string_graph::StringGraphTypes;
@@ -21,11 +21,6 @@ struct EdgeCountHost {
 }
 
 impl GraphHost for EdgeCountHost {
-    fn declared_variables(&self) -> usize {
-        // a, e and b; the anonymous nodes are not declared.
-        3
-    }
-
     fn max_graph_bindings(&self) -> usize {
         unreachable!("the query counter's limit applies")
     }
@@ -111,7 +106,7 @@ fn pattern() -> PathPatternMatch<StringGraphTypes> {
     PathPatternMatch::Group(PathGroup {
         elements: vec![node("a"), PathElement::Group(Box::new(body)), node("b")],
         mode: PathMode::Walk,
-        filter: ValueFilter::Filter(Box::new([FilterId(0)])),
+        filter: ValueFilter::Filter(Where::new(Box::new([FilterId(0)]), 1)),
         quantifier: None,
         outside: vec![],
     })
@@ -160,9 +155,9 @@ fn the_search_asks_the_host_for_each_where() {
         ]
     );
     // The work is spent from the host's counter. The 6 WHEREs
-    // cost 28 of it: 3 units each for the declared variables, and 1 for each edge of the
-    // group `e`, 1 + 1 + 1 + 2 + 2 + 3.
-    assert_eq!(host.work.used(), 302);
+    // cost 16 of it: 1 unit each for the variable `e` they read, and 1 for each edge of its group,
+    // 1 + 1 + 1 + 2 + 2 + 3.
+    assert_eq!(host.work.used(), 290);
 }
 
 #[test]
