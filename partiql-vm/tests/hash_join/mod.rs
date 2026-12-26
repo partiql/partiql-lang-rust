@@ -418,6 +418,9 @@ fn errors_are_the_same() {
         // The equality in front fails for a row of the last source, but not for the rows of `u` before the table
         "SELECT VALUE u.id FROM u, r, r AS s WHERE <on>u.id > 2 AND r.k = CASE WHEN s.k = 3 THEN JSON('1') \
          ELSE s.k END AND r.k = u.id + 100<no>",
+        // Only the second row of `u`, which fills the table, raises an error: for an own condition, and one of a later source
+        "SELECT VALUE u.id FROM u, r WHERE <on>1 / (u.id - 2) < 5 AND CASE WHEN r.k > 0 THEN NULL ELSE r.k END = u.id<no>",
+        "SELECT VALUE u.id FROM u, r, r AS s WHERE <on>u.id = 2 AND 1 / s.v = 1 AND r.k = u.id + 100<no>",
         // No row of the last source, so nothing evaluates the WHERE
         "SELECT VALUE [t.id, r.k] FROM t, r, none AS s WHERE <on>t.k + 1 = r.k<no>",
         "SELECT VALUE [t.id, r.k] FROM t, r, none AS s WHERE <on>1 / r.v = 1 AND r.k = t.id<no>",

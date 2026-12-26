@@ -2,12 +2,11 @@
 //! side a few times rather than once per row of the other. `plan::row_join_run` runs them.
 //!
 //! The *kept* side gives the outer loop, and the *other* side is read for each of its rows. The first row runs
-//! the nested loop. So does the second, and that loop keeps the other side's rows as it reads them. The third
-//! puts them in a table by their keys. So a query that stops before has read no row twice and made no table. If
-//! the second row's loop stops before its end, as a FULL JOIN's does at a match, the third row reads the other
-//! side. Once the rows pass the join's share of the memory limit, a
-//! [`RowBatch`](crate::hash_join::RowBatch) keeps rows of the kept side instead, and one run of the other side
-//! finds the matches of all of them.
+//! the nested loop. The second reads the other side too, and puts each row in a table by its key before it joins
+//! that row, so a query that stops there has read none of them twice. If that loop stops before its end, as a FULL
+//! JOIN's does at a match, the next row reads the other side for the table. Once the rows pass the join's share
+//! of the memory limit, a [`RowBatch`](crate::hash_join::RowBatch) keeps rows of the kept side instead, and one
+//! run of the other side finds the matches of all of them.
 //!
 //! A *candidate* is a row of the other side for which the join evaluates the whole ON. The keys only leave
 //! out rows for which the ON is not true and raises no error, so the rows, their order and the errors are
@@ -44,11 +43,12 @@ fn next_number(count: usize) -> u32 {
 /// One join of a FROM clause.
 #[derive(Debug, Clone)]
 pub(crate) struct RowJoinSite {
-    /// The loop over the other side with a `RowJoinPass` for each row.
+    /// The loop over the other side with a `RowJoinKey` and a `RowJoinPass` for each row.
     pub(crate) entry: u32,
-    /// The key of the kept side's row, and that of the other side's.
+    /// The key of the kept side's row.
     pub(crate) kept_key: SideKey,
-    pub(crate) other_key: SideKey,
+    /// The register of the other side's key, once its loop has evaluated it.
+    pub(crate) other_key: SlotId,
     /// The registers of a row of the other side.
     pub(crate) regs: Vec<SlotId>,
     /// The batch that gives the kept side's rows.
@@ -64,7 +64,7 @@ pub(crate) struct RowJoinSite {
     pub(crate) later: Vec<u16>,
 }
 
-/// The key of a side's row.
+/// The key of the kept side's row.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SideKey {
     /// Evaluates it into `reg`. The conditions before the equality that read only this side run first, for their errors
@@ -118,8 +118,8 @@ pub(crate) struct RowJoin {
     rows: Rows,
     /// How many rows of the other side a run has read.
     read: usize,
-    /// `rows` has all of them, and none is in the table yet.
-    pub(crate) has_all: bool,
+    /// What the kept side's row that fills the table looks for.
+    fills_for: Question<Wanted<u32>>,
     /// The passes of [`RowJoinSite::later`] raised no error.
     pub(crate) later_is_clean: bool,
     /// By the position of a key: the rows of the other side that have it, or while the state is
@@ -148,16 +148,6 @@ impl RowJoin {
         self.most = None;
     }
 
-    /// How many rows are kept.
-    pub(crate) fn len(&self) -> usize {
-        self.rows.len()
-    }
-
-    /// Put row `row` in `regs`.
-    pub(crate) fn load(&self, site: &RowJoinSite, row: usize, regs: &mut [ValueRef<'static>]) {
-        self.rows.load(row, regs, &site.regs);
-    }
-
     /// All rows run the nested loop from here on.
     pub(crate) fn give_up(&mut self) {
         self.forget_rows();
@@ -170,7 +160,6 @@ impl RowJoin {
         self.keys.clear();
         self.rows.clear();
         self.read = 0;
-        self.has_all = false;
         self.by_key.clear();
         self.nulls.clear();
         self.matches.clear();
@@ -186,52 +175,86 @@ impl RowJoin {
             .saturating_add(links.saturating_mul(LINK_COST))
     }
 
-    /// Keep the row of the other side in `regs`, to go in the table later.
-    pub(crate) fn keep_row(&mut self, site: &RowJoinSite, regs: &[ValueRef<'static>], room: usize) {
-        self.read += 1;
-        self.full = self.rows.len() >= MOST_NUMBERS || !self.rows.push(regs, &site.regs, room);
-        if self.full && self.running == Use::Fill {
-            // The loop goes on for its own rows
-            self.running = Use::Rows;
-            self.forget_rows();
-        }
-    }
-
-    /// Put row `row` of those kept in the table by its key `key`.
-    pub(crate) fn insert(
+    /// The kept side's row, which wants `question`, runs the loop that also fills the table. It joins its candidates
+    /// only, or if `question` is `None` all rows.
+    pub(crate) fn start_filling(
         &mut self,
-        site: &RowJoinSite,
-        row: usize,
-        key: ValueRef<'_>,
-        room: usize,
+        question: Option<Question<Wanted<ValueRef<'_>>>>,
         scratch: &Arena,
-    ) -> Result<()> {
-        let key = compare::eqg_key(key, scratch)?;
-        if equals_nothing(&key) && !site.nulls_go_on {
-            return Ok(());
-        }
-        let row = next_number(row);
-        if is_absent(&key) {
-            self.nulls.push(row);
-        } else if let Some(at) = self.keys.insert(key, room, scratch)? {
-            self.by_key.add(at as usize, row);
-        } else {
-            self.full = true;
-        }
-        self.full |= self.used() > room;
-        Ok(())
+    ) {
+        self.running = Use::Fill;
+        self.fills_for = match question {
+            // Then a row with this key gets its position
+            Some(Question::Keys(Wanted::Key(key))) => {
+                match self.keys.insert(key, usize::MAX, scratch) {
+                    Ok(Some(at)) => Question::Keys(Wanted::Key(at)),
+                    _ => Question::Unknown,
+                }
+            }
+            Some(Question::Never) => Question::Never,
+            Some(Question::Keys(Wanted::Every)) => Question::Keys(Wanted::Every),
+            Some(Question::Unknown) | None => Question::Unknown,
+        };
     }
 
-    /// Keep the row of the other side in `regs`, whose key is `key`, if a row of the batch wants it.
-    pub(crate) fn mark(
+    /// Put the row of the other side in `regs` in the table. Whether the row that fills it joins that one.
+    pub(crate) fn keep_row(
         &mut self,
         site: &RowJoinSite,
         regs: &[ValueRef<'static>],
-        key: ValueRef<'_>,
+        room: usize,
+        scratch: &Arena,
+    ) -> Result<bool> {
+        let key = compare::eqg_key(regs[site.other_key as usize], scratch)?;
+        self.read += 1;
+        if equals_nothing(&key) && !site.nulls_go_on {
+            return Ok(matches!(self.fills_for, Question::Unknown));
+        }
+        if self.rows.len() >= MOST_NUMBERS {
+            self.full = true;
+            return Ok(true);
+        }
+        let row = next_number(self.rows.len());
+        let mut is_candidate = !matches!(self.fills_for, Question::Never);
+        if is_absent(&key) {
+            self.nulls.push(row);
+        } else {
+            let Some(at) = self.keys.insert(key, room, scratch)? else {
+                self.full = true;
+                return Ok(true);
+            };
+            self.by_key.add(at as usize, row);
+            if let Question::Keys(Wanted::Key(wanted)) = self.fills_for {
+                is_candidate = at == wanted;
+            }
+        }
+        self.full = !self.rows.push(regs, &site.regs, room) || self.used() > room;
+        Ok(is_candidate)
+    }
+
+    /// `RowJoinPass`, in a run that only keeps rows: all, or those that a row of the batch wants.
+    pub(crate) fn keep_or_mark(
+        &mut self,
+        site: &RowJoinSite,
+        regs: &[ValueRef<'static>],
         room: usize,
         scratch: &Arena,
     ) -> Result<()> {
-        let key = compare::eqg_key(key, scratch)?;
+        match self.running {
+            Use::Mark => self.mark(site, regs, room, scratch),
+            _ => self.keep_row(site, regs, room, scratch).map(|_| ()),
+        }
+    }
+
+    /// Keep the row of the other side in `regs` if a row of the batch wants it.
+    fn mark(
+        &mut self,
+        site: &RowJoinSite,
+        regs: &[ValueRef<'static>],
+        room: usize,
+        scratch: &Arena,
+    ) -> Result<()> {
+        let key = compare::eqg_key(regs[site.other_key as usize], scratch)?;
         if equals_nothing(&key) && !site.nulls_go_on {
             return Ok(());
         }
@@ -277,7 +300,7 @@ impl RowJoin {
     pub(crate) fn end_loop(&mut self) -> bool {
         if self.running == Use::Fill {
             self.running = Use::Rows;
-            self.has_all = true;
+            self.state = State::Table;
         }
         self.running == Use::Rows
     }
@@ -479,10 +502,7 @@ mod tests {
                 entry: None,
                 reg: 0,
             },
-            other_key: SideKey {
-                entry: None,
-                reg: 1,
-            },
+            other_key: 1,
             regs: vec![1],
             batch: 0,
             nulls_go_on: false,
@@ -490,21 +510,16 @@ mod tests {
             after: None,
             later: vec![],
         };
-        let regs = [ValueRef::Null, ValueRef::Str("a value of some length")];
-        let mut join = RowJoin {
-            running: Use::Fill,
-            ..RowJoin::default()
-        };
-        let mut kept = 0;
+        let (mut kept, scratch) = (0, Arena::default());
+        let mut join = RowJoin::default();
+        join.start_filling(None, &scratch);
         while !join.full {
             assert!(join.used() <= ROOM);
-            kept = join.len();
-            join.keep_row(&site, &regs, ROOM);
+            kept = join.rows.len();
+            let regs = [ValueRef::Null, ValueRef::I64(kept as i64)];
+            join.keep_row(&site, &regs, ROOM, &scratch)
+                .expect("integers compare");
         }
-        assert!(kept > 10 && kept < MOST_NUMBERS, "{kept} rows");
-        assert!(
-            join.used() == 0 && join.running == Use::Rows,
-            "it lets the rows go"
-        );
+        assert!(kept > 10 && kept < MOST_NUMBERS - 1, "{kept} rows");
     }
 }

@@ -216,6 +216,16 @@ pub(crate) struct JoinSide {
     pub(crate) reg: SlotId,
 }
 
+impl JoinSide {
+    /// The register of a key that is a column, which has nothing to evaluate. In strict mode its row may not have it.
+    pub(crate) fn key_column(&self, strict: bool) -> Option<SlotId> {
+        match (&self.key, &*self.checks) {
+            (Expr::SlotRef(reg), []) if !strict => Some(*reg),
+            _ => None,
+        }
+    }
+}
+
 /// SELECT DISTINCT. Each row of `input` is told apart from the earlier ones by its `key`
 /// registers, which `table` holds.
 pub(crate) struct Distinct {

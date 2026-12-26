@@ -241,6 +241,7 @@ impl Asm {
                 | Inst::JoinRow { target: t, .. }
                 | Inst::BatchNext { target: t, .. }
                 | Inst::RowJoinStart { target: t, .. }
+                | Inst::RowJoinKey { target: t, .. }
                 | Inst::RowJoinPass { target: t, .. }
                 | Inst::RowJoinEnd { target: t, .. }
                 | Inst::RowJoinFill { target: t, .. }
@@ -270,9 +271,7 @@ impl Asm {
             join.stop = exported[join.stop as usize];
         }
         for join in &mut self.b.joins.row_joins {
-            for key in [&mut join.kept_key, &mut join.other_key] {
-                key.entry = key.entry.map(|entry| exported[entry as usize]);
-            }
+            join.kept_key.entry = join.kept_key.entry.map(|entry| exported[entry as usize]);
             join.entry = exported[join.entry as usize];
             let clean = join.clean.as_mut();
             if let Some(checks) = clean.and_then(|clean| clean.other_checks.as_mut()) {
@@ -873,8 +872,8 @@ impl<'q> Emitter<'q> {
     ///   done:
     ///
     /// KEEPING: [for o in OTHER:
-    ///              RowJoinPass→next
-    ///              if ON: <row>
+    ///              RowJoinKey→on; <key>; RowJoinPass→next
+    ///      on:     if ON: <row>
     ///    next:
     ///           RowJoinEnd→done
     ///           GraphYield]
@@ -920,8 +919,11 @@ impl<'q> Emitter<'q> {
             }
         };
         self.emit_op(other, &mut |e| {
-            let next = e.asm.label();
+            let (on, next) = (e.asm.label(), e.asm.label());
+            e.asm.push_to(Inst::RowJoinKey { join, target }, on);
+            e.emit_side_key(&plan.other)?;
             e.asm.push_to(Inst::RowJoinPass { join, target }, next);
+            e.asm.bind(on);
             join_row(e)?;
             e.asm.bind(next);
             Ok(())
@@ -958,8 +960,8 @@ impl<'q> Emitter<'q> {
         };
         self.row_joins[plan.id as usize] = Some(RowJoinSite {
             entry: self.asm.export(keeping)?,
-            kept_key: self.emit_side_key(&plan.kept)?,
-            other_key: self.emit_side_key(other)?,
+            kept_key: self.emit_kept_key(&plan.kept)?,
+            other_key: self.key_reg(other),
             regs: plan.other_regs.clone(),
             batch: plan.batch,
             nulls_go_on: plan.nulls_go_on,
@@ -970,22 +972,26 @@ impl<'q> Emitter<'q> {
         Ok(())
     }
 
-    fn emit_side_key(&mut self, side: &'q JoinSide) -> Result<SideKey> {
-        let reg = side.reg;
-        if let (Expr::SlotRef(reg), [], false) = (&side.key, &*side.checks, self.asm.b.strict) {
-            return Ok(SideKey {
-                entry: None,
-                reg: *reg,
-            });
+    fn emit_kept_key(&mut self, side: &'q JoinSide) -> Result<SideKey> {
+        let entry = match side.key_column(self.asm.b.strict) {
+            Some(_) => None,
+            None => Some(self.emit_graph_routine(&mut |e| e.emit_side_key(side))?),
+        };
+        let reg = self.key_reg(side);
+        Ok(SideKey { entry, reg })
+    }
+
+    /// Evaluate the key of a side's row into its [`Self::key_reg`].
+    fn emit_side_key(&mut self, side: &'q JoinSide) -> Result<()> {
+        if side.key_column(self.asm.b.strict).is_some() {
+            return Ok(());
         }
-        let entry = self.emit_graph_routine(&mut |e| {
-            e.emit_checks(&side.checks, reg)?;
-            e.emit_expr(&side.key, reg)
-        })?;
-        Ok(SideKey {
-            entry: Some(entry),
-            reg,
-        })
+        self.emit_checks(&side.checks, side.reg)?;
+        self.emit_expr(&side.key, side.reg)
+    }
+
+    fn key_reg(&self, side: &JoinSide) -> SlotId {
+        side.key_column(self.asm.b.strict).unwrap_or(side.reg)
     }
 
     /// Evaluate `checks`, which are for their errors only, into `reg`.

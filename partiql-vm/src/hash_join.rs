@@ -142,20 +142,21 @@ pub(crate) enum Use {
     Rows,
     /// Puts them in the table.
     Build,
-    /// Keeps its rows for the table, and gives them: for the join of a FROM clause.
+    /// Puts them in the table, and gives its rows: for the join of a FROM clause.
     Fill,
     /// Marks the keys of the table that they equal.
     Mark,
 }
 
 /// What an outer row asks a join.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) enum Question<K> {
     /// Which of these keys the inner side has.
     Keys(K),
     /// Nothing: its key equals no inner key.
     Never,
     /// It can't be told, as evaluating it failed: the subquery runs for the row.
+    #[default]
     Unknown,
 }
 

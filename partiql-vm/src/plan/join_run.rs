@@ -26,7 +26,26 @@ pub(super) enum Ran {
     Failed,
 }
 
+/// Where the loop that fills the table of `join` goes on if the key of a row raises an error (see
+/// [`Inst::RowJoinKey`]).
+pub(super) struct KeyGuard {
+    pub(super) join: u16,
+    pub(super) target: u32,
+}
+
 impl QueryIterator<'_> {
+    /// After an error in this run of the dispatch loop: whether it came from a key of a loop that fills a table. The
+    /// run then goes on, without the table.
+    #[cold]
+    pub(super) fn recover(&mut self) -> bool {
+        let Some(KeyGuard { join, target }) = self.vm.key_guard.take() else {
+            return false;
+        };
+        self.vm.row_joins[join as usize].give_up();
+        self.vm.ip = target as usize;
+        true
+    }
+
     /// Run `inst` if it only jumps, or passes an outer row on. It is apart from [`Self::join_inst`], as it needs no
     /// stack frame.
     #[inline(never)]
@@ -73,6 +92,43 @@ impl QueryIterator<'_> {
             }
             _ => false,
         }
+    }
+
+    /// `RowJoinPass`. Apart from [`Self::join_inst`], as it runs for each row of a table.
+    #[inline(never)]
+    pub(super) fn row_join_pass(
+        &mut self,
+        regs: &[ValueRef<'static>],
+        join: u16,
+        target: u32,
+    ) -> Option<Result<Exit>> {
+        let vm = &mut *self.vm;
+        let room = vm.join_share;
+        let sites = &vm.compiled.program.joins;
+        let site = &sites.row_joins[join as usize];
+        let (join, scratch) = (&mut vm.row_joins[join as usize], &vm.banks[1]);
+        if join.running != Use::Fill {
+            if let Err(e) = join.keep_or_mark(site, regs, room, scratch) {
+                return Some(Err(e));
+            }
+            if join.full {
+                return Some(Ok(Exit::Yield));
+            }
+            vm.ip = target as usize;
+            return None;
+        }
+        vm.key_guard = None;
+        match join.keep_row(site, regs, room, scratch) {
+            Ok(true) => {}
+            Ok(false) => vm.ip = target as usize,
+            // The loop goes on for its own rows. It raises the error where that belongs
+            Err(_) => join.give_up(),
+        }
+        if join.full {
+            join.running = Use::Rows;
+            join.forget_rows();
+        }
+        None
     }
 
     /// Run `inst`, an instruction of a hash join. If it gives a value, the dispatch loop ends with it.
@@ -131,23 +187,6 @@ impl QueryIterator<'_> {
                     // What the ON of the last one allocated is not read again
                     Some(scratch) => vm.banks[1].rewind(scratch),
                     None => vm.ip = target as usize,
-                }
-            }
-            Inst::RowJoinPass { join, target } => {
-                let state = &mut vm.row_joins[join as usize];
-                let gives_rows = state.running == Use::Fill;
-                if state.running == Use::Mark {
-                    if let Err(e) = self.row_join_mark(regs, join) {
-                        return Some(Err(e));
-                    }
-                } else {
-                    state.keep_row(&sites.row_joins[join as usize], regs, room);
-                }
-                if !gives_rows {
-                    if self.vm.row_joins[join as usize].full {
-                        return Some(Ok(Exit::Yield));
-                    }
-                    self.vm.ip = target as usize;
                 }
             }
             Inst::RowJoinClean { join } => self.row_join_clean(regs, join),
@@ -382,7 +421,7 @@ impl QueryIterator<'_> {
         let work = self.vm.graph_work.used();
         let open = self.vm.source_open.clone();
         self.vm.ip = entry as usize;
-        let exit = self.dispatch(regs, true);
+        let exit = self.dispatch_nested(regs);
         self.vm.ip = ip;
         let ran = match exit {
             Some(Ok(Exit::Yield)) if is_full(self.vm) => Ran::Full,
@@ -482,7 +521,7 @@ impl QueryIterator<'_> {
         let ip = self.vm.ip;
         let floors = self.vm.scratch_floors.len();
         self.vm.ip = self.vm.batches[b].ip;
-        let exit = self.dispatch(regs, true);
+        let exit = self.dispatch_nested(regs);
         self.vm.batches[b].ip = mem::replace(&mut self.vm.ip, ip);
         match exit {
             Some(Ok(Exit::Yield)) => Ok(true),

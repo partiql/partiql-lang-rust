@@ -877,6 +877,12 @@ pub enum Inst {
         join: u16,
         target: u32,
     },
+    /// In the loop over the other side of `join`: jump over the row's key and the `RowJoinPass` if the loop only joins
+    /// the rows. If it joins and keeps them, an error in the key makes it a loop that only joins, from there on.
+    RowJoinKey {
+        join: u16,
+        target: u32,
+    },
     /// In the loop over the other side of `join`: keep its row if the loop runs for that. Jump if it runs for that
     /// only, not to join the rows too.
     RowJoinPass {
@@ -2328,6 +2334,7 @@ impl Program {
             | Inst::JoinRow { .. }
             | Inst::RowJoinStart { .. }
             | Inst::RowJoinNext { .. }
+            | Inst::RowJoinKey { .. }
             | Inst::RowJoinPass { .. }
             | Inst::RowJoinEnd { .. }
             | Inst::RowJoinFill { .. }
