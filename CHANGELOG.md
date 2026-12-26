@@ -178,6 +178,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *BREAKING* partiql-value: `PartialEq` on `List`, `Bag` and `Tuple` follows `eqg`: a nested NULL no longer equals a nested MISSING, and nested numbers compare by exact value.
 - *BREAKING* partiql-eval: in a subquery, `FROM t` reads the table `t` before an enclosing query's variable `t`. To read the variable, write `FROM @t` ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
 - *BREAKING* partiql-eval: an `EvalContext` that wraps another must pass on the new `EvalContext::session_binding` ([#1004](https://github.com/partiql/partiql-lang-rust/pull/1004)).
+- *BREAKING* partiql-value, partiql-eval, partiql-vm (EXPERIMENTAL): `DATE` and `TIMESTAMP` values compare as instants, and a value without a time zone is in UTC, as in PartiQL Kotlin. `DATE '2020-01-02' = TIMESTAMP '2020-01-02 00:00:00'` was false ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
+- *BREAKING* partiql-json, partiql-eval, partiql-vm (EXPERIMENTAL): `JSON_VALUE ... RETURNING` a datetime type reads a string as `CAST` does. It was an error for `ON ERROR` ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).
 
 ### Added
 - partiql-eval, partiql-vm: text casts to `DATE`, `TIME`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`, as in `CAST('2020-01-02' AS DATE)`. Text that is not one is `MISSING`, or an error in strict mode ([#PRNUM](https://github.com/partiql/partiql-lang-rust/pull/PRNUM)).

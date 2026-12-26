@@ -114,6 +114,9 @@ JSON text has a limit on its length, its nesting depth, and the length of a stri
 [`partiql-json`](../partiql-json/src/lib.rs) constants `MAX_TEXT_LENGTH`, `MAX_DEPTH`, `MAX_STRING_LENGTH`,
 `MAX_KEY_LENGTH` and `MAX_NUMBER_LENGTH`.
 
+`RETURNING DATE`, `TIME` and `TIMESTAMP` read a string as `CAST` does, such as `'2024-01-31'` or `'2024-01-31T10:00:00Z'`.
+Another string is an error, which `ON ERROR` handles.
+
 The two engines keep a different number of fraction digits for a `RETURNING TIME` or `TIMESTAMP` value: `partiql-eval`
 keeps nanoseconds, and `partiql-vm` rounds to microseconds.
 

@@ -19,6 +19,7 @@
 //!   timestamp, each with a time zone or each without); any other pair is a data error.
 
 use crate::arena::Arena;
+use crate::compare::datetime_order;
 use crate::value::{days_in_month, variant, Date, Time, Timestamp, ValueRef, MAX_PRECISION};
 use partiql_value::{Interval, IntervalKind};
 use std::cmp::Ordering;
@@ -146,18 +147,16 @@ fn start_end<'a>(d: Point<'a>, second: Point<'a>) -> Result<(Point<'a>, Point<'a
     }
 }
 
-/// The order of two known datetimes of one type; `None` if either is unknown.
+/// The order of two known datetimes; `None` if either is unknown. It is that of `<`, but a DATE with a TIMESTAMP
+/// is refused. SQL has no comparison of the two (8.14 SR 2 here), and each operator follows partiql-lang-kotlin 1.9.0:
+/// its `=` and `<` take the pair, and its OVERLAPS does not.
 fn compare(a: Point<'_>, b: Point<'_>) -> Result<Option<Ordering>, String> {
     let (a, b) = match (a, b) {
         (Point::At(a), Point::At(b)) => (a, b),
         _ => return Ok(None),
     };
-    let order = match (a, b) {
-        (ValueRef::Date(x), ValueRef::Date(y)) => Some(x.cmp(&y)),
-        (ValueRef::Time(x), ValueRef::Time(y)) => x.compare(y),
-        (ValueRef::Timestamp(x), ValueRef::Timestamp(y)) => x.compare(y),
-        _ => None,
-    };
+    let is_date = |v: &ValueRef<'_>| matches!(v, ValueRef::Date(_));
+    let order = datetime_order(&a, &b).filter(|_| is_date(&a) == is_date(&b));
     order.map(Some).ok_or_else(|| {
         format!(
             "a {} does not compare with a {}",
@@ -361,10 +360,10 @@ mod tests {
         ] {
             assert!(ovl(bad, jan).is_err(), "{bad:?}");
         }
-        // A time with a time zone does not compare with one without
+        // A time without a time zone is in UTC
         let t = |offset| ValueRef::Time(Time::from_hms_micro(10, 0, 0, 0, offset, 0).unwrap());
         let zoned = list(&[t(Offset::minutes(0).unwrap()), ValueRef::Null]);
         let plain = list(&[t(Offset::NONE), ValueRef::Null]);
-        assert!(ovl(zoned, plain).is_err());
+        assert!(matches!(ovl(zoned, plain), Ok(ValueRef::Null)));
     }
 }

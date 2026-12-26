@@ -76,6 +76,20 @@ pub const TIMES: Cases = &[
         "(TIME '23:00:00', INTERVAL '2' HOUR) OVERLAPS (TIME '12:00:00', TIME '12:30:00')",
         "true",
     ),
+    // A value without a time zone is in UTC.
+    (
+        "(TIME '10:00:00', TIME '11:00:00') OVERLAPS (TIME WITH TIME ZONE '12:30:00+02:00', INTERVAL '1' HOUR)",
+        "true",
+    ),
+    // Unknown ends, as for two values without a time zone
+    (
+        "(TIME '10:00:00', NULL) OVERLAPS (TIME WITH TIME ZONE '10:00:00+00:00', NULL)",
+        "NULL",
+    ),
+    (
+        "(TIMESTAMP '2023-01-01 00:00:00', INTERVAL '1' DAY) OVERLAPS (TIMESTAMP WITH TIME ZONE '2023-01-01 23:00:00-02:00', INTERVAL '1' DAY)",
+        "false",
+    ),
     // Zoned times compare in UTC: 10:00+02:00 to 11:00+02:00 is 08:00Z to 09:00Z.
     (
         "(TIME WITH TIME ZONE '10:00:00+02:00', TIME WITH TIME ZONE '11:00:00+02:00') OVERLAPS (TIME WITH TIME ZONE '08:30:00+00:00', INTERVAL '1' HOUR)",
@@ -148,13 +162,9 @@ pub const ROWS: Cases = &[
 
 /// Queries whose periods are no periods: MISSING, and an error in strict mode.
 pub const DATA_ERRORS: Cases = &[
-    // A DATE and a TIMESTAMP, and values with a time zone and without, do not compare.
+    // A DATE and a TIMESTAMP do not compare.
     (
         "(DATE '2023-01-01', NULL) OVERLAPS (TIMESTAMP '2023-01-01 00:00:00', NULL)",
-        "MISSING",
-    ),
-    (
-        "(TIME '10:00:00', NULL) OVERLAPS (TIME WITH TIME ZONE '10:00:00+00:00', NULL)",
         "MISSING",
     ),
     (
@@ -229,8 +239,8 @@ pub const MESSAGES: Cases = &[
         "a DATE does not compare with a TIMESTAMP",
     ),
     (
-        "(TIME '10:00:00', NULL) OVERLAPS (TIME WITH TIME ZONE '10:00:00+00:00', NULL)",
-        "a TIME does not compare with a TIME WITH TIME ZONE",
+        "(TIME '10:00:00', NULL) OVERLAPS (TIMESTAMP '2023-01-01 10:00:00', NULL)",
+        "a TIME does not compare with a TIMESTAMP",
     ),
     // The interval's display may differ between the evaluators, so only the start is checked.
     (

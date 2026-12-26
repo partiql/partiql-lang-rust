@@ -326,8 +326,7 @@ pub(crate) fn view_cmp(lv: &View<'_>, rv: &View<'_>) -> Ordering {
     match (lv, rv) {
         (View::Boolean(a), View::Boolean(b)) => a.cmp(b),
         (View::Num(a), View::Num(b)) => num_cmp(*a, *b),
-        // `DateTime`'s order is `Equal` exactly when `==`, which its `Hash` follows: a time or
-        // timestamp with a time zone by its time in UTC, whatever its offset.
+        // `DateTime`'s order is `Equal` exactly when `==`, which its `Hash` follows (see `DateTime::key`).
         (View::DateTime(a), View::DateTime(b)) => a.cmp(b),
         // Equal exactly when `==` (same kind and amount), as `Interval`'s `Ord` and `Hash` are.
         (View::Interval(a), View::Interval(b)) => a.cmp(b),

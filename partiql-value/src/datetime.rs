@@ -9,15 +9,7 @@ use time::UtcOffset;
 
 /// A datetime value.
 ///
-/// Equality, hashing and ordering follow `PartiQL`'s comparison of datetimes: a
-/// `TIME WITH TIME ZONE` compares by its time of day in UTC, so `10:00:00+01:00` equals
-/// `09:00:00+00:00`. A time of day wraps at midnight, so `23:30:00-02:00` equals
-/// `01:30:00+00:00`. A `TIMESTAMP WITH TIME ZONE` compares by its instant.
-///
-/// The wraparound follows SQL, where the UTC part of a `TIME WITH TIME ZONE` is taken modulo
-/// 24 hours, and the `PartiQL` datetime RFC draft, which gives `TIME '17:00:00-07:00' =
-/// TIME '00:00:00+00:00'` as `TRUE`. partiql-lang-kotlin does not wrap, so there that
-/// comparison is `false`.
+/// Equality, hashing and ordering are `PartiQL`'s comparison of datetimes, see [`DateTime::key`].
 #[derive(Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
@@ -133,29 +125,75 @@ impl DateTime {
     }
 }
 
-const NANOS_PER_DAY: i64 = 86_400_000_000_000;
+const NANOS_PER_SECOND: i64 = 1_000_000_000;
+const SECONDS_PER_DAY: i64 = 86_400;
+const NANOS_PER_DAY: i64 = SECONDS_PER_DAY * NANOS_PER_SECOND;
 
-/// The nanoseconds since midnight UTC of a `TIME WITH TIME ZONE` with local time `time` and
-/// offset `offset`, wrapped into one day: `23:30:00-02:00` is `01:30:00` UTC.
-fn utc_nanos(time: &time::Time, offset: &UtcOffset) -> i64 {
-    let (h, m, s, n) = time.as_hms_nano();
-    let local =
-        ((i64::from(h) * 60 + i64::from(m)) * 60 + i64::from(s)) * 1_000_000_000 + i64::from(n);
-    (local - i64::from(offset.whole_seconds()) * 1_000_000_000).rem_euclid(NANOS_PER_DAY)
+/// What a datetime is in a comparison (EXPERIMENTAL). Two datetimes are equal exactly when their keys are, and
+/// ordered as them. See [`DateTime::key`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DateTimeKey {
+    /// The nanoseconds since midnight UTC of a TIME.
+    TimeOfDay(i64),
+    /// The seconds since the start of 1970 UTC of a DATE or a TIMESTAMP, and the nanoseconds after them.
+    Instant(i64, u32),
+}
+
+impl DateTime {
+    /// The one rule of how datetimes compare (EXPERIMENTAL): `=`, `<`, DISTINCT, GROUP BY, joins, ORDER BY and the
+    /// keys of a property graph all use it.
+    ///
+    /// - A DATE and a TIMESTAMP are instants, a DATE the one of its midnight. SQL has no comparison of the two, so
+    ///   this is the one of partiql-lang-kotlin 1.9.0.
+    /// - A TIME is a time of day. It never equals an instant, has no `<` with one, and sorts before it.
+    /// - A value without a time zone is in UTC. SQL:2023 part 2, 4.7.3 takes the time zone of the session, and there
+    ///   is none here.
+    /// - A `TIME WITH TIME ZONE` wraps at midnight, so `23:30:00-02:00` equals `01:30:00+00:00`, as the UTC part of
+    ///   one in SQL. partiql-lang-kotlin does not wrap.
+    #[must_use]
+    pub fn key(&self) -> DateTimeKey {
+        match self {
+            DateTime::Date(d) => DateTimeKey::Instant(days(*d) * SECONDS_PER_DAY, 0),
+            DateTime::Time(t) => DateTimeKey::TimeOfDay(nanos_of_day(*t)),
+            DateTime::TimeWithTz(t, offset) => {
+                let offset = i64::from(offset.whole_seconds()) * NANOS_PER_SECOND;
+                DateTimeKey::TimeOfDay((nanos_of_day(*t) - offset).rem_euclid(NANOS_PER_DAY))
+            }
+            DateTime::Timestamp(ts) => instant(ts.date(), ts.time(), UtcOffset::UTC),
+            DateTime::TimestampWithTz(ts) => instant(ts.date(), ts.time(), ts.offset()),
+        }
+    }
+
+    /// Whether `<` orders the two (EXPERIMENTAL): both are times, or neither is.
+    #[must_use]
+    pub fn is_comparable_to(&self, other: &DateTime) -> bool {
+        let is_time = |d| matches!(d, &DateTime::Time(_) | &DateTime::TimeWithTz(..));
+        is_time(self) == is_time(other)
+    }
+}
+
+fn nanos_of_day(time: time::Time) -> i64 {
+    let (h, m, s, nanos) = time.as_hms_nano();
+    let seconds = (i64::from(h) * 60 + i64::from(m)) * 60 + i64::from(s);
+    seconds * NANOS_PER_SECOND + i64::from(nanos)
+}
+
+/// The days from the start of 1970 to `date`.
+fn days(date: time::Date) -> i64 {
+    i64::from(date.to_julian_day()) - i64::from(time::macros::date!(1970 - 01 - 01).to_julian_day())
+}
+
+/// The instant of a local `date` and `time`. No date the type holds overflows here.
+fn instant(date: time::Date, time: time::Time, offset: UtcOffset) -> DateTimeKey {
+    let (h, m, s, nanos) = time.as_hms_nano();
+    let seconds = (i64::from(h) * 60 + i64::from(m)) * 60 + i64::from(s);
+    let offset = i64::from(offset.whole_seconds());
+    DateTimeKey::Instant(days(date) * SECONDS_PER_DAY + seconds - offset, nanos)
 }
 
 impl PartialEq for DateTime {
     fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (DateTime::Date(l), DateTime::Date(r)) => l == r,
-            (DateTime::Time(l), DateTime::Time(r)) => l == r,
-            (DateTime::TimeWithTz(l, lo), DateTime::TimeWithTz(r, ro)) => {
-                utc_nanos(l, lo) == utc_nanos(r, ro)
-            }
-            (DateTime::Timestamp(l), DateTime::Timestamp(r)) => l == r,
-            (DateTime::TimestampWithTz(l), DateTime::TimestampWithTz(r)) => l == r,
-            _ => false,
-        }
+        self.cmp(other).is_eq()
     }
 }
 
@@ -163,15 +201,7 @@ impl Eq for DateTime {}
 
 impl Hash for DateTime {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        std::mem::discriminant(self).hash(state);
-        match self {
-            DateTime::Date(d) => d.hash(state),
-            DateTime::Time(t) => t.hash(state),
-            DateTime::TimeWithTz(t, o) => utc_nanos(t, o).hash(state),
-            DateTime::Timestamp(ts) => ts.hash(state),
-            // `OffsetDateTime` hashes by its instant, as it compares.
-            DateTime::TimestampWithTz(ts) => ts.hash(state),
-        }
+        self.key().hash(state);
     }
 }
 
@@ -211,25 +241,11 @@ impl Ord for DateTime {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
+            // As the keys, with less work
             (DateTime::Date(l), DateTime::Date(r)) => l.cmp(r),
-            (DateTime::Date(_), _) => Ordering::Less,
-            (_, DateTime::Date(_)) => Ordering::Greater,
-
             (DateTime::Time(l), DateTime::Time(r)) => l.cmp(r),
-            (DateTime::Time(_), _) => Ordering::Less,
-            (_, DateTime::Time(_)) => Ordering::Greater,
-
-            (DateTime::TimeWithTz(l, lo), DateTime::TimeWithTz(r, ro)) => {
-                utc_nanos(l, lo).cmp(&utc_nanos(r, ro))
-            }
-            (DateTime::TimeWithTz(_, _), _) => Ordering::Less,
-            (_, DateTime::TimeWithTz(_, _)) => Ordering::Greater,
-
             (DateTime::Timestamp(l), DateTime::Timestamp(r)) => l.cmp(r),
-            (DateTime::Timestamp(_), _) => Ordering::Less,
-            (_, DateTime::Timestamp(_)) => Ordering::Greater,
-
-            (DateTime::TimestampWithTz(l), DateTime::TimestampWithTz(r)) => l.cmp(r),
+            _ => self.key().cmp(&other.key()),
         }
     }
 }
@@ -310,11 +326,33 @@ mod tests {
     }
 
     #[test]
-    fn other_kinds_are_unchanged() {
-        assert_ne!(DateTime::from_hms(9, 0, 0), tz(9, 0, 0));
-        assert_eq!(
-            DateTime::from_hms(9, 0, 0).cmp(&tz(9, 0, 0)),
-            Ordering::Less
-        );
+    fn a_time_without_a_time_zone_is_in_utc() {
+        assert_eq!(DateTime::from_hms(9, 0, 0), tz(9, 0, 0));
+        assert_eq!(hash_of(&DateTime::from_hms(9, 0, 0)), hash_of(&tz(9, 0, 0)));
+        assert!(DateTime::from_hms(9, 0, 0) < tz(9, 1, 0));
+    }
+
+    /// The first and last instants that the type holds, with the offsets that move them furthest out.
+    #[test]
+    fn keys_of_the_first_and_last_instants_are_exact() {
+        let offset = |hours| UtcOffset::from_hms(hours, 0, 0).expect("an offset");
+        let first = time::PrimitiveDateTime::MIN;
+        let last = time::PrimitiveDateTime::MAX;
+        for (ts, offset) in [(first, offset(25)), (last, offset(-25))] {
+            let plain = DateTime::Timestamp(ts);
+            let zoned = DateTime::TimestampWithTz(ts.assume_offset(offset));
+            assert_eq!(plain, DateTime::TimestampWithTz(ts.assume_utc()));
+            assert_eq!(
+                plain.cmp(&zoned),
+                if ts == first {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            );
+            assert_ne!(hash_of(&plain), hash_of(&zoned));
+            let day = DateTime::Date(ts.date());
+            assert_eq!(day == plain, ts == first);
+        }
     }
 }

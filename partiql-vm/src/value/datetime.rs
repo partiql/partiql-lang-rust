@@ -7,7 +7,7 @@
 //! with a day to spare (about 292,000 years either side of 1970, as in PostgreSQL, DuckDB and
 //! Arrow), so that no arithmetic on them overflows.
 
-use std::cmp::Ordering;
+use crate::value::ValueRef;
 
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const MICROS_PER_DAY: i64 = 86_400 * MICROS_PER_SECOND;
@@ -133,7 +133,7 @@ impl Date {
 
 /// A time of day, `TIME [WITH TIME ZONE]`: microseconds since midnight (local, as written),
 /// with its offset when it has a time zone. `==` is the same value as written (precision
-/// included); PartiQL compares times with `compare`.
+/// included); PartiQL compares times by their `key`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Time {
     micros: i64,
@@ -224,29 +224,14 @@ impl Time {
         (self.micros - self.offset.micros()).rem_euclid(MICROS_PER_DAY)
     }
 
-    /// The order of two times of the same kind (both with a time zone, compared in UTC, or
-    /// both without); `None` for one of each.
-    pub fn compare(self, other: Time) -> Option<Ordering> {
-        match (self.offset.get(), other.offset.get()) {
-            (None, None) => Some(self.micros.cmp(&other.micros)),
-            (Some(_), Some(_)) => Some(self.utc_micros().cmp(&other.utc_micros())),
-            _ => None,
-        }
-    }
-
-    /// What the time is, as `compare` sees it: a time without a time zone, or the UTC time
-    /// of one with. Equal for equal times.
-    pub(crate) fn key(self) -> (bool, i64) {
-        match self.offset.get() {
-            None => (false, self.micros),
-            Some(_) => (true, self.utc_micros()),
-        }
+    pub(crate) fn key(self) -> DatetimeKey {
+        DatetimeKey::TimeOfDay(self.utc_micros())
     }
 }
 
 /// A `TIMESTAMP [WITH TIME ZONE]`: microseconds since 1970-01-01T00:00 (in UTC for one with a
 /// time zone, which keeps its offset; local for one without), ±292,000 years. `==` is the same value as written (precision
-/// included); PartiQL compares timestamps with `compare`.
+/// included); PartiQL compares timestamps by their `key`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Timestamp {
     micros: i64,
@@ -352,18 +337,35 @@ impl Timestamp {
         (Date(days as i32), time)
     }
 
-    /// The order of two timestamps of the same kind (both with a time zone, compared as
-    /// instants, or both without); `None` for one of each.
-    pub fn compare(self, other: Timestamp) -> Option<Ordering> {
-        match (self.offset.get().is_some(), other.offset.get().is_some()) {
-            (a, b) if a == b => Some(self.micros.cmp(&other.micros)),
+    pub(crate) fn key(self) -> DatetimeKey {
+        DatetimeKey::Instant(self.micros)
+    }
+}
+
+/// What a datetime is in a comparison, by the rule of [`partiql_value::DateTime::key`], in microseconds. A value
+/// without a time zone has no offset to subtract, so it is in UTC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum DatetimeKey {
+    /// Since midnight UTC.
+    TimeOfDay(i64),
+    /// Since 1970-01-01T00:00 UTC.
+    Instant(i64),
+}
+
+impl DatetimeKey {
+    /// The key of `value`, if it is a datetime.
+    pub(crate) fn of(value: &ValueRef<'_>) -> Option<DatetimeKey> {
+        match value {
+            ValueRef::Date(d) => Some(DatetimeKey::Instant(i64::from(d.days()) * MICROS_PER_DAY)),
+            ValueRef::Time(t) => Some(t.key()),
+            ValueRef::Timestamp(ts) => Some(ts.key()),
             _ => None,
         }
     }
 
-    /// What the timestamp is, as `compare` sees it: equal for equal timestamps.
-    pub(crate) fn key(self) -> (bool, i64) {
-        (self.offset.get().is_some(), self.micros)
+    /// Whether `<` orders the two: both are times, or neither is.
+    pub(crate) fn is_comparable_to(self, other: DatetimeKey) -> bool {
+        std::mem::discriminant(&self) == std::mem::discriminant(&other)
     }
 }
 
@@ -532,10 +534,9 @@ mod tests {
             Timestamp::from_local(date, time, offset, 0).unwrap()
         };
         let (utc, plus_one) = (Offset::minutes(0).unwrap(), Offset::minutes(60).unwrap());
-        assert_eq!(at(3, utc).compare(at(4, plus_one)), Some(Ordering::Equal));
         assert_eq!(at(3, utc).key(), at(4, plus_one).key());
         assert_eq!(at(4, plus_one).local().1.hms_micro(), (4, 0, 0, 0));
-        assert_eq!(at(3, Offset::NONE).compare(at(3, utc)), None);
+        assert_eq!(at(3, Offset::NONE).key(), at(3, utc).key());
         // An instant before midnight UTC on the local day
         let (day, time) = at(0, plus_one).local();
         assert_eq!((day, time.hms_micro()), (date, (0, 0, 0, 0)));
@@ -548,8 +549,8 @@ mod tests {
     #[test]
     fn times_with_a_time_zone_compare_in_utc() {
         let t = |h, m| Time::from_hms_micro(h, 0, 0, 0, Offset::minutes(m).unwrap(), 0).unwrap();
-        assert_eq!(t(1, 60).compare(t(0, 0)), Some(Ordering::Equal));
-        assert_eq!(t(0, 60).compare(t(23, 0)), Some(Ordering::Equal));
-        assert_eq!(t(2, 0).compare(t(1, 0)), Some(Ordering::Greater));
+        assert_eq!(t(1, 60).key(), t(0, 0).key());
+        assert_eq!(t(0, 60).key(), t(23, 0).key());
+        assert!(t(2, 0).key() > t(1, 0).key());
     }
 }

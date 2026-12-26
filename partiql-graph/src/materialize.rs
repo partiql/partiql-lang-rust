@@ -7,11 +7,7 @@
 //! # Keys
 //!
 //! Two keys are the same when their components are equal. Numbers compare by `PartiQL`'s `eqg`:
-//! `1`, `1.0` and `1e0` are one key. Datetimes compare by their instant, so a date equals the
-//! timestamp at its midnight, and a value without a time zone is taken as UTC, since a session
-//! has no time zone. The engines' `=` does not do that yet: there a date never equals a
-//! timestamp, nor a value with a time zone one without. A time never equals a date or a
-//! timestamp.
+//! `1`, `1.0` and `1e0` are one key. Datetimes compare as `=` compares them, by `DateTime::key`.
 //!
 //! The standard only needs a key to identify a row. Here a key also makes the element's id, so
 //! two rows of one element table with the same key are an error. An edge then matches at most one
@@ -447,8 +443,8 @@ fn key_part(value: Value) -> KeyPart {
         | Value::Real(_)
         | Value::Decimal(_)
         | Value::String(_)
-        | Value::Blob(_) => return KeyPart::Key(value),
-        Value::DateTime(d) => return KeyPart::Key(Value::from(canonical_datetime(*d))),
+        | Value::Blob(_)
+        | Value::DateTime(_) => return KeyPart::Key(value),
         Value::Interval(_) => "INTERVAL",
         Value::List(_) => "LIST",
         Value::Bag(_) => "BAG",
@@ -458,21 +454,6 @@ fn key_part(value: Value) -> KeyPart {
         Value::Json(_) => "JSON",
         _ => "OTHER",
     })
-}
-
-/// `d` as a value with a time zone: a time as one, anything else as a timestamp. Those compare
-/// in UTC, so a datetime key is an instant, whatever its type. `=` is narrower today: it is
-/// false for a DATE and a TIMESTAMP.
-fn canonical_datetime(d: DateTime) -> DateTime {
-    match d {
-        DateTime::Date(d) => DateTime::TimestampWithTz(d.midnight().assume_utc()),
-        DateTime::Timestamp(ts) => DateTime::TimestampWithTz(ts.assume_utc()),
-        DateTime::Time(t) => {
-            let (h, m, s, nanos) = t.as_hms_nano();
-            DateTime::from_hms_nano_tz(h, m, s, nanos, Some(0), None)
-        }
-        with_zone => with_zone,
-    }
 }
 
 /// The properties of the element of a row of `table`: `declared` are the values of its declared
