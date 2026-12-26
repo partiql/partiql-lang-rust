@@ -221,7 +221,10 @@ impl Time {
 
     /// The time of day in UTC, by which times with a time zone compare.
     fn utc_micros(self) -> i64 {
-        (self.micros - self.offset.micros()).rem_euclid(MICROS_PER_DAY)
+        match self.offset.get() {
+            None => self.micros,
+            Some(_) => (self.micros - self.offset.micros()).rem_euclid(MICROS_PER_DAY),
+        }
     }
 
     pub(crate) fn key(self) -> DatetimeKey {

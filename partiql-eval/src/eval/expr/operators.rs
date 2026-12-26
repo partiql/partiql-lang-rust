@@ -167,30 +167,28 @@ impl BindEvalExpr for EvalOpUnary {
     }
 }
 
-/// `lhs + rhs`: of two numbers, two intervals, or a datetime and an interval in either order; or
-/// why it has no value.
-fn add(lhs: &Value, rhs: &Value) -> Result<Value, String> {
+/// `lhs + rhs` where one is a datetime or an interval: of two intervals, or a datetime and an interval in either
+/// order; or why it has no value.
+fn add_datetimes(lhs: &Value, rhs: &Value) -> Result<Value, String> {
     use Value::{DateTime, Interval};
     let sum = match (lhs, rhs) {
         (Interval(l), Interval(r)) => l.checked_add(r).map(Value::from),
         (DateTime(d), Interval(i)) | (Interval(i), DateTime(d)) => i.add_to(d).map(Value::from),
-        (DateTime(_) | Interval(_), _) | (_, DateTime(_) | Interval(_)) => None,
-        _ => return Ok(lhs + rhs),
+        _ => None,
     };
     sum.ok_or_else(|| no_result(lhs, "+", rhs))
 }
 
-/// `lhs - rhs`: of two numbers, two intervals, two datetimes, or a datetime and an interval; or why
-/// it has no value.
-fn subtract(lhs: &Value, rhs: &Value) -> Result<Value, String> {
+/// `lhs - rhs` where one is a datetime or an interval: of two intervals, two datetimes, or a datetime and an
+/// interval; or why it has no value.
+fn subtract_datetimes(lhs: &Value, rhs: &Value) -> Result<Value, String> {
     use Value::{DateTime, Interval};
     let difference = match (lhs, rhs) {
         (DateTime(_) | Interval(_), Interval(i)) => i
             .checked_neg()
-            .and_then(|negative| add(lhs, &Value::from(negative)).ok()),
+            .and_then(|negative| add_datetimes(lhs, &Value::from(negative)).ok()),
         (DateTime(end), DateTime(start)) => end.since(start).map(Value::from),
-        (DateTime(_) | Interval(_), _) | (_, DateTime(_) | Interval(_)) => None,
-        _ => return Ok(lhs - rhs),
+        _ => None,
     };
     difference.ok_or_else(|| no_result(lhs, "-", rhs))
 }
@@ -375,9 +373,9 @@ impl BindEvalExpr for EvalOpBinary {
             }};
         }
 
-        // As `math`, over datetimes and intervals too
+        // As `math`, with `$datetimes` when one is a datetime or an interval
         macro_rules! math_or_datetime {
-            ($f:expr) => {{
+            ($f:expr, $datetimes:expr) => {{
                 let interval = IntervalType::new(IntervalQualifier::DayToSecond, 2, 6);
                 let types = [
                     type_numeric!(&mut bld),
@@ -385,18 +383,21 @@ impl BindEvalExpr for EvalOpBinary {
                     // Any interval satisfies it, of either kind
                     bld.new_static(Static::Interval(interval)),
                 ]
-                .into_any_of(&mut bld);
+                .into_union(&mut bld);
                 EvalExprWrapper::create_checked::<{ STRICT }, 2, MathCheck<STRICT>>(
                     BinaryValueExpr::default(),
                     [types.clone(), types],
                     args,
-                    |lhs: &Value, rhs: &Value, ctx: &dyn EvalContext| {
-                        $f(lhs, rhs).unwrap_or_else(|why| {
-                            if STRICT {
-                                ctx.add_error(EvaluationError::IllegalState(why));
-                            }
-                            Missing
-                        })
+                    |lhs: &Value, rhs: &Value, ctx: &dyn EvalContext| match (lhs, rhs) {
+                        (Value::DateTime(_) | Value::Interval(_), _)
+                        | (_, Value::DateTime(_) | Value::Interval(_)) => $datetimes(lhs, rhs)
+                            .unwrap_or_else(|why| {
+                                if STRICT {
+                                    ctx.add_error(EvaluationError::IllegalState(why));
+                                }
+                                Missing
+                            }),
+                        _ => $f(lhs, rhs),
                     },
                 )
             }};
@@ -416,8 +417,8 @@ impl BindEvalExpr for EvalOpBinary {
             EvalOpBinary::Gteq => comparison!(NullableOrd::gteq),
             EvalOpBinary::Lt => comparison!(NullableOrd::lt),
             EvalOpBinary::Lteq => comparison!(NullableOrd::lteq),
-            EvalOpBinary::Add => math_or_datetime!(add),
-            EvalOpBinary::Sub => math_or_datetime!(subtract),
+            EvalOpBinary::Add => math_or_datetime!(|lhs, rhs| lhs + rhs, add_datetimes),
+            EvalOpBinary::Sub => math_or_datetime!(|lhs, rhs| lhs - rhs, subtract_datetimes),
             EvalOpBinary::Mul => math!(|lhs, rhs| lhs * rhs),
             EvalOpBinary::Div => math!(|lhs, rhs| lhs / rhs),
             EvalOpBinary::Mod => math!(|lhs, rhs| lhs % rhs),

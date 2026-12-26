@@ -172,14 +172,14 @@ fn start_end(d: Point, second: Point) -> Result<(Point, Point), String> {
 fn compare(a: &Point, b: &Point) -> Result<Option<Ordering>, String> {
     let is_date = |d: &DateTime| matches!(d, DateTime::Date(_));
     match (a, b) {
-        (Point::At(a), Point::At(b)) if a.is_comparable_to(b) && is_date(a) == is_date(b) => {
-            Ok(Some(a.cmp(b)))
-        }
-        (Point::At(a), Point::At(b)) => Err(format!(
-            "a {} does not compare with a {}",
-            datetime_type_name(a),
-            datetime_type_name(b)
-        )),
+        (Point::At(a), Point::At(b)) => match a.compare(b) {
+            Some(order) if is_date(a) == is_date(b) => Ok(Some(order)),
+            _ => Err(format!(
+                "a {} does not compare with a {}",
+                datetime_type_name(a),
+                datetime_type_name(b)
+            )),
+        },
         _ => Ok(None),
     }
 }

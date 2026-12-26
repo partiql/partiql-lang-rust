@@ -178,7 +178,7 @@ fn groups_and_sets() {
     let all = VALUES.map(|(v, _)| v).join(", ");
     for (query, expected) in [
         (
-            format!("COLL_COUNT(SELECT DISTINCT r.v FROM {rows} AS r)"),
+            format!("COLL_COUNT(SELECT DISTINCT VALUE r.v FROM {rows} AS r)"),
             groups.clone(),
         ),
         (
@@ -322,7 +322,7 @@ fn bags_with_equal_values_are_equal() {
         (format!("{a} IN [{b}]"), "true"),
         (format!("{a} = <<{midnight}, {midnight}>>"), "false"),
         (format!("COLL_COUNT(DISTINCT [{a}, {b}])"), "1"),
-        (format!("COLL_COUNT(SELECT x FROM [{a}, {b}] AS x GROUP BY x)"), "1"),
+        (format!("COLL_COUNT(SELECT VALUE x FROM [{a}, {b}] AS x GROUP BY x)"), "1"),
         // Neither is before the other, so `i` decides
         (format!("SELECT VALUE r.i FROM [{{'i': 2, 'v': <<{day}, {midnight}>>}}, {{'i': 1, 'v': <<{midnight}, {day}>>}}] AS r ORDER BY r.v, r.i"), "[1, 2]"),
     ] {

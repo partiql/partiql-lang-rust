@@ -897,7 +897,7 @@ mod tests {
         // The digest main gave before nested variants kept their own nodes. This guards only
         // against changing these hashes by accident: the library promises no hash output, so
         // update the digest when hashing changes on purpose.
-        assert_eq!(state.finish(), 0x0a6b_e143_b387_6178);
+        assert_eq!(state.finish(), 0x42e3_78c5_85c3_5c48);
     }
 
     #[test]

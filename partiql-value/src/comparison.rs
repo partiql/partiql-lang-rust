@@ -1,5 +1,6 @@
 use crate::{util, Bag, List, Tuple};
 use crate::{Value, Variant};
+use std::cmp::Ordering;
 
 pub trait Comparable {
     fn is_comparable_to(&self, rhs: &Self) -> bool;
@@ -24,7 +25,7 @@ impl Comparable for Value {
                 Value::Integer(_) | Value::Real(_) | Value::Decimal(_),
                 Value::Integer(_) | Value::Real(_) | Value::Decimal(_),
             )=> true,
-            (Value::DateTime(lhs), Value::DateTime(rhs)) => lhs.is_comparable_to(rhs),
+            (Value::DateTime(lhs), Value::DateTime(rhs)) => lhs.compare(rhs).is_some(),
             (Value::Interval(lhs), Value::Interval(rhs)) => lhs.kind() == rhs.kind(),
             (Value::Variant(lhs), Value::Variant(rhs)) => {
                 lhs.is_comparable_to(rhs)
@@ -111,6 +112,7 @@ impl<const GROUP_NULLS: bool, const NAN_EQUAL: bool> NullableEq
                 }
                 Value::from(l == r)
             }
+            (Value::DateTime(l), Value::DateTime(r)) => Value::from(l == r),
             (Value::List(l), Value::List(r)) => NullableEq::eq(&wrap_list(l), &wrap_list(r)),
             (Value::Bag(l), Value::Bag(r)) => NullableEq::eq(&wrap_bag(l), &wrap_bag(r)),
             (Value::Tuple(l), Value::Tuple(r)) => NullableEq::eq(&wrap_tuple(l), &wrap_tuple(r)),
@@ -136,70 +138,34 @@ pub trait NullableOrd {
     fn gteq(&self, rhs: &Self) -> Self::Output;
 }
 
+/// The order of `l` and `r` for `<` and its like, or what they give when there is none: MISSING or NULL.
+#[inline]
+fn order(l: &Value, r: &Value) -> Result<Ordering, Value> {
+    match (l, r) {
+        (Value::DateTime(l), Value::DateTime(r)) => l.compare(r).ok_or(Value::Missing),
+        (Value::Missing, _) | (_, Value::Missing) => Err(Value::Missing),
+        (Value::Null, _) | (_, Value::Null) => Err(Value::Null),
+        _ if l.is_comparable_to(r) => Ok(l.cmp(r)),
+        _ => Err(Value::Missing),
+    }
+}
+
 impl NullableOrd for Value {
     type Output = Self;
 
     fn lt(&self, rhs: &Self) -> Self::Output {
-        match (self, rhs) {
-            (Value::Missing, _) => Value::Missing,
-            (_, Value::Missing) => Value::Missing,
-            (Value::Null, _) => Value::Null,
-            (_, Value::Null) => Value::Null,
-            (_, _) => {
-                if self.is_comparable_to(rhs) {
-                    Value::from(self < rhs)
-                } else {
-                    Value::Missing
-                }
-            }
-        }
+        order(self, rhs).map_or_else(|none| none, |order| Value::from(order.is_lt()))
     }
 
     fn gt(&self, rhs: &Self) -> Self::Output {
-        match (self, rhs) {
-            (Value::Missing, _) => Value::Missing,
-            (_, Value::Missing) => Value::Missing,
-            (Value::Null, _) => Value::Null,
-            (_, Value::Null) => Value::Null,
-            (_, _) => {
-                if self.is_comparable_to(rhs) {
-                    Value::from(self > rhs)
-                } else {
-                    Value::Missing
-                }
-            }
-        }
+        order(self, rhs).map_or_else(|none| none, |order| Value::from(order.is_gt()))
     }
 
     fn lteq(&self, rhs: &Self) -> Self::Output {
-        match (self, rhs) {
-            (Value::Missing, _) => Value::Missing,
-            (_, Value::Missing) => Value::Missing,
-            (Value::Null, _) => Value::Null,
-            (_, Value::Null) => Value::Null,
-            (_, _) => {
-                if self.is_comparable_to(rhs) {
-                    Value::from(self <= rhs)
-                } else {
-                    Value::Missing
-                }
-            }
-        }
+        order(self, rhs).map_or_else(|none| none, |order| Value::from(order.is_le()))
     }
 
     fn gteq(&self, rhs: &Self) -> Self::Output {
-        match (self, rhs) {
-            (Value::Missing, _) => Value::Missing,
-            (_, Value::Missing) => Value::Missing,
-            (Value::Null, _) => Value::Null,
-            (_, Value::Null) => Value::Null,
-            (_, _) => {
-                if self.is_comparable_to(rhs) {
-                    Value::from(self >= rhs)
-                } else {
-                    Value::Missing
-                }
-            }
-        }
+        order(self, rhs).map_or_else(|none| none, |order| Value::from(order.is_ge()))
     }
 }
