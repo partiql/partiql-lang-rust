@@ -47,7 +47,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
 
     /// The same evaluator for a caller that reads no whole path: [`Self::visit_rows`] gives
     /// `None` for each. A path that the query reads only through its ends
-    /// ([`PathPatternMatch::Reach`]) is then not built, which saves work.
+    /// ([`PathPatternMatch::Reach`] and [`PathPatternMatch::SelectiveEnds`]) is then not built, which saves work.
     #[must_use]
     pub fn with_ends_only(mut self) -> Self {
         self.ends_only = true;
@@ -443,17 +443,22 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         let mut slots: Vec<Option<PathPatternBinding<GT>>> = vec![None; count];
         let mut selective = vec![];
         for (i, pattern) in patterns.into_iter().enumerate() {
-            if let PathPatternMatch::Selective(prefix, group) = pattern {
-                selective.push((i, prefix, group));
-                continue;
-            }
-            self.graph.set_pattern(i, count);
-            slots[i] = Some(self.eval_path_pattern(pattern, different_edges, None)?);
+            let (prefix, group, ends_only) = match pattern {
+                PathPatternMatch::Selective(prefix, group) => (prefix, group, false),
+                PathPatternMatch::SelectiveEnds(prefix, group) => (prefix, group, self.ends_only),
+                pattern => {
+                    self.graph.set_pattern(i, count);
+                    slots[i] = Some(self.eval_path_pattern(pattern, different_edges, None)?);
+                    continue;
+                }
+            };
+            selective.push((i, prefix, group, ends_only));
         }
-        for (i, prefix, group) in selective {
+        for (i, prefix, group, ends_only) in selective {
             self.graph.set_pattern(i, count);
             let seeds = self.boundary_seeds(&slots, &group)?;
-            slots[i] = Some(self.eval_selective(prefix, group, different_edges, seeds)?);
+            slots[i] =
+                Some(self.eval_selective(prefix, group, different_edges, seeds, ends_only)?);
         }
         let paths: Vec<PathPatternBinding<GT>> = slots
             .into_iter()
@@ -684,6 +689,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         match matcher {
             PathPatternMatch::Group(_)
             | PathPatternMatch::Selective(..)
+            | PathPatternMatch::SelectiveEnds(..)
             | PathPatternMatch::Reach(_)
             | PathPatternMatch::Node(_)
                 if count.is_some() =>
@@ -705,7 +711,10 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 Search::new(&program, &self.graph, different_edges).run_reach(self.ends_only)
             }
             PathPatternMatch::Selective(prefix, group) => {
-                self.eval_selective(prefix, group, different_edges, None)
+                self.eval_selective(prefix, group, different_edges, None, false)
+            }
+            PathPatternMatch::SelectiveEnds(prefix, group) => {
+                self.eval_selective(prefix, group, different_edges, None, self.ends_only)
             }
             PathPatternMatch::Node(n) => {
                 let binding = self.graph.heads(&n)?;
@@ -745,18 +754,20 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         }
     }
 
-    /// The paths a selective path pattern selects (SQL/PGQ §9.8), from `seeds` when given.
+    /// The paths a selective path pattern selects (SQL/PGQ §9.8), from `seeds` when given. With
+    /// `ends_only`, what is between the ends of a path may be left out.
     fn eval_selective(
         &self,
         prefix: SearchPrefix,
         group: PathGroup<GT>,
         different_edges: bool,
         seeds: Option<Vec<GT::NodeId>>,
+        ends_only: bool,
     ) -> Result<PathPatternBinding<GT>, Stop> {
         let program = PathProgram::compile(&group, &self.graph)
             .map_err(|what| self.graph.invalid_plan(what))?;
         self.graph.charge(program.size())?;
-        Search::new(&program, &self.graph, different_edges).run_selective(prefix, seeds)
+        Search::new(&program, &self.graph, different_edges).run_selective(prefix, seeds, ends_only)
     }
 
     /// The sources of a selective path pattern whose first node binds a variable that a path
@@ -1355,6 +1366,7 @@ fn flatten_series<GT: GraphTypes>(
             PathPatternMatch::Graph(_) => return Err("a graph pattern inside a path pattern"),
             PathPatternMatch::Group(_)
             | PathPatternMatch::Selective(..)
+            | PathPatternMatch::SelectiveEnds(..)
             | PathPatternMatch::Reach(_) => return Err("a group inside a path of steps"),
         }
     }

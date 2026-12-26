@@ -200,6 +200,10 @@ pub enum PathPatternMatch<GT: GraphTypes> {
     /// A selective path pattern (SQL/PGQ §10.5 SR 4): its root group, searched in order of
     /// length, and the prefix that selects from each partition of its paths (§9.8).
     Selective(SearchPrefix, PathGroup<GT>),
+    /// A selective path pattern that the query reads only through its two endpoint variables, so an
+    /// evaluator may leave out what is between them ([`crate::reach::ends_only`]). It selects the
+    /// rows of [`Self::Selective`], in the same order.
+    SelectiveEnds(SearchPrefix, PathGroup<GT>),
     /// A path pattern whose matches are read only through its two endpoint variables, by a
     /// query that removes duplicate rows anyway. The evaluator may keep one path per
     /// pair of endpoints, found by a reachability search, where that search gives the same
@@ -251,6 +255,7 @@ impl PathPatternMatch<StringGraphTypes> {
             }
             PathPatternMatch::Group(g)
             | PathPatternMatch::Selective(_, g)
+            | PathPatternMatch::SelectiveEnds(_, g)
             | PathPatternMatch::Reach(g) => group_variables(g, &mut add),
         }
     }
@@ -346,6 +351,9 @@ pub trait GraphPlanConvert<In: GraphTypes, Out: GraphTypes>: Debug {
             PathPatternMatch::Group(g) => PathPatternMatch::Group(self.convert_group(g)),
             PathPatternMatch::Selective(prefix, g) => {
                 PathPatternMatch::Selective(*prefix, self.convert_group(g))
+            }
+            PathPatternMatch::SelectiveEnds(prefix, g) => {
+                PathPatternMatch::SelectiveEnds(*prefix, self.convert_group(g))
             }
             PathPatternMatch::Reach(g) => PathPatternMatch::Reach(self.convert_group(g)),
         }

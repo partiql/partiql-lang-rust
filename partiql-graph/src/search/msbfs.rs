@@ -717,7 +717,7 @@ fn row_cost(states: usize, slots: usize) -> usize {
 }
 
 /// The rows the fast path selects from `heads`, in batches of up to [`LANES`] sources, in
-/// order. With `ends_only`, the rows hold the ends of each path (see [`Batch::end_rows`]).
+/// order. With `ends_only` and one path per target, the rows hold the ends of each path (see [`Batch::end_rows`]).
 pub(super) fn run<GT: GraphTypes, G: GraphEngine<GT>>(
     program: &PathProgram<GT>,
     graph: &G,
@@ -727,6 +727,8 @@ pub(super) fn run<GT: GraphTypes, G: GraphEngine<GT>>(
     heads: &[GT::NodeId],
     targets: Option<&FxHashSet<GT::NodeId>>,
 ) -> Result<Vec<PathPatternNodes<GT>>, Stop> {
+    // `ALL SHORTEST` gives a row for each path, and several can have the same ends.
+    let ends_only = ends_only && kind != SearchKind::ShortestGroups;
     let mut rows = vec![];
     if let Some((source, target)) = one_pair(heads, targets) {
         if let Some(meet) = Meet::new(program) {

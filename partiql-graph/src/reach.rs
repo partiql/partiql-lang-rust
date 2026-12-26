@@ -17,10 +17,15 @@
 //! where that search gives the same pairs as matching every path, so under the mode and
 //! quantifier rules of the search for `ANY`, and matches every path elsewhere.
 //!
-//! [`physical::PathPatternMatch::Reach`]: crate::plan::PathPatternMatch::Reach
+//! A selective path pattern gives one row per path it selects, whatever reads them, so it needs only the
+//! first ([`ends_only`]).
 
+use crate::plan as physical;
+use crate::string_graph::StringGraphTypes;
 use partiql_logical as logical;
-use partiql_logical::graph::{PathElement, PathGroup, PathPatternMatch, ValueFilter};
+use partiql_logical::graph::{
+    BindSpec, MatchMode, PathElement, PathGroup, PathPatternMatch, ValueFilter,
+};
 use partiql_logical::{
     AggFunc, BindingsOp, GraphMatchExpr, GraphMatchOutput, LogicalPlan, OpId, PathComponent,
     Pattern, SetQuantifier, ValueExpr,
@@ -120,27 +125,16 @@ pub fn endpoints_only(graph_match: &GraphMatchExpr) -> bool {
     let PathPatternMatch::Group(root) = &graph_match.pattern else {
         return false;
     };
-    if root.quantifier.is_some() || !no_where(&root.filter) {
+    let Some(Endpoints { ends, between }) = endpoints(root) else {
         return false;
-    }
+    };
     let [PathElement::Node(head), inner @ .., PathElement::Node(tail)] = root.elements.as_slice()
     else {
         return false;
     };
-    if !no_where(&tail.spec.filter) || !inner.iter().all(element_has_no_where) {
-        return false;
-    }
-    let mut named: Vec<&str> = vec![];
-    named_binders(root, &mut named);
-    let ends: Vec<&str> = [&head.binder, &tail.binder]
-        .into_iter()
-        .filter(|b| !b.is_anon())
-        .map(|b| b.0.as_str())
-        .collect();
-    // An endpoint variable bound twice ties the endpoints to other elements.
-    if ends
-        .iter()
-        .any(|end| named.iter().filter(|n| *n == end).count() != 1)
+    if !no_where(&root.filter)
+        || !no_where(&tail.spec.filter)
+        || !inner.iter().all(element_has_no_where)
     {
         return false;
     }
@@ -156,14 +150,132 @@ pub fn endpoints_only(graph_match: &GraphMatchExpr) -> bool {
         }
     }
     match &graph_match.output {
-        GraphMatchOutput::Payloads => {
-            graph_match.paths.is_empty() && named.iter().all(|n| ends.contains(n))
-        }
+        GraphMatchOutput::Payloads => graph_match.paths.is_empty() && between.is_empty(),
         GraphMatchOutput::Columns(columns) => columns
             .iter()
             .all(|c| reads_only(&c.expr, variables, &ends)),
         _ => false,
     }
+}
+
+/// The named variables of a path pattern.
+struct Endpoints<'a> {
+    /// Those of its first and last nodes.
+    ends: Vec<&'a str>,
+    /// Those of the elements between them.
+    between: Vec<&'a str>,
+}
+
+/// The variables of the path pattern `root`, when it starts and ends with a node and binds the
+/// variable of each only there: one bound twice ties the endpoints to other elements.
+fn endpoints(root: &PathGroup) -> Option<Endpoints<'_>> {
+    let [PathElement::Node(head), .., PathElement::Node(tail)] = root.elements.as_slice() else {
+        return None;
+    };
+    if root.quantifier.is_some() {
+        return None;
+    }
+    let mut named: Vec<&str> = vec![];
+    named_binders(root, &mut named);
+    let ends: Vec<&str> = [&head.binder, &tail.binder]
+        .into_iter()
+        .filter(|b| !b.is_anon())
+        .map(|b| b.0.as_str())
+        .collect();
+    let once = |end: &&str| named.iter().filter(|n| *n == end).count() == 1;
+    ends.iter().all(once).then(|| Endpoints {
+        between: named.into_iter().filter(|n| !ends.contains(n)).collect(),
+        ends,
+    })
+}
+
+/// `plan`, the lowered pattern of `graph_match`, with each path pattern marked that the query reads
+/// only through its endpoints: the one of a scan that [`reach_scans`] chose, when `reach` says that
+/// this is one, and each selective one ([`selective_ends_only`]). Every engine plans a match with this.
+pub fn ends_only(
+    plan: physical::PathPatternMatch<StringGraphTypes>,
+    graph_match: &GraphMatchExpr,
+    reach: bool,
+) -> physical::PathPatternMatch<StringGraphTypes> {
+    match plan {
+        physical::PathPatternMatch::Group(group) if reach => {
+            physical::PathPatternMatch::Reach(group)
+        }
+        physical::PathPatternMatch::Graph(mut graph) => {
+            let patterns = graph.patterns.into_iter().enumerate();
+            graph.patterns = patterns
+                .map(|(i, pattern)| match pattern {
+                    physical::PathPatternMatch::Selective(prefix, group)
+                        if selective_ends_only(graph_match, i) =>
+                    {
+                        physical::PathPatternMatch::SelectiveEnds(prefix, group)
+                    }
+                    other => other,
+                })
+                .collect();
+            physical::PathPatternMatch::Graph(graph)
+        }
+        other => other,
+    }
+}
+
+/// Whether nothing outside the `i`th path pattern of `graph_match`, a selective one, reads more of its
+/// paths than their endpoints: no path variable, no variable between them, by name or by a join. A
+/// WHERE inside the pattern is no reader, since the search tests it as it finds each path.
+fn selective_ends_only(graph_match: &GraphMatchExpr, i: usize) -> bool {
+    let PathPatternMatch::Graph(graph) = &graph_match.pattern else {
+        return false;
+    };
+    let Some(PathPatternMatch::Selective(_, root)) = graph.patterns.get(i) else {
+        return false;
+    };
+    let Some(Endpoints { between, .. }) = endpoints(root) else {
+        return false;
+    };
+    let others = graph.patterns.iter().enumerate().filter(|(j, _)| *j != i);
+    let joined = others.map(|(_, p)| p).any(|p| {
+        let names = |b: &&BindSpec| between.contains(&b.0.as_str());
+        p.binders().iter().any(names) || outside_reads(p).iter().any(names)
+    });
+    // DIFFERENT EDGES compares the edges of the paths.
+    if joined || graph.match_mode != MatchMode::RepeatableElements {
+        return false;
+    }
+    let variables = &graph_match.variables;
+    let read: Vec<&str> = variables
+        .iter()
+        .map(String::as_str)
+        .filter(|v| !between.contains(v))
+        .collect();
+    let reads_ends = |e: &ValueExpr| reads_only(e, variables, &read);
+    let filtered = match &graph.filter {
+        ValueFilter::Always => true,
+        ValueFilter::Filter(tests) => tests.iter().all(reads_ends),
+        _ => false,
+    };
+    filtered
+        && match &graph_match.output {
+            GraphMatchOutput::Payloads => graph_match.paths.is_empty() && between.is_empty(),
+            GraphMatchOutput::Columns(columns) => columns.iter().all(|c| reads_ends(&c.expr)),
+            _ => false,
+        }
+}
+
+/// The variables declared outside the groups of `pattern` that their WHERE clauses read.
+fn outside_reads(pattern: &PathPatternMatch) -> Vec<&BindSpec> {
+    fn of<'a>(group: &'a PathGroup, found: &mut Vec<&'a BindSpec>) {
+        found.extend(&group.outside);
+        for element in &group.elements {
+            if let PathElement::Group(inner) = element {
+                of(inner, found);
+            }
+        }
+    }
+    let mut found = vec![];
+    if let PathPatternMatch::Group(group) | PathPatternMatch::Selective(_, group) = pattern {
+        of(group, &mut found);
+    }
+    found
 }
 
 fn no_where(filter: &ValueFilter) -> bool {

@@ -1405,7 +1405,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
             && fast_path_allowed()
             && msbfs::applies(self.program, &any, false).is_some();
         if fast {
-            self.select_paths(any, None, ends_only)
+            self.run_selective(any, None, ends_only)
         } else {
             self.run()
         }
@@ -1414,17 +1414,9 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
     /// The paths of a selective path pattern, selected per partition by `prefix` (SQL/PGQ
     /// §9.8 GR 12 and 13), in order of source, then of length. The sources are the nodes that
     /// match the first node pattern, or with `seeds`, those of `seeds` that match it.
+    /// With `ends_only`, the query reads only the two ends of each path, and [`msbfs::run`] may
+    /// leave out what is between them.
     pub(crate) fn run_selective(
-        self,
-        prefix: SearchPrefix,
-        seeds: Option<Vec<GT::NodeId>>,
-    ) -> Result<PathPatternBinding<GT>, Stop> {
-        self.select_paths(prefix, seeds, false)
-    }
-
-    /// [`Self::run_selective`]. With `ends_only`, the query reads only the two ends of each path,
-    /// and [`msbfs::run`] may leave out what is between them.
-    fn select_paths(
         mut self,
         prefix: SearchPrefix,
         seeds: Option<Vec<GT::NodeId>>,

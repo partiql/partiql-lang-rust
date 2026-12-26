@@ -20,7 +20,6 @@ use crate::eval::graph::plan::FilterId;
 use crate::eval::graph::seed::SeedHint;
 use crate::eval::graph::string_graph::StringGraphTypes;
 use crate::eval::EvalPlan;
-use eval::graph::plan as physical;
 use itertools::Itertools;
 use partiql_catalog::catalog::{FunctionEntryFunction, SharedCatalog};
 use partiql_extension_ion::boxed_ion::BoxedIonType;
@@ -30,6 +29,7 @@ use partiql_graph::lower::{
     lower_pattern, node_only_reads, path_patterns, plan_kernel, seed_conjunct, LowerError,
     MatchGroup, WhereLowering, WhereSite,
 };
+use partiql_graph::reach::ends_only;
 use partiql_graph::store_read::StoreReads;
 use partiql_json::ops::{JsonOpSite, JsonQueryOptions, JsonValueOptions, PassingSpec};
 use partiql_logical as logical;
@@ -572,12 +572,7 @@ impl<'c> EvaluatorPlanner<'c> {
         self.graph_kernels.push(vec![]);
         let planned = self
             .plan_graph_plan::<{ STRICT }>(pattern)
-            .map(|planned| match planned {
-                physical::PathPatternMatch::Group(group) if reach => {
-                    physical::PathPatternMatch::Reach(group)
-                }
-                other => other,
-            });
+            .map(|planned| ends_only(planned, graph_match, reach));
         let filters = self
             .graph_filters
             .pop()

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Changed
 - *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): an expression that is a `GROUP BY` key reads the key in every clause after `GROUP BY`, in larger expressions and in subqueries. It was MISSING or an error ([#1023](https://github.com/partiql/partiql-lang-rust/pull/1023)).
+- partiql-graph, partiql-eval, partiql-vm (EXPERIMENTAL): a path pattern with `ANY` or `ANY SHORTEST` that is read only through its two ends no longer builds each path. Results and their order are unchanged, and `used()` drops.
 - *BREAKING* partiql-graph (EXPERIMENTAL): a graph `WHERE` is charged for the variables it reads, not for all the pattern declares, so `used()` can drop. `ValueFilter` holds a `Where`, and `GraphHost::declared_variables` is removed.
 - *BREAKING* partiql-logical, partiql-graph (EXPERIMENTAL): `PathGroup` has the field `outside`, the variables that its `WHERE` reads from outside it.
 - partiql-graph, partiql-vm (EXPERIMENTAL): `EXISTS`, `NOT EXISTS` and `IN` over a graph match run the match once. An `EXISTS` that reads only one of its elements reads each element once. Results are unchanged, and the work charged can drop ([#1038](https://github.com/partiql/partiql-lang-rust/pull/1038)).

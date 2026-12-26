@@ -1793,12 +1793,7 @@ impl<'a> Lowerer<'a> {
             ..CollectWheres::default()
         };
         let plan = graph_lower::lower_pattern(&gm.pattern, &mut wheres).map_err(lower_error)?;
-        // A path pattern read only through its endpoints, under an operator that removes
-        // duplicates, keeps one path per pair of endpoints, as in `partiql-eval`
-        let plan = match plan {
-            PathPatternMatch::Group(group) if reach => PathPatternMatch::Reach(group),
-            other => other,
-        };
+        let plan = graph_reach::ends_only(plan, gm, reach);
         let mut declared = gm.variables.clone();
         plan.declare_variables(&mut declared);
         let var_regs: Vec<SlotId> = self.alloc(declared.len())?.collect();
