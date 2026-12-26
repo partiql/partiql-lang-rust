@@ -20,8 +20,14 @@ pub enum AstTransformError {
     },
 
     /// Indicates a name of more than one column of the grouped rows.
-    #[error("Ambiguous reference `{0}`: it names a GROUP BY key and another key or the GROUP AS")]
-    AmbiguousGroupKey(String),
+    #[error(
+        "Ambiguous reference `{name}`: it names a GROUP BY key and could be any of {candidates:?}"
+    )]
+    AmbiguousGroupKey {
+        name: String,
+        /// What has the name, as the query writes it, such as `t.a`, `u.b AS a` and `GROUP AS a`.
+        candidates: Vec<String>,
+    },
 
     /// Indicates that AST lowering has not yet been implemented for this feature.
     #[error("Not yet implemented: {0}")]

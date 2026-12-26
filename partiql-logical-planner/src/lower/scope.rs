@@ -70,8 +70,11 @@ pub(super) struct Binding {
     /// The name was generated (`_1`, ...) because the query gave none.
     pub generated: bool,
     pub kind: BindingKind,
-    /// For a variable of a graph pattern, the other ways the pattern spells the name.
+    /// For a variable of a graph pattern, the other ways the pattern spells the name. For a GROUP BY
+    /// key, the names of the same key in other case: `A` in `GROUP BY t.a, t.A`.
     other_spellings: Vec<SymbolPrimitive>,
+    /// How the query writes a GROUP BY key or the `GROUP AS`, if its name is also another one's.
+    written: Option<String>,
     /// Every attribute its rows can have, when lowering knows them: for a FROM item that is a graph
     /// match, the pattern's variables or the `COLUMNS`.
     attributes: Option<Vec<String>>,
@@ -201,6 +204,7 @@ impl<'p> Scope<'p> {
             generated,
             kind,
             other_spellings: vec![],
+            written: None,
             attributes: None,
         }));
     }
@@ -217,6 +221,7 @@ impl<'p> Scope<'p> {
             generated,
             kind: BindingKind::FromAs,
             other_spellings: vec![],
+            written: None,
             attributes,
         }));
     }
@@ -233,6 +238,7 @@ impl<'p> Scope<'p> {
             generated: false,
             kind,
             other_spellings: other_spellings.to_vec(),
+            written: None,
             attributes: None,
         }));
     }
@@ -280,17 +286,49 @@ impl<'p> Scope<'p> {
         source.level() > binds.map(Scope::level)
     }
 
+    /// Adds `name` to the names of the binding `at`.
+    pub fn add_spelling(&mut self, at: usize, name: SymbolPrimitive) {
+        Rc::make_mut(&mut self.bindings[at])
+            .other_spellings
+            .push(name);
+    }
+
+    /// If the name of the key or `GROUP AS` at `at` is not its own, records how the query writes it.
+    pub fn write_shared(&mut self, at: usize, written: impl FnOnce() -> String) {
+        let name = &self.bindings[at].name.value;
+        let mut grouped = self.bindings.iter().filter(|b| b.kind.is_grouped());
+        let is_shared = |b: &Rc<Binding>| unicase::eq(name, &b.name.value);
+        if grouped.by_ref().any(is_shared) && grouped.any(is_shared) {
+            Rc::make_mut(&mut self.bindings[at]).written = Some(written());
+        }
+    }
+
+    /// The GROUP BY keys and the `GROUP AS` named `name`, of the innermost query that has the name.
+    fn keys_named<'s>(&'s self, name: &'s SymbolPrimitive) -> impl Iterator<Item = &'s Binding> {
+        let scope = self.levels().find(|scope| scope.has(name));
+        let grouped = scope.filter(|scope| scope.keys.is_some());
+        let bindings = grouped.map_or(&[][..], |scope| &scope.bindings);
+        let bindings = bindings.iter().map(Rc::as_ref);
+        bindings.filter(move |b| b.kind.is_grouped() && b.is_named(name))
+    }
+
     /// Whether `name` is the name of several GROUP BY keys, or of a key and the `GROUP AS`, of the
     /// innermost query that has it. It is none of them then, as in partiql-lang-kotlin's
     /// `Scope.matchRoot`, so `a` after `GROUP BY t.a, u.a` can only be a column.
     fn names_several_keys(&self, name: &SymbolPrimitive) -> bool {
-        let scope = self.levels().find(|scope| scope.has(name));
-        scope.is_some_and(|scope| {
-            let bindings = scope.bindings.iter().map(Rc::as_ref);
-            let mut keys = bindings.filter(|b| b.kind.is_grouped());
-            let is_named = |b: &Binding| names_match(name, &b.name.value);
-            scope.keys.is_some() && keys.by_ref().any(is_named) && keys.any(is_named)
-        })
+        let is_grouped = self.levels().any(|scope| scope.keys.is_some());
+        is_grouped && self.keys_named(name).nth(1).is_some()
+    }
+
+    /// The error for a name of several keys.
+    fn ambiguous_key(&self, name: &SymbolPrimitive) -> AstTransformError {
+        AstTransformError::AmbiguousGroupKey {
+            name: name.value.clone(),
+            candidates: self
+                .keys_named(name)
+                .filter_map(|b| b.written.clone())
+                .collect(),
+        }
     }
 
     /// The innermost visible binding named `name`; an error if `name` finds several variables of a
@@ -653,7 +691,8 @@ impl Lowerer<'_> {
             Some(binding) => return Ok(binding),
             None => {}
         }
-        if is_table {
+        // A name of several keys is no table either: the query means one of the keys
+        if is_table && !is_column {
             return Ok(Source::Table(name.clone()));
         }
         // `FROM t1, t2` joins two tables; it never means `t1.t2`.
@@ -723,7 +762,7 @@ impl Lowerer<'_> {
             Source::Attribute { .. } | Source::Unknown
                 if cx.scope.names_several_keys(name) && !cx.scope.is_inside(source, name) =>
             {
-                Err(AstTransformError::AmbiguousGroupKey(name.value.clone()))
+                Err(cx.scope.ambiguous_key(name))
             }
             Source::Binding { .. } => local(source.graph_variable().map_or(name, |(name, _)| name)),
             Source::Table(_) => self.table(name),
@@ -779,12 +818,7 @@ impl Lowerer<'_> {
             if let Some(variable) = enclosing.filter(|v| !names_match(name, &v.value)) {
                 push_unique(lookups, global(variable)?);
             }
-            // The evaluator would find one of the keys
-            let global = match is_column {
-                true => self.catalog_object(binding.clone()),
-                false => global(name)?,
-            };
-            push_unique(lookups, global);
+            push_unique(lookups, global(name)?);
             Ok(())
         };
         if !locals_first {
@@ -793,7 +827,10 @@ impl Lowerer<'_> {
             if cx.scope.enclosing_query_binds(name) {
                 lookups.push(self.catalog_object(binding.clone()));
             }
-            add_global(&mut lookups)?;
+            // As a global, a name of several keys would find one of them
+            if !is_column {
+                add_global(&mut lookups)?;
+            }
         }
 
         let mut bindings = cx.scope.query_level_bindings();
@@ -831,7 +868,7 @@ impl Lowerer<'_> {
             }
         }
 
-        if locals_first {
+        if locals_first && !is_column {
             add_global(&mut lookups)?;
         }
         Ok(ValueExpr::DynamicLookup(Box::new(lookups)))
