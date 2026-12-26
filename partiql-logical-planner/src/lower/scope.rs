@@ -8,6 +8,7 @@
 
 use partiql_ast::ast::{CaseSensitivity, Expr, ScopeQualifier, SymbolPrimitive, VarRef};
 use partiql_ast_passes::error::AstTransformError;
+use partiql_ast_passes::graph::find_graph_name;
 use partiql_logical::{Lit, PathComponent, ValueExpr, VarRefType};
 use partiql_value::BindingsName;
 use std::rc::Rc;
@@ -62,6 +63,56 @@ pub(super) struct Binding {
     /// The name was generated (`_1`, ...) because the query gave none.
     pub generated: bool,
     pub kind: BindingKind,
+    /// For a variable of a graph pattern, the other ways the pattern spells the name.
+    other_spellings: Vec<SymbolPrimitive>,
+    /// Every attribute its rows can have, when lowering knows them: for a FROM item that is a graph
+    /// match, the pattern's variables or the `COLUMNS`.
+    attributes: Option<Vec<String>>,
+}
+
+impl Binding {
+    /// Whether `name` finds it.
+    fn is_named(&self, name: &SymbolPrimitive) -> bool {
+        names_match(name, &self.name.value)
+            || self
+                .other_spellings
+                .iter()
+                .any(|s| names_match(name, &s.value))
+    }
+
+    /// Whether its rows have the attribute `name`, or `None` when only the rows tell.
+    fn has_attribute(&self, name: &SymbolPrimitive) -> Option<bool> {
+        match self.kind {
+            BindingKind::FromAs => self
+                .attributes
+                .as_ref()
+                .map(|all| all.iter().any(|a| names_match(name, a))),
+            // A property is read through its element, `x.name`
+            BindingKind::Graph | BindingKind::GraphElement => Some(false),
+            BindingKind::FromAt | BindingKind::GroupKey | BindingKind::GroupAs => None,
+        }
+    }
+}
+
+/// The bindings of `level` that a `name` which none of them has may be an attribute of. A binding
+/// whose rows are known to have it comes before one that only may, as in partiql-lang-kotlin's
+/// `Scope.matchStruct`.
+fn attribute_owners<'s>(
+    name: &SymbolPrimitive,
+    level: impl IntoIterator<Item = &'s Binding>,
+) -> Vec<&'s Binding> {
+    let (mut known, mut possible) = (vec![], vec![]);
+    for binding in level {
+        match binding.has_attribute(name) {
+            Some(true) => known.push(binding),
+            Some(false) => {}
+            None => possible.push(binding),
+        }
+    }
+    match known.is_empty() {
+        true => possible,
+        false => known,
+    }
 }
 
 /// The names bound by one query level (or graph pattern), plus the enclosing scope. A query level has
@@ -69,9 +120,12 @@ pub(super) struct Binding {
 #[derive(Debug, Default)]
 pub(super) struct Scope<'p> {
     parent: Option<&'p Scope<'p>>,
-    bindings: Vec<Binding>,
+    /// Shared with the copies of this scope ([`Self::prefix`]).
+    bindings: Vec<Rc<Binding>>,
     /// The scope of a graph pattern's variables. It is part of its parent's query level.
     graph: bool,
+    /// The bindings that may not be read here, by their index, and the error of a name that is one.
+    refused: Vec<(usize, String)>,
     /// The GROUP BY keys, for the clauses after GROUP BY.
     pub keys: Option<Rc<GroupKeys>>,
 }
@@ -82,6 +136,7 @@ impl<'p> Scope<'p> {
             parent,
             bindings: vec![],
             graph: false,
+            refused: vec![],
             keys: None,
         }
     }
@@ -92,8 +147,21 @@ impl<'p> Scope<'p> {
             parent: Some(parent),
             bindings: vec![],
             graph: true,
+            refused: vec![],
             keys: None,
         }
+    }
+
+    /// A copy of a graph pattern's scope for a WHERE that may not read some of its variables, each
+    /// with the error of a name that is that variable. `None` when it may read them all.
+    pub fn refusing(&self, variables: &[(usize, String)]) -> Option<Scope<'p>> {
+        if variables.is_empty() {
+            return None;
+        }
+        Some(Scope {
+            refused: variables.to_vec(),
+            ..self.prefix(self.len())
+        })
     }
 
     /// The bindings of this scope's query level: its own, then, for a graph pattern's scope,
@@ -101,7 +169,7 @@ impl<'p> Scope<'p> {
     pub fn query_level_bindings(&self) -> Vec<&Binding> {
         let mut bindings = vec![];
         for level in self.levels() {
-            bindings.extend(&level.bindings);
+            bindings.extend(level.bindings.iter().map(Rc::as_ref));
             if !level.graph {
                 break;
             }
@@ -115,25 +183,60 @@ impl<'p> Scope<'p> {
             parent: self.parent,
             bindings: self.bindings[..len].to_vec(),
             graph: self.graph,
+            refused: vec![],
             keys: None,
         }
     }
 
     pub fn bind(&mut self, name: SymbolPrimitive, generated: bool, kind: BindingKind) {
-        self.bindings.push(Binding {
+        self.bindings.push(Rc::new(Binding {
             name,
             generated,
             kind,
-        });
+            other_spellings: vec![],
+            attributes: None,
+        }));
+    }
+
+    /// Binds a FROM item, whose rows have only `attributes` when lowering knows them.
+    pub fn bind_from(
+        &mut self,
+        name: SymbolPrimitive,
+        generated: bool,
+        attributes: Option<Vec<String>>,
+    ) {
+        self.bindings.push(Rc::new(Binding {
+            name,
+            generated,
+            kind: BindingKind::FromAs,
+            other_spellings: vec![],
+            attributes,
+        }));
+    }
+
+    /// Binds a variable of a graph pattern, which the pattern also spells as `other_spellings`.
+    pub fn bind_graph(
+        &mut self,
+        name: &SymbolPrimitive,
+        other_spellings: &[SymbolPrimitive],
+        kind: BindingKind,
+    ) {
+        self.bindings.push(Rc::new(Binding {
+            name: name.clone(),
+            generated: false,
+            kind,
+            other_spellings: other_spellings.to_vec(),
+            attributes: None,
+        }));
+    }
+
+    /// Adds the bindings of `other` from index `from` on.
+    pub fn bind_all(&mut self, other: &Scope<'_>, from: usize) {
+        self.bindings.extend_from_slice(&other.bindings[from..]);
     }
 
     pub fn len(&self) -> usize {
         self.bindings.len()
-    }
-
-    /// Bindings of `self` from index `from` on.
-    pub fn bindings_from(&self, from: usize) -> &[Binding] {
-        &self.bindings[from..]
     }
 
     /// This scope, then each enclosing scope.
@@ -143,9 +246,7 @@ impl<'p> Scope<'p> {
 
     /// Whether this scope itself has a binding named `name`.
     pub(super) fn has(&self, name: &SymbolPrimitive) -> bool {
-        self.bindings
-            .iter()
-            .any(|b| names_match(name, &b.name.value))
+        self.bindings.iter().any(|b| b.is_named(name))
     }
 
     /// Whether any visible binding is named `name`.
@@ -166,50 +267,63 @@ impl<'p> Scope<'p> {
         self.levels().filter(|scope| !scope.graph).count()
     }
 
-    /// The innermost visible binding named `name`.
-    fn binding(&self, name: &SymbolPrimitive) -> Option<Source> {
-        self.levels().find_map(|scope| {
-            let mut bindings = scope.bindings.iter();
-            let binding = bindings.find(|b| names_match(name, &b.name.value))?;
-            Some(Source::Binding {
-                level: scope.level(),
-                kind: binding.kind,
-                name: binding.name.value.clone(),
-            })
-        })
-    }
-
-    /// `name` as an attribute of a FROM variable of the innermost level that has any. GROUP BY keys
-    /// and `AT` names are not candidates.
-    pub(super) fn implicit_attr(&self, name: &SymbolPrimitive) -> Option<Source> {
-        self.levels().find_map(|scope| {
-            let from = match scope.variable_names().as_slice() {
-                [] => return None,
-                [from] => Some((*from).clone()),
-                _ => None,
+    /// The innermost visible binding named `name`; an error if `name` finds several variables of a
+    /// graph pattern, or one that may not be read here.
+    fn binding(&self, name: &SymbolPrimitive) -> Result<Option<Source>> {
+        for scope in self.levels() {
+            let at = match scope.graph {
+                true => {
+                    let all = scope.bindings.iter();
+                    find_graph_name(name, all.map(|b| (&b.name, &b.other_spellings[..])))?
+                }
+                false => scope.bindings.iter().position(|b| b.is_named(name)),
             };
-            Some(Source::Attribute {
-                level: scope.level(),
-                from,
-                attribute: name.clone(),
-            })
+            if let Some(at) = at {
+                if let Some((_, error)) = scope.refused.iter().find(|(v, _)| *v == at) {
+                    return Err(AstTransformError::InvalidGraphTable(error.clone()));
+                }
+                let binding = &scope.bindings[at];
+                return Ok(Some(Source::Binding {
+                    level: scope.level(),
+                    kind: binding.kind,
+                    name: binding.name.clone(),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The FROM variables that can own the attribute `name` ([`attribute_owners`]), and their query
+    /// level: the innermost that has any. GROUP BY keys and `AT` names are not candidates.
+    fn owners_of(&self, name: &SymbolPrimitive) -> Option<(usize, Vec<&Binding>)> {
+        self.levels().find_map(|scope| {
+            let from = scope.bindings.iter().map(Rc::as_ref);
+            let from = from.filter(|b| b.kind == BindingKind::FromAs);
+            let owners = attribute_owners(name, from);
+            (!owners.is_empty()).then(|| (scope.level(), owners))
         })
     }
 
-    /// The names of the FROM variables of this scope.
-    fn variable_names(&self) -> Vec<&String> {
-        let from = self.bindings.iter();
-        let from = from.filter(|b| b.kind == BindingKind::FromAs);
-        from.map(|b| &b.name.value).collect()
+    /// `name` as an attribute of a FROM variable ([`Self::owners_of`]).
+    pub(super) fn implicit_attr(&self, name: &SymbolPrimitive) -> Option<Source> {
+        let (level, owners) = self.owners_of(name)?;
+        let from = match owners[..] {
+            [from] => Some(from.name.value.clone()),
+            _ => None,
+        };
+        Some(Source::Attribute {
+            level,
+            from,
+            attribute: name.clone(),
+        })
     }
 
     /// The error for a bare name that may be an attribute of several FROM variables.
     fn ambiguous(&self, name: &SymbolPrimitive) -> AstTransformError {
-        let mut from = self.levels().map(Scope::variable_names);
-        let candidates = from.find(|from| !from.is_empty()).unwrap_or_default();
+        let owners = self.owners_of(name).map_or(vec![], |(_, owners)| owners);
         AstTransformError::AmbiguousReference {
             name: name.value.clone(),
-            candidates: candidates.into_iter().cloned().collect(),
+            candidates: owners.into_iter().map(|b| b.name.value.clone()).collect(),
         }
     }
 }
@@ -221,10 +335,10 @@ pub(super) enum Source {
     Binding {
         level: usize,
         kind: BindingKind,
-        name: String,
+        name: SymbolPrimitive,
     },
-    /// An attribute of the FROM variable `from`. If the FROM has several items, a bare name may be an
-    /// attribute of any of them, and `from` is `None`.
+    /// An attribute of the FROM variable `from`. If a bare name may be an attribute of several FROM
+    /// items, `from` is `None`.
     Attribute {
         level: usize,
         from: Option<String>,
@@ -247,7 +361,7 @@ impl Source {
                 name,
             } => Some(Source::Attribute {
                 level: *level,
-                from: Some(name.clone()),
+                from: Some(name.value.clone()),
                 attribute: attribute.clone(),
             }),
             _ => None,
@@ -264,17 +378,30 @@ impl Source {
 
     /// The variable that it is or is an attribute of.
     pub fn variable(&self) -> Option<SymbolPrimitive> {
-        let (Source::Binding { name, .. }
-        | Source::Attribute {
-            from: Some(name), ..
-        }) = self
-        else {
-            return None;
+        let name = match self {
+            Source::Binding { name, .. } => &name.value,
+            Source::Attribute {
+                from: Some(name), ..
+            } => name,
+            _ => return None,
         };
         Some(SymbolPrimitive {
             value: name.clone(),
             case: CaseSensitivity::CaseInsensitive,
         })
+    }
+
+    /// The variable of a graph pattern that it is, by the name that the rows of the match have, and
+    /// the query level that has it.
+    fn graph_variable(&self) -> Option<(&SymbolPrimitive, usize)> {
+        match self {
+            Source::Binding {
+                level,
+                kind: BindingKind::Graph | BindingKind::GraphElement,
+                name,
+            } => Some((name, *level)),
+            _ => None,
+        }
     }
 
     /// Whether both are one. Attributes that differ only in case are.
@@ -435,7 +562,7 @@ impl Lowerer<'_> {
         let source = self.source(var, cx)?;
         let lowered = match (cx.scope.key_column(&source), self.resolution) {
             (Some(lowered), _) => Ok(lowered.clone()),
-            (None, VarRefResolution::Dynamic) => self.resolve_dynamic(var, cx),
+            (None, VarRefResolution::Dynamic) => self.resolve_dynamic(var, &source, cx),
             (None, VarRefResolution::Static) => self.resolve_static(&var.name, &source, cx),
         };
         let lowered = match lowered {
@@ -492,7 +619,7 @@ impl Lowerer<'_> {
         if table_first && is_table || is_unknown_table {
             return Ok(Source::Table(name.clone()));
         }
-        if let Some(binding) = cx.scope.binding(name) {
+        if let Some(binding) = cx.scope.binding(name)? {
             return Ok(binding);
         }
         if is_table {
@@ -562,7 +689,7 @@ impl Lowerer<'_> {
         cx: &Cx<'_>,
     ) -> Result<ValueExpr> {
         match source {
-            Source::Binding { .. } => local(name),
+            Source::Binding { .. } => local(source.graph_variable().map_or(name, |(name, _)| name)),
             Source::Table(_) => self.table(name),
             Source::Attribute {
                 from: Some(from), ..
@@ -586,10 +713,11 @@ impl Lowerer<'_> {
     }
 
     /// [`VarRefResolution::Dynamic`]: a [`ValueExpr::DynamicLookup`] of every candidate, in
-    /// order; the evaluator uses the first that is not `MISSING`. Candidates come from the
-    /// current query level only: the evaluator binds enclosing queries' variables as globals.
+    /// order; the evaluator uses the first that is not `MISSING`. The evaluator binds enclosing
+    /// queries' variables as globals, so the candidates are of the current query level, or, when
+    /// nothing there can have the name, attributes of an enclosing query's row.
     /// A [`partiql_logical::DBRef`] candidate is only the catalog's object.
-    fn resolve_dynamic(&self, var: &VarRef, cx: &Cx<'_>) -> Result<ValueExpr> {
+    fn resolve_dynamic(&self, var: &VarRef, source: &Source, cx: &Cx<'_>) -> Result<ValueExpr> {
         let name = &var.name;
         let binding = symprim_to_binding(name)?;
         let mut lookups: Vec<ValueExpr> = vec![];
@@ -603,7 +731,17 @@ impl Lowerer<'_> {
                 ))
             }
         };
+        let level = cx.scope.level();
+        let (own, enclosing) = match source.graph_variable() {
+            Some((variable, l)) if l == level => (Some(variable), None),
+            // `name` can be another of its spellings
+            Some((variable, _)) => (None, Some(variable)),
+            None => (None, None),
+        };
         let add_global = |lookups: &mut Vec<ValueExpr>| -> Result<()> {
+            if let Some(variable) = enclosing.filter(|v| !names_match(name, &v.value)) {
+                push_unique(lookups, global(variable)?);
+            }
             push_unique(lookups, global(name)?);
             Ok(())
         };
@@ -617,37 +755,32 @@ impl Lowerer<'_> {
         }
 
         let bindings = cx.scope.query_level_bindings();
-        if bindings.iter().any(|b| !b.generated && b.name == *name) {
+        if let Some(variable) = own {
+            lookups.push(local(variable)?);
+        } else if bindings.iter().any(|b| b.is_named(name)) {
             lookups.push(local(name)?);
         } else {
-            if cx.select_aliases.is_some() {
-                // In ORDER BY, a variable comes before an attribute of another variable. Above, `name` is a variable
-                // of this query level, which is the only lookup, and lowers as it does in a GROUP BY key.
-                lookups.push(ValueExpr::DynamicLookup(Box::new(vec![local(name)?])));
+            let mut owners = attribute_owners(name, bindings);
+            let mut kind = VarRefType::Local;
+            if owners.is_empty() && matches!(source, Source::Attribute { .. }) {
+                // The level of `source` is an enclosing query's, since nothing here can have it
+                owners = cx
+                    .scope
+                    .owners_of(name)
+                    .map_or(vec![], |(_, owners)| owners);
+                kind = VarRefType::Global;
             }
-            for b in bindings {
-                let var = |n: &SymbolPrimitive| -> Result<ValueExpr> {
-                    Ok(ValueExpr::VarRef(
-                        if b.generated {
-                            BindingsName::CaseInsensitive(n.value.clone().into())
-                        } else {
-                            symprim_to_binding(n)?
-                        },
-                        VarRefType::Local,
-                    ))
-                };
-                let same = if b.generated {
-                    b.name.value == name.value
-                } else {
-                    names_match(name, &b.name.value)
-                };
-                let expr = if same {
-                    var(&b.name)?
-                } else if !b.generated && self.catalog.resolve_binding_type(&binding).is_some() {
+            for b in owners {
+                let expr = if !b.generated && self.catalog.resolve_binding_type(&binding).is_some()
+                {
                     global(name)?
                 } else {
+                    let var = match b.generated {
+                        true => BindingsName::CaseInsensitive(b.name.value.clone().into()),
+                        false => symprim_to_binding(&b.name)?,
+                    };
                     ValueExpr::Path(
-                        Box::new(var(&b.name)?),
+                        Box::new(ValueExpr::VarRef(var, kind.clone())),
                         vec![PathComponent::Key(binding.clone())],
                     )
                 };

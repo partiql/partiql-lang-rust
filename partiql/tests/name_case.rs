@@ -308,3 +308,77 @@ fn an_alias_hides_the_table_name_from_its_own_query() {
         bag![5, 5].into(),
     );
 }
+
+/// A name that is a FROM variable reads it before an attribute of another FROM item, also when they
+/// differ in case.
+#[test]
+fn a_variable_in_any_case_comes_before_an_attribute_of_another() {
+    for (name, attribute, alias) in [("t", "t", "T"), ("T", "t", "t"), ("\"T\"", "T", "T")] {
+        let s = format!("<< {{'{attribute}': 1}} >> AS s");
+        let v = format!("<< 2 >> AS {alias}");
+        for from in [format!("{s}, {v}"), format!("{v}, {s}")] {
+            check(&format!("SELECT VALUE {name} FROM {from}"), bag![2].into());
+        }
+    }
+    // By the attribute, `i` would be 2 and then 1.
+    let from = "FROM << {'t': 1, 'i': 1}, {'t': 3, 'i': 2} >> AS s, << 2 >> AS T";
+    check(
+        &format!("SELECT VALUE s.i {from} ORDER BY t DESC, s.i"),
+        list![1, 2].into(),
+    );
+}
+
+/// Each of two aliases that differ only in case is bound for a subquery.
+#[test]
+fn a_subquery_reads_each_of_two_aliases_that_differ_in_case() {
+    let from = "FROM << 2 >> AS \"T\", << 3 >> AS \"t\"";
+    check(
+        &format!("SELECT VALUE [(SELECT VALUE \"T\" + o FROM << 10 >> AS o), (SELECT VALUE \"t\" + o FROM << 10 >> AS o)] {from}"),
+        bag![list![bag![12], bag![13]]].into(),
+    );
+}
+
+/// A subquery reads the variables around it that it names, also through a subquery inside it, and an
+/// inner variable hides an outer one, also when it is MISSING.
+#[test]
+fn a_subquery_reads_only_the_names_it_needs() {
+    let from = "FROM << {'k': 1, 'n': 5} >> AS t, << 2 >> AS u, << 3 >> AS v";
+    for (subquery, expected) in [
+        (
+            "SELECT VALUE [t, t.k, u, u] FROM << 0 >> AS o",
+            list![tuple![("k", 1), ("n", 5)], 1, 2, 2],
+        ),
+        (
+            "SELECT VALUE [t.n, (SELECT VALUE [T, v] FROM << 0 >> AS o)] FROM << 0 >> AS o",
+            list![5, bag![list![tuple![("k", 1), ("n", 5)], 3]]],
+        ),
+        (
+            "SELECT VALUE [(SELECT VALUE u FROM << 0 >> AS o), v] FROM << 7 >> AS u",
+            list![bag![7], 3],
+        ),
+        ("SELECT * FROM << {'q': 1} >> AS o", list![]),
+    ] {
+        let row = match expected.is_empty() {
+            true => Value::from(tuple![("q", 1)]),
+            false => expected.into(),
+        };
+        let from = format!("SELECT VALUE [(SELECT VALUE s FROM ({subquery}) AS s)] {from}");
+        check(&from, bag![list![bag![row]]].into());
+    }
+    // Names that a subquery reads for its `*`, for a bare attribute, or in a subquery inside it
+    for subquery in [
+        "SELECT * FROM << T.r >> AS o",
+        "SELECT * FROM T.l AS o",
+        "SELECT k FROM << T.r >> AS o",
+        "SELECT (SELECT * FROM T.l AS p) AS k FROM << {} >> AS o",
+    ] {
+        let t = "<< {'k': 1, 'r': {'k': 1}, 'l': [{'k': 1}]} >> AS t";
+        let query = format!("SELECT VALUE ({subquery}) FROM {t}");
+        check(&query, bag![1].into());
+    }
+    check_steps(
+        "SELECT VALUE (SELECT VALUE (SELECT VALUE [u IS MISSING, v] FROM << 0 >> AS o) FROM << {} >> AS r, << r.none >> AS u) FROM << 2 >> AS u, << 3 >> AS v",
+        bag![bag![bag![list![true, 3]]]].into(),
+        true,
+    );
+}

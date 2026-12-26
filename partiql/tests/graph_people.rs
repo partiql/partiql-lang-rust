@@ -231,25 +231,6 @@ fn each_path_pattern_checks_its_own_mode() {
 }
 
 #[test]
-fn quoted_and_unquoted_variable_names() {
-    // "Common errors": today an unquoted name ignores case and a quoted one matches exactly,
-    // and the later occurrence is compared with the earlier one as written. One variable needs a self loop, which this graph does not have;
-    // two variables match the 5 directed edges.
-    let count = |pattern: &str| {
-        rows(&format!(
-            "SELECT VALUE COUNT(*) FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS (1 AS k)) AS r"
-        ))
-    };
-    assert_eq!(count("(x) -> (X)"), literal("<< 0 >>"));
-    assert_eq!(count("(x) -> (y)"), literal("<< 5 >>"));
-    assert_eq!(count(r#"("x") -> ("X")"#), literal("<< 5 >>"));
-    assert_eq!(count(r#"("x") -> (X)"#), literal("<< 0 >>"));
-    assert_eq!(count(r#"(x) -> ("X")"#), literal("<< 5 >>"));
-    assert_eq!(count(r#"(X) -> ("X")"#), literal("<< 0 >>"));
-    assert_eq!(count(r#"(X) -> ("x")"#), literal("<< 5 >>"));
-}
-
-#[test]
 fn path_length_inside_a_group_aggregate() {
     // PATH_LENGTH(p) inside an aggregate over a group variable reads the match's path: for
     // each element of `k`, its `since` plus the path's length.

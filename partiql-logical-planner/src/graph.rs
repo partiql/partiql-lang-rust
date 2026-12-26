@@ -2,7 +2,8 @@ use num::Integer;
 use partiql_ast::ast;
 
 use partiql_ast_passes::error::AstTransformError;
-use partiql_ast_passes::graph::{effective_prefix, EffectivePrefix, GraphAnalysis};
+use partiql_ast_passes::graph::{effective_prefix, EffectivePrefix, GraphAnalysis, WherePlace};
+use partiql_common::node::NodeId;
 use partiql_logical::graph::bind_name::FreshBinder;
 use partiql_logical::graph::{
     BindSpec, DirectionFilter, EdgeFilter, EdgeMatch, GraphPatternMatch, LabelFilter, MatchMode,
@@ -26,16 +27,31 @@ fn nyi(msg: &str) -> AstTransformError {
     AstTransformError::NotYetImplemented(msg.to_string())
 }
 
-/// Plans a graph `MATCH`; `lower_expr` lowers the predicates in the pattern.
+/// Plans a graph `MATCH`; `lower_expr` lowers the predicates in the pattern. It also takes the
+/// variables that the predicate may not read ([`GraphAnalysis::unreadable`]).
 pub(crate) struct GraphToLogical<'a, F> {
     id_generator: FreshBinder,
     lower_expr: F,
     analysis: &'a GraphAnalysis,
+    moved: Moved,
+}
+
+/// The WHERE clauses of parts of the pattern that the analysis moves outward, since they read
+/// variables declared outside that part ([`WherePlace`]).
+#[derive(Default)]
+struct Moved {
+    /// Those of the path pattern being planned, for its own WHERE.
+    path: ValueFilter,
+    /// Those for the WHERE after the whole pattern.
+    pattern: ValueFilter,
+    /// Those of each quantified group being planned, innermost last, with the variables from
+    /// outside the group that they read.
+    repetitions: Vec<(ValueFilter, Vec<BindSpec>)>,
 }
 
 impl<'a, F> GraphToLogical<'a, F>
 where
-    F: FnMut(&ast::Expr) -> Result<ValueExpr>,
+    F: FnMut(&ast::Expr, &[(usize, String)]) -> Result<ValueExpr>,
 {
     /// `analysis` is the shared analysis of the match; each declaration of a variable is
     /// planned under the name it was first declared with.
@@ -44,6 +60,7 @@ where
             id_generator: Default::default(),
             lower_expr,
             analysis,
+            moved: Moved::default(),
         }
     }
 
@@ -56,11 +73,45 @@ where
         }
     }
 
-    fn filter(&mut self, expr: Option<&ast::Expr>) -> Result<ValueFilter> {
+    fn filter(
+        &mut self,
+        expr: Option<&ast::Expr>,
+        unreadable: &[(usize, String)],
+    ) -> Result<ValueFilter> {
         Ok(match expr {
-            Some(expr) => ValueFilter::Filter(vec![(self.lower_expr)(expr)?]),
+            Some(expr) => ValueFilter::Filter(vec![(self.lower_expr)(expr, unreadable)?]),
             None => ValueFilter::Always,
         })
+    }
+
+    /// The WHERE of the part of the pattern with node id `id`, to test as that part is matched.
+    /// One that has to wait for a variable declared outside the part goes to [`Self::moved`].
+    fn part_filter(&mut self, id: NodeId, expr: Option<&ast::Expr>) -> Result<ValueFilter> {
+        let unreadable = self.analysis.unreadable.get(&id);
+        let filter = self.filter(expr, unreadable.map_or(&[], Vec::as_slice))?;
+        let place = match self.analysis.where_places.get(&id) {
+            None => return Ok(filter),
+            Some(WherePlace::Path) => &mut self.moved.path,
+            Some(WherePlace::Pattern) => &mut self.moved.pattern,
+            Some(WherePlace::Repetition(outside)) => {
+                let Some((filters, reads)) = self.moved.repetitions.last_mut() else {
+                    return Err(AstTransformError::IllegalState(
+                        "a WHERE moved to the end of a repetition outside any quantifier".into(),
+                    ));
+                };
+                for variable in outside {
+                    let name = &self.analysis.variables[*variable].name.value;
+                    let binder = BindSpec(name.clone());
+                    if !reads.contains(&binder) {
+                        reads.push(binder);
+                    }
+                }
+                filters
+            }
+            Some(_) => return Err(nyi("Unsupported place of a WHERE in a graph pattern")),
+        };
+        place.extend(filter);
+        Ok(ValueFilter::Always)
     }
 }
 
@@ -193,7 +244,7 @@ impl<'a> Normalize<'a> {
 
 impl<F> GraphToLogical<'_, F>
 where
-    F: FnMut(&ast::Expr) -> Result<ValueExpr>,
+    F: FnMut(&ast::Expr, &[(usize, String)]) -> Result<ValueExpr>,
 {
     pub(crate) fn plan_graph_match(
         mut self,
@@ -220,7 +271,6 @@ where
             Some(_) => not_yet_implemented_result!("Unsupported MATCH match mode"),
         };
 
-        let filter = self.filter(pattern.where_clause.as_deref())?;
         // KEEP applies its prefix to every path pattern (§10.4 SR 6).
         let keep = pattern.keep.as_ref();
         let prefixes: Vec<EffectivePrefix<'_>> = pattern
@@ -236,6 +286,7 @@ where
             // path's own. A selective one keeps it outside the search, since it runs after
             // selection (§4.7.6).
             if !prefix.is_selective() {
+                let filter = self.filter(pattern.where_clause.as_deref(), &[])?;
                 return self.plan_path_pattern(path, prefix, filter);
             }
         }
@@ -247,6 +298,8 @@ where
         for (path, prefix) in pattern.patterns.iter().zip(&prefixes) {
             patterns.push(self.plan_path_pattern(path, prefix, ValueFilter::Always)?);
         }
+        let filter =
+            take(&mut self.moved.pattern).and(self.filter(pattern.where_clause.as_deref(), &[])?);
         Ok(PathPatternMatch::Graph(GraphPatternMatch::new(
             patterns, filter, match_mode,
         )))
@@ -274,14 +327,15 @@ where
         };
         if let Some(search) = prefix.search {
             let search = plan_search_prefix(search)?;
-            let group = self.plan_group_path(path, mode, nested, filter)?;
+            let group = self.plan_group_path(path, mode, nested, true, filter)?;
             return Ok(PathPatternMatch::Selective(search, group));
         }
         if nested.is_some() || needs_group(&path.path.node) {
-            let group = self.plan_group_path(path, mode, nested, filter)?;
+            let group = self.plan_group_path(path, mode, nested, false, filter)?;
             return Ok(PathPatternMatch::Group(group));
         }
         let planned = self.plan_graph_match_path_pattern(&path.path, mode)?;
+        let filter = take(&mut self.moved.path).and(filter);
         self.plan_path(vec![MatchElement::Pattern(planned, filter, mode)])
     }
 
@@ -294,6 +348,7 @@ where
 
     fn plan_graph_subpath_pattern(
         &mut self,
+        id: NodeId,
         pattern: &ast::GraphPathSubPattern,
         mode: PathMode,
     ) -> Result<Vec<MatchElement>> {
@@ -307,7 +362,7 @@ where
             not_yet_implemented_result!("subpath variables `(q = ...)` (SQL/PGQ feature G048)");
         }
 
-        let filter = self.filter(pattern.where_clause.as_deref())?;
+        let filter = self.part_filter(id, pattern.where_clause.as_deref())?;
 
         let elts = self.plan_graph_match_path_pattern(&pattern.path, mode)?;
         Ok(vec![MatchElement::Pattern(elts, filter, mode)])
@@ -340,7 +395,7 @@ where
                 "a quantified path outside a group".into(),
             )),
             ast::GraphMatchPathPattern::Sub(subpath) => {
-                self.plan_graph_subpath_pattern(subpath, mode)
+                self.plan_graph_subpath_pattern(subpath.id, subpath, mode)
             }
             ast::GraphMatchPathPattern::Node(n) => self.plan_graph_pattern_part_node(n),
             ast::GraphMatchPathPattern::Edge(e) => self.plan_graph_pattern_part_edge(e),
@@ -355,14 +410,14 @@ where
 
     fn plan_graph_pattern_part_node(
         &mut self,
-        node: &ast::GraphMatchNode,
+        node: &ast::AstNode<ast::GraphMatchNode>,
     ) -> Result<Vec<MatchElement>> {
         let binder = match &node.variable {
             None => self.id_generator.node(),
             Some(v) => self.binder(v),
         };
         let label = plan_graph_pattern_label(node.label.as_deref())?;
-        let filter = self.filter(node.where_clause.as_deref())?;
+        let filter = self.part_filter(node.id, node.where_clause.as_deref())?;
         let node_match = NodeMatch {
             binder: BindSpec(binder),
             spec: NodeFilter { label, filter },
@@ -372,7 +427,7 @@ where
 
     fn plan_graph_pattern_part_edge(
         &mut self,
-        edge: &ast::GraphMatchEdge,
+        edge: &ast::AstNode<ast::GraphMatchEdge>,
     ) -> Result<Vec<MatchElement>> {
         let direction = match &edge.direction {
             ast::GraphMatchDirection::Left => DirectionFilter::L,
@@ -389,7 +444,7 @@ where
             Some(v) => self.binder(v),
         };
         let label = plan_graph_pattern_label(edge.label.as_deref())?;
-        let filter = self.filter(edge.where_clause.as_deref())?;
+        let filter = self.part_filter(edge.id, edge.where_clause.as_deref())?;
         let edge_match = EdgeMatch {
             binder: BindSpec(binder),
             spec: EdgeFilter { label, filter },
@@ -400,15 +455,29 @@ where
     /// Plans a path pattern with a quantifier, a path mode on a part of it, or a search prefix,
     /// as a tree of groups (SQL/PGQ §10.6, §10.7). `mode` is the root's path mode, and
     /// `nested` a path mode for a parenthesized scope around all of it. `filter` is its WHERE,
-    /// after the path is matched.
+    /// after the path is matched, or for a `selective` path pattern, after selection.
     fn plan_group_path(
         &mut self,
         pattern: &ast::GraphPathPattern,
         mode: PathMode,
         nested: Option<PathMode>,
+        selective: bool,
         filter: ValueFilter,
     ) -> Result<PathGroup> {
         let mut elements = self.group_elements(&pattern.path.node)?;
+        let moved = take(&mut self.moved.path);
+        let filter = if selective && moved != ValueFilter::Always {
+            // The root's WHERE is the one after selection, and this one runs before it (§9.8).
+            elements = vec![PathElement::Group(Box::new(PathGroup::new(
+                self.normalize_group(elements, false)?,
+                PathMode::Walk,
+                moved,
+                None,
+            )))];
+            filter
+        } else {
+            moved.and(filter)
+        };
         if let Some(nested) = nested {
             elements = vec![PathElement::Group(Box::new(PathGroup::new(
                 self.normalize_group(elements, false)?,
@@ -452,12 +521,13 @@ where
                     )),
                 })
                 .collect::<Result<_>>()?,
-            P::Sub(sub) => vec![PathElement::Group(Box::new(self.sub_group(&sub.node)?))],
+            P::Sub(sub) => vec![PathElement::Group(Box::new(self.sub_group(sub)?))],
             P::Quantified(quantified) => {
                 let quant = &quantified.quant.node;
                 let quantifier = Some(Quantifier::new(quant.lower, quant.upper.map(u32::from)));
+                self.moved.repetitions.push(Default::default());
                 let mut group = match &quantified.path.node {
-                    P::Sub(sub) => self.sub_group(&sub.node)?,
+                    P::Sub(sub) => self.sub_group(sub)?,
                     // A quantified edge repeats `(() -[e]-> ())` (§10.6 SR 13a).
                     body => {
                         let elements = self.group_elements(body)?;
@@ -470,6 +540,10 @@ where
                     }
                 };
                 group.quantifier = quantifier;
+                if let Some((filter, outside)) = self.moved.repetitions.pop() {
+                    group.filter = filter.and(take(&mut group.filter));
+                    group.outside = outside;
+                }
                 vec![PathElement::Group(Box::new(group))]
             }
             P::Questioned(_) => not_yet_implemented_result!(QUESTIONED),
@@ -487,11 +561,11 @@ where
     }
 
     /// A parenthesized path as a group, with its own path mode and WHERE.
-    fn sub_group(&mut self, sub: &ast::GraphPathSubPattern) -> Result<PathGroup> {
+    fn sub_group(&mut self, sub: &ast::AstNode<ast::GraphPathSubPattern>) -> Result<PathGroup> {
         if sub.variable.is_some() {
             not_yet_implemented_result!("subpath variables `(q = ...)` (SQL/PGQ feature G048)");
         }
-        let filter = self.filter(sub.where_clause.as_deref())?;
+        let filter = self.part_filter(sub.id, sub.where_clause.as_deref())?;
         let elements = self.group_elements(&sub.path.node)?;
         Ok(PathGroup::new(
             self.normalize_group(elements, false)?,

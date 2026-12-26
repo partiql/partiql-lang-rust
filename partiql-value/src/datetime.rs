@@ -46,6 +46,7 @@ impl From<&DateTime> for ClockDate {
 impl DateTime {
     #[must_use]
     pub fn from_system_now_utc() -> Self {
+        #[allow(clippy::disallowed_methods, reason = "its own uses are checked")]
         DateTime::TimestampWithTz(time::OffsetDateTime::now_utc())
     }
 

@@ -980,6 +980,33 @@ fn a_row_per_element_gives_the_same() {
     }
 }
 
+/// The rows of a graph match on either side of a comma join and of a `FULL JOIN`.
+#[test]
+fn a_graph_match_in_from_gives_the_same() {
+    let mut rng = Rng(7);
+    for odd in [1, 6, 1000] {
+        let g = random_graph(&mut rng, odd);
+        let t = table(&mut rng, 20, &["0", "1", "1.0", "5", "null", "\"a\""], true);
+        for (pattern, columns) in [
+            ("(x)-[e:E]->(y)", "x.k AS k, y.j AS j"),
+            ("(x)-[e:E]->(y WHERE y.k > x.k)", "x.k AS k, y.k AS j"),
+            ("(x:N)-[e]->{0,2}(y)", "y.k AS k, x.j AS j"),
+        ] {
+            let m = format!("GRAPH_TABLE (g MATCH {pattern} COLUMNS ({columns})) AS m");
+            for from in [
+                format!("t, {m} WHERE <on>t.k = m.k<no>"),
+                format!("{m}, t WHERE <on>m.j < 2 AND t.k = m.k<no>"),
+                format!("t, {m}, t AS s WHERE <on>t.k = m.k AND s.v = m.j<no>"),
+                format!("t FULL JOIN {m} ON <on>t.k = m.k<no>"),
+                format!("{m} FULL JOIN t ON <on>t.k = m.k AND m.j < t.v<no>"),
+            ] {
+                let query = format!("SELECT VALUE [t.id, m.k, m.j] FROM {from}");
+                assert_same(&query, &[("g", &g), ("t", &t)]);
+            }
+        }
+    }
+}
+
 /// Where the work limit stops a query without a join, a join stops there too or goes further.
 #[test]
 fn the_graph_work_limit_stops_no_earlier() {

@@ -275,10 +275,6 @@ impl Debug for EvalHost<'_, '_> {
 }
 
 impl GraphHost for EvalHost<'_, '_> {
-    fn declared_variables(&self) -> usize {
-        self.declared.len()
-    }
-
     fn max_graph_bindings(&self) -> usize {
         self.ctx.max_graph_bindings()
     }

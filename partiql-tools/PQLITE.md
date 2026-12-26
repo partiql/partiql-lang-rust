@@ -555,13 +555,27 @@ definition is another one, or if a table that the definition reads, in a subquer
 to since, in this process or another one. The file counts the writes to each table for this. A write
 to any other table keeps the graph.
 
+A definition can read today's date in only one way: `JSON_VALUE(... RETURNING TIMESTAMP)` of a TIME
+value adds today's date, in UTC. pqlite builds the graph of such a definition again on the first
+query of each day.
+
 After an `INSERT`, `UPDATE` or `DELETE` in this session, the next query makes the new graph from
 the kept one and the rows that changed. It does not read the other rows again. It builds the graph
-from all rows after a write by another process, if `UPDATE` changed more than half of them, and for a
-graph that the engine builds (see below). It also does so if the writes since the last query changed
-or deleted more rows in all than there were. The result, the graph work and the errors are the same
-either way. The session keeps a record of the changed rows until the graph is used again, 24 bytes
-for each and about 130 for each write, which counts against `--graph-cache-bytes`.
+from all rows after a write by another process, if `UPDATE` changed more than half of the rows of the
+graph's tables, and for a graph that the engine builds (see below). It also does so if the writes
+since the last query changed or deleted more rows in all than there were. The result, the graph work
+and the errors are the same either way. After an `INSERT` of more rows than there were, making the
+new graph takes more memory than building it from all rows, since the old one stays until then.
+
+The session keeps a record of the changed rows until the graph is used again, 24 bytes for each and
+about 130 for each write. The record only gets the part of `--graph-cache-bytes` that the graphs
+leave. If it does not fit there, the next query builds the graph from all rows.
+
+If the changed rows make no graph, such as after a `DELETE` of a vertex that an edge names, the query
+fails. The error comes from the changed rows, and the session keeps the graph of before. Queries fail
+with the same error until another write corrects the rows, which then updates that graph. This holds
+for a NULL, MISSING or repeated key and for an edge without its vertex. Any other error, such as a
+key of a type that no key can have, drops the kept graph.
 
 These graphs are built for every statement:
 
@@ -574,19 +588,19 @@ These graphs are built for every statement:
   fits only without its indexes, the queries that add them build it again and again. Raise
   `--graph-cache-bytes` to avoid that. The REPL and a script on stdin name such a graph once, with a
   value that keeps it, and again when it has grown a lot or was made again.
-- One whose definition has the word `TIMESTAMP` anywhere: as a type, in `CAST(... AS TIMESTAMP)`,
-  in a literal such as `TIMESTAMP '2024-01-31 10:00:00'`, or in a name or a string. Only
-  `JSON_VALUE(... RETURNING TIMESTAMP)` reads the clock, for the date it gives a TIME, but pqlite
-  looks for the word alone.
 - One whose tables have graph values in the rows it reads.
 
 The first query of a graph waits for the build. The build reads the rows on several threads if each
-element table is a table by name, its properties are its own columns, and its keys are INTEGER or
-STRING. `--graph-build-threads N` sets how many, 1 to 64. The default is one for each core and at
-most 8, and 1 uses no other thread. A program that uses pqlite as a library builds on one thread
-unless it calls `GraphSettings::with_build_threads`. The number changes no result, error or charge.
-With an element subquery, an expression as a property, or a key of another type, the engine runs a
-query for each element table on one thread, which is slower.
+row of an element table comes from one row of a stored table, and the keys are INTEGER or STRING. So
+an element table can be a table by name, or a query of one table with only `SELECT` and `WHERE`,
+also nested. A property can be an expression over its row. `--graph-build-threads N` sets how many,
+1 to 64. The default is one for each core and at most 8, and 1 uses no other thread. A program that
+uses pqlite as a library builds on one thread unless it calls `GraphSettings::with_build_threads`.
+The number changes no result, error or charge. For any other element table, such as one with a join,
+`DISTINCT`, `GROUP BY`, `ORDER BY` or a subquery in an expression, the engine runs a query for each
+element table on one thread, which is slower. It also does so if a key is a DECIMAL, FLOAT, BOOLEAN,
+binary or date and time value. Such a graph is built from all rows again after each write to its
+tables.
 
 The rows must make a graph, and an error names the graph, the table and the row, not its data:
 
@@ -610,8 +624,7 @@ In `GRAPH_TABLE (g MATCH ...)` and `(g MATCH ...)`, `g` is the property graph of
 is a variable. Write `@g` for the variable. Anywhere else, a graph's name hides nothing.
 
 After a `22G0L`, copy the edges that have both vertices to a new table, and create the graph over
-that one. If the keys are datetimes of different types, `CAST` both sides to one type first, since
-`=` compares them as described above:
+that one:
 
 ```
 CREATE TABLE knows_ok AS (
@@ -685,10 +698,13 @@ pqlite> SELECT r.name FROM GRAPH_TABLE (lineage
   close together only some show their names. Hover over a node or zoom in to see the others. The
   picture starts from the nodes that the last query matched, or from a sample. Click a node to see
   its properties and add up to 100 of its neighbors, until the page has 400 nodes.
-- After a write the page draws the graph again if its tables have at most 250,000 rows, or if the
-  session made the write and the changed rows fit the kept graph. Otherwise, for example after a new
-  row whose key is there already, `.graph` draws it again, and so does the next query on the graph
-  if its graph is kept.
+- After a write the page draws the graph again by itself if its tables have at most 250,000 rows, or
+  if the session can make the new graph from the kept one and the changed rows. If the changed rows
+  make no graph, the page says why.
+- With more rows, the page keeps the old picture and says so after a write by another process, after
+  an `UPDATE` of more than half of the rows, for a graph larger than `--graph-cache-bytes`, and for
+  one that the engine builds (see [Property graphs](#property-graphs-over-tables)). `.graph` draws
+  it again. So does the next query on the graph, unless the graph is larger than the limit.
 - The terminal never waits for the page. The page keeps the graph in memory until it shows another.
 
 The page only reads, and it is only for this computer. pqlite listens on 127.0.0.1, on a port that

@@ -23,7 +23,7 @@ use crate::error::{EngineError, Result};
 use crate::source::field_matches;
 use ordered_float::OrderedFloat;
 use partiql_graph::kernel::{NodePayloads, NodeProperty};
-use partiql_graph::seed::SeedIndexes;
+use partiql_graph::seed::{SeedEdits, SeedIndexes, SeedKey, SeedValue};
 use partiql_graph_store::GraphStoreHandle;
 use partiql_value::{
     BindingsName, Derived, GElemRef, GNodeId, Graph, GraphPayload, GraphTopology, SimpleGraph,
@@ -113,10 +113,14 @@ impl VmGraph {
     /// The payloads of `graph`, to make another graph of them (EXPERIMENTAL). They are moved if
     /// nothing else holds the graph, and copied if not.
     pub fn into_payloads(graph: Arc<VmGraph>) -> GraphPayloads {
-        GraphPayloads(match Arc::try_unwrap(graph) {
-            Ok(graph) => graph.payloads.into_vec(),
-            Err(shared) => shared.payloads.to_vec(),
-        })
+        GraphPayloads {
+            nodes: graph.topology.node_count(),
+            seeds: SeedEdits::new(&*graph),
+            payloads: match Arc::try_unwrap(graph) {
+                Ok(graph) => graph.payloads.into_vec(),
+                Err(shared) => shared.payloads.to_vec(),
+            },
+        }
     }
 
     fn try_convert<V>(
@@ -226,42 +230,81 @@ impl VmGraph {
 }
 
 /// The payloads of a graph without the graph: one per element, or none for an element that has none
-/// (EXPERIMENTAL).
+/// (EXPERIMENTAL). They keep the indexes that queries added to the graph, for the graph that is made
+/// of them.
 #[derive(Debug)]
-pub struct GraphPayloads(Vec<Option<ValueOwned>>);
+pub struct GraphPayloads {
+    payloads: Vec<Option<ValueOwned>>,
+    /// How many of them are of nodes, which come first.
+    nodes: usize,
+    seeds: SeedEdits,
+}
 
 impl GraphPayloads {
     /// Puts each payload of `new` in the place of the one at its position (EXPERIMENTAL).
     ///
     /// # Errors
-    /// [`EngineError::IllegalState`] if there is no such position.
+    /// [`EngineError::IllegalState`] if there is no such position. The payloads before it in `new`
+    /// are in their places then.
     pub fn try_replace(
         &mut self,
         new: impl IntoIterator<Item = (usize, Option<PayloadValue>)>,
     ) -> Result<()> {
+        let mut last = None;
         for (at, payload) in new {
-            let place = self.0.get_mut(at).ok_or_else(Self::out_of_place)?;
-            *place = payload.map(|PayloadValue(v)| v);
+            let place = self.payloads.get_mut(at).ok_or_else(Self::out_of_place)?;
+            if last.replace(at).is_some_and(|last| last >= at) {
+                self.seeds.settle();
+            }
+            let payload = payload.map(|PayloadValue(v)| v);
+            if let (true, Some(node)) = (at < self.nodes, node_at(at)) {
+                self.seeds.take_out(node, |name| seed_of(place, name));
+                self.seeds.put_in(node, |name| seed_of(&payload, name));
+            }
+            *place = payload;
         }
+        self.seeds.settle();
         Ok(())
     }
 
-    /// Removes the payloads at `positions`, which are in order (EXPERIMENTAL).
+    /// Removes the payloads at `positions`, each higher than the one before (EXPERIMENTAL).
     ///
     /// # Errors
-    /// [`EngineError::IllegalState`] if there is no such position, or they are not in order.
+    /// [`EngineError::IllegalState`] if there is no such position, or one is not higher than the one
+    /// before. Nothing is removed then.
     pub fn try_remove(&mut self, positions: &[usize]) -> Result<()> {
+        let rising = positions.windows(2).all(|two| two[0] < two[1]);
+        if !rising
+            || positions
+                .last()
+                .is_some_and(|last| *last >= self.payloads.len())
+        {
+            return Err(Self::out_of_place());
+        }
+        let nodes = &positions[..positions.partition_point(|at| *at < self.nodes)];
+        for at in nodes {
+            if let Some(node) = node_at(*at) {
+                let payload = &self.payloads[*at];
+                self.seeds.take_out(node, |name| seed_of(payload, name));
+            }
+        }
+        self.seeds.settle();
+        self.nodes -= nodes.len();
+        // Nodes move if one that stays comes after one that goes
+        if nodes.first().is_some_and(|first| *first < self.nodes) && !self.seeds.is_empty() {
+            self.seeds.shift(|node| {
+                let before = nodes.partition_point(|gone| *gone < node.index());
+                node_at(node.index() - before).unwrap_or(node)
+            });
+        }
         let mut next = positions.iter().peekable();
         let mut at = 0;
-        self.0.retain(|_| {
+        self.payloads.retain(|_| {
             let gone = next.next_if_eq(&&at).is_some();
             at += 1;
             !gone
         });
-        match next.next() {
-            None => Ok(()),
-            Some(_) => Err(Self::out_of_place()),
-        }
+        Ok(())
     }
 
     fn out_of_place() -> EngineError {
@@ -281,7 +324,11 @@ impl GraphPayloads {
         topology: Arc<GraphTopology>,
         added: Vec<(usize, Vec<Option<PayloadValue>>)>,
     ) -> Result<Arc<VmGraph>> {
-        let GraphPayloads(mut payloads) = self;
+        let GraphPayloads {
+            mut payloads,
+            nodes,
+            mut seeds,
+        } = self;
         let elements = topology.node_count() + topology.edge_count();
         let new: usize = added.iter().map(|(_, payloads)| payloads.len()).sum();
         let mut from = payloads.len();
@@ -289,6 +336,10 @@ impl GraphPayloads {
             && added.last().is_none_or(|(at, _)| *at <= from);
         if !ordered || from + new != elements {
             return Err(Self::out_of_place());
+        }
+        if !seeds.is_empty() {
+            let new_nodes = topology.node_count().saturating_sub(nodes);
+            add_nodes(&mut seeds, nodes, new_nodes, &added);
         }
         payloads.reserve_exact(new);
         payloads.resize_with(elements, || None);
@@ -305,12 +356,60 @@ impl GraphPayloads {
                 *place = payload.map(|PayloadValue(v)| v);
             }
         }
+        let derived = Derived::default();
+        derived.put(seeds.finish());
         Ok(Arc::new(VmGraph {
             topology,
             payloads: payloads.into_boxed_slice(),
-            derived: Derived::default(),
+            derived,
         }))
     }
+}
+
+/// Adds the first `new` payloads of `added`, which are of nodes, to the indexes of a graph with `nodes`
+/// nodes. `added` is as in [`GraphPayloads::try_extended`].
+fn add_nodes(
+    seeds: &mut SeedEdits,
+    nodes: usize,
+    new: usize,
+    added: &[(usize, Vec<Option<PayloadValue>>)],
+) {
+    // Where each group of new nodes goes among the others, and how many there are up to its end
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut before = 0;
+    for (at, group) in added {
+        if before == new {
+            break;
+        }
+        before += group.len();
+        groups.push((*at, before));
+    }
+    if groups.first().is_some_and(|(at, _)| *at < nodes) {
+        seeds.shift(|node| {
+            let group = groups.partition_point(|(at, _)| *at <= node.index());
+            let before = group.checked_sub(1).map_or(0, |group| groups[group].1);
+            node_at(node.index() + before).unwrap_or(node)
+        });
+    }
+    let mut before = 0;
+    for ((at, _), (_, group)) in groups.iter().zip(added) {
+        for payload in group {
+            if let Some(node) = node_at(at + before) {
+                let payload = payload.as_ref().map(|PayloadValue(v)| v);
+                seeds.put_in(node, |name| field_of(payload, name).seed(false));
+            }
+            before += 1;
+        }
+    }
+}
+
+fn node_at(position: usize) -> Option<GNodeId> {
+    u32::try_from(position).ok().map(GNodeId::new)
+}
+
+/// What a read of the property `name` gives at a node with `payload`, in permissive mode.
+fn seed_of(payload: &Option<ValueOwned>, name: &BindingsName<'_>) -> SeedValue {
+    field_of(payload.as_ref(), name).seed(false)
 }
 
 /// The error for the payload at element position `i`: `node 4's payload has ...`.
@@ -337,19 +436,43 @@ pub(crate) enum ElemField<'a> {
     Value(&'a ValueOwned),
 }
 
+impl ElemField<'_> {
+    /// What a seed index keeps of the field, where a step is exact only if it raises no error.
+    pub(crate) fn seed(self, strict: bool) -> SeedValue {
+        match self {
+            ElemField::Value(ValueOwned::I64(i)) => SeedValue::Key(SeedKey::Int(*i)),
+            ElemField::Value(ValueOwned::String(s)) => SeedValue::Key(SeedKey::Str(s.clone())),
+            // A step on NULL is NULL
+            ElemField::Value(ValueOwned::Null) | ElemField::Null => SeedValue::Null,
+            ElemField::Value(ValueOwned::Missing) => SeedValue::Missing,
+            ElemField::Value(_) => SeedValue::Inexact,
+            // A step that finds no value is an error in strict mode
+            ElemField::NoPayload | ElemField::NotStruct | ElemField::Absent if strict => {
+                SeedValue::Inexact
+            }
+            ElemField::NoPayload | ElemField::NotStruct | ElemField::Absent => SeedValue::Missing,
+        }
+    }
+}
+
+/// Field `key` of `payload`, as [`VmGraph::field`] has it.
+fn field_of<'a>(payload: Option<&'a ValueOwned>, key: &BindingsName<'_>) -> ElemField<'a> {
+    let fields = match payload {
+        None => return ElemField::NoPayload,
+        Some(ValueOwned::Null) => return ElemField::Null,
+        Some(ValueOwned::Tuple(t)) => &t.fields,
+        Some(_) => return ElemField::NotStruct,
+    };
+    field_position(fields, key)
+        .and_then(|at| fields.get(at))
+        .map_or(ElemField::Absent, |f| ElemField::Value(&f.value))
+}
+
 impl VmGraph {
     /// Field `key` of `elem`'s payload, matched as `PropertyStep` matches it: a case-sensitive
     /// name exactly, any other by Unicode case folding, the first field that matches.
     pub(crate) fn field(&self, elem: GElemRef, key: &BindingsName<'_>) -> ElemField<'_> {
-        let fields = match self.payload(elem) {
-            None => return ElemField::NoPayload,
-            Some(ValueOwned::Null) => return ElemField::Null,
-            Some(ValueOwned::Tuple(t)) => &t.fields,
-            Some(_) => return ElemField::NotStruct,
-        };
-        field_position(fields, key)
-            .and_then(|at| fields.get(at))
-            .map_or(ElemField::Absent, |f| ElemField::Value(&f.value))
+        field_of(self.payload(elem), key)
     }
 
     /// The fields of `node`'s payload, when it is a struct.
@@ -901,6 +1024,7 @@ mod tests {
     use crate::arena::Arena;
     use crate::value::{value_ref_to_owned, ValueRef};
     use partiql_extension_ion::boxed_ion::BoxedIonType;
+    use partiql_graph::seed::{SeedIndex, SeedRead};
     use partiql_graph_store::testkit::ShardedTestStore;
     use partiql_graph_store::GraphStore;
     use partiql_value::boxed_variant::DynBoxedVariantTypeFactory;
@@ -908,6 +1032,7 @@ mod tests {
         bag, list, tuple, DateTime, EdgeDirection, GraphBuilder, TopologyBuilder, Variant,
     };
     use rust_decimal::Decimal;
+    use std::cell::Cell;
     use std::collections::hash_map::DefaultHasher;
     use std::str::FromStr;
 
@@ -992,25 +1117,160 @@ mod tests {
             let graph = VmGraph::try_from_payloads(topology, payloads).expect("a graph");
             VmGraph::into_payloads(graph)
         };
-        let is = |payloads: &GraphPayloads, expected: &[Option<i64>]| {
-            let same = |(a, b): (&Option<ValueOwned>, &Option<i64>)| match (a, b) {
-                (Some(ValueOwned::I64(a)), Some(b)) => a == b,
-                (a, b) => a.is_none() && b.is_none(),
+        let numbers = |payloads: &GraphPayloads| -> Vec<Option<i64>> {
+            let number = |payload: &Option<ValueOwned>| match payload {
+                Some(ValueOwned::I64(i)) => Some(*i),
+                _ => None,
             };
-            payloads.0.len() == expected.len() && payloads.0.iter().zip(expected).all(same)
+            payloads.payloads.iter().map(number).collect()
         };
         let mut payloads = graph();
         let new = [(3, Some(PayloadValue::from(30))), (0, None)];
         assert!(payloads.try_replace(new).is_ok());
-        assert!(is(&payloads, &[None, Some(1), Some(2), Some(30)]));
+        assert_eq!(numbers(&payloads), [None, Some(1), Some(2), Some(30)]);
         assert!(payloads.try_remove(&[]).is_ok());
         assert!(payloads.try_remove(&[0, 2]).is_ok());
-        assert!(is(&payloads, &[Some(1), Some(30)]));
+        assert_eq!(numbers(&payloads), [Some(1), Some(30)]);
 
         assert!(graph().try_replace([(4, None)]).is_err());
         for wrong in [&[4][..], &[1, 0], &[1, 1]] {
-            assert!(graph().try_remove(wrong).is_err());
+            let mut payloads = graph();
+            assert!(payloads.try_remove(wrong).is_err());
+            assert_eq!(numbers(&payloads).len(), 4);
         }
+    }
+
+    /// A graph made of another one has the same indexes as a new graph, and builds one again only if
+    /// the one before or the new one was not exact.
+    #[test]
+    fn indexes_follow_the_payloads() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        fn payload(random: &mut impl FnMut(usize) -> usize, odd: bool) -> Option<PayloadValue> {
+            let value = match random(if odd { 12 } else { 9 }) {
+                0 => return None,
+                1 => return Some(PayloadValue::NULL),
+                2 => ValueOwned::Null,
+                9 => ValueOwned::String("1".to_string()),
+                10 => ValueOwned::Bool(true),
+                _ => ValueOwned::I64(random(4) as i64),
+            };
+            let fields = vec![TupleFieldOwned {
+                name: "n".into(),
+                value,
+            }];
+            Some(PayloadValue(ValueOwned::Tuple(TupleOwned { fields })))
+        }
+        fn topology(nodes: usize, edges: usize) -> Arc<GraphTopology> {
+            let mut topology = TopologyBuilder::new();
+            (0..nodes).for_each(|i| assert!(topology.node(&i.to_string()).is_ok()));
+            for i in 0..edges {
+                let end = GNodeId::new((i % nodes) as u32);
+                let edge = topology.edge(&i.to_string(), end, end, EdgeDirection::Directed);
+                assert!(edge.is_ok());
+            }
+            topology.build().expect("a topology")
+        }
+        let read = SeedRead::Property(BindingsName::CaseInsensitive("N".into()));
+        let ask = |graph: &VmGraph| {
+            let reads = Cell::new(0);
+            let index = SeedIndexes::answer(graph, &read, false, |node| {
+                reads.set(reads.get() + 1);
+                graph
+                    .field(
+                        GElemRef::Node(node),
+                        &BindingsName::CaseSensitive("n".into()),
+                    )
+                    .seed(false)
+            });
+            (index.index(), reads.get() > 0)
+        };
+        let copied = |payload: &Option<ValueOwned>| payload.clone().map(PayloadValue);
+        let (mut kept, mut built) = (0, 0);
+        for round in 0..3000 {
+            let (nodes, edges) = (1 + random(8), random(4));
+            let odd = random(3) == 0;
+            let payloads = (0..nodes + edges)
+                .map(|_| payload(&mut random, odd))
+                .collect();
+            let old =
+                VmGraph::try_from_payloads(topology(nodes, edges), payloads).expect("a graph");
+            ask(&old);
+            let was_exact = ask(&old).0.is_some();
+            let held = (random(4) == 0).then(|| (Arc::clone(&old), ask(&old).0));
+
+            let mut edited = VmGraph::into_payloads(old);
+            // In any order, and some more than once
+            let new: Vec<_> = (0..random(4))
+                .map(|_| (random(nodes + edges), payload(&mut random, odd)))
+                .collect();
+            edited.try_replace(new).expect("in place");
+            let gone: Vec<_> = (0..nodes + edges).filter(|_| random(4) == 0).collect();
+            edited.try_remove(&gone).expect("in place");
+            let nodes = nodes - gone.iter().filter(|at| **at < nodes).count();
+            let mut added = Vec::new();
+            let mut ats: Vec<_> = (0..random(3)).map(|_| random(nodes + 1)).collect();
+            ats.sort_unstable();
+            // A graph with edges has a node
+            ats.push(nodes);
+            let mut new_nodes = 0;
+            for at in ats {
+                let group: Vec<_> = (0..1 + random(2))
+                    .map(|_| payload(&mut random, odd))
+                    .collect();
+                new_nodes += group.len();
+                added.push((at, group));
+            }
+            let edges = edited.payloads.len() - nodes;
+            let new_edges = random(3);
+            added.push((
+                nodes + random(edges + 1),
+                (0..new_edges).map(|_| payload(&mut random, odd)).collect(),
+            ));
+            let topology = topology(nodes + new_nodes, edges + new_edges);
+            let edited = edited
+                .try_extended(Arc::clone(&topology), added)
+                .expect("a graph");
+
+            let payloads = edited.payloads.iter().map(copied).collect();
+            let fresh = VmGraph::try_from_payloads(topology, payloads).expect("a graph");
+            ask(&fresh);
+            let (expected, _) = ask(&fresh);
+            let (index, was_built) = ask(&edited);
+            assert_eq!(index.is_some(), expected.is_some(), "round {round}");
+            let keys = (0..4)
+                .map(SeedKey::Int)
+                .chain([SeedKey::Str("1".to_string())]);
+            for key in keys {
+                let found = index.as_ref().map(|index| index.lookup(&key));
+                let right = expected.as_ref().map(|index| index.lookup(&key));
+                assert_eq!(found, right, "round {round}, {key:?}");
+            }
+            if !odd {
+                assert!(was_exact && !was_built, "round {round}");
+            }
+            match was_built {
+                true => built += 1,
+                false => kept += 1,
+            }
+            if let Some((held, before)) = held {
+                let ints = |index: &Option<Arc<SeedIndex>>| {
+                    let nodes = |i| Some(index.as_ref()?.lookup(&SeedKey::Int(i))?.to_vec());
+                    (0..4).map(nodes).collect::<Vec<_>>()
+                };
+                assert_eq!(ints(&ask(&held).0), ints(&before), "round {round}");
+                assert_eq!(
+                    held.payloads.len(),
+                    held.topology.node_count() + held.topology.edge_count()
+                );
+            }
+        }
+        assert!(kept > 2000 && built > 100, "{kept} kept, {built} built");
     }
 
     fn hash_of<T: Hash>(t: &T) -> u64 {

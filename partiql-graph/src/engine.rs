@@ -1,11 +1,9 @@
 use crate::kernel::Operable;
 use crate::plan::{BindSpec, GraphPlanConvert, NodeMatch, TripleStepMatch, ValueFilter};
-use crate::result::{GraphElement, PathPatternNodes};
+use crate::result::{GraphElement, Paths};
 use crate::string_graph::StringGraphTypes;
 use crate::types::GraphTypes;
-use indexmap::IndexSet;
 use partiql_value::BindingsName;
-use rustc_hash::FxBuildHasher;
 
 /// A graph 'engine'; exposes expansion and plan conversion to a target graph.
 pub trait GraphEngine<GT: GraphTypes>:
@@ -180,6 +178,14 @@ pub trait GraphExpand<GT: GraphTypes> {
         None
     }
 
+    /// The number of nodes that match `spec`, when `spec` has no WHERE and the graph can tell
+    /// without visiting a node. It charges nothing: a join asks before it chooses how to match a
+    /// path pattern, and the work of a query must not depend on a question. `None` when the graph
+    /// cannot tell.
+    fn known_node_count(&self, _spec: &NodeMatch<GT>) -> Option<usize> {
+        None
+    }
+
     /// The number of paths of `step` from every node, read from the counts the graph keeps of
     /// its edges by label, when only the label and the direction of the edge are tested: `head`
     /// and the right-hand node have no label, and nothing has a WHERE. It is the number of
@@ -265,8 +271,6 @@ pub trait GraphExpand<GT: GraphTypes> {
     }
 }
 
-type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
-
 pub trait GraphFilter<GT: GraphTypes> {
     /// Property `key` of `element`, as [`GraphHost::property`](crate::GraphHost::property)
     /// gives it. The default knows nothing, so each WHERE of a path is evaluated.
@@ -278,10 +282,10 @@ pub trait GraphFilter<GT: GraphTypes> {
         None
     }
 
-    /// Charges what evaluating a WHERE over `paths` whole paths costs in
+    /// Charges what evaluating `filter` over `paths` whole paths costs in
     /// [`Self::filter_path_nodes`]. An engine that gives [`Self::property`] and has a budget
     /// must charge here. The default charges nothing.
-    fn charge_where(&self, _paths: usize) -> Result<(), Stop> {
+    fn charge_where(&self, _filter: &ValueFilter, _paths: usize) -> Result<(), Stop> {
         Ok(())
     }
 
@@ -289,8 +293,8 @@ pub trait GraphFilter<GT: GraphTypes> {
         &self,
         binders: &[BindSpec<GT>],
         spec: &ValueFilter,
-        bindings: FxIndexSet<PathPatternNodes<GT>>,
-    ) -> FxIndexSet<PathPatternNodes<GT>>;
+        bindings: Paths<GT>,
+    ) -> Paths<GT>;
 
     /// Whether `spec` is true when each binder of `singles` binds its element and each binder
     /// of `groups` binds its list of elements.

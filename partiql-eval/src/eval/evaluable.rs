@@ -4,12 +4,12 @@ use crate::eval::expr::{
     attribute_name, json_array_elements, refuse_json, value_type_name, CountRows, EvalExpr,
     RowCount,
 };
-use crate::eval::{EvalContext, EvalPlan, NestedContext};
+use crate::eval::{EvalContext, EvalPlan, SubqueryContext};
 use itertools::Itertools;
 use partiql_json::{feature, JsonError};
 use partiql_value::Value::{Boolean, Missing, Null};
 use partiql_value::{
-    bag, list, tuple, Bag, List, NullSortedValue, Tuple, Value, ValueIntoIterator,
+    bag, list, tuple, Bag, BindingsName, List, NullSortedValue, Tuple, Value, ValueIntoIterator,
 };
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
@@ -21,7 +21,6 @@ use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::fmt::{Debug, Formatter};
 
-use crate::env::basic::MapBindings;
 use partiql_value::datum::{
     Datum, DatumCategory, DatumCategoryRef, DatumLower, DatumLowerResult, DatumTupleRef,
     RefTupleView,
@@ -1774,12 +1773,15 @@ impl Debug for EvalSink {
 #[derive(Debug)]
 pub(crate) struct EvalSubQueryExpr {
     pub(crate) plan: Rc<RefCell<EvalPlan>>,
+    /// The names that the subquery, or one inside it, reads from outside it. A run binds only these.
+    outer_names: Vec<BindingsName<'static>>,
 }
 
 impl EvalSubQueryExpr {
-    pub(crate) fn new(plan: EvalPlan) -> Self {
+    pub(crate) fn new(plan: EvalPlan, outer_names: Vec<BindingsName<'static>>) -> Self {
         EvalSubQueryExpr {
             plan: Rc::new(RefCell::new(plan)),
+            outer_names,
         }
     }
 }
@@ -1795,12 +1797,14 @@ impl EvalExpr for EvalSubQueryExpr {
         'a: 'o,
     {
         let value = {
-            let bindings = MapBindings::from(bindings);
-            let nested_ctx = NestedContext::new(bindings, ctx);
+            let nested_ctx = SubqueryContext {
+                vars: bindings.tuple_fields_named(&self.outer_names),
+                parent: ctx,
+            };
 
             let plan = RefCell::borrow(&self.plan);
 
-            let value = match plan.execute(&nested_ctx) {
+            match plan.execute(&nested_ctx) {
                 Ok(evaluated) => evaluated.result,
                 Err(err) => {
                     for e in err.errors {
@@ -1808,9 +1812,7 @@ impl EvalExpr for EvalSubQueryExpr {
                     }
                     Missing
                 }
-            };
-
-            value.clone()
+            }
         };
         Cow::Owned(value)
     }

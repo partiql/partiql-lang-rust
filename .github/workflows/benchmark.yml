@@ -36,9 +36,9 @@ jobs:
         # `shell: bash` runs the script with `-eo pipefail`, so a failed `cargo bench` fails this step (not only `tee`).
         shell: bash
         env:
-          # Each bench target is built with fat LTO and full debug info (see `[profile.bench]`), which takes a lot of
-          # memory per rustc. Each `partiql` bench links the whole workspace, so its link takes 4 to 6.5 GB. Four such
-          # links at once ran out of memory on the CodeBuild runner (8 vCPU, 15 GB), so cap it at 2 jobs.
+          # Each bench target is built with fat LTO (see `[profile.bench]`), and most of them link the whole workspace.
+          # The CodeBuild runner has 8 vCPU and 15 GB. On macOS such a build took up to 5 GB with line tables only, so
+          # two at once should fit. With full debug info one took 10 GB there, and two ran out of memory on the runner.
           CARGO_BUILD_JOBS: 2
           # The graph suite runs in the `graph` job below, in its own series.
           PARTIQL_SKIP_GRAPH_BENCH: 1
