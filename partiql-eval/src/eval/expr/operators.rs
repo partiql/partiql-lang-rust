@@ -795,7 +795,8 @@ impl BindEvalExpr for EvalFnCollToScalar {
                         return t.values().next().cloned().unwrap_or(Missing);
                     }
                 }
-                if STRICT {
+                // One error is enough to fail the query, however many rows it has
+                if STRICT && !ctx.has_errors() {
                     ctx.add_error(EvaluationError::IllegalState(
                         "a scalar subquery gives more than one row, or a row that is not one value"
                             .into(),

@@ -175,6 +175,9 @@ impl Lowerer<'_> {
     }
 
     /// Lowers a subquery that is an operand or an element. `SELECT VALUE` builds a collection, which stays one.
+    ///
+    /// TODO: compared with an array literal, as in `[7] = (SELECT v.n FROM t AS v)`, a SQL `SELECT` is the array of
+    /// its rows' values (spec section 9.1). It is a single value here.
     fn lower_query_expr(&mut self, query: &Query, cx: Cx<'_>) -> Result<ValueExpr> {
         let subquery = self.lower_subquery_in(query, cx)?;
         Ok(if is_sql_select(query) {
@@ -417,7 +420,8 @@ impl Lowerer<'_> {
         }
         // A key step on a NULL value is NULL, but a step on the literal NULL is MISSING, in both modes. The
         // conformance tests pin that: `(NULL).a IS MISSING` in permissive and in strict mode, and
-        // `(NULL)[0] IS MISSING` in permissive mode (primitives/path.ion).
+        // `(NULL)[0] IS MISSING` in permissive mode (primitives/path.ion). A step after it is a step on MISSING, an
+        // error in strict mode, as in partiql-lang-kotlin.
         if !steps.is_empty()
             && matches!(&root, ValueExpr::Lit(lit) if matches!(**lit, logical::Lit::Null))
         {

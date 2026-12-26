@@ -28,7 +28,11 @@ pub(crate) fn attribute_name(
     ctx: &dyn EvalContext,
 ) -> Option<String> {
     let key = match key.as_ref() {
-        Value::Variant(ion) => ion.lower().map(|held| Cow::Owned(held.into_owned())).ok()?,
+        Value::Variant(ion) => match ion.lower() {
+            Ok(held) => Cow::Owned(held.into_owned()),
+            // One that cannot be read is no string
+            Err(_) => key,
+        },
         _ => key,
     };
     if let Value::String(name) = key.as_ref() {

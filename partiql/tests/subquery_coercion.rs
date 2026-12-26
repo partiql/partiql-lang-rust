@@ -1,5 +1,5 @@
-use crate::common::eval_query;
-use crate::vm_runner::run_vm;
+use crate::common::{eval_query, TestError};
+use crate::vm_runner::{error_of_run, run_vm};
 use assert_matches::assert_matches;
 use partiql_eval::plan::EvaluationMode;
 use partiql_value::{bag, tuple, Value};
@@ -87,6 +87,16 @@ const NONE: &str = "(SELECT v.n FROM <<>> AS v)";
 const TWO: &str = "(SELECT v.n FROM <<{'n': 1}, {'n': 2}>> AS v)";
 const WIDE: &str = "(SELECT v.n, v.m FROM <<{'n': 7, 'm': 8}>> AS v)";
 
+/// The result of `query` on partiql-eval: `{:?}` of the value, or `error` if it fails as it runs.
+#[track_caller]
+fn printed(query: &str, mode: EvaluationMode) -> String {
+    match eval_query(query, mode) {
+        Ok(evaluated) => format!("{:?}", evaluated.result),
+        Err(TestError::Eval(_)) => "error".to_string(),
+        Err(err) => panic!("{query}: {err}"),
+    }
+}
+
 /// The result of `query` on both engines, which must be the same: `{:?}` of the value, as `==` does not tell
 /// NULL from MISSING, or `error`.
 #[track_caller]
@@ -95,9 +105,11 @@ fn run(query: &str, strict: bool) -> String {
         true => EvaluationMode::Strict,
         false => EvaluationMode::Permissive,
     };
-    let eval = eval_query(query, mode).map_or("error".to_string(), |v| format!("{:?}", v.result));
+    let eval = printed(query, mode);
     let vm = run_vm(&Value::Missing, strict, usize::MAX, query);
-    let vm = vm.result.map_or("error".to_string(), |v| format!("{v:?}"));
+    let vm = vm
+        .result
+        .map_or_else(|_| error_of_run(strict, query), |v| format!("{v:?}"));
     assert_eq!(
         eval, vm,
         "the engines disagree, strict: {strict}, `{query}`"
@@ -213,6 +225,35 @@ fn a_subquery_stays_a_collection_where_one_is_expected() {
     }
 }
 
+/// `ON`, and the value and the name of `PIVOT`. The results are those of partiql-lang-kotlin 1.9.0.
+#[test]
+fn a_subquery_is_a_scalar_in_on_and_pivot() {
+    let join = |kind: &str, matches: bool| {
+        format!(
+            "SELECT VALUE [x, y] FROM <<1>> AS x {kind} JOIN <<2>> AS y
+             ON (SELECT v.a FROM <<{{'a': {matches}}}>> AS v)"
+        )
+    };
+    for (query, expected) in [
+        (join("", true), "<<[1, 2]>>"),
+        (join("LEFT", false), "<<[1, NULL]>>"),
+    ] {
+        for strict in [false, true] {
+            assert_eq!(run(&query, strict), expected, "strict: {strict}, `{query}`");
+        }
+    }
+    // TODO: partiql-vm has no PIVOT.
+    let name = "(SELECT v.a FROM <<{'a': 'k'}>> AS v)";
+    for (query, expected) in [
+        (format!("PIVOT {ONE} AT 'k' FROM <<1>> AS u"), "{ 'k': 7 }"),
+        (format!("PIVOT 1 AT {name} FROM <<1>> AS u"), "{ 'k': 1 }"),
+    ] {
+        for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
+            assert_eq!(printed(&query, mode), expected, "`{query}`");
+        }
+    }
+}
+
 /// `SELECT VALUE` explicitly constructs a collection and is NOT coerced, even in a
 /// scalar-adjacent position — it remains a bag (here counted by CARDINALITY).
 #[test]
@@ -268,9 +309,7 @@ fn some_functions_take_a_collection() {
             (EvaluationMode::Permissive, permissive),
             (EvaluationMode::Strict, strict),
         ] {
-            let result = eval_query(query, mode);
-            let result = result.map_or("error".to_string(), |v| format!("{:?}", v.result));
-            assert_eq!(result, expected, "`{query}`");
+            assert_eq!(printed(query, mode), expected, "`{query}`");
         }
     }
 }

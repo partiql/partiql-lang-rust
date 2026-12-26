@@ -56,7 +56,7 @@ impl BindEvalExpr for EvalExtractFn {
                         _ => Missing,
                     };
                     // A field the value does not have, such as the year of a time
-                    if STRICT && part.is_missing() {
+                    if STRICT && part.is_missing() && !ctx.has_errors() {
                         ctx.add_error(EvaluationError::IllegalState(format!(
                             "EXTRACT of a field that a value of type `{}` does not have",
                             value_type_name(value)

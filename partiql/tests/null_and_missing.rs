@@ -10,7 +10,7 @@ use partiql_value::Value;
 mod common;
 mod vm_runner;
 use common::TestError;
-use vm_runner::run_vm;
+use vm_runner::{error_of_run, run_vm};
 
 /// Whether to run in strict mode.
 const BOTH: [bool; 2] = [false, true];
@@ -71,7 +71,7 @@ fn assert_engines(cases: &[Case<'_>]) {
         assert_values(&[true], &[(query, strict)]);
         for (is_strict, expected) in [(false, permissive), (true, strict)] {
             let vm = run_vm(&Value::Missing, is_strict, usize::MAX, query).result;
-            let vm = vm.map_or_else(|_| "error".to_string(), print);
+            let vm = vm.map_or_else(|_| error_of_run(is_strict, query), print);
             assert_eq!(vm, expected, "partiql-vm: {query}, strict {is_strict}");
         }
     }
@@ -297,6 +297,7 @@ fn a_step_on_the_literal_null_is_missing() {
         // The next step is on MISSING
         fails("(NULL).a.b"),
         fails("(NULL).a[0]"),
+        fails("(NULL)[0].a"),
     ]);
 }
 
