@@ -133,11 +133,23 @@ impl QueryIterator<'_> {
                     None => vm.ip = target as usize,
                 }
             }
-            Inst::RowJoinPass { join, target } => match self.row_join_pass(regs, join, target) {
-                Ok(true) => {}
-                Ok(false) => return Some(Ok(Exit::Yield)),
-                Err(e) => return Some(Err(e)),
-            },
+            Inst::RowJoinPass { join, target } => {
+                let state = &mut vm.row_joins[join as usize];
+                let gives_rows = state.running == Use::Fill;
+                if state.running == Use::Mark {
+                    if let Err(e) = self.row_join_mark(regs, join) {
+                        return Some(Err(e));
+                    }
+                } else {
+                    state.keep_row(&sites.row_joins[join as usize], regs, room);
+                }
+                if !gives_rows {
+                    if self.vm.row_joins[join as usize].full {
+                        return Some(Ok(Exit::Yield));
+                    }
+                    self.vm.ip = target as usize;
+                }
+            }
             Inst::RowJoinClean { join } => self.row_join_clean(regs, join),
             Inst::BatchReset { batch } => self.batch_reset(batch),
             Inst::BatchNext { batch, target } => match self.batch_next(regs, batch) {

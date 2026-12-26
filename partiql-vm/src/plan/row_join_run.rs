@@ -60,36 +60,20 @@ impl QueryIterator<'_> {
         regs[clean.slot as usize] = ValueRef::Bool(is_clean);
     }
 
-    /// `RowJoinPass`, in a loop that keeps the other side's rows: keep the one in `regs`, and jump to `next` if the
-    /// loop does nothing else. If it gives false, the row has no room, and the loop stops.
-    pub(super) fn row_join_pass(
+    /// `RowJoinPass`, in a run for the rows of a batch: keep the row in `regs` if one of them wants it.
+    pub(super) fn row_join_mark(
         &mut self,
         regs: &mut [ValueRef<'static>],
         join: u16,
-        next: u32,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let compiled = Arc::clone(&self.vm.compiled);
         let site = &compiled.program.joins.row_joins[join as usize];
-        let (j, room) = (join as usize, self.vm.join_share);
-        if self.vm.row_joins[j].running == Use::Mark {
-            let mark = self.vm.banks[1].mark();
-            let key = self.side_key(regs, site.other_key)?;
-            self.vm.row_joins[j].mark(site, regs, key, room, &self.vm.banks[1])?;
-            self.vm.banks[1].rewind(mark);
-        } else {
-            self.vm.row_joins[j].keep_row(site, regs, room);
-        }
-        let join = &mut self.vm.row_joins[j];
-        if join.running != Use::Fill {
-            self.vm.ip = next as usize;
-            return Ok(!join.full);
-        }
-        if join.full {
-            // The loop goes on for its own rows
-            join.running = Use::Rows;
-            join.forget_rows();
-        }
-        Ok(true)
+        let room = self.vm.join_share;
+        let mark = self.vm.banks[1].mark();
+        let key = self.side_key(regs, site.other_key)?;
+        self.vm.row_joins[join as usize].mark(site, regs, key, room, &self.vm.banks[1])?;
+        self.vm.banks[1].rewind(mark);
+        Ok(())
     }
 
     /// Put the rows that are kept in the table. A key that fails gives no table: the nested loop raises the error

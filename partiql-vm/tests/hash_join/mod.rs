@@ -597,7 +597,11 @@ fn a_join_that_stops_early_is_the_same() {
         let query = format!("SELECT VALUE [t.id, r.id] {from}");
         let read = |query: &str| {
             let before = ROWS_READ.get();
-            run(query, &tables, &Settings::new(MODES[0], LIMITS[0]));
+            run(
+                query,
+                &tables,
+                &Settings::new(MODES[0], DEFAULT_MAX_JOIN_MEMORY),
+            );
             // `run` runs it twice
             (ROWS_READ.get() - before) / 2
         };
@@ -632,6 +636,30 @@ fn a_join_that_stops_early_is_the_same() {
         ] {
             assert_same(&query, &tables);
         }
+    }
+}
+
+/// The rows that a join keeps count towards its memory limit, and so do their keys. Past it, the join reads the
+/// other side again, for a batch of rows.
+#[test]
+fn a_join_past_its_memory_reads_again() {
+    let rows = |n: usize| {
+        let rows: Vec<_> = (0..n).map(|id| format!("{{id: {id}, k: {id}}}")).collect();
+        format!("[{}]", rows.join(", "))
+    };
+    let (t, r) = (rows(8), rows(50));
+    let tables = [("t", &*t), ("r", &*r)];
+    let query = joined("SELECT VALUE [t.id, r.id] FROM t JOIN r ON <on>t.k = r.k<no>");
+    let read = |limit| {
+        let before = ROWS_READ.get();
+        run(&query, &tables, &Settings::new(MODES[0], limit));
+        ROWS_READ.get() - before
+    };
+    // Two nested loops, and then nothing, or two batches
+    let runs = 2;
+    assert_eq!(read(DEFAULT_MAX_JOIN_MEMORY), runs * (8 + 2 * 50));
+    for limit in [4_000, 32_000] {
+        assert_eq!(read(limit), runs * (8 + 4 * 50), "{limit}");
     }
 }
 

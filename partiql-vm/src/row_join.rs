@@ -190,6 +190,11 @@ impl RowJoin {
     pub(crate) fn keep_row(&mut self, site: &RowJoinSite, regs: &[ValueRef<'static>], room: usize) {
         self.read += 1;
         self.full = self.rows.len() >= MOST_NUMBERS || !self.rows.push(regs, &site.regs, room);
+        if self.full && self.running == Use::Fill {
+            // The loop goes on for its own rows
+            self.running = Use::Rows;
+            self.forget_rows();
+        }
     }
 
     /// Put row `row` of those kept in the table by its key `key`.
@@ -458,5 +463,48 @@ impl Lists {
             }
             None => (at, at),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_join_stops_keeping_rows_at_its_room() {
+        const ROOM: usize = 1 << 12;
+        let site = RowJoinSite {
+            entry: 0,
+            kept_key: SideKey {
+                entry: None,
+                reg: 0,
+            },
+            other_key: SideKey {
+                entry: None,
+                reg: 1,
+            },
+            regs: vec![1],
+            batch: 0,
+            nulls_go_on: false,
+            clean: None,
+            after: None,
+            later: vec![],
+        };
+        let regs = [ValueRef::Null, ValueRef::Str("a value of some length")];
+        let mut join = RowJoin {
+            running: Use::Fill,
+            ..RowJoin::default()
+        };
+        let mut kept = 0;
+        while !join.full {
+            assert!(join.used() <= ROOM);
+            kept = join.len();
+            join.keep_row(&site, &regs, ROOM);
+        }
+        assert!(kept > 10 && kept < MOST_NUMBERS, "{kept} rows");
+        assert!(
+            join.used() == 0 && join.running == Use::Rows,
+            "it lets the rows go"
+        );
     }
 }

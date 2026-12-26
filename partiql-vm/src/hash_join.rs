@@ -22,6 +22,7 @@ use crate::plan::copy_static;
 use crate::row_join::RowJoinSite;
 use crate::value::{GraphHandle, TupleField, TupleRef, ValueRef};
 use rustc_hash::FxHashMap;
+use std::collections::hash_map::Entry;
 use std::mem;
 
 /// What a kept key costs beside the bytes it points to: its value, its link and mark, its slot in the
@@ -434,18 +435,35 @@ pub(crate) struct KeyTable {
     hasher: EqgHasher,
     /// The last key added with each hash.
     last: FxHashMap<u64, u32>,
-    keys: Vec<Entry>,
+    keys: Vec<Kept>,
     /// The bytes the keys use.
     used: usize,
 }
 
 #[derive(Debug)]
-struct Entry {
+struct Kept {
     /// A value in the table's arena.
     key: ValueRef<'static>,
     /// The key added before it with the same hash.
     previous: Option<u32>,
     marked: bool,
+}
+
+/// The position of `key` among those with its hash, from the one at `next` on.
+fn find_from(
+    keys: &[Kept],
+    mut next: Option<u32>,
+    key: ValueRef<'_>,
+    scratch: &Arena,
+) -> Result<Option<u32>> {
+    while let Some(at) = next {
+        let kept = &keys[at as usize];
+        if let ValueRef::Bool(true) = compare::eq(kept.key, key, scratch)? {
+            return Ok(Some(at));
+        }
+        next = kept.previous;
+    }
+    Ok(None)
 }
 
 impl KeyTable {
@@ -468,8 +486,12 @@ impl KeyTable {
         room: usize,
         scratch: &Arena,
     ) -> Result<Option<u32>> {
-        let hash = self.hasher.hash(&key);
-        if let Some(at) = self.find_hashed(hash, key, scratch)? {
+        let last = self.last.entry(self.hasher.hash(&key));
+        let previous = match &last {
+            Entry::Occupied(last) => Some(*last.get()),
+            Entry::Vacant(_) => None,
+        };
+        if let Some(at) = find_from(&self.keys, previous, key, scratch)? {
             return Ok(Some(at));
         }
         let used = self.used.saturating_add(KEY_COST + pointed_size(&key));
@@ -480,9 +502,10 @@ impl KeyTable {
             return Ok(None);
         }
         self.used = used;
-        self.keys.push(Entry {
+        last.insert_entry(at);
+        self.keys.push(Kept {
             key: copy_static(key, &self.arena),
-            previous: self.last.insert(hash, at),
+            previous,
             marked: false,
         });
         Ok(Some(at))
@@ -490,19 +513,8 @@ impl KeyTable {
 
     /// The position of `key`.
     pub(crate) fn find(&self, key: ValueRef<'_>, scratch: &Arena) -> Result<Option<u32>> {
-        self.find_hashed(self.hasher.hash(&key), key, scratch)
-    }
-
-    fn find_hashed(&self, hash: u64, key: ValueRef<'_>, scratch: &Arena) -> Result<Option<u32>> {
-        let mut next = self.last.get(&hash).copied();
-        while let Some(at) = next {
-            let entry = &self.keys[at as usize];
-            if let ValueRef::Bool(true) = compare::eq(entry.key, key, scratch)? {
-                return Ok(Some(at));
-            }
-            next = entry.previous;
-        }
-        Ok(None)
+        let last = self.last.get(&self.hasher.hash(&key)).copied();
+        find_from(&self.keys, last, key, scratch)
     }
 
     fn mark(&mut self, key: ValueRef<'_>, scratch: &Arena) -> Result<()> {
