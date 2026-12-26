@@ -1306,6 +1306,48 @@ fn null_and_missing_in_a_collection_are_one_value() {
     }
 }
 
+/// A path or a larger expression that is a GROUP BY key reads the key, in every clause after GROUP BY and as a part of
+/// an expression. The values are those of PartiQL Kotlin 1.9.0, but for the last query.
+#[test]
+fn a_group_by_key_is_read_in_every_clause() {
+    let both = [EvaluationMode::Permissive, EvaluationMode::Strict];
+    let run = |query: &str, mode| {
+        let mut runs = try_eval_vm_mode(query, &[], &[None], mode);
+        runs.pop().expect("one run").map(|v| format!("{v:?}"))
+    };
+    for (select, keys, expected) in [
+        ("SELECT VALUE v.k", "v.k", "<<NULL, 1>>"),
+        ("SELECT VALUE v.k + 1", "v.k + 1", "<<NULL, 2>>"),
+        ("SELECT VALUE v.k + 1 + 1", "v.k + 1", "<<NULL, 3>>"),
+        ("SELECT VALUE v.k + v.j", "v.k, v.j", "<<NULL, 6>>"),
+        ("SELECT VALUE COUNT(*)", "v.k HAVING v.k = 1", "<<1>>"),
+        ("SELECT VALUE COUNT(*)", "v.k HAVING v.k IS MISSING", "<<>>"),
+        ("SELECT VALUE v.k", "v.k ORDER BY v.k", "[1, NULL]"),
+        (
+            "SELECT VALUE v.k",
+            "v.k AS x ORDER BY v.k DESC",
+            "[NULL, 1]",
+        ),
+        // PartiQL Kotlin finds no such group
+        ("SELECT VALUE x", "v.k AS x HAVING v.k = 1", "<<1>>"),
+    ] {
+        let query = format!(
+            "{select} FROM <<{{'k': NULL, 'j': 5}}, {{'k': 1, 'j': 5}}>> AS v GROUP BY {keys}"
+        );
+        for mode in both {
+            let strict = matches!(mode, EvaluationMode::Strict);
+            let value = run(&query, mode).expect("a result");
+            assert_eq!(value, expected, "{query}, strict {strict}");
+        }
+    }
+    // The key `v.k` is NULL where `v` has no `k`, and the second key reads the first
+    let query =
+        "SELECT VALUE v.k IS MISSING FROM <<{'k': 1}, {}>> AS v GROUP BY v.k, v.k IS MISSING";
+    let value = run(query, EvaluationMode::Permissive).expect("a result");
+    assert_eq!(value, "<<false, false>>");
+    assert!(run(query, EvaluationMode::Strict).is_err());
+}
+
 /// In strict mode, an operand of OUTER UNION, INTERSECT or EXCEPT that is no collection
 /// (NULL and MISSING too) is an error (permissive mode makes it a bag: RFC-0007).
 #[test]

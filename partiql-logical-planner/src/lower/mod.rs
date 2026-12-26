@@ -8,6 +8,8 @@
 mod cast;
 mod datetime;
 mod expr;
+mod group_alias;
+mod group_keys;
 mod json;
 mod literal;
 mod names;
@@ -37,8 +39,11 @@ use partiql_value::BindingsName;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::hash_map::Entry;
+use std::rc::Rc;
 
 use crate::builtins::{FnSymTab, FN_SYM_TAB};
+use group_keys::{key_ref, GroupKeys, Read};
 use names::NumberedNames;
 use scope::{BindingKind, Clause, Cx, Scope};
 
@@ -112,6 +117,12 @@ pub(crate) struct Lowerer<'a> {
     tables: RefCell<Vec<BindingsName<'static>>>,
     /// The expression nodes that ORDER BY keys have copied so far ([`MAX_COPIED_NODES`]).
     copied: Cell<usize>,
+    /// What the names being lowered are, during [`Self::recorded`].
+    reads: RefCell<Option<Vec<Read>>>,
+    /// Whether a SELECT item is lowered only to see what it reads ([`Self::needs_alias`]).
+    trial: bool,
+    /// The tables that a FROM reads and the catalog does not have.
+    unknown_tables: RefCell<Vec<BindingsName<'static>>>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -133,6 +144,9 @@ impl<'a> Lowerer<'a> {
             position: Position::Query,
             tables: RefCell::default(),
             copied: Cell::default(),
+            reads: RefCell::default(),
+            trial: false,
+            unknown_tables: RefCell::default(),
         }
     }
 
@@ -448,12 +462,11 @@ impl<'a> Lowerer<'a> {
         let pre_group = scope.prefix(scope.len());
         self.lower_group_and_having(select, scope, &pre_group, clauses)?;
 
+        let items = clauses.group_by.as_ref().map_or(&[][..], |g| &g.items);
+        let cx = Cx::new(scope, Clause::Select).aggregates_over(&pre_group);
         let projection =
-            self.lower_projection(&select.project.node, scope, &pre_group, project_all_mode)?;
+            self.lower_projection(&select.project.node, items, cx, project_all_mode)?;
         let projection = clauses.projection.insert(projection);
-        if let Some(group_by) = &clauses.group_by {
-            group_by.substitute_keys(projection);
-        }
 
         if let Some(order_by) = order_by {
             let select_aliases = match &*projection {
@@ -470,6 +483,15 @@ impl<'a> Lowerer<'a> {
             let cx = Cx::new(scope, Clause::Limit);
             clauses.limit_offset = Some(self.lower_limit_offset(limit_offset, cx)?);
         }
+        if let (Some(group_by), Some(keys)) = (&mut clauses.group_by, scope.keys.take()) {
+            let is_star = matches!(select.project.node.kind, ProjectionKind::ProjectStar);
+            if is_star && keys.has_second_names() {
+                return Err(nyi(
+                    "SELECT * where a subquery reads a GROUP BY key and binds its name",
+                ));
+            }
+            group_by.keys = keys;
+        }
         Ok(())
     }
 
@@ -481,7 +503,7 @@ impl<'a> Lowerer<'a> {
         clauses: &mut SelectClauses,
     ) -> Result<()> {
         if let Some(group_by) = &select.group_by {
-            clauses.group_by = Some(self.lower_group_by(&group_by.node, scope)?);
+            clauses.group_by = Some(self.lower_group_by(&group_by.node, select, scope)?);
         }
 
         if let Some(having) = &select.having {
@@ -698,57 +720,115 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Lowers the GROUP BY keys and binds them (and `GROUP AS`) into `scope`. The operator is
-    /// built by [`GroupKeys::into_op`] once all aggregates are known.
+    /// built by [`GroupBy::into_op`] once all aggregates are known.
     fn lower_group_by(
         &mut self,
         group_by: &GroupByExpr,
+        select: &Select,
         scope: &mut Scope<'_>,
-    ) -> Result<GroupKeys> {
+    ) -> Result<GroupBy> {
         let strategy = match group_by.strategy {
             None | Some(GroupingStrategy::GroupFull) => logical::GroupingStrategy::GroupFull,
             Some(GroupingStrategy::GroupPartial) => logical::GroupingStrategy::GroupPartial,
             Some(_) => return Err(nyi("Unsupported grouping strategy")),
         };
 
-        // Keys see the FROM names but not each other.
-        let mut keys = vec![];
-        for key in &group_by.keys {
-            let key = &key.node;
-            let expr = self.lower_expr(&key.expr, Cx::new(scope, Clause::GroupBy))?;
-            let alias = key.as_alias.clone().or_else(|| infer_alias(&key.expr));
-            keys.push((alias, expr));
-        }
-
-        let mut group_keys = GroupKeys {
-            strategy,
-            keys: vec![],
-            group_as_alias: group_by.group_as_alias.as_ref().map(|a| a.value.clone()),
-        };
-        for (alias, expr) in keys {
-            let (alias, generated) = match alias {
-                Some(alias) => (alias, false),
-                None => (self.fresh_name(BindingKind::GroupKey), true),
+        // Keys see the FROM names but not each other. A key is a single value (spec section 9.1).
+        let pre_group = scope.prefix(scope.len());
+        let key_cx = Cx::new(&pre_group, Clause::GroupBy).coerce(true);
+        let keys: Vec<_> = group_by.keys.iter().map(|key| &key.node).collect();
+        let mut columns = vec![];
+        let mut names = vec![];
+        let mut named = vec![];
+        for key in &keys {
+            let item = self.named_item(select, key, &key_cx)?;
+            let expr = match item {
+                Some(item) if item.same_column => item.expr,
+                _ => &key.expr,
             };
-            group_keys.keys.push((alias.value.clone(), expr));
-            scope.bind(alias, generated, BindingKind::GroupKey);
+            // A key that is an alias may be no column, so its error can wait
+            columns.push(self.recorded(|this| this.lower_expr(expr, key_cx)));
+            named.push(item);
+            let name = key.as_alias.clone().or_else(|| infer_alias(&key.expr));
+            let generated = name.is_none();
+            let name = name.unwrap_or_else(|| self.fresh_name(BindingKind::GroupKey));
+            scope.bind(name.clone(), generated, BindingKind::GroupKey);
+            names.push(name.value);
         }
         if let Some(group_as) = &group_by.group_as_alias {
             scope.bind(group_as.clone(), false, BindingKind::GroupAs);
         }
-        Ok(group_keys)
+
+        // The scope after GROUP BY if no key is an alias
+        let mut group_keys = GroupKeys::default();
+        for ((column, reads), name) in columns.iter().zip(&names) {
+            if let Ok(column) = column {
+                group_keys.push(name.clone(), column.clone(), reads.clone());
+            }
+        }
+        scope.keys = Some(Rc::new(group_keys));
+        let mut trials = FxHashMap::default();
+        for (key, item) in keys.iter().zip(&named) {
+            let Some(item) = item else {
+                continue;
+            };
+            if let Entry::Vacant(trial) = trials.entry(item.index) {
+                trial.insert(self.needs_alias(select, key, item, &pre_group, scope)?);
+            }
+        }
+        // Once one alias is needed, the query is not SQL, so every key that names an item is an alias
+        let use_aliases = trials
+            .values()
+            .any(|trial| trial.needs_alias && !trial.has_aggregate);
+
+        let mut group_keys = GroupKeys::default();
+        let mut items: Vec<(usize, String)> = vec![];
+        for (((column, reads), name), item) in columns.into_iter().zip(names).zip(named) {
+            let item = item.filter(|item| use_aliases && !trials[&item.index].has_aggregate);
+            let Some(item) = item else {
+                self.add_reads(reads.iter().cloned());
+                group_keys.push(name, column?, reads);
+                continue;
+            };
+            // `GROUP BY x, x` groups by one key
+            if items.iter().any(|(index, _)| *index == item.index) {
+                continue;
+            }
+            items.push((item.index, name.clone()));
+            if !self.trial {
+                let (key, reads) = self.recorded(|this| this.lower_expr(item.expr, key_cx));
+                self.add_reads(reads.iter().cloned());
+                group_keys.push(name, key?, reads);
+            }
+        }
+        if self.trial {
+            // What the items read is known, so they need no second lowering
+            for (index, trial) in trials {
+                self.add_reads(trial.reads);
+                if items.iter().all(|(known, _)| *known != index) {
+                    items.push((index, String::new()));
+                }
+            }
+        }
+        scope.keys = Some(Rc::new(group_keys));
+        Ok(GroupBy {
+            strategy,
+            keys: Rc::default(),
+            items,
+            group_as_alias: group_by.group_as_alias.as_ref().map(|a| a.value.clone()),
+        })
     }
 
     fn lower_projection(
         &mut self,
         projection: &Projection,
-        scope: &Scope<'_>,
-        pre_group: &Scope<'_>,
+        grouped: &[(usize, String)],
+        cx: Cx<'_>,
         project_all_mode: ProjectAllMode,
     ) -> Result<BindingsOp> {
-        let cx = Cx::new(scope, Clause::Select).aggregates_over(pre_group);
         let op = match &projection.kind {
             ProjectionKind::ProjectStar => BindingsOp::ProjectAll(project_all_mode),
-            ProjectionKind::ProjectList(items) => self.lower_project_list(items, cx)?,
+            ProjectionKind::ProjectList(items) => self.lower_project_list(items, grouped, cx)?,
             ProjectionKind::ProjectPivot(pivot) => BindingsOp::Pivot(logical::Pivot {
                 key: self.lower_expr(&pivot.key, cx)?,
                 value: self.lower_expr(&pivot.value, cx)?,
@@ -761,18 +841,24 @@ impl<'a> Lowerer<'a> {
         Ok(op)
     }
 
+    /// `grouped` has the items that a GROUP BY key names ([`GroupBy::items`]), each with the name of
+    /// its key: such an item reads the key.
     fn lower_project_list(
         &mut self,
         items: &[ast::AstNode<ProjectItem>],
+        grouped: &[(usize, String)],
         cx: Cx<'_>,
     ) -> Result<BindingsOp> {
         let mut exprs = Vec::with_capacity(items.len());
         let mut unnamed = 0;
-        for item in items {
+        for (i, item) in items.iter().enumerate() {
             let ProjectItem::ProjectExpr(item) = &item.node else {
                 return Err(nyi("SELECT <expr>.*"));
             };
-            let expr = self.lower_select_item(&item.expr, cx.coerce(true))?;
+            let expr = match grouped.iter().find(|(grouped, _)| *grouped == i) {
+                Some((_, key)) => key_ref(key),
+                None => self.lower_select_item(&item.expr, cx.coerce(true))?,
+            };
             let alias = item
                 .as_alias
                 .clone()
@@ -912,7 +998,7 @@ impl<'a> Lowerer<'a> {
 struct SelectClauses {
     /// The operators of FROM and WHERE, already in the plan, in evaluation order.
     ops: Vec<OpId>,
-    group_by: Option<GroupKeys>,
+    group_by: Option<GroupBy>,
     having: Option<ValueExpr>,
     projection: Option<BindingsOp>,
     order_by: Option<BindingsOp>,
@@ -920,36 +1006,20 @@ struct SelectClauses {
 }
 
 /// A lowered GROUP BY, waiting for the query's aggregates.
-struct GroupKeys {
+struct GroupBy {
     strategy: logical::GroupingStrategy,
-    /// `(alias, key expression)`
-    keys: Vec<(String, ValueExpr)>,
+    /// Set after the last clause that reads them in its [`Scope`].
+    keys: Rc<GroupKeys>,
+    /// The SELECT items that a key names, by index, each with the name of that key.
+    items: Vec<(usize, String)>,
     group_as_alias: Option<String>,
 }
 
-impl GroupKeys {
-    /// Replaces each SELECT-list expression that is a GROUP BY key by a reference to that
-    /// key (spec section 11.2.1, "Direct Use of Grouping Expressions"): in
-    /// `SELECT t.a + 1 AS a FROM t GROUP BY t.a + 1 AS k`, the projection becomes `k AS a`.
-    /// SELECT VALUE, HAVING and ORDER BY expressions are not rewritten.
-    fn substitute_keys(&self, projection: &mut BindingsOp) {
-        let BindingsOp::Project(project) = projection else {
-            return;
-        };
-        for (_, expr) in project.exprs.iter_mut() {
-            if let Some((alias, _)) = self.keys.iter().find(|(_, key)| key == expr) {
-                *expr = ValueExpr::VarRef(
-                    BindingsName::CaseSensitive(Cow::Owned(alias.clone())),
-                    VarRefType::Local,
-                );
-            }
-        }
-    }
-
+impl GroupBy {
     fn into_op(self, aggregate_exprs: Vec<AggregateExpression>) -> BindingsOp {
         BindingsOp::GroupBy(logical::GroupBy {
             strategy: self.strategy,
-            exprs: self.keys.into_iter().collect(),
+            exprs: Rc::unwrap_or_clone(self.keys).into_exprs().collect(),
             aggregate_exprs,
             group_as_alias: self.group_as_alias,
         })

@@ -239,7 +239,7 @@ impl FindWhole {
         self.natural
             || match variable {
                 Some(variable) => self.names.contains(&variable.value.to_lowercase()),
-                // The second run gives it another name
+                // Without a name of the user, it has a generated one, which the second run gives anew
                 None => self.numbered,
             }
     }

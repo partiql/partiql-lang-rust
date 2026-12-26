@@ -587,7 +587,7 @@ pub const ROW_POSITION: &str = "$__row";
 
 /// Represents a `PartiQL` value expression. Evaluation of a [`ValueExpr`] leads to a `PartiQL` value as
 /// specified by [PartiQL Specification 2019](https://partiql.org/assets/PartiQL-Specification.pdf).
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub enum ValueExpr {
@@ -747,6 +747,53 @@ impl Clone for ValueExpr {
             ValueExpr::GraphElementCall(a) => ValueExpr::GraphElementCall(a.clone()),
             ValueExpr::GraphGroup(a) => ValueExpr::GraphGroup(a.clone()),
             ValueExpr::Json(a) => ValueExpr::Json(a.clone()),
+        }
+    }
+}
+
+/// As derived, but a long chain of operators takes no more stack than a short one.
+impl PartialEq for ValueExpr {
+    fn eq(&self, other: &Self) -> bool {
+        let (mut this, mut other) = (self, other);
+        while let (ValueExpr::BinaryExpr(op, left, right), ValueExpr::BinaryExpr(o, l, r)) =
+            (this, other)
+        {
+            if op != o || right != r {
+                return false;
+            }
+            (this, other) = (left, l);
+        }
+        match this {
+            // `other` is none
+            ValueExpr::BinaryExpr(..) => false,
+            ValueExpr::UnExpr(a, b) => matches!(other, ValueExpr::UnExpr(c, d) if a == c && b == d),
+            ValueExpr::Path(a, b) => matches!(other, ValueExpr::Path(c, d) if a == c && b == d),
+            ValueExpr::VarRef(a, b) => matches!(other, ValueExpr::VarRef(c, d) if a == c && b == d),
+            ValueExpr::Lit(a) => matches!(other, ValueExpr::Lit(b) if a == b),
+            ValueExpr::DynamicLookup(a) => matches!(other, ValueExpr::DynamicLookup(b) if a == b),
+            ValueExpr::DBRef(a) => matches!(other, ValueExpr::DBRef(b) if a == b),
+            ValueExpr::TupleExpr(a) => matches!(other, ValueExpr::TupleExpr(b) if a == b),
+            ValueExpr::ListExpr(a) => matches!(other, ValueExpr::ListExpr(b) if a == b),
+            ValueExpr::BagExpr(a) => matches!(other, ValueExpr::BagExpr(b) if a == b),
+            ValueExpr::BetweenExpr(a) => matches!(other, ValueExpr::BetweenExpr(b) if a == b),
+            ValueExpr::OverlapsExpr(a) => matches!(other, ValueExpr::OverlapsExpr(b) if a == b),
+            ValueExpr::PatternMatchExpr(a) => {
+                matches!(other, ValueExpr::PatternMatchExpr(b) if a == b)
+            }
+            ValueExpr::SubQueryExpr(a) => matches!(other, ValueExpr::SubQueryExpr(b) if a == b),
+            ValueExpr::SimpleCase(a) => matches!(other, ValueExpr::SimpleCase(b) if a == b),
+            ValueExpr::SearchedCase(a) => matches!(other, ValueExpr::SearchedCase(b) if a == b),
+            ValueExpr::IsTypeExpr(a) => matches!(other, ValueExpr::IsTypeExpr(b) if a == b),
+            ValueExpr::CastExpr(a) => matches!(other, ValueExpr::CastExpr(b) if a == b),
+            ValueExpr::NullIfExpr(a) => matches!(other, ValueExpr::NullIfExpr(b) if a == b),
+            ValueExpr::CoalesceExpr(a) => matches!(other, ValueExpr::CoalesceExpr(b) if a == b),
+            ValueExpr::Call(a) => matches!(other, ValueExpr::Call(b) if a == b),
+            ValueExpr::GraphMatch(a) => matches!(other, ValueExpr::GraphMatch(b) if a == b),
+            ValueExpr::GraphElementCall(a) => {
+                matches!(other, ValueExpr::GraphElementCall(b) if a == b)
+            }
+            ValueExpr::GraphGroup(a) => matches!(other, ValueExpr::GraphGroup(b) if a == b),
+            ValueExpr::Json(a) => matches!(other, ValueExpr::Json(b) if a == b),
         }
     }
 }
@@ -1343,6 +1390,8 @@ pub enum CallName {
     Abs,
     Mod,
     Cardinality,
+    /// The value of a scalar subquery: the one attribute of its one row, NULL without rows, and MISSING
+    /// otherwise, in permissive mode. Strict mode has no error for it yet.
     CollToScalar,
     /// `row IN rows`, where `rows` is a SQL `SELECT` of several columns or of `*`. Each of its
     /// rows is a list or a tuple of the columns' values, which are compared one by one with those
