@@ -1769,13 +1769,7 @@ impl Program {
                     coll,
                     ValueRef::List(_) | ValueRef::Bag(_) | ValueRef::Null | ValueRef::Missing
                 ) {
-                    if *strict {
-                        return Err(EngineError::TypeError(format!(
-                            "IN expects a collection, found {}",
-                            compare::type_name(&coll)
-                        )));
-                    }
-                    regs[*dst as usize] = ValueRef::Missing;
+                    regs[*dst as usize] = in_no_collection(coll, *strict)?;
                 // A NULL or MISSING value has nothing to be compared with in an empty collection, so
                 // `IN` is false, as `= ANY` over no rows is (SQL:2023 part 2, 8.9 GR 2)
                 } else if matches!(val, ValueRef::Null | ValueRef::Missing) {
@@ -3949,9 +3943,25 @@ fn undefined_on_json<'a>(operator: &'static str, strict: bool) -> Result<ValueRe
     }
 }
 
+/// `x IN coll` where `coll` is no collection: MISSING, or an error in strict mode.
+///
+/// Not inlined, for the reason `concat_not_strings` gives.
+#[inline(never)]
+fn in_no_collection<'a>(coll: ValueRef<'_>, strict: bool) -> Result<ValueRef<'a>> {
+    match strict {
+        true => Err(EngineError::TypeError(format!(
+            "IN expects a collection, found {}",
+            compare::type_name(&coll)
+        ))),
+        false => Ok(ValueRef::Missing),
+    }
+}
+
 /// `a || b` where one is no string. A value that is neither a string, NULL nor MISSING is a type
 /// mismatch, whatever the other is: MISSING, or an error in strict mode. Otherwise MISSING wins over
 /// NULL (spec section 7.1).
+///
+/// Not inlined, as few rows need it, and the instruction loop is slower the bigger its body is.
 #[inline(never)]
 fn concat_not_strings<'a>(a: ValueRef<'_>, b: ValueRef<'_>, strict: bool) -> Result<ValueRef<'a>> {
     if matches!(a, ValueRef::Json(_)) || matches!(b, ValueRef::Json(_)) {
