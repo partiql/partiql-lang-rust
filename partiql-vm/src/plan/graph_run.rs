@@ -66,7 +66,7 @@ enum FrameGraph {
 /// What a declared variable binds, as `partiql-eval`'s match bindings have it.
 #[derive(Clone, Debug)]
 enum FrameVar {
-    /// Declared, but not bound here (an element WHERE sees only its own element).
+    /// Declared, but not bound here.
     Unbound,
     One(ElemKey),
     /// A variable under a quantifier, seen from outside it: its elements in path order.
@@ -255,7 +255,7 @@ impl QueryIterator<'_> {
                 let mut add = |named: &[(&str, GraphElement<'_, StoreTypes<S>>)],
                                groups: &[(&str, Vec<GraphElement<'_, StoreTypes<S>>>)],
                                lengths: &[Option<usize>],
-                               paths: &[Option<&PathPatternNodes<StoreTypes<S>>>],
+                               paths: &[Option<PathPatternNodes<'_, StoreTypes<S>>>],
                                matches: Option<(&str, i64)>| {
                     if host.failed.get() {
                         return;
@@ -718,7 +718,7 @@ impl Cx<'_, '_> {
         named: &[(&str, GraphElement<'_, StoreTypes<S>>)],
         groups: &[(&str, Vec<GraphElement<'_, StoreTypes<S>>>)],
         lengths: &[Option<usize>],
-        paths: &[Option<&PathPatternNodes<StoreTypes<S>>>],
+        paths: &[Option<PathPatternNodes<'_, StoreTypes<S>>>],
         matches: Option<(&str, i64)>,
     ) -> Result<ValueRef<'static>> {
         let groups: Vec<(&str, Vec<ElemKey>)> = groups
@@ -937,10 +937,6 @@ impl VmHost<'_, '_, '_> {
 }
 
 impl GraphHost for VmHost<'_, '_, '_> {
-    fn declared_variables(&self) -> usize {
-        self.code.declared.len()
-    }
-
     fn max_graph_bindings(&self) -> usize {
         self.work.limit()
     }

@@ -6,8 +6,8 @@
 //! WHERE clause itself, through [`WhereLowering`], and the plan names them by [`FilterId`].
 
 use crate::kernel::{CmpOp, Comparison, GroupProof, Kernel, Needs, Operand, Scalar};
-use crate::plan::{self as physical, FilterId, ValueFilter};
-use crate::reach::names as names_variable;
+use crate::plan::{self as physical, FilterId, ValueFilter, Where};
+use crate::reach::{names as names_variable, variables_read};
 use crate::seed::{SeedKey, SeedRead};
 use crate::store_read::StoreReads;
 use crate::string_graph::StringGraphTypes;
@@ -63,7 +63,14 @@ pub fn lower_pattern(
     wheres: &mut impl WhereLowering,
 ) -> Result<physical::PathPatternMatch<StringGraphTypes>, LowerError> {
     check_groups(pattern)?;
-    Lowering { wheres }.path_pattern_match(pattern)
+    let mut variables = vec![];
+    for binder in pattern.binders() {
+        let name = binder.0.as_str();
+        if !binder.is_anon() && !variables.contains(&name) {
+            variables.push(name);
+        }
+    }
+    Lowering { wheres, variables }.path_pattern_match(pattern)
 }
 
 fn invalid_path(what: &str) -> LowerError {
@@ -127,11 +134,13 @@ fn nyi(what: &str) -> LowerError {
     LowerError::NotYetImplemented(what.to_string())
 }
 
-struct Lowering<'w, W> {
+struct Lowering<'w, 'p, W> {
     wheres: &'w mut W,
+    /// The element variables of the pattern.
+    variables: Vec<&'p str>,
 }
 
-impl<W: WhereLowering> Lowering<'_, W> {
+impl<W: WhereLowering> Lowering<'_, '_, W> {
     fn path_group(
         &mut self,
         group: &logical::graph::PathGroup,
@@ -174,6 +183,7 @@ impl<W: WhereLowering> Lowering<'_, W> {
             mode: path_mode(&group.mode)?,
             filter: self.value_filter(&group.filter, WhereSite::Other)?,
             quantifier: group.quantifier.map(|q| (q.lower, q.upper)),
+            outside: group.outside.iter().map(bind_spec).collect(),
         })
     }
 
@@ -185,7 +195,8 @@ impl<W: WhereLowering> Lowering<'_, W> {
         Ok(match pattern {
             logical::graph::ValueFilter::Always => ValueFilter::Always,
             logical::graph::ValueFilter::Filter(exprs) => {
-                ValueFilter::Filter(self.wheres.lower_where(exprs, site)?)
+                let read = variables_read(exprs, &self.variables);
+                ValueFilter::Filter(Where::new(self.wheres.lower_where(exprs, site)?, read))
             }
             _ => return Err(nyi("graph value filter")),
         })
@@ -287,17 +298,23 @@ impl<W: WhereLowering> Lowering<'_, W> {
                     let filter = self.value_filter(&series.filter, WhereSite::Other);
                     // A WHERE that only compares properties also keeps its comparisons, which
                     // the evaluator can test before the path is whole.
-                    let filter = filter.map(|filter| match (&series.filter, &filter) {
-                        (logical::graph::ValueFilter::Filter(exprs), ValueFilter::Filter(ids)) => {
-                            match (exprs.as_slice(), &**ids) {
-                                ([expr], [id]) => match comparisons(expr) {
-                                    Some(all) => ValueFilter::Compare(*id, all.into_boxed_slice()),
-                                    None => filter,
-                                },
-                                _ => filter,
+                    let filter = filter.map(|filter| match (&series.filter, filter) {
+                        (
+                            logical::graph::ValueFilter::Filter(exprs),
+                            ValueFilter::Filter(condition),
+                        ) => {
+                            let all = match (exprs.as_slice(), &*condition.exprs) {
+                                ([expr], [_]) => comparisons(expr),
+                                _ => None,
+                            };
+                            match all {
+                                Some(all) => {
+                                    ValueFilter::Compare(condition, all.into_boxed_slice())
+                                }
+                                None => ValueFilter::Filter(condition),
                             }
                         }
-                        _ => filter,
+                        (_, filter) => filter,
                     });
                     matches.push(physical::PathPatternMatch::Concat(
                         triples?,

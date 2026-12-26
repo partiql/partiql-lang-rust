@@ -32,8 +32,8 @@ use partiql_common::node::NodeId;
 use partiql_json::feature;
 use partiql_logical as logical;
 use partiql_logical::{
-    AggregateExpression, BindingsOp, LogicalPlan, OpId, PathComponent, ProjectAllMode,
-    SortSpecOrder, ValueExpr, VarRefType,
+    AggregateExpression, BindingsOp, GraphMatchOutput, LogicalPlan, OpId, PathComponent,
+    ProjectAllMode, SortSpecOrder, ValueExpr, VarRefType,
 };
 use partiql_value::BindingsName;
 use rustc_hash::FxHashMap;
@@ -104,11 +104,11 @@ pub(crate) struct Lowerer<'a> {
     errors: Vec<AstTransformError>,
     /// For each `VarRef` that references an element variable of a `GRAPH_TABLE`, the variable's
     /// name as declared and its position among the pattern's variables.
-    graph_element_vars: FxHashMap<NodeId, (String, usize)>,
+    graph_element_vars: FxHashMap<NodeId, (SymbolPrimitive, usize)>,
     /// For each `VarRef` that references a path variable of a `GRAPH_TABLE`, the variable's
     /// name as declared and its position among the match's variables, after the element
     /// variables.
-    graph_path_vars: FxHashMap<NodeId, (String, usize)>,
+    graph_path_vars: FxHashMap<NodeId, (SymbolPrimitive, usize)>,
     /// The aggregates over group variables of graph matches, by the id of their `CallAgg`:
     /// each variable's name and index.
     graph_aggregates: FxHashMap<NodeId, (String, usize)>,
@@ -628,6 +628,16 @@ impl<'a> Lowerer<'a> {
             Some(name) => (name, false),
             None => (self.fresh_name(BindingKind::FromAs), true),
         };
+        let attributes = match &expr {
+            ValueExpr::GraphMatch(graph_match) => match &graph_match.output {
+                GraphMatchOutput::Payloads => Some(graph_match.variables.clone()),
+                GraphMatchOutput::Columns(columns) => {
+                    Some(columns.iter().map(|c| c.name.clone()).collect())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         let scan = |expr| logical::Scan {
             expr,
             as_key: as_key.value.clone(),
@@ -665,7 +675,7 @@ impl<'a> Lowerer<'a> {
         };
         let id = self.plan.add_operator(op);
 
-        scope.bind(as_key, generated, BindingKind::FromAs);
+        scope.bind_from(as_key, generated, attributes);
         if let Some(at) = &from_let.at_alias {
             scope.bind(at.clone(), false, BindingKind::FromAt);
         }
@@ -690,9 +700,7 @@ impl<'a> Lowerer<'a> {
             JoinKind::Right | JoinKind::Full => {
                 let mut right_scope = scope.prefix(before_left);
                 let right = self.lower_from_source(&join.right, &mut right_scope)?;
-                for b in right_scope.bindings_from(before_left) {
-                    scope.bind(b.name.clone(), b.generated, b.kind);
-                }
+                scope.bind_all(&right_scope, before_left);
                 right
             }
             _ => self.lower_from_source(&join.right, scope)?,

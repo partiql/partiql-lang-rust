@@ -393,13 +393,10 @@ fn a_factored_middle_node_charges_its_work() {
     }
 }
 
-/// The variables `a`, `m` and `b`: each WHERE costs three units.
-const WHERE_UNITS: usize = 3;
-
 #[test]
 fn a_factored_middle_node_tests_its_where_once_per_node() {
     // The WHERE is evaluated once at each middle node that a step reaches and its label admits,
-    // for three units, on top of three units per node.
+    // for one unit, on top of three units per node.
     let g = graph();
     let reached = reached_by_e();
     let a_nodes = reached.iter().filter(|m| *m % 2 == 0).count();
@@ -424,7 +421,7 @@ fn a_factored_middle_node_tests_its_where_once_per_node() {
             &count(pattern, REFERENCE),
             &g,
             &[false, true],
-            3 * NODES + WHERE_UNITS * tested,
+            3 * NODES + tested,
         );
     }
     // Node 7 has no payload and a step reaches it. In permissive mode `m.w` is MISSING there,
@@ -439,7 +436,7 @@ fn a_factored_middle_node_tests_its_where_once_per_node() {
         &reference,
         &g,
         &[false],
-        3 * NODES + WHERE_UNITS * reached.len(),
+        3 * NODES + reached.len(),
     );
     let prefix = count("(a) -[:E]-> (m WHERE m.w < 50)", REFERENCE);
     last_counted(&counted, &reference, &prefix, 2, &g, &[true]);

@@ -83,7 +83,7 @@ impl<'g> MatchGraph<'g> {
 #[non_exhaustive]
 pub(crate) enum VarBinding<'g> {
     /// The variable is declared in the pattern, but not bound where this expression is
-    /// evaluated (an element WHERE clause sees only its own element).
+    /// evaluated.
     Unbound,
     One(ElemKey),
     /// A variable declared under a quantifier, seen from outside it: the elements it binds,
@@ -177,11 +177,6 @@ impl<'x, 'g: 'x, 'o: 'g> RefTupleView<'x, Value> for MatchBindings<'g, 'o> {
     /// does not have, or a payload that is not a struct, gives `MISSING`, and in STRICT mode an
     /// error, as path access does everywhere else in PartiQL. SQL/PGQ §6.5 GR 2)b)i) gives the
     /// null value there; `MISSING` is a deliberate deviation.
-    ///
-    /// An element WHERE sees only its own element, so in the `(g MATCH ...)` form, which has no
-    /// locality check, a reference there to another path pattern's variable is `MISSING`.
-    /// SQL/PGQ §10.4 GR 9a would use the joined binding; `GRAPH_TABLE` rejects such a reference
-    /// (feature G041), and the graph pattern's WHERE sees every variable in both forms.
     fn get_val(&self, k: &BindingsName<'_>) -> Option<Cow<'x, Value>> {
         let matcher = k.matcher();
         match self.vars.iter().find(|(n, _)| matcher.matches(n)) {

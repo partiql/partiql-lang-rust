@@ -1,0 +1,172 @@
+//! When two names in a graph pattern are one variable: when they are equal ignoring case, unless
+//! both are quoted, in any order. A name that would be two different variables is an error.
+
+use partiql_catalog::catalog::PartiqlCatalog;
+use partiql_eval::plan::EvaluationMode;
+use partiql_value::{tuple, EdgeDirection, Graph, GraphBuilder, Value};
+
+use crate::common::{compile, lower, parse, CountingContext};
+
+mod common;
+mod vm_runner;
+
+const NAMES: [&str; 4] = ["x", "X", "\"x\"", "\"X\""];
+
+/// The edges 1 -> 1, 1 -> 2 and 2 -> 3, each node with its number as `id`.
+fn graph() -> Value {
+    let mut g = GraphBuilder::new();
+    for id in 1..=3 {
+        g = g.node(id.to_string(), ["N"], Some(Value::from(tuple![("id", id)])));
+    }
+    for (i, (from, to)) in [("1", "1"), ("1", "2"), ("2", "3")].iter().enumerate() {
+        let directed = EdgeDirection::Directed;
+        g = g.edge(format!("e{i}"), *from, *to, ["E"], None, directed);
+    }
+    Value::from(Graph::from(g.build().expect("graph")))
+}
+
+/// How many matches `pattern` has, or the error of planning it, the same in both forms and modes
+/// and on both engines.
+fn matches(pattern: &str) -> Result<usize, String> {
+    let graph = graph();
+    let catalog = PartiqlCatalog::default().to_shared_catalog();
+    let mut counts = vec![];
+    for query in [
+        format!("SELECT 1 AS c FROM GRAPH_TABLE (g MATCH {pattern} COLUMNS (1 AS c)) AS r"),
+        format!("SELECT 1 AS c FROM (g MATCH {pattern}) AS r"),
+    ] {
+        let lowered = match lower(&catalog, &parse(&query).expect("parse")) {
+            Ok(lowered) => lowered,
+            Err(error) => {
+                assert!(vm_runner::run_vm(&graph, false, 1_000, &query)
+                    .result
+                    .is_err());
+                counts.push(Err(error.errors[0].to_string()));
+                continue;
+            }
+        };
+        for (mode, strict) in [
+            (EvaluationMode::Permissive, false),
+            (EvaluationMode::Strict, true),
+        ] {
+            let plan = compile(mode, &catalog, lowered.clone()).expect("compile");
+            let ctx = CountingContext::new(tuple![("g", graph.clone())].into(), 1_000);
+            let rows = plan.execute(&ctx).expect("result").result;
+            let vm = vm_runner::run_vm(&graph, strict, 1_000, &query);
+            assert_eq!(rows, vm.result.expect("VM result"), "{query}");
+            counts.push(Ok(rows.into_iter().count()));
+        }
+    }
+    assert!(
+        counts.iter().all(|c| *c == counts[0]),
+        "{pattern}: {counts:?}"
+    );
+    counts.remove(0)
+}
+
+fn is_ambiguous(result: Result<usize, String>) -> bool {
+    result.is_err_and(|e| e.contains("which are different variables"))
+}
+
+#[test]
+fn two_names_are_one_variable_in_either_order() {
+    for first in NAMES {
+        for second in NAMES {
+            let both_quoted = first.starts_with('"') && second.starts_with('"');
+            let one = !both_quoted || first == second;
+            // One variable matches only the edge from a node to itself.
+            let expected = Ok(if one { 1 } else { 3 });
+            assert_eq!(matches(&format!("({first}) -> ({second})")), expected);
+            // In two path patterns, one variable joins them.
+            let expected = Ok(if one { 3 } else { 9 });
+            assert_eq!(matches(&format!("({first}), ({second})")), expected);
+        }
+    }
+}
+
+#[test]
+fn a_reference_finds_every_spelling_of_its_variable() {
+    for first in NAMES {
+        for second in NAMES {
+            let one = matches(&format!("({first}) -> ({second})")) == Ok(1);
+            for name in NAMES {
+                let quoted = name.starts_with('"');
+                let pattern = format!("({first}) -> ({second}) WHERE {name}.id = 1");
+                if one
+                    && (!quoted
+                        || [first, second]
+                            .iter()
+                            .any(|n| n.trim_matches('"') == name.trim_matches('"')))
+                {
+                    assert_eq!(matches(&pattern), Ok(1), "{pattern}");
+                    let inside = format!("({first} WHERE {name}.id = 1) -> ({second})");
+                    assert_eq!(matches(&inside), Ok(1), "{inside}");
+                } else if !one && !quoted {
+                    assert!(is_ambiguous(matches(&pattern)), "{pattern}");
+                } else if !one {
+                    // 1 -> 1 and 1 -> 2, or 1 -> 1
+                    let expected = if name == first { 2 } else { 1 };
+                    assert_eq!(matches(&pattern), Ok(expected), "{pattern}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_name_of_two_variables_is_an_error_in_any_order() {
+    let names = ["x", "\"x\"", "\"X\""];
+    for [a, b, c] in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let [a, b, c] = [names[a], names[b], names[c]];
+        for pattern in [
+            format!("({a}) -> ({b}) -> ({c})"),
+            format!("({a}), ({b}), ({c})"),
+        ] {
+            assert!(is_ambiguous(matches(&pattern)), "{pattern}");
+        }
+    }
+    assert_eq!(
+        matches("(\"x\") -> (X) -> (\"X\")"),
+        Err("variable `X` can be `\"x\"` or `\"X\"`, which are different variables: put the one you mean in quotes".to_string())
+    );
+}
+
+/// A subquery finds the variable by any spelling too, and a name of its own hides it.
+#[test]
+fn a_subquery_reads_the_variable_by_any_spelling() {
+    let graph = graph();
+    for (pattern, name, expected) in [
+        ("(x) -> (\"X\")", "\"X\"", vec!["{ 'i': 1 }"]),
+        ("(\"X\") -> (x)", "\"x\"", vec!["{ 'i': 1 }"]),
+        ("(\"X\") -> (x)", "x", vec!["{ 'i': 1 }"]),
+    ] {
+        let test = |own: &str| {
+            format!("EXISTS(SELECT 1 FROM << {{'id': 7}} >> AS {own} WHERE {name}.id = 1)")
+        };
+        for (own, expected) in [("t", expected), (name, vec![])] {
+            let query = format!(
+                "SELECT VALUE {{'i': 1}} FROM (g MATCH {pattern} WHERE {}) AS r",
+                test(own)
+            );
+            let vm = vm_runner::run_vm(&graph, false, 1_000, &query).result;
+            let shown = |v: Value| v.into_iter().map(|v| v.to_string()).collect::<Vec<_>>();
+            assert_eq!(vm.map(shown).expect("VM result"), expected, "{query}");
+            let catalog = PartiqlCatalog::default().to_shared_catalog();
+            let lowered = lower(&catalog, &parse(&query).expect("parse")).expect(&query);
+            let plan = compile(EvaluationMode::Permissive, &catalog, lowered).expect("compile");
+            let ctx = CountingContext::new(tuple![("g", graph.clone())].into(), 1_000);
+            assert_eq!(
+                shown(plan.execute(&ctx).expect("result").result),
+                expected,
+                "{query}"
+            );
+        }
+    }
+}

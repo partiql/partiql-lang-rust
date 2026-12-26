@@ -44,11 +44,11 @@ impl Lowerer<'_> {
         let lowered = match expr {
             Expr::Lit(lit) => self.lower_lit(&lit.node),
             // A reference to an element variable of a graph match reads the current match.
-            Expr::VarRef(var) if self.graph_element_vars.contains_key(&var.id) => {
-                symprim_to_binding(&var.node.name)
-                    .map(|name| ValueExpr::VarRef(name, VarRefType::GraphElement))
-            }
-            Expr::VarRef(var) => self.resolve_var(&var.node, &cx),
+            Expr::VarRef(var) => match self.graph_element_vars.get(&var.id) {
+                Some((name, _)) => symprim_to_binding(name)
+                    .map(|name| ValueExpr::VarRef(name, VarRefType::GraphElement)),
+                None => self.resolve_var(&var.node, &cx),
+            },
             Expr::BinOp(bin_op) => self.lower_bin_op(&bin_op.node, cx),
             Expr::UniOp(uni_op) => self.lower_uni_op(&uni_op.node, cx.coerce(true)),
             Expr::Like(like) => self.lower_like(&like.node, cx.coerce(true)),
@@ -721,22 +721,22 @@ impl Lowerer<'_> {
             }
         };
         for variable in &analysis.variables {
-            pattern_scope.bind(variable.name.clone(), false, kind);
+            pattern_scope.bind_graph(&variable.name, &variable.other_spellings, kind);
         }
         // A path variable hides an outer name with the same name, as an element variable does.
         for path in &analysis.paths {
-            pattern_scope.bind(path.name.clone(), false, kind);
+            pattern_scope.bind_graph(&path.name, &[], kind);
         }
         // Path variables follow the element variables in `GraphMatchExpr::variables`.
         let elements = analysis.variables.len();
         for (id, reference) in &analysis.references {
-            let name = analysis.variables[reference.variable].name.value.clone();
+            let name = analysis.variables[reference.variable].name.clone();
             self.graph_element_vars
                 .insert(*id, (name, reference.variable));
         }
         if form == GraphForm::GraphTable {
             for (id, path) in &analysis.path_references {
-                let name = analysis.paths[*path].name.value.clone();
+                let name = analysis.paths[*path].name.clone();
                 self.graph_path_vars.insert(*id, (name, elements + path));
             }
         }
@@ -793,7 +793,9 @@ impl Lowerer<'_> {
         for arg in &call.args {
             match &**arg {
                 Expr::VarRef(var) => match vars.get(&var.id) {
-                    Some((name, index)) => args.push(GraphElementArg::new(name.clone(), *index)),
+                    Some((name, index)) => {
+                        args.push(GraphElementArg::new(name.value.clone(), *index))
+                    }
                     None => return Err(element_call_outside_graph_table(&call.func)),
                 },
                 _ => return Err(element_call_outside_graph_table(&call.func)),

@@ -14,6 +14,9 @@ pub enum SearchPath {
     General,
     /// The search a query picks, but never from both ends: only from the sources.
     FromSources,
+    /// The search a query picks, with every path pattern of a graph pattern matched before the
+    /// join, over the whole graph.
+    BeforeJoin,
 }
 
 thread_local! {
