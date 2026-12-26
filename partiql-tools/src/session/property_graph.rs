@@ -25,12 +25,12 @@ use partiql_common::quote::quoted_name;
 use partiql_common::syntax::line_offset_tracker::LineOffsetTracker;
 use partiql_graph::materialize::{MaterializeError, Materializer};
 use partiql_json_item::ClockDate;
-use partiql_logical::{ElementTableDef, LogicalStatement, PropertyGraphDef};
+use partiql_logical::{BindingsOp, LogicalPlan, LogicalStatement, PropertyGraphDef};
 use partiql_value::{BindingsName, DateTime};
 use partiql_vm::value::VmGraph;
 use partiql_vm::{
-    CompilationContext, CompiledPlan, EngineError, EvaluationMode, ExecutionCatalog,
-    ExecutionContext, ExecutionResult, PartiQLVM, PlanCompiler,
+    CompilationCatalog, CompilationContext, CompiledPlan, EngineError, EvaluationMode,
+    ExecutionCatalog, ExecutionContext, ExecutionResult, PartiQLVM, PlanCompiler,
 };
 
 use crate::catalog::{
@@ -46,9 +46,9 @@ use crate::row_codec::{
     serialize_name_row, take_array, take_byte, take_str, DeserializeError, GraphRead,
     MAX_CONTAINER_ELEMENTS, MAX_STRING_LEN, TAG_INTEGER, TAG_LIST, TAG_STRING, TAG_TUPLE,
 };
-use crate::session::graph_edits::Edits;
+use crate::session::graph_edits::{Became, Edits};
 use crate::session::graph_errors::{self, Before, Found};
-use crate::session::graph_rows::{self, Bug, Elements, Updated};
+use crate::session::graph_rows::{self, Bug, Elements, Statement, Updated};
 use crate::session::value::{row_to_columns, TOO_LARGE};
 use crate::session::GraphSettings;
 use crate::snapshot::Snapshot;
@@ -68,7 +68,7 @@ const MAX_CHAR_BYTES: usize = 1 << 20;
 
 /// The bytes a row may take for each unit the statement has left, before it is copied out of the
 /// engine. A unit covers one value and up to this much text.
-const ROW_BYTES_PER_UNIT: usize = 64;
+pub(super) const ROW_BYTES_PER_UNIT: usize = 64;
 
 /// The units that must be left to copy `bytes` of a row.
 pub(super) fn row_units(bytes: usize) -> usize {
@@ -389,13 +389,6 @@ fn built_bytes(text: &str, row: usize) -> usize {
     copies.saturating_mul(input).saturating_add(padded)
 }
 
-/// The date in UTC, which is all of the clock that a definition can read: see
-/// [`CompiledPlan::reads_today`]. The test `the_engine_reads_the_clock_in_known_places` lists the
-/// places that read a clock.
-fn today() -> ClockDate {
-    ClockDate::from(&DateTime::from_system_now_utc())
-}
-
 /// Plans the `CREATE PROPERTY GRAPH` that `text` is.
 fn plan_definition(text: &str, names: &Names) -> Result<PropertyGraphDef> {
     if nested_tokens(text) > MAX_NESTED_TOKENS {
@@ -453,7 +446,7 @@ pub(super) fn create(
     let empty = tables.iter().map(|t| (t.clone(), Arc::default()));
     let catalog = SnapshotCatalog::new(&db, &Arc::new(GraphRead::new(0)), empty)?;
     for table in def.vertex_tables.iter().chain(&def.edge_tables) {
-        compile(table, &catalog).map_err(|e| {
+        compile(&table.rows, &catalog, &DateTime::from_system_now_utc()).map_err(|e| {
             let table = quoted_name(&table.alias);
             graph(format!("element table {table} cannot be read: {e}").into())
         })?;
@@ -464,22 +457,26 @@ pub(super) fn create(
     Ok(db.create_property_graph(&name, &encoded, &tables, &system_row)?)
 }
 
-/// Compiles the row query of an element table, to run in the context that comes with it. That
-/// context has the tables of `catalog` and nothing else.
-fn compile(
-    table: &ElementTableDef,
-    catalog: &SnapshotCatalog,
-) -> std::result::Result<(CompiledPlan, ExecutionContext), EngineError> {
+/// Compiles `rows`, a query of an element table's rows, to run in the context that comes with it.
+/// That context has the tables of `catalog`, the clock `now` and nothing else.
+pub(super) fn compile<C>(
+    rows: &LogicalPlan<BindingsOp>,
+    catalog: &C,
+    now: &DateTime,
+) -> std::result::Result<(CompiledPlan, ExecutionContext), EngineError>
+where
+    C: CompilationCatalog + ExecutionCatalog + Clone + 'static,
+{
     let mut context = CompilationContext::new();
     let id = context.add_catalog(CATALOG_NAME, Arc::new(catalog.clone()));
     // As queries run. An expression that fails gives MISSING, so its property is absent. The mode
     // is the same for every session, so a kept graph's key does not have it. If a session can
     // choose the mode of a definition's queries, the key needs it.
-    let compiled = PlanCompiler::new(&context, EvaluationMode::Permissive).compile(&table.rows)?;
+    let compiled = PlanCompiler::new(&context, EvaluationMode::Permissive).compile(rows)?;
     let mut catalog = catalog.clone();
     catalog.prepare(&compiled.scans_for_catalog(id));
     // It keeps the default graph match limit, since a definition cannot have a graph match
-    let mut execution = ExecutionContext::new();
+    let mut execution = ExecutionContext::new().with_now(now.clone());
     execution.add_catalog(id, Box::new(catalog));
     Ok((compiled, execution))
 }
@@ -526,8 +523,8 @@ enum AllRows {
 /// charges. A graph from the cache charges what its build did, in the same order, and needs as much
 /// left, so a statement fails at the same budget with and without the cache.
 ///
-/// The tables are read from the statement's snapshot, so a graph is only ever built from, or compared
-/// with, the committed rows that the rest of the statement reads.
+/// The tables are read from the statement's snapshot, so a graph is only ever built from, or
+/// compared with, the committed rows that the rest of the statement reads.
 pub(super) fn build(
     snapshot: &Snapshot,
     entries: &HashSet<EntryId>,
@@ -557,8 +554,11 @@ fn build_or_refuse(
     }
     let db = snapshot.db();
     let rtxn = snapshot.txn();
-    // Before a definition is planned, since that can read the date
-    let today = today();
+    // Before a definition is planned, since that can read the date. The date in UTC is all of the
+    // clock that a definition can read, see `CompiledPlan::reads_today`. The test
+    // `the_engine_reads_the_clock_in_known_places` lists the places that read a clock.
+    let now = DateTime::from_system_now_utc();
+    let today = ClockDate::from(&now);
     let mut stored: Vec<(EntryId, String)> = db
         .list_property_graph_names(&rtxn)?
         .into_iter()
@@ -612,7 +612,7 @@ fn build_or_refuse(
                     *older,
                     (&name, &def, &text),
                     &source,
-                    today,
+                    &now,
                     graphs,
                 )?;
                 next.map(|mut built| {
@@ -704,7 +704,7 @@ fn build_or_refuse(
     let catalog = SnapshotCatalog::new(db, graphs, blocks)?;
     let built = wanted
         .into_iter()
-        .map(|graph| graph.get(snapshot, &catalog, today, graphs))
+        .map(|graph| graph.get(snapshot, &catalog, &now, graphs))
         .collect();
     if let (Some(cache), true) = (graphs.cache(), changed) {
         cache.keep_changes(db);
@@ -738,21 +738,21 @@ fn failed_for<'a>(kept: &'a BuiltGraph, source: &GraphSource) -> Option<&'a Fail
         .filter(|failed| failed.source == *source)
 }
 
-/// What to keep for the graph of `source`, where the cache has `older`: that graph, made from `older`
-/// and the rows that have changed since, or `older` itself. It then has the error of the new rows as
-/// its [`BuiltGraph::failed`], or the statement has too few units left. `None` if the graph has to be
-/// built from all rows, which also finds any other error. A graph, its cost and the error are the
-/// same either way, and nothing is charged here.
+/// What to keep for the graph of `source`, where the cache has `older`: that graph, made from
+/// `older` and the rows that have changed since, or `older` itself. It then has the error of the
+/// new rows as its [`BuiltGraph::failed`], or the statement has too few units left. `None` if the
+/// graph has to be built from all rows, which also finds any other error. A graph, its cost and the
+/// error are the same either way, and nothing is charged here.
 fn update(
     db: &Arc<HeedDB>,
     rtxn: &heed::RoTxn<'_>,
     mut older: BuiltGraph,
     (name, def, text): (&str, &PropertyGraphDef, &str),
     source: &GraphSource,
-    today: ClockDate,
+    now: &DateTime,
     graphs: &Arc<GraphRead>,
 ) -> Result<Option<BuiltGraph>> {
-    if !can_update(db, &older, source, today) {
+    if !can_update(db, &older, source, ClockDate::from(now)) {
         return Ok(None);
     }
     if failed_for(&older, source).is_some() || graphs.left() < older.cost.needed {
@@ -793,21 +793,13 @@ fn update(
         edits.insert(table.clone(), edit);
     }
     let rows = SnapshotCatalog::new(db, graphs, blocks)?;
-    let (left, threads) = (graphs.left(), graphs.build_threads());
+    let statement = Statement::new(now, graphs);
     let (copies, largest_built_row) = costs_of(text, &sizes);
     let graph_bytes = older.bytes - parts.heap_bytes();
     let Some(parts) = older.parts.take() else {
         return Ok(None);
     };
-    let updated = graph_rows::update(
-        def,
-        &rows,
-        &edits,
-        older.graph,
-        parts.elements,
-        left,
-        threads,
-    );
+    let updated = graph_rows::update(def, &rows, &edits, older.graph, parts.elements, statement);
     let (graph, elements) = match updated.map_err(|Bug| build_bug(name))? {
         Updated::Built(built) => {
             #[cfg(test)]
@@ -826,7 +818,7 @@ fn update(
                     units: built.units,
                     needed: built.needed,
                 },
-                today: older.today,
+                today: built.reads_today.then(|| ClockDate::from(now)),
                 parts: Some(parts),
                 failed: None,
             }));
@@ -834,12 +826,16 @@ fn update(
         Updated::TooLarge => return Ok(None),
         Updated::Not(graph, elements) => (graph, elements),
     };
+    let no_limit = Statement {
+        left: usize::MAX,
+        ..statement
+    };
     let before = Before {
         topology: graph.topology(),
         tables: &elements,
         edits: &edits,
     };
-    let found = graph_errors::find(def, &rows, Some(&before), usize::MAX);
+    let found = graph_errors::find(def, &rows, Some(&before), no_limit);
     // After a Ctrl-C there is no error to find, and the next statement can use the graph
     if found.is_none() && !interrupt::requested() {
         return Ok(None);
@@ -862,13 +858,13 @@ fn update(
 }
 
 /// If more than one row in this many changed, building the graph from all rows is faster than an
-/// [`update`], which finds each of them by its key. Both took about the same time at half of 60,000,
-/// of 600,000 and of 1,000,000 rows. New rows and deleted ones have no such limit.
+/// [`update`], which finds each of them by its key. Both took about the same time at half of
+/// 60,000, of 600,000 and of 1,000,000 rows. New rows and deleted ones have no such limit.
 const CHANGED_PART: u64 = 2;
 
-/// The rows of `table` in `rtxn`, which has its version `to`, that are not as in the version `from`,
-/// and what became of those of `from`. `None` if `changes` does not fit the table, or if `admit`,
-/// which gets the bytes of each row before it is copied, refuses one.
+/// The rows of `table` in `rtxn`, which has its version `to`, that are not as in the version
+/// `from`, and what became of those of `from`. `None` if `changes` does not fit the table, or if
+/// `admit`, which gets the bytes of each row before it is copied, refuses one.
 fn read_changes(
     db: &HeedDB,
     rtxn: &heed::RoTxn<'_>,
@@ -894,9 +890,13 @@ fn read_changes(
         .changed
         .iter()
         .map(|row| usize::try_from(row.position));
-    let changed = positions
-        .zip(there)
-        .map(|(at, there)| Some((at.ok()?, there)));
+    let changed = positions.zip(there).map(|(at, there)| {
+        let became = match there {
+            true => Became::Changed,
+            false => Became::Gone,
+        };
+        Some((at.ok()?, became))
+    });
     let changed = changed.collect::<Option<_>>()?;
     Some((block, Edits { changed, end }))
 }
@@ -968,7 +968,7 @@ pub(super) fn now(
             rows = rows.saturating_add(db.open_table(&rtxn, &table)?.len(&rtxn)?);
             source.tables.push((table, version));
         }
-        let today = today();
+        let today = ClockDate::from(&DateTime::from_system_now_utc());
         let right = |held: &&HeldGraph| {
             held.name == name && held.source == source && held.today.is_none_or(|of| of == today)
         };
@@ -1025,10 +1025,11 @@ impl Wanted {
         self,
         snapshot: &Snapshot,
         catalog: &SnapshotCatalog,
-        today: ClockDate,
+        now: &DateTime,
         graphs: &Arc<GraphRead>,
     ) -> Result<Ready> {
         let id = self.id;
+        let today = ClockDate::from(now);
         let ready = |graph, today| Ok(Ready { id, graph, today });
         let name = &self.name;
         let db = snapshot.db();
@@ -1054,7 +1055,7 @@ impl Wanted {
                 let blocks = blocks.collect::<Result<Vec<_>>>()?;
                 drop(rtxn);
                 let catalog = SnapshotCatalog::new(db, graphs, blocks)?;
-                let built = build_with_engine(name, &self.def, &catalog, graphs)?;
+                let built = build_with_engine(name, &self.def, &catalog, now, graphs)?;
                 return ready(built.graph, built.reads_today.then_some(today));
             }
             State::ToBuild {
@@ -1065,7 +1066,7 @@ impl Wanted {
         };
         let stored_reads = graphs.stored_reads();
         let before = graphs.used();
-        let built = build_one(name, &self.def, catalog, graphs)?;
+        let built = build_one(name, &self.def, catalog, now, graphs)?;
         let (graph, needed) = (built.graph, built.needed);
         let today = built.reads_today.then_some(today);
         let units = graphs.used() - before;
@@ -1166,27 +1167,28 @@ fn build_one(
     name: &str,
     def: &PropertyGraphDef,
     catalog: &SnapshotCatalog,
+    now: &DateTime,
     graphs: &GraphRead,
 ) -> Result<New> {
     // What this gives up on, the engine does from the start with the whole budget, so a build that
     // fails can do up to twice the work of the budget. Which error a statement gets depends on what
     // comes first in the order of the rows, the end of the budget or a bad row. Threads that stop
     // early do not know that, and `find` gives an error only if the budget is enough for all rows
-    let built = graph_rows::build(def, catalog, graphs.left(), graphs.build_threads());
+    let built = graph_rows::build(def, catalog, Statement::new(now, graphs));
     if let Some(built) = built.map_err(|Bug| build_bug(name))? {
         if graphs.charge_hit(built.units) {
             return Ok(New {
                 graph: built.graph,
                 needed: built.needed,
                 elements: Some(built.tables),
-                reads_today: false,
+                reads_today: built.reads_today,
             });
         }
     }
-    if let Some(found) = graph_errors::find(def, catalog, None, graphs.left()) {
+    if let Some(found) = graph_errors::find(def, catalog, None, Statement::new(now, graphs)) {
         return Err(found.error.to_string().into());
     }
-    build_with_engine(name, def, catalog, graphs)
+    build_with_engine(name, def, catalog, now, graphs)
 }
 
 /// As [`build_one`], with the engine running the query of each element table.
@@ -1194,6 +1196,7 @@ fn build_with_engine(
     name: &str,
     def: &PropertyGraphDef,
     catalog: &SnapshotCatalog,
+    now: &DateTime,
     graphs: &GraphRead,
 ) -> Result<New> {
     let before = graphs.used();
@@ -1228,7 +1231,7 @@ fn build_with_engine(
             };
             cannot_read(&why)
         };
-        let (compiled, context) = compile(table, catalog).map_err(unreadable)?;
+        let (compiled, context) = compile(&table.rows, catalog, now).map_err(unreadable)?;
         reads_today |= compiled.reads_today();
         let mut vm = PartiQLVM::new(compiled, &context).map_err(unreadable)?;
         let shape = vm.shape().clone();
@@ -2503,7 +2506,7 @@ mod tests {
             ("partiql-json/src/ops/run.rs", 1),
             ("partiql-logical-planner/src/lower/json.rs", 1),
             ("partiql-logical/src/json.rs", 2),
-            ("partiql-tools/src/session/property_graph.rs", 1),
+            ("partiql-tools/src/session/property_graph.rs", 3),
             ("partiql-value/src/datetime.rs", 2),
             ("partiql-vm/src/json.rs", 1),
             ("partiql-vm/src/plan.rs", 5),
@@ -2597,14 +2600,20 @@ mod tests {
         let catalog = SnapshotCatalog::new(db, &graphs, blocks).unwrap();
         drop(rtxn);
         between();
+        let now = DateTime::from_system_now_utc();
         let on = |threads| {
-            let built = graph_rows::build(&def, &catalog, left, threads).unwrap();
+            let statement = Statement {
+                now: &now,
+                left,
+                threads,
+            };
+            let built = graph_rows::build(&def, &catalog, statement).unwrap();
             built.map(|b| shown(&b.graph, b.units, b.needed))
         };
         let by_rows = on(1);
         // not `assert_eq`, whose message would be the graph
         assert!(by_rows == on(2) && by_rows == on(8));
-        let by_engine = build_with_engine("g", &def, &catalog, &graphs)
+        let by_engine = build_with_engine("g", &def, &catalog, &now, &graphs)
             .map(|new| shown(&new.graph, graphs.used(), new.needed));
         (by_rows, by_engine)
     }
@@ -2640,12 +2649,14 @@ mod tests {
         let empty = |table| (table, Arc::new(RowBlock::default()));
         let blocks: Vec<_> = tables_of(&def).unwrap().into_iter().map(empty).collect();
         let catalog = SnapshotCatalog::new(db, &graphs, blocks).unwrap();
-        let build = |def: &_| graph_rows::build(def, &catalog, usize::MAX, 1).unwrap();
+        let now = DateTime::from_system_now_utc();
+        let statement = Statement::new(&now, &graphs);
+        let build = |def: &_| graph_rows::build(def, &catalog, statement).unwrap();
         assert!(build(&def).is_some());
         let twice = def.vertex_tables[0].clone();
         def.vertex_tables.push(twice);
         assert!(build(&def).is_none());
-        let error = build_with_engine("g", &def, &catalog, &graphs)
+        let error = build_with_engine("g", &def, &catalog, &now, &graphs)
             .err()
             .unwrap();
         assert!(error.to_string().contains("two tables with one alias"));
@@ -2682,20 +2693,87 @@ mod tests {
                  \"V \"\"1\" (id))"
                 .to_string(),
         ] {
-            let (_dir, session) = open();
-            run_each(&session, MIXED_ROWS);
-            run_each(
-                &session,
-                &[&format!("CREATE PROPERTY GRAPH g {definition}")],
-            );
-            let (by_rows, by_engine) = both_ways(&session, usize::MAX);
-            let by_engine = by_engine.unwrap();
-            let (_, units, needed) = by_engine;
-            assert_eq!(by_rows.as_ref(), Some(&by_engine), "{definition}");
-            // It needs the budget that the engine needs
-            let least = units.max(needed);
-            assert_eq!(both_ways(&session, least).0, Some(by_engine));
-            assert_eq!(both_ways(&session, least - 1).0, None, "{definition}");
+            builds_as_the_engine_does(&definition);
+        }
+    }
+
+    fn builds_as_the_engine_does(definition: &str) {
+        let (_dir, session) = open();
+        run_each(&session, MIXED_ROWS);
+        let create = format!("CREATE PROPERTY GRAPH g {definition}");
+        run_each(&session, &[&create]);
+        let (by_rows, by_engine) = both_ways(&session, usize::MAX);
+        let by_engine = by_engine.unwrap_or_else(|e| panic!("{definition}: {e}"));
+        let by_rows = by_rows.unwrap_or_else(|| panic!("{definition}: left to the engine"));
+        let (graph, units, needed) = &by_rows;
+        assert_eq!((graph, *units), (&by_engine.0, by_engine.1), "{definition}");
+        // It needs the budget that the engine needs. That reads a subquery to its end before the
+        // first element, so it can need a little more
+        let read_first = definition.contains("(SELECT");
+        assert!(
+            *needed == by_engine.2 || read_first && *needed < by_engine.2,
+            "{definition}"
+        );
+        let least = *units.max(needed);
+        assert_eq!(both_ways(&session, least).0.as_ref(), Some(&by_rows));
+        assert_eq!(both_ways(&session, least - 1).0, None, "{definition}");
+    }
+
+    /// Tables with filters, expressions and queries of one table in each other.
+    #[test]
+    fn computed_tables_build_the_graph_that_the_engine_builds() {
+        let edges = "EDGE TABLES (e KEY (id) SOURCE KEY (dk, d) REFERENCES v (k, id) \
+                     DESTINATION KEY (s, sk) REFERENCES v (id, k))";
+        for (rows, rest) in [
+            // The properties of a table by name
+            ("v", "PROPERTIES (id + 1 AS n, UPPER(k) AS up, x * 2 AS x, n.a[0] AS head)"),
+            ("v", "PROPERTIES (CASE WHEN id > 0 THEN 'p' END AS sign, COALESCE(x, id) AS c)"),
+            ("v", "PROPERTIES (CAST(k AS INTEGER) AS i, k LIKE 'a%' AS a, n IS NOT NULL AS t, x IS MISSING AS u)"),
+            ("v", "PROPERTIES ({'a': [id, <<k>>], 'b': d} AS built, t AS t, u AS u)"),
+            ("v", "PROPERTIES (NULLIF(id, 1) AS n, id BETWEEN 0 AND 3 AS b, EXTRACT(YEAR FROM d) AS y)"),
+            // Filters: TRUE keeps a row, FALSE, NULL and MISSING drop it
+            ("(SELECT * FROM v AS t WHERE t.id > 0)", ""),
+            ("(SELECT * FROM v AS t WHERE t.x > 0)", "PROPERTIES ALL COLUMNS EXCEPT (id, x)"),
+            ("(SELECT * FROM v AS t WHERE t.nope = 1)", ""),
+            ("(SELECT * FROM v AS t WHERE CAST(t.k AS INTEGER) = 1 OR t.id = 3)", ""),
+            // Rows that the query makes
+            ("(SELECT t.id AS id, t.k AS k, t.x + 1 AS y, t.nope AS nope FROM v AS t)", ""),
+            ("(SELECT t.id AS id, t.k AS k, t.n AS n FROM v AS t)", "PROPERTIES (n, id - 1 AS m)"),
+            ("(SELECT VALUE {'id': t.id, 'k': t.k, 'both': t.k || t.k} FROM v AS t)", ""),
+            ("(SELECT VALUE {'k': t.k, 'id': t.id, 'id': 9} FROM v AS t)", "PROPERTIES (id AS i)"),
+            // One in the other
+            (
+                "(SELECT s.id, s.k, s.x AS z FROM (SELECT * FROM v AS t WHERE t.id < 4) AS s \
+                 WHERE s.id > 0)",
+                "PROPERTIES ALL COLUMNS EXCEPT (k)",
+            ),
+            (
+                "(SELECT q.id, q.k, q.y + 1 AS y FROM (SELECT s.id, s.k, s.x + 1 AS y FROM \
+                 (SELECT t.id, t.k, t.x FROM v AS t WHERE t.id < 4) AS s WHERE s.id <> 1) AS q)",
+                "",
+            ),
+            ("(SELECT * FROM (SELECT * FROM (SELECT * FROM v AS t) AS s) AS q)", ""),
+            (
+                "(SELECT * FROM (SELECT VALUE {'id': t.id, 'k': t.k} FROM v AS t) AS s)",
+                "PROPERTIES ALL COLUMNS EXCEPT (id)",
+            ),
+        ] {
+            let table = match rows {
+                "v" => "v".to_string(),
+                _ => format!("{rows} AS v"),
+            };
+            builds_as_the_engine_does(&format!("VERTEX TABLES ({table} KEY (id, k) {rest})"));
+        }
+        // Edges of filtered vertices, and filtered edges
+        for definition in [
+            format!("VERTEX TABLES ((SELECT * FROM v AS t WHERE t.id < 4) AS v KEY (id, k)) {edges}"),
+            "VERTEX TABLES ((SELECT * FROM v AS t WHERE t.id <> 1) AS v KEY (id, k)) EDGE TABLES \
+             ((SELECT x.id, x.s, x.d AS d, x.sk || '' AS sk, x.dk, x.s + x.d AS sum FROM e AS x WHERE \
+             x.s <> 1) AS e KEY (id) SOURCE KEY (dk, d) REFERENCES v (k, id) DESTINATION KEY (s, sk) \
+             REFERENCES v (id, k))"
+                .to_string(),
+        ] {
+            builds_as_the_engine_does(&definition);
         }
     }
 
@@ -2788,6 +2866,18 @@ mod tests {
     /// statement, over tables of several parts.
     #[test]
     fn updates_and_deletes_change_the_graph_on_any_number_of_threads() {
+        for (vertices, edges) in [
+            ("v", "e"),
+            (
+                "(SELECT t.id, t.n + 0 AS n FROM v AS t WHERE t.n > 0) AS v",
+                "(SELECT * FROM e AS t WHERE t.id % 10 >= 0) AS e",
+            ),
+        ] {
+            updates_and_deletes_on_threads(vertices, edges);
+        }
+    }
+
+    fn updates_and_deletes_on_threads(vertices: &str, edges: &str) {
         let (_dir, session) = open();
         let on = |threads| PqliteSession {
             _one_thread: std::marker::PhantomData,
@@ -2807,9 +2897,11 @@ mod tests {
         };
         append("v", &|i| vec![("id", i), ("n", 1)]);
         append("e", &|i| vec![("id", i), ("s", i), ("d", (i + 1) % n)]);
-        let create = "CREATE PROPERTY GRAPH g VERTEX TABLES (v KEY (id)) EDGE TABLES (e KEY (id) \
-                      SOURCE KEY (s) REFERENCES v (id) DESTINATION KEY (d) REFERENCES v (id))";
-        run_each(&session, &[create]);
+        let create = format!(
+            "CREATE PROPERTY GRAPH g VERTEX TABLES ({vertices} KEY (id)) EDGE TABLES ({edges} KEY \
+             (id) SOURCE KEY (s) REFERENCES v (id) DESTINATION KEY (d) REFERENCES v (id))"
+        );
+        run_each(&session, &[&create]);
         let sums = "SELECT COUNT(*) AS c, SUM(r.n) AS n, SUM(r.d) AS d FROM GRAPH_TABLE (g \
                     MATCH (a)-[e]->(b) COLUMNS (a.n AS n, e.d AS d)) AS r";
         let all = n * (n - 1) / 2;
@@ -2834,7 +2926,14 @@ mod tests {
                 assert_eq!(rows(session, sums), expected, "{statement}");
             }
             let (by_rows, by_engine) = both_ways(&session, usize::MAX);
-            assert!(by_rows == Some(by_engine.unwrap()), "{statement}");
+            let by_engine = by_engine.unwrap();
+            let costs = |shown: &Shown| (shown.0.len(), shown.1, shown.2);
+            assert!(
+                by_rows.as_ref() == Some(&by_engine),
+                "{statement}: {:?} {:?}",
+                by_rows.as_ref().map(costs),
+                costs(&by_engine)
+            );
         }
         // A vertex that an edge needs is gone
         run(&session, "DELETE FROM v WHERE id = 7501").unwrap();
@@ -2867,14 +2966,45 @@ mod tests {
         let edges = "VERTEX TABLES (v KEY (id)) EDGE TABLES (e KEY (id) SOURCE KEY (s) REFERENCES \
                      v (id) DESTINATION KEY (d) REFERENCES v (id))";
         for (rows, definition, works) in [
+            (keys, "VERTEX TABLES ((SELECT DISTINCT t.id FROM v AS t) AS v KEY (id))", true),
+            (keys, "VERTEX TABLES ((SELECT t.id FROM v AS t LIMIT 1) AS v KEY (id))", true),
+            (keys, "VERTEX TABLES ((SELECT t.id FROM v AS t ORDER BY t.id) AS v KEY (id))", true),
             (
                 keys,
-                "VERTEX TABLES (v KEY (id) PROPERTIES (id + 1 AS n))",
+                "VERTEX TABLES ((SELECT t.id, COUNT(*) AS n FROM v AS t GROUP BY t.id) AS v KEY (id))",
                 true,
             ),
             (
                 keys,
-                "VERTEX TABLES ((SELECT * FROM v AS v) AS v KEY (id))",
+                "VERTEX TABLES ((SELECT i AS id FROM v AS t AT i) AS v KEY (id))",
+                false,
+            ),
+            (
+                keys,
+                "VERTEX TABLES ((SELECT t.id FROM v AS t, v AS s) AS v KEY (id))",
+                true,
+            ),
+            (
+                keys,
+                "VERTEX TABLES ((SELECT t.id FROM v AS t, <<1>> AS s) AS v KEY (id))",
+                true,
+            ),
+            (
+                keys,
+                "VERTEX TABLES ((SELECT t.id FROM v AS t OUTER UNION ALL SELECT s.k AS id FROM e AS s) \
+                 AS v KEY (id))",
+                true,
+            ),
+            (
+                keys,
+                "VERTEX TABLES ((SELECT t.id FROM v AS t WHERE EXISTS (SELECT * FROM v AS s)) AS v \
+                 KEY (id))",
+                true,
+            ),
+            (
+                keys,
+                "VERTEX TABLES ((SELECT t.id FROM v AS t WHERE t.id IN (SELECT VALUE s.id FROM v AS \
+                 s)) AS v KEY (id))",
                 true,
             ),
             (
@@ -2923,8 +3053,8 @@ mod tests {
         }
     }
 
-    /// Everything that a session keeps for the graph `g` as its tables are, but not its memory, which depends on how
-    /// the graph was made.
+    /// Everything that a session keeps for the graph `g` as its tables are, but not its memory,
+    /// which depends on how the graph was made.
     fn kept(session: &PqliteSession) -> Option<String> {
         let mut text = None;
         let cache = session.graphs.graph_cache();
@@ -2954,7 +3084,8 @@ mod tests {
     }
 
     /// Runs a query of `g` in the session and in a new one, which must agree on the result or the
-    /// error, and on all that they keep. The new one gets every error from the engine. Returns whether the session updated its graph.
+    /// error, and on all that they keep. The new one gets every error from the engine. Returns
+    /// whether the session updated its graph.
     fn agrees_with_a_rebuild(session: &PqliteSession, after: &str) -> bool {
         let query = "SELECT * FROM (g MATCH (a)-[e]->(b)) AS m";
         let result = |session: &PqliteSession| match run(session, query) {
@@ -3272,8 +3403,8 @@ mod tests {
         }
     }
 
-    /// The graph stays while its tables make none, with the error, which comes from the changed rows.
-    /// The next change that makes the tables good again updates it.
+    /// The graph stays while its tables make none, with the error, which comes from the changed
+    /// rows. The next change that makes the tables good again updates it.
     #[test]
     fn a_failed_query_keeps_the_graph() {
         for (bad, good) in [
@@ -3674,7 +3805,62 @@ mod tests {
     /// out again, and rows changed and deleted.
     #[test]
     fn random_batches_agree_with_a_rebuild() {
+        random_batches(CREATE_MIXED);
+    }
+
+    /// As [`CREATE_MIXED`], with rows that queries make. Updates give the rows of `w` and `e` an
+    /// element and take it from them.
+    const CREATE_COMPUTED: &str =
+        "CREATE PROPERTY GRAPH g VERTEX TABLES ((SELECT t.id AS id, t.n AS n, t.n + 1 AS m, t.bad \
+         AS bad, CAST(t.n AS INTEGER) AS i FROM v AS t) AS v KEY (id), (SELECT * FROM w AS t \
+         WHERE CASE WHEN t.n = 'n' THEN FALSE ELSE TRUE END) AS w KEY (id, k) LABEL w PROPERTIES (n, UPPER(k) AS up), (SELECT s.i FROM (SELECT VALUE \
+         {'i': t.id} FROM v AS t) AS s WHERE s.i >= 0) AS u KEY (i) NO PROPERTIES) EDGE TABLES \
+         ((SELECT * FROM e AS t WHERE t.n IS MISSING OR t.n <> 'n') AS e KEY (id) SOURCE KEY (s) \
+         REFERENCES v (id) DESTINATION KEY (d) REFERENCES v (id), f KEY (id) SOURCE KEY (s) \
+         REFERENCES u (i) DESTINATION KEY (k, d) REFERENCES w (k, id) PROPERTIES (s + d AS sum))";
+
+    #[test]
+    fn random_batches_agree_with_a_rebuild_of_computed_tables() {
+        random_batches(CREATE_COMPUTED);
+    }
+
+    /// A division by zero ends a query. A filter keeps it from a row that is not in the graph.
+    #[test]
+    fn an_expression_that_fails_on_a_changed_row() {
         let (_dir, session) = open_mixed();
+        let create = "CREATE PROPERTY GRAPH g VERTEX TABLES ((SELECT t.id, 10 / t.n AS inv FROM v AS \
+                      t WHERE t.id < 100) AS v KEY (id)) EDGE TABLES (e KEY (id) SOURCE KEY (s) \
+                      REFERENCES v (id) DESTINATION KEY (d) REFERENCES v (id) PROPERTIES (12 / d AS q))";
+        let start = [
+            "DROP PROPERTY GRAPH g RESTRICT",
+            "UPDATE v SET n = 5",
+            "UPDATE e SET d = 1",
+        ];
+        run_each(&session, &start);
+        run_each(&session, &[create]);
+        assert!(!agrees_with_a_rebuild(&session, create));
+        for (statement, works) in [
+            ("UPDATE v SET n = 2 WHERE id = 3", true),
+            ("INSERT INTO v << {'id': 200, 'n': 0} >>", true),
+            ("UPDATE v SET n = 0 WHERE id = 3", false),
+            ("UPDATE v SET n = 4 WHERE id = 3", true),
+            ("UPDATE v SET id = 9 WHERE id = 200", false),
+            ("DELETE FROM v WHERE id = 9", true),
+            ("UPDATE v SET n = 0, id = 300 WHERE id = 8", false),
+            ("DELETE FROM e WHERE s = 8", true),
+            ("UPDATE e SET d = 0 WHERE id = 1", false),
+            ("UPDATE e SET d = 2 WHERE id = 1", true),
+        ] {
+            run_each(&session, &[statement]);
+            agrees_with_a_rebuild(&session, statement);
+            assert_eq!(run(&session, MATCH_G).is_ok(), works, "{statement}");
+        }
+    }
+
+    fn random_batches(create: &str) {
+        let (_dir, session) = open_mixed();
+        run_each(&session, &["DROP PROPERTY GRAPH g RESTRICT", create]);
+        assert!(!agrees_with_a_rebuild(&session, create));
         let mut state = 7u64;
         let mut random = move |n: u64| {
             state = state
@@ -3717,7 +3903,8 @@ mod tests {
                     33 => format!("UPDATE f SET d = {some}, k = 'k' WHERE s = {}", random(9)),
                     34 => format!("DELETE FROM f WHERE s = {some} AND d = {}", random(9)),
                     35 => format!("DELETE FROM e WHERE id > {}", id - 40),
-                    36 | 37 => format!("DELETE FROM w WHERE id > {}", id - 9),
+                    36 => format!("DELETE FROM w WHERE id > {}", id - 9),
+                    37 => format!("UPDATE w SET n = 'n' WHERE id > {}", id - 40),
                     _ => format!("DELETE FROM v WHERE id > {}", id - 5),
                 });
             }
@@ -3727,6 +3914,12 @@ mod tests {
             );
             let after = format!("round {round}: {}", batch.join("; "));
             updated += usize::from(agrees_with_a_rebuild(&session, &after));
+            if round % 8 == 0 {
+                let (by_rows, by_engine) = both_ways(&session, usize::MAX);
+                let parts = |shown: Shown| (shown.0, shown.1);
+                let same = by_rows.map(parts) == by_engine.ok().map(parts);
+                assert!(same, "{after}: not as the engine builds it");
+            }
             if kept(&session).is_none() {
                 failed += 1;
                 run_each(

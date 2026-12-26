@@ -13,21 +13,24 @@ use partiql_graph::materialize::{
     row_error, ElementId, MaterializeError, RowError, TEXT_BYTES_PER_UNIT,
 };
 use partiql_logical::PropertyGraphDef;
-use partiql_value::{GEdgeId, GElemRef, GNodeId, GraphTopology};
+use partiql_value::{GEdgeId, GElemRef, GNodeId, GraphTopology, Value};
 use partiql_vm::source::field_matches;
 
 use crate::catalog::{read_units, SnapshotCatalog};
 use crate::interrupt;
 use crate::row_codec::{decode_scalar, take_byte, Scalar, TAG_BAG, TAG_LIST, TAG_TUPLE};
-use crate::session::graph_edits::{Edits, Step};
-use crate::session::graph_rows::{cost, read_row, Attribute, Column, Elements, Plain, PART_ROWS};
+use crate::session::graph_edits::{Became, Edits, Step};
+use crate::session::graph_rows::{
+    cost, read_row, size_of_value, Attribute, Column, Elements, Size, Source, Statement, TableRows,
+    PART_ROWS,
+};
 use crate::session::property_graph::row_units;
 
 /// The tables' first error.
 pub(super) struct Found {
     pub(super) error: MaterializeError,
-    /// A statement that has this many units left gets the error. One with fewer may reach the end of
-    /// its budget first.
+    /// A statement that has this many units left gets the error. One with fewer may reach the end
+    /// of its budget first.
     pub(super) most: usize,
 }
 
@@ -48,13 +51,13 @@ thread_local! {
     pub(super) static FOUND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The first error of the tables of `def`, for a statement with `left` units. `rows` has the rows of
+/// The first error of the tables of `def`, for `statement`. `rows` has the rows of
 /// `before` that changed and then the added ones, or all rows if there is no graph before.
 pub(super) fn find(
     def: &PropertyGraphDef,
     rows: &SnapshotCatalog,
     before: Option<&Before<'_>>,
-    left: usize,
+    statement: Statement<'_>,
 ) -> Option<Found> {
     #[cfg(test)]
     if FIND_NOTHING.get() {
@@ -65,24 +68,30 @@ pub(super) fn find(
         topology: before.map(|before| before.topology),
         vertices: Vec::with_capacity(def.vertex_tables.len()),
         work: Work::default(),
-        left,
+        left: statement.left,
     };
     // What the graph took before bounds what the rows take that did not change
     let (units, needed) = before.map_or((0, 0), |before| cost(before.tables));
     (finder.work.units, finder.work.largest) = (units, needed);
-    let all_new = Edits {
+    let all_new = || Edits {
         changed: vec![],
         end: 0,
     };
     let (mut nodes, mut edges) = (0, 0);
     let tables = def.vertex_tables.iter().chain(&def.edge_tables);
     for (at, table) in tables.enumerate() {
-        let table = Plain::new(table, rows)?;
+        let table = TableRows::new(table, rows, statement)?;
+        let new = finder.read(&table)?;
+        let elements = |rows: &Edits, elements: &Elements| {
+            let changed = new.iter().take(rows.count(Became::Changed));
+            (elements.before(rows)?).edits(rows, changed.map(Option::is_some))
+        };
         let (count, edits) = match before {
-            None => (0, &all_new),
+            None => (0, all_new()),
             Some(before) => {
-                let count = before.tables.get(at)?.count;
-                (count, before.edits.get(&table.name)?)
+                let of_table = before.tables.get(at)?;
+                let edits = elements(before.edits.get(&table.name)?, of_table)?;
+                (of_table.count, edits)
             }
         };
         let is_vertex = at < def.vertex_tables.len();
@@ -92,12 +101,12 @@ pub(super) fn find(
         };
         let start = *first;
         *first += count;
-        let new = finder.read(&table)?;
         let of_table = Table {
             steps: edits.steps(count)?.collect(),
             start,
-            changed: edits.there().count(),
-            new,
+            changed: edits.count(Became::Changed) + edits.count(Became::New),
+            // A row that a filter drops has no number and no error
+            new: new.into_iter().flatten().collect(),
         };
         let error = match is_vertex {
             true => finder.vertex_table(of_table)?,
@@ -142,7 +151,7 @@ struct Table {
     steps: Vec<Step>,
     /// The position in the graph before of its first element.
     start: usize,
-    /// How many of `new` are changed rows, which come first.
+    /// How many of `new` are of changed rows, which come first.
     changed: usize,
     new: Vec<NewRow>,
 }
@@ -179,7 +188,7 @@ impl Table {
                         }
                     }
                 }
-                Step::Changed(_) => {
+                Step::Changed(_) | Step::New => {
                     if let Some(error) = visit(Row::New(changed.next()?))? {
                         return Some(Some(error));
                     }
@@ -263,51 +272,87 @@ impl Finder<'_> {
         self.topology?.id(GElemRef::Node(node))
     }
 
-    /// The keys and ends of the rows at hand of `table`.
-    fn read(&mut self, table: &Plain<'_>) -> Option<Vec<NewRow>> {
-        let end_tables = table.ends.iter().flatten();
-        let mut ends = Vec::with_capacity(2);
-        for (columns, of) in end_tables {
-            ends.push((
-                columns,
-                ElementId::new(&self.def.vertex_tables.get(*of)?.alias),
-            ));
+    /// The keys and ends of the rows at hand of `table`. `None` for one that a filter drops.
+    fn read(&mut self, table: &TableRows<'_>) -> Option<Vec<Option<NewRow>>> {
+        let def = table.def;
+        let mut ids = Ids {
+            own: ElementId::new(&def.alias),
+            ends: Vec::with_capacity(2),
+        };
+        for of in table.ends.iter().flatten() {
+            let of = self.def.vertex_tables.get(*of)?;
+            ids.ends.push(ElementId::new(&of.alias));
         }
         // How often the engine can count a row's values: in the row and for each column
-        let copies = 2
-            + table.key.len()
-            + ends.iter().map(|(c, _)| c.len()).sum::<usize>()
-            + table.properties.len();
-        let aliases = self.def.vertex_tables.iter().chain([table.def]);
+        let ends = def.ends.iter().flatten();
+        let columns = def.key.len() + ends.map(|end| end.key.len()).sum::<usize>();
+        let copies = 2 + columns + def.properties.len();
+        let aliases = self.def.vertex_tables.iter().chain([def]);
         let aliases = aliases.map(|table| 6 * table.alias.len()).max()?;
-        let mut own = ElementId::new(&table.def.alias);
-        let mut attributes = vec![];
+
         let mut new = Vec::with_capacity(table.rows.len());
-        for (at, row) in table.rows.rows(0..table.rows.len()).enumerate() {
-            if at % PART_ROWS == 0 && interrupt::requested() {
-                return None;
+        let mut attributes = vec![];
+        match &table.source {
+            Source::Columns(columns) => {
+                for (at, row) in table.rows.rows(0..table.rows.len()).enumerate() {
+                    if at % PART_ROWS == 0 && interrupt::requested() {
+                        return None;
+                    }
+                    let size = read_row(row, &mut attributes)?;
+                    let part = |name: &Column<'_>| stored_part(row, &attributes, name);
+                    let ends = columns.ends.iter().flatten();
+                    let ends = ends.map(|(key, _)| key.iter().map(part));
+                    new.push(Some(ids.of_row(columns.key.iter().map(part), ends)?));
+                    self.count(row, copies, aliases, size)?;
+                }
             }
-            let size = read_row(row, &mut attributes)?;
-            let key = read_id(&mut own, row, &attributes, &table.key)?;
-            let ends = ends.iter_mut();
-            let ends = ends.map(|(columns, id)| read_id(id, row, &attributes, columns));
-            let read = NewRow {
-                key,
-                ends: ends.collect::<Option<_>>()?,
-            };
-            // The text of ids has the tables' aliases, and up to 6 bytes for one of a key
-            let ids = 3 * (aliases + 6 * size.text + 32 * size.values);
-            let text = (copies * size.text + ids) / TEXT_BYTES_PER_UNIT;
-            let units = read_units(row) + copies * size.values + text + 1;
-            self.work.units = self.work.units.saturating_add(units);
-            let copied = row_units(copies * size.copied());
-            self.work.largest = self.work.largest.max(copied);
-            if self.work.units.saturating_add(self.work.largest) > self.left {
-                return None;
+            Source::Query {
+                query, room, now, ..
+            } => {
+                let mut stored = table.rows.rows(0..table.rows.len());
+                let all = (table.rows, 0..table.rows.len());
+                query.run(&table.name, all, now, *room, |values| {
+                    let row = stored.next()?;
+                    let mut size = Size::default();
+                    if query.stored_row {
+                        size.add(read_row(row, &mut attributes)?);
+                    }
+                    let values = values.as_deref();
+                    for value in values.into_iter().flatten() {
+                        size.add(size_of_value(value)?);
+                    }
+                    new.push(match values {
+                        None => None,
+                        Some(values) => {
+                            let (key, mut rest) =
+                                values.get(1..)?.split_at_checked(def.key.len())?;
+                            let mut ends = Vec::with_capacity(2);
+                            for end in def.ends.iter().flatten() {
+                                let (key, after) = rest.split_at_checked(end.key.len())?;
+                                let ordered = end.key_order.iter();
+                                ends.push(ordered.map(|at| key.get(*at).and_then(value_part)));
+                                rest = after;
+                            }
+                            Some(ids.of_row(key.iter().map(value_part), ends.into_iter())?)
+                        }
+                    });
+                    self.count(row, copies, aliases, size)
+                })?;
             }
-            new.push(read);
         }
         Some(new)
+    }
+
+    /// Counts the work of `row`, whose values and columns have `size` in all.
+    fn count(&mut self, row: &[u8], copies: usize, aliases: usize, size: Size) -> Option<()> {
+        // The text of ids has the tables' aliases, and up to 6 bytes for one of a key
+        let ids = 3 * (aliases + 6 * size.text + 32 * size.values);
+        let text = (copies * size.text + ids) / TEXT_BYTES_PER_UNIT;
+        let units = read_units(row) + copies * size.values + text + 1;
+        self.work.units = self.work.units.saturating_add(units);
+        let copied = row_units(copies * size.copied());
+        self.work.largest = self.work.largest.max(copied);
+        (self.work.units.saturating_add(self.work.largest) <= self.left).then_some(())
     }
 
     /// The first error of a vertex table, whose vertices the edge tables then find.
@@ -321,7 +366,7 @@ impl Finder<'_> {
         })?;
         let kept = table.steps.iter().filter_map(|step| match step {
             Step::Kept(rows) => Some(table.start + rows.start..table.start + rows.end),
-            Step::Changed(_) | Step::Gone(_) => None,
+            Step::Changed(_) | Step::New | Step::Gone(_) => None,
         });
         let kept = kept.collect();
         let new = table.new.into_iter().filter_map(|row| match row.key {
@@ -335,9 +380,9 @@ impl Finder<'_> {
 
     /// The first error of an edge table: a bad key in front of the first edge without a vertex, or
     /// that edge.
-    fn edge_table(&self, plain: &Plain<'_>, table: &Table) -> Option<Option<(u64, RowError)>> {
-        let ends = plain.ends.as_ref()?;
-        let of = |end: usize| self.vertices.get(ends.get(end)?.1);
+    fn edge_table(&self, rows: &TableRows<'_>, table: &Table) -> Option<Option<(u64, RowError)>> {
+        let ends = rows.ends?;
+        let of = |end: usize| self.vertices.get(*ends.get(end)?);
         let missing = [
             self.missing(table, 0, of(0)?)?,
             self.missing(table, 1, of(1)?)?,
@@ -421,40 +466,90 @@ impl Finder<'_> {
     }
 }
 
-/// The id with the key `columns` of `row`. `None` for a key that the ids here cannot tell from
+/// The value of a key's column.
+enum KeyPart<'a> {
+    Integer(i64),
+    String(&'a str),
+    /// NULL or MISSING.
+    Absent,
+    /// No element can have it.
+    Never,
+}
+
+/// The value of the attribute `name` of `row`. `None` for one that the ids here cannot tell from
 /// others, such as a DECIMAL, which can be the same key as an INTEGER.
-fn read_id(
-    id: &mut ElementId,
-    row: &[u8],
+fn stored_part<'a>(
+    row: &'a [u8],
     attributes: &[Attribute<'_>],
-    columns: &[Column<'_>],
-) -> Option<Id> {
+    name: &Column<'_>,
+) -> Option<KeyPart<'a>> {
+    let found = attributes.iter().find(|a| field_matches(name, a.name));
+    let Some(mut at) = found.filter(|a| a.size.is_some()).map(|a| a.at) else {
+        return Some(KeyPart::Absent);
+    };
+    match take_byte(row, &mut at).ok()? {
+        TAG_LIST | TAG_BAG | TAG_TUPLE => Some(KeyPart::Never),
+        tag => match decode_scalar(tag, row, &mut at).ok()? {
+            Scalar::I64(i) => Some(KeyPart::Integer(i)),
+            Scalar::Str(s) => Some(KeyPart::String(s)),
+            Scalar::Null => Some(KeyPart::Absent),
+            _ => None,
+        },
+    }
+}
+
+/// As [`stored_part`], for a value that a query gave.
+fn value_part(value: &Value) -> Option<KeyPart<'_>> {
+    match value {
+        Value::Integer(i) => Some(KeyPart::Integer(*i)),
+        Value::String(s) => Some(KeyPart::String(s)),
+        Value::Null | Value::Missing => Some(KeyPart::Absent),
+        Value::List(_) | Value::Bag(_) | Value::Tuple(_) => Some(KeyPart::Never),
+        _ => None,
+    }
+}
+
+/// The start of the ids of a table's elements, and of those that its edges name.
+struct Ids {
+    own: ElementId,
+    ends: Vec<ElementId>,
+}
+
+impl Ids {
+    fn of_row<'a, K: Iterator<Item = Option<KeyPart<'a>>>>(
+        &mut self,
+        key: impl Iterator<Item = Option<KeyPart<'a>>>,
+        ends: impl Iterator<Item = K>,
+    ) -> Option<NewRow> {
+        let ends = self.ends.iter_mut().zip(ends);
+        Some(NewRow {
+            key: id_of(&mut self.own, key)?,
+            ends: ends
+                .map(|(id, key)| id_of(id, key))
+                .collect::<Option<_>>()?,
+        })
+    }
+}
+
+/// The id with the key `parts`. `None` if one of them is, or if the error depends on their order.
+fn id_of<'a>(id: &mut ElementId, parts: impl Iterator<Item = Option<KeyPart<'a>>>) -> Option<Id> {
     id.clear();
     let (mut absent, mut no_element) = (None, false);
-    for (at, name) in columns.iter().enumerate() {
-        let found = attributes.iter().find(|a| field_matches(name, a.name));
-        let Some(start) = found.filter(|a| a.size.is_some()).map(|a| a.at) else {
-            absent = absent.or(Some(at));
-            continue;
-        };
-        let cursor = &mut { start };
-        let fits = match take_byte(row, cursor).ok()? {
-            TAG_LIST | TAG_BAG | TAG_TUPLE => false,
-            tag => match decode_scalar(tag, row, cursor).ok()? {
-                Scalar::I64(i) => id.integer(i),
-                Scalar::Str(s) => id.string(s),
-                Scalar::Null => {
-                    absent = absent.or(Some(at));
-                    continue;
-                }
-                _ => return None,
-            },
+    for (at, part) in parts.enumerate() {
+        let fits = match part? {
+            KeyPart::Integer(i) => id.integer(i),
+            KeyPart::String(s) => id.string(s),
+            KeyPart::Absent => {
+                absent = absent.or(Some(at));
+                true
+            }
+            KeyPart::Never => false,
         };
         no_element |= !fits;
     }
     match absent {
-        // Which of the two is the error depends on the order of the columns, and an id can be too long
-        // already
+        // Which of the two is the error depends on the order of the columns, and an id can be too
+        // long already
         Some(_) if no_element || !id.integer(0) => None,
         Some(at) => Some(Id::Absent(at)),
         None if no_element => Some(Id::NoElement),

@@ -265,8 +265,9 @@ fn property_graph_exists(snapshot: &Snapshot, canonical: &str) -> bool {
 }
 
 /// The planner's catalog: the table functions of `functions`, and the tables and property
-/// graphs of a snapshot, looked up when the planner resolves a name, so that it plans a table's name
-/// as the table (`COLL_COUNT(t)` in a query with FROM) rather than as an attribute of a FROM binding.
+/// graphs of a snapshot, looked up when the planner resolves a name, so that it plans a table's
+/// name as the table (`COLL_COUNT(t)` in a query with FROM) rather than as an attribute of a FROM
+/// binding.
 #[derive(Debug)]
 pub struct HeedPlannerCatalog {
     functions: PartiqlSharedCatalog,
@@ -478,13 +479,23 @@ enum Rows {
     Chunk(RowBlock, SnapshotTable),
     /// A copy of the whole table, made from the statement's snapshot. It is never refilled.
     Whole(Arc<RowBlock>),
+    /// Some rows of such a copy. Reading them charges nothing.
+    Part(Arc<RowBlock>, std::ops::Range<usize>),
 }
 
 impl Rows {
     fn block(&self) -> &RowBlock {
         match self {
             Rows::Chunk(block, _) => block,
-            Rows::Whole(block) => block,
+            Rows::Whole(block) | Rows::Part(block, _) => block,
+        }
+    }
+
+    /// Where the rows at hand end in the block.
+    fn end(&self) -> usize {
+        match self {
+            Rows::Part(block, rows) => rows.end.min(block.len()),
+            Rows::Chunk(..) | Rows::Whole(_) => self.block().len(),
         }
     }
 }
@@ -493,7 +504,8 @@ impl Rows {
 /// a keyset cursor (the real last key, not a counter) so chunk boundaries stay
 /// correct across the gaps that a DELETE leaves.
 pub(crate) struct HeedTableSource {
-    db: Arc<HeedDB>,
+    /// The database's number, if the statement can keep the stored graphs of the rows.
+    db_id: Option<u64>,
     graphs: Arc<GraphRead>,
     table: String,
     /// The table's name as the key of its stored graphs.
@@ -508,15 +520,15 @@ pub(crate) struct HeedTableSource {
 impl DataSource for HeedTableSource {
     fn open(&mut self) -> EvalResult<()> {
         // Reset for a fresh scan (VM lifecycle: open once, next_row until false, close once).
-        self.exhausted = match &mut self.rows {
+        (self.exhausted, self.pos) = match &mut self.rows {
             Rows::Chunk(block, _) => {
                 block.clear();
-                false
+                (false, 0)
             }
             // Its one block is all there is
-            Rows::Whole(_) => true,
+            Rows::Whole(_) => (true, 0),
+            Rows::Part(_, rows) => (true, rows.start),
         };
-        self.pos = 0;
         self.resume_after = None;
         self.rows_emitted = 0;
         Ok(())
@@ -524,7 +536,7 @@ impl DataSource for HeedTableSource {
 
     fn next_row(&mut self, writer: &mut RegisterWriter<'_, '_>) -> EvalResult<bool> {
         interrupt::check()?;
-        if self.pos >= self.rows.block().offsets.len() {
+        if self.pos >= self.rows.end() {
             if self.exhausted {
                 return Ok(false);
             }
@@ -550,8 +562,9 @@ impl DataSource for HeedTableSource {
         // borrow aliases the buffer at refill. A copy's block is never
         // refilled, and `self` keeps it alive as it keeps a chunk. See
         // deserialize_row_into's # Safety block.
-        let origin = block.row_ids.get(self.pos).map(|&row| RowOrigin {
-            db: self.db.id(),
+        let row_id = self.db_id.zip(block.row_ids.get(self.pos));
+        let origin = row_id.map(|(db, &row)| RowOrigin {
+            db,
             table: &self.table_key,
             row,
             writes: block.writes,
@@ -574,7 +587,7 @@ impl DataSource for HeedTableSource {
 impl HeedTableSource {
     fn new(db: &Arc<HeedDB>, graphs: &Arc<GraphRead>, table: &str, rows: Rows) -> Self {
         HeedTableSource {
-            db: Arc::clone(db),
+            db_id: Some(db.id()),
             graphs: Arc::clone(graphs),
             table: table.to_string(),
             table_key: Arc::from(table),
@@ -650,9 +663,58 @@ impl SnapshotCatalog {
     }
 
     /// The rows of the table with the canonical name `table`.
-    pub(crate) fn rows(&self, table: &str) -> Option<&RowBlock> {
+    pub(crate) fn rows(&self, table: &str) -> Option<&Arc<RowBlock>> {
         let (name, rows) = self.tables.get(&hash_to_entry_id(table))?;
-        (name == table).then_some(&**rows)
+        (name == table).then_some(rows)
+    }
+}
+
+/// Some rows of one table, for a query on any thread. It has nothing but the copied rows, not the
+/// database, and charges nothing. A row with a stored graph is an error.
+#[derive(Clone)]
+pub(crate) struct RowsCatalog {
+    table: Arc<str>,
+    rows: Arc<RowBlock>,
+    range: std::ops::Range<usize>,
+}
+
+impl RowsCatalog {
+    pub(crate) fn new(table: &str, rows: &Arc<RowBlock>, range: std::ops::Range<usize>) -> Self {
+        RowsCatalog {
+            table: table.into(),
+            rows: Arc::clone(rows),
+            range,
+        }
+    }
+}
+
+impl CompilationCatalog for RowsCatalog {
+    fn get_table(&self, path: &[BindingsName<'_>]) -> Option<DataSourceHandle> {
+        let [name] = path else {
+            return None;
+        };
+        let canonical = canonical_name(name).filter(|name| **name == *self.table)?;
+        let id = hash_to_entry_id(&canonical);
+        Some(DataSourceHandle::new(id, Arc::new(HeedTableMetadata)))
+    }
+}
+
+impl ExecutionCatalog for RowsCatalog {
+    fn prepare(&mut self, _: &CatalogScans) {}
+
+    fn create(&self, _: ScanId) -> EvalResult<Box<dyn DataSource>> {
+        // The one table is all that a scan can be of
+        Ok(Box::new(HeedTableSource {
+            db_id: None,
+            graphs: Arc::new(GraphRead::new(0)),
+            table: self.table.to_string(),
+            table_key: Arc::clone(&self.table),
+            rows: Rows::Part(Arc::clone(&self.rows), self.range.clone()),
+            pos: 0,
+            resume_after: None,
+            exhausted: true,
+            rows_emitted: 0,
+        }))
     }
 }
 
@@ -735,7 +797,7 @@ mod tests {
     /// directly without a `RegisterWriter`.
     fn source_for(db: &Arc<HeedDB>, table: &str) -> HeedTableSource {
         HeedTableSource {
-            db: Arc::clone(db),
+            db_id: Some(db.id()),
             graphs: Arc::default(),
             table: table.to_string(),
             table_key: Arc::from(table),

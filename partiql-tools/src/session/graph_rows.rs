@@ -2,12 +2,14 @@
 //!
 //! [`build`] makes the graph that [`super::property_graph`] makes by running each element table's
 //! query and giving its rows to a [`partiql_graph::materialize::Materializer`], and counts the
-//! same graph work. It takes only the graphs that most definitions and tables are: each element
-//! table is a table by name, each property is one of its columns, and each key is an INTEGER or a
-//! STRING. It returns `None` for any other graph, for one whose data is an error, for one past the
+//! same graph work. It takes only the graphs that most definitions and tables are: each row of an
+//! element table comes from one row of a stored table, and each key is an INTEGER or a STRING. It
+//! reads the values out of the stored rows if the element table is a table by name and each
+//! property is one of its columns. If not, [`RowQuery`] has the engine make them, on the same
+//! threads. It returns `None` for any other graph, for one whose data is an error, for one past the
 //! budget, and after a Ctrl-C. The caller then builds the graph the other way, which also finds the
-//! error and its text. So this reports no error but a bug, a panic of one of its threads, and what a
-//! statement returns cannot depend on the number of threads.
+//! error and its text. So this reports no error but a bug, a panic of one of its threads, and what
+//! a statement returns cannot depend on the number of threads.
 //!
 //! The threads read the copies that the statement made of its tables in one read transaction, so
 //! all of them see one state of the tables. None of them uses the database.
@@ -36,12 +38,13 @@ use smallvec::SmallVec;
 use crate::catalog::{canonical_name, read_units, RowBlock, SnapshotCatalog};
 use crate::interrupt;
 use crate::row_codec::{
-    decode_scalar, take_array, take_byte, take_str, Scalar, MAX_CONTAINER_ELEMENTS,
+    decode_scalar, take_array, take_byte, take_str, GraphRead, Scalar, MAX_CONTAINER_ELEMENTS,
     MAX_FIELDS_PER_ROW, MAX_NAME_LEN_BYTES, MAX_RECURSION_DEPTH, TAG_BAG, TAG_GRAPH, TAG_LIST,
     TAG_MISSING, TAG_TUPLE,
 };
-use crate::session::graph_edits::{Costs, Edits, Step};
-use crate::session::property_graph::row_units;
+use crate::session::graph_edits::{Became, Before, Costs, Edits, Step};
+use crate::session::graph_queries::RowQuery;
+use crate::session::property_graph::{row_units, ROW_BYTES_PER_UNIT};
 use crate::session::value::{date_to_value, time_to_value, timestamp_to_value, VALUE_BYTES};
 
 /// The rows that a thread takes at a time. A table of fewer is read on the caller's thread.
@@ -56,6 +59,8 @@ pub(super) struct Built {
     pub(super) needed: usize,
     /// Each vertex table and then each edge table, for [`update`].
     pub(super) tables: Vec<Elements>,
+    /// Whether it can depend on the date.
+    pub(super) reads_today: bool,
 }
 
 /// The elements of an element table in a kept graph.
@@ -63,11 +68,13 @@ pub(super) struct Built {
 pub(crate) struct Elements {
     /// How many there are. They follow those of the table before.
     pub(super) count: usize,
-    /// The graph work they took.
+    /// How many rows the table has. A row that a filter drops has no element.
+    rows: usize,
+    /// The graph work that the rows took.
     units: usize,
     /// The units that had to be left at the first of them.
     needed: usize,
-    /// The units of each. `None` if they do not fit in there.
+    /// The units of each row. `None` if they do not fit in there.
     costs: Option<Costs>,
     /// Their ids, by their position in the table, once an [`update`] has read them.
     ids: Option<IdSet>,
@@ -77,6 +84,7 @@ impl Elements {
     /// Adds a part, whose rows follow those here.
     fn add(&mut self, part: &Part) {
         self.count += part.ids.len();
+        self.rows += part.rows;
         self.needed = self.needed.max(self.units + part.needed);
         self.units += part.units;
         self.costs = (self.costs.take().zip(part.costs.as_ref()))
@@ -100,6 +108,7 @@ impl Elements {
     pub(super) fn costs(&self) -> impl std::fmt::Debug + '_ {
         (
             self.count,
+            self.rows,
             self.units,
             self.needed,
             self.costs.as_ref().map(Costs::all),
@@ -129,7 +138,7 @@ pub(super) struct Size {
 }
 
 impl Size {
-    fn add(&mut self, other: Size) {
+    pub(super) fn add(&mut self, other: Size) {
         self.values += other.values;
         self.text += other.text;
     }
@@ -143,11 +152,104 @@ impl Size {
 /// What a column of the row query reads: an attribute of the row, by the name in the definition.
 pub(super) type Column<'a> = &'a BindingsName<'static>;
 
+/// An element table whose rows come one by one from those of a stored table.
+pub(super) struct TableRows<'a> {
+    pub(super) def: &'a ElementTableDef,
+    /// The stored table.
+    pub(super) name: String,
+    pub(super) rows: &'a Arc<RowBlock>,
+    /// The vertex tables of an edge table's source and destination.
+    pub(super) ends: Option<[usize; 2]>,
+    pub(super) source: Source<'a>,
+}
+
+/// Where a [`TableRows`] finds the values of an element.
+pub(super) enum Source<'a> {
+    Columns(Plain<'a>),
+    Query {
+        query: RowQuery,
+        /// The most bytes that a row of it can take.
+        room: usize,
+        now: &'a DateTime,
+        /// Whether it can read the date.
+        reads_today: bool,
+    },
+}
+
+/// The date and the budget of the statement that builds a graph.
+#[derive(Clone, Copy)]
+pub(super) struct Statement<'a> {
+    pub(super) now: &'a DateTime,
+    /// The units of graph work that it has left.
+    pub(super) left: usize,
+    pub(super) threads: usize,
+}
+
+impl<'a> Statement<'a> {
+    pub(super) fn new(now: &'a DateTime, graphs: &GraphRead) -> Self {
+        Statement {
+            now,
+            left: graphs.left(),
+            threads: graphs.build_threads(),
+        }
+    }
+}
+
+impl<'a> TableRows<'a> {
+    pub(super) fn new(
+        def: &'a ElementTableDef,
+        catalog: &'a SnapshotCatalog,
+        statement: Statement<'a>,
+    ) -> Option<Self> {
+        let ends = def
+            .ends
+            .as_ref()
+            .map(|ends| ends.each_ref().map(|end| end.vertex_table));
+        if let Some(plain) = Plain::new(def, catalog) {
+            return Some(TableRows {
+                def,
+                name: plain.name.clone(),
+                rows: plain.rows,
+                ends,
+                source: Source::Columns(plain),
+            });
+        }
+        let query = RowQuery::new(def)?;
+        let name = canonical_name(&query.table)?;
+        let rows = catalog.rows(&name)?;
+        Some(TableRows {
+            def,
+            rows,
+            ends,
+            source: Source::Query {
+                room: statement.left.saturating_mul(ROW_BYTES_PER_UNIT),
+                now: statement.now,
+                reads_today: query.reads_today(&name, statement.now)?,
+                query,
+            },
+            name,
+        })
+    }
+
+    fn reads_today(&self) -> bool {
+        match self.source {
+            Source::Columns(_) => false,
+            Source::Query { reads_today, .. } => reads_today,
+        }
+    }
+
+    /// The ids of the source and of the destination vertex table. `None` for a vertex table.
+    fn end_ids(&self, def: &PropertyGraphDef) -> Option<Vec<ElementId>> {
+        let id = |table: &usize| Some(ElementId::new(&def.vertex_tables.get(*table)?.alias));
+        self.ends.as_ref()?.iter().map(id).collect()
+    }
+}
+
 /// An element table that is a table, with only columns of it for keys and properties.
 pub(super) struct Plain<'a> {
     pub(super) def: &'a ElementTableDef,
     pub(super) name: String,
-    pub(super) rows: &'a RowBlock,
+    pub(super) rows: &'a Arc<RowBlock>,
     pub(super) key: Vec<Column<'a>>,
     /// The columns of the source and the destination key, in the order of the vertex table's
     /// `KEY`, and the position of the vertex table.
@@ -571,9 +673,40 @@ impl Workers {
     }
 }
 
+/// The size of `value`. `None` for a value that a kept graph cannot have.
+pub(super) fn size_of_value(value: &Value) -> Option<Size> {
+    let mut size = Size { values: 1, text: 0 };
+    match value {
+        Value::Tuple(tuple) => {
+            for (name, value) in tuple.pairs() {
+                size.text += name.len();
+                size.add(size_of_value(value)?);
+            }
+        }
+        Value::List(list) => {
+            for value in list.iter() {
+                size.add(size_of_value(value)?);
+            }
+        }
+        Value::Bag(bag) => {
+            for value in bag.iter() {
+                size.add(size_of_value(value)?);
+            }
+        }
+        Value::String(text) => size.text += text.len(),
+        Value::Blob(bytes) => size.text += bytes.len(),
+        Value::Json(json) => size.text += json.view().as_bytes().len(),
+        Value::Graph(_) | Value::Variant(_) => return None,
+        _ => {}
+    }
+    Some(size)
+}
+
 /// The elements of some rows of a table.
 #[derive(Default)]
 struct Part {
+    /// How many rows. One that a filter drops has no element.
+    rows: usize,
     ids: ElementIds,
     /// One for each edge.
     ends: Vec<EdgeEnds>,
@@ -583,6 +716,117 @@ struct Part {
     needed: usize,
     /// As [`Elements::costs`].
     costs: Option<Costs>,
+}
+
+/// A row that is on its way into a [`Part`].
+struct NewRow {
+    /// The units that the part had before it.
+    before: usize,
+    /// What the engine would copy of it.
+    copied: Size,
+    /// The bytes of its id and those of its ends.
+    ids: usize,
+    /// The columns that are no properties of an element that has the others.
+    left_out: usize,
+    /// The properties' tuple.
+    properties: Size,
+}
+
+impl NewRow {
+    /// Counts the property `name`.
+    fn property(&mut self, name: &str, value: Size) {
+        self.properties.text += name.len();
+        self.properties.add(value);
+    }
+}
+
+impl Part {
+    /// Starts with `row`, which takes the units of reading it.
+    fn start(&mut self, row: &[u8]) -> NewRow {
+        let before = self.units;
+        self.rows += 1;
+        self.units += read_units(row);
+        NewRow {
+            before,
+            copied: Size::default(),
+            ids: 0,
+            left_out: 0,
+            properties: Size { values: 1, text: 0 },
+        }
+    }
+
+    /// Adds the ends of an edge.
+    fn edge(&mut self, [from, to]: [GNodeId; 2]) {
+        let direction = EdgeDirection::Directed;
+        self.ends.push(EdgeEnds {
+            from,
+            to,
+            direction,
+        });
+    }
+
+    /// Counts the units of `row`, which has an element, before its payload is made. So what the
+    /// threads hold at once and have not taken from the budget stays small, however large a row is.
+    fn count(
+        &mut self,
+        row: &NewRow,
+        spender: &mut Spender<'_, impl Fn(usize) -> bool>,
+    ) -> Option<()> {
+        let needed = self.units + row_units(row.copied.copied());
+        self.needed = self.needed.max(needed);
+        let mut cost = ElementCost::new(row.ids, row.left_out);
+        cost.add_values(row.properties.values, row.properties.text);
+        self.units += cost.units();
+        let pushed = |costs: &mut Costs| costs.push(self.units - row.before, needed - row.before);
+        self.costs = self
+            .costs
+            .take()
+            .and_then(|mut costs| pushed(&mut costs).map(|()| costs));
+        spender.reach(self.units)
+    }
+
+    /// Counts the units of `row`, which a filter drops.
+    fn drop_row(
+        &mut self,
+        row: &NewRow,
+        spender: &mut Spender<'_, impl Fn(usize) -> bool>,
+    ) -> Option<()> {
+        let pushed = |costs: &mut Costs| costs.push_without(self.units - row.before);
+        self.costs = self
+            .costs
+            .take()
+            .and_then(|mut costs| pushed(&mut costs).map(|()| costs));
+        spender.reach(self.units)
+    }
+
+    /// Whether each row has an element. `None` if that is not known.
+    fn has_elements(&self) -> Option<Vec<bool>> {
+        if self.ids.len() == self.rows {
+            return Some(vec![true; self.rows]);
+        }
+        self.costs.as_ref()?.has_elements(0..self.rows).collect()
+    }
+}
+
+/// Takes a part's units from the budget, some at a time.
+struct Spender<'a, F> {
+    /// Takes units of the statement's work, and returns whether it has them.
+    spend: &'a F,
+    spent: usize,
+}
+
+impl<F: Fn(usize) -> bool> Spender<'_, F> {
+    fn reach(&mut self, units: usize) -> Option<()> {
+        match units - self.spent >= SHARED_UNITS {
+            true => self.end(units),
+            false => Some(()),
+        }
+    }
+
+    fn end(&mut self, units: usize) -> Option<()> {
+        let more = units - std::mem::replace(&mut self.spent, units);
+        (self.spend)(more).then_some(())
+    }
 }
 
 /// The vertices of the graph, for the ends of an edge table.
@@ -615,16 +859,24 @@ fn id_of_key<'a>(
     Some(id.end())
 }
 
-impl Plain<'_> {
-    /// The ids of the source and of the destination vertex table. `None` for a vertex table.
-    fn end_ids(&self, def: &PropertyGraphDef) -> Option<Vec<ElementId>> {
-        let id = |(_, table): &(_, usize)| {
-            let table = def.vertex_tables.get(*table)?;
-            Some(ElementId::new(&table.alias))
+/// The id whose key is `values`, as [`id_of_key`] gives it.
+fn id_of_values<'a>(
+    id: &'a mut ElementId,
+    values: impl Iterator<Item = Option<&'a Value>>,
+) -> Option<&'a str> {
+    id.clear();
+    for value in values {
+        let fits = match value? {
+            Value::Integer(i) => id.integer(*i),
+            Value::String(s) => id.string(s),
+            _ => false,
         };
-        self.ends.as_ref()?.iter().map(id).collect()
+        fits.then_some(())?;
     }
+    Some(id.end())
+}
 
+impl TableRows<'_> {
     /// The elements of the rows `rows`. For an edge table, `vertices` has the graph's vertices.
     /// `spend` takes units of the statement's work, and returns whether it has them.
     fn part(
@@ -637,21 +889,54 @@ impl Plain<'_> {
             costs: Some(Costs::with_capacity(rows.len())),
             ..Part::default()
         };
+        let mut spender = Spender { spend, spent: 0 };
+        match &self.source {
+            Source::Columns(plain) => plain.read(rows, vertices, &mut part, &mut spender)?,
+            Source::Query {
+                query, room, now, ..
+            } => {
+                let mut of_query = QueryRows {
+                    table: self,
+                    query,
+                    names: Names::default(),
+                    id: ElementId::new(&self.def.alias),
+                    end_ids: vertices.map_or(vec![], |vertices| vertices.ends.to_vec()),
+                };
+                let mut stored = self.rows.rows(rows.clone()).enumerate();
+                query.run(&self.name, (self.rows, rows), now, *room, |columns| {
+                    let (position, row) = stored.next()?;
+                    of_query.add((position, row), columns, vertices, &mut part, &mut spender)
+                })?;
+            }
+        }
+        spender.end(part.units)?;
+        Some(part)
+    }
+}
+
+impl Plain<'_> {
+    /// Adds the elements of the rows `rows` to `part`, as [`TableRows::part`] has them.
+    fn read(
+        &self,
+        rows: Range<usize>,
+        vertices: Option<&Vertices<'_, impl Fn(usize, usize, &str) -> Option<GNodeId>>>,
+        part: &mut Part,
+        spender: &mut Spender<'_, impl Fn(usize) -> bool>,
+    ) -> Option<()> {
         let mut names = Names::default();
         let mut attributes = vec![];
         let mut id = ElementId::new(&self.def.alias);
         let mut end_ids = vertices.map_or(vec![], |vertices| vertices.ends.to_vec());
-        let mut spent = 0;
         for (position, row) in rows.clone().zip(self.rows.rows(rows)) {
-            let before = part.units;
-            part.units += read_units(row);
-            let mut copied = read_row(row, &mut attributes)?.copied();
+            let mut new = part.start(row);
+            new.copied = read_row(row, &mut attributes)?;
             let attributes = &attributes;
+            let copied = &mut new.copied;
             // The first attribute of the name, as the engine reads one
             let mut column = |name: Column<'_>| {
                 let found = attributes.iter().find(|a| field_matches(name, a.name))?;
                 let size = found.size?;
-                copied += size.copied();
+                copied.add(size);
                 Some((found.at, size))
             };
             let at = |found: Option<(usize, Size)>| found.map(|(at, _)| at);
@@ -665,82 +950,181 @@ impl Plain<'_> {
                     *node = (vertices.find)(position, end, id)?;
                     text += id.len();
                 }
-                let [from, to] = nodes;
-                let direction = EdgeDirection::Directed;
-                part.ends.push(EdgeEnds {
-                    from,
-                    to,
-                    direction,
-                });
+                part.edge(nodes);
             }
             let id = id_of_key(&mut id, row, self.key.iter().map(|name| at(column(name))))?;
             text += id.len();
             part.ids.push(id);
-
-            // Each property: its name, and where its value starts
-            let mut kept: SmallVec<[(Arc<str>, usize); 8]> = SmallVec::new();
-            // The properties' tuple
-            let mut size = Size { values: 1, text: 0 };
-            let mut keep = |name: Arc<str>, at, of_value| {
-                size.text += name.len();
-                size.add(of_value);
-                kept.push((name, at));
-            };
-            let mut left_out = 0;
-            if !self.def.all_columns.is_empty() {
-                for (i, attribute) in attributes.iter().enumerate() {
-                    let named = |name: &BindingsName<'_>| field_matches(name, attribute.name);
-                    let lists = &mut self.def.all_columns.iter();
-                    if lists.all(|except| except.iter().any(named)) {
-                        left_out += 1;
-                    } else if let Some(of_value) = attribute.size {
-                        keep(names.get(i, attribute.name), attribute.at, of_value);
-                    }
-                }
-            }
+            let mut declared: SmallVec<[(Arc<str>, usize, Size); 8]> = SmallVec::new();
             for (name, of) in &self.properties {
                 if let Some((at, of_value)) = column(of) {
-                    keep(Arc::clone(name), at, of_value);
+                    declared.push((Arc::clone(name), at, of_value));
                 }
             }
-            let needed = part.units + row_units(copied);
-            part.needed = part.needed.max(needed);
-            let mut cost = ElementCost::new(text, left_out);
-            cost.add_values(size.values, size.text);
-            part.units += cost.units();
-            if let Some(costs) = &mut part.costs {
-                if costs.push(part.units - before, needed - before).is_none() {
-                    part.costs = None;
-                }
+            new.ids = text;
+
+            // Each property: its name, and where its value starts
+            let mut kept = stored_properties(self.def, attributes, &mut names, &mut new);
+            for (name, at, of_value) in declared {
+                new.property(&name, of_value);
+                kept.push((name, at));
             }
-            // Before the values are made, so what the threads hold at once and have not taken
-            // from the budget stays small, however large a row is
-            if part.units - spent >= SHARED_UNITS {
-                spend(part.units - spent).then_some(())?;
-                spent = part.units;
-            }
+            part.count(&new, spender)?;
             let fields = kept
                 .into_iter()
                 .map(|(name, mut at)| Some((name, read_value(row, &mut at, &mut names)?)))
                 .collect::<Option<Vec<_>>>()?;
             part.payloads.push(Some(PayloadValue::tuple(fields)));
         }
-        spend(part.units - spent).then_some(())?;
-        Some(part)
+        Some(())
     }
 }
 
-/// Builds the graph of `def` from the tables of `catalog`, for a statement that has `left` units
-/// of graph work, on at most `threads` threads. `None` if it is left to the engine, see the
-/// module's text. It charges nothing.
+/// Names of properties, and where the value of each starts in the row.
+type Kept = SmallVec<[(Arc<str>, usize); 8]>;
+
+/// The properties that `PROPERTIES ALL COLUMNS` of `def` makes of the attributes of a stored row,
+/// which `new` counts.
+fn stored_properties(
+    def: &ElementTableDef,
+    attributes: &[Attribute<'_>],
+    names: &mut Names,
+    new: &mut NewRow,
+) -> Kept {
+    let mut kept = Kept::new();
+    if !def.all_columns.is_empty() {
+        for (i, attribute) in attributes.iter().enumerate() {
+            if is_left_out(def, attribute.name) {
+                new.left_out += 1;
+            } else if let Some(of_value) = attribute.size {
+                new.property(attribute.name, of_value);
+                kept.push((names.get(i, attribute.name), attribute.at));
+            }
+        }
+    }
+    kept
+}
+
+/// Whether every `EXCEPT` list of `def` has the attribute `name`.
+fn is_left_out(def: &ElementTableDef, name: &str) -> bool {
+    let named = |except: &BindingsName<'_>| field_matches(except, name);
+    def.all_columns
+        .iter()
+        .all(|except| except.iter().any(named))
+}
+
+/// Makes elements of the rows of an element table's query.
+struct QueryRows<'a> {
+    table: &'a TableRows<'a>,
+    query: &'a RowQuery,
+    names: Names,
+    id: ElementId,
+    end_ids: Vec<ElementId>,
+}
+
+impl QueryRows<'_> {
+    /// Adds the element of the stored `row` to `part`, if it has one. `columns` is what the query
+    /// gives for the row.
+    fn add(
+        &mut self,
+        (position, row): (usize, &[u8]),
+        columns: Option<Vec<Value>>,
+        vertices: Option<&Vertices<'_, impl Fn(usize, usize, &str) -> Option<GNodeId>>>,
+        part: &mut Part,
+        spender: &mut Spender<'_, impl Fn(usize) -> bool>,
+    ) -> Option<()> {
+        let mut new = part.start(row);
+        let mut attributes = vec![];
+        // Also for a row without an element: it can have a value that is an error to read
+        let of_row = read_row(row, &mut attributes)?;
+        let Some(columns) = columns else {
+            return part.drop_row(&new, spender);
+        };
+        let mut columns = columns.into_iter();
+        let whole = columns.next()?;
+        new.copied = match self.query.stored_row {
+            true => of_row,
+            false => size_of_value(&whole)?,
+        };
+        for column in columns.as_slice() {
+            if *column != Value::Missing {
+                new.copied.add(size_of_value(column)?);
+            }
+        }
+        let def = self.table.def;
+        let key: Vec<Value> = columns.by_ref().take(def.key.len()).collect();
+        if let (Some(ends), Some(vertices)) = (&def.ends, vertices) {
+            let mut nodes = [GNodeId::new(0); 2];
+            for (at, (end, id)) in ends.iter().zip(&mut self.end_ids).enumerate() {
+                let key: Vec<Value> = columns.by_ref().take(end.key.len()).collect();
+                let id = id_of_values(id, end.key_order.iter().map(|at| key.get(*at)))?;
+                nodes[at] = (vertices.find)(position, at, id)?;
+                new.ids += id.len();
+            }
+            part.edge(nodes);
+        }
+        let id = id_of_values(&mut self.id, key.iter().map(Some))?;
+        new.ids += id.len();
+        part.ids.push(id);
+
+        let mut fields: Vec<(Arc<str>, Property)> = Vec::new();
+        if self.query.stored_row {
+            let kept = stored_properties(def, &attributes, &mut self.names, &mut new);
+            fields.extend(
+                kept.into_iter()
+                    .map(|(name, at)| (name, Property::Stored(at))),
+            );
+        } else {
+            let Value::Tuple(whole) = whole else {
+                return None;
+            };
+            for (at, (name, value)) in whole.into_pairs().enumerate() {
+                if def.all_columns.is_empty() {
+                    break;
+                } else if is_left_out(def, &name) {
+                    new.left_out += 1;
+                } else if value != Value::Missing {
+                    new.property(&name, size_of_value(&value)?);
+                    fields.push((self.names.get(at, &name), Property::Made(value)));
+                }
+            }
+        }
+        for (at, (name, value)) in def.properties.iter().zip(columns).enumerate() {
+            if value != Value::Missing {
+                new.property(name, size_of_value(&value)?);
+                fields.push((self.names.get(at, name), Property::Made(value)));
+            }
+        }
+        part.count(&new, spender)?;
+        let mut payload = Vec::with_capacity(fields.len());
+        for (name, value) in fields {
+            let value = match value {
+                Property::Stored(mut at) => read_value(row, &mut at, &mut self.names)?,
+                Property::Made(value) => value.try_into().ok()?,
+            };
+            payload.push((name, value));
+        }
+        part.payloads.push(Some(PayloadValue::tuple(payload)));
+        Some(())
+    }
+}
+
+/// The value of a property.
+enum Property {
+    /// It starts here in the stored row.
+    Stored(usize),
+    Made(Value),
+}
+
+/// Builds the graph of `def` from the tables of `catalog`. `None` if it is left to the engine, see
+/// the module's text. It charges nothing.
 pub(super) fn build(
     def: &PropertyGraphDef,
     catalog: &SnapshotCatalog,
-    left: usize,
-    threads: usize,
+    statement: Statement<'_>,
 ) -> Result<Option<Built>, Bug> {
-    let workers = Workers::new(threads);
-    let built = build_with(def, catalog, left, &workers);
+    let workers = Workers::new(statement.threads);
+    let built = build_with(def, catalog, statement, &workers);
     match workers.bug.into_inner() {
         true => Err(Bug),
         false => Ok(built),
@@ -750,14 +1134,19 @@ pub(super) fn build(
 fn build_with(
     def: &PropertyGraphDef,
     catalog: &SnapshotCatalog,
-    left: usize,
+    statement: Statement<'_>,
     workers: &Workers,
 ) -> Option<Built> {
     has_distinct_aliases(def).then_some(())?;
-    let plain = |table| Plain::new(table, catalog);
-    let vertex_tables: Vec<_> = def.vertex_tables.iter().map(plain).collect::<Option<_>>()?;
-    let edge_tables: Vec<_> = def.edge_tables.iter().map(plain).collect::<Option<_>>()?;
-    let count = |tables: &[Plain<'_>]| tables.iter().map(|table| table.rows.len()).sum();
+    let left = statement.left;
+    let read = |table| TableRows::new(table, catalog, statement);
+    let vertex_tables: Vec<_> = def.vertex_tables.iter().map(read).collect::<Option<_>>()?;
+    let edge_tables: Vec<_> = def.edge_tables.iter().map(read).collect::<Option<_>>()?;
+    let reads_today = vertex_tables
+        .iter()
+        .chain(&edge_tables)
+        .any(TableRows::reads_today);
+    let count = |tables: &[TableRows<'_>]| tables.iter().map(|table| table.rows.len()).sum();
     let (nodes, edges): (usize, usize) = (count(&vertex_tables), count(&edge_tables));
     // Each row costs a unit or more. This bounds the memory below, which is taken for all rows at
     // once, by the budget and not by the tables.
@@ -781,6 +1170,8 @@ fn build_with(
         graph.add(table, &[], &|_, _| None)?;
     }
     let topology = &graph.topology;
+    // A filter can drop rows
+    let nodes = topology.node_count();
     let vertices = workers.distinct_ids(nodes, |at| topology.node_id(GNodeId::new(at)))?;
     for table in &edge_tables {
         let ends = table.end_ids(def)?;
@@ -791,6 +1182,7 @@ fn build_with(
     }
     drop(vertices);
     let topology = &graph.topology;
+    let edges = topology.edge_count();
     workers.distinct_ids(edges, |at| topology.edge_id(GEdgeId::new(at)))?;
 
     let (units, needed) = cost(&graph.tables);
@@ -810,6 +1202,7 @@ fn build_with(
         units,
         needed,
         tables: graph.tables,
+        reads_today,
     })
 }
 
@@ -823,25 +1216,25 @@ pub(super) enum Updated {
 }
 
 /// The graph of `def` after changes to its tables: `graph`, which [`build`] or this built before
-/// them with `tables`. `edits` says for each table of `def`, by name, what became of the rows it had,
-/// and `rows` has the new rows: first the changed ones that are still there, in order, then the
-/// added ones. It is the graph that [`build`] gives, and there is none where that gives none, for
-/// `left` and `threads` as there, and for edits that do not fit.
+/// them with `tables`. `edits` says for each table of `def`, by name, what became of the rows it
+/// had, and `rows` has the new rows: first the changed ones that are still there, in order, then
+/// the added ones. It is the graph that [`build`] gives, and there is none where that gives none,
+/// and for edits that do not fit.
 pub(super) fn update(
     def: &PropertyGraphDef,
     rows: &SnapshotCatalog,
     edits: &HashMap<String, Edits>,
     graph: Arc<VmGraph>,
     mut tables: Vec<Elements>,
-    left: usize,
-    threads: usize,
+    statement: Statement<'_>,
 ) -> Result<Updated, Bug> {
-    let workers = Workers::new(threads);
+    let workers = Workers::new(statement.threads);
     let before = tables.iter().map(Elements::without_ids).collect();
-    let planned = plan_update(def, rows, edits, &graph, &mut tables, left, &workers);
+    let planned = plan_update(def, rows, edits, &graph, &mut tables, statement, &workers);
     let updated = match planned {
         None => Updated::Not(graph, before),
         Some(planned) => {
+            let reads_today = planned.reads_today;
             let built = planned.build(graph, &workers);
             built.map_or(Updated::TooLarge, |(graph, units, needed)| {
                 Updated::Built(Built {
@@ -849,6 +1242,7 @@ pub(super) fn update(
                     units,
                     needed,
                     tables,
+                    reads_today,
                 })
             })
         }
@@ -871,6 +1265,7 @@ struct Planned {
     added: Vec<(usize, Vec<Option<PayloadValue>>)>,
     units: usize,
     needed: usize,
+    reads_today: bool,
 }
 
 impl Planned {
@@ -908,41 +1303,58 @@ struct Read {
     changed: Vec<Part>,
     /// Those of the added rows.
     added: Vec<Part>,
-    /// The number of `added`.
+    /// What became of the elements of before.
+    edits: Edits,
+    /// The number of elements of `added`.
     more: usize,
-    /// Whether an element that was there is gone.
+    /// Whether an element of before has another position in the table.
     shifts: bool,
-    /// Whether a changed row has another key than before.
+    /// Whether a changed row has a key that it had not before.
     renames: bool,
 }
 
 impl Read {
-    /// The elements of `table`, whose `edits` leave `there` changed rows. `part` makes a part of
-    /// them, and `id_before` gives the id that the element at a position had.
+    /// The elements of `table` after `edits`, those of its rows, where it had `before` of
+    /// `elements`. `part` makes a part of the new ones, and `id_before` gives the id that the
+    /// element at a position had.
     fn new<'a>(
-        table: &Plain<'_>,
-        edits: &Edits,
-        count: usize,
+        table: &TableRows<'_>,
+        (elements, edits, before): (&Elements, &Edits, &Before),
         workers: &Workers,
         part: impl Fn(Range<usize>) -> Option<Part> + Sync,
         id_before: impl Fn(usize) -> Option<&'a str>,
     ) -> Option<Read> {
-        let there = edits.there().count();
+        let there = edits.count(Became::Changed);
         let more = table.rows.len().checked_sub(there)?;
         let changed = workers.in_parts(there, &part)?;
         let added = workers.in_parts(more, |rows| part(there + rows.start..there + rows.end))?;
-        let mut before = edits.there().map(id_before);
+        let now = changed.iter().map(Part::has_elements);
+        let now = now.collect::<Option<Vec<_>>>()?;
+        let edits = before.edits(edits, now.into_iter().flatten())?;
         let mut renames = false;
-        for id in changed.iter().flat_map(|part| part.ids.iter()) {
-            renames |= before.next().flatten().is_none_or(|before| before != id);
+        let mut ids = changed.iter().flat_map(|part| part.ids.iter());
+        for (at, became) in &edits.changed {
+            renames |= match became {
+                Became::Changed => id_before(*at)? != ids.next()?,
+                Became::New => ids.next().is_some(),
+                Became::Gone => false,
+            };
         }
+        drop(ids);
+        let same_places = edits.count(Became::Changed) == edits.changed.len();
         Some(Read {
-            shifts: there < edits.changed.len() || edits.end < count,
+            shifts: !same_places || edits.end < elements.count,
             renames,
+            more: added.iter().map(|part| part.ids.len()).sum(),
             changed,
             added,
-            more,
+            edits,
         })
+    }
+
+    /// How many elements the table has now.
+    fn count(&self) -> usize {
+        self.edits.left() + self.more
     }
 
     /// Whether the table's elements are the ones it had, with the same ids.
@@ -950,7 +1362,7 @@ impl Read {
         self.more == 0 && !self.shifts && !self.renames
     }
 
-    /// The id and, for an edge table, the ends of each changed row that is still there.
+    /// The id and, for an edge table, the ends of each changed row that has an element.
     fn changed(&self) -> impl Iterator<Item = (&str, Option<EdgeEnds>)> {
         self.changed.iter().flat_map(|part| {
             let ends = part.ends.iter().copied().map(Some);
@@ -963,13 +1375,21 @@ impl Elements {
     /// Takes the units of the changed and the removed rows off. `None` if they are not known, or if
     /// `edits` does not fit the table.
     fn forget(&mut self, edits: &Edits) -> Option<()> {
-        drop(edits.steps(self.count)?);
+        drop(edits.steps(self.rows)?);
         let changed = edits.changed.iter().map(|(at, _)| *at);
-        for at in changed.chain(edits.end..self.count) {
+        for at in changed.chain(edits.end..self.rows) {
             let units = self.costs.as_ref()?.units(at)?;
             self.units = self.units.checked_sub(units)?;
         }
         Some(())
+    }
+
+    /// Where the elements of the rows of `edits` are.
+    pub(super) fn before(&self, edits: &Edits) -> Option<Before> {
+        match self.count == self.rows {
+            true => Before::new(edits, None),
+            false => Before::new(edits, Some(self.costs.as_ref()?)),
+        }
     }
 
     /// Makes these the elements after `edits`, which [`Self::forget`] had, and `read`. `id_of`
@@ -983,13 +1403,13 @@ impl Elements {
         id_of: impl Fn(u32) -> Option<&'a str> + Sync,
     ) -> Option<()> {
         let had = self.count;
-        if !edits.changed.is_empty() || edits.end < had {
+        if !edits.changed.is_empty() || edits.end < self.rows {
             let changed = read.changed.iter().map(|part| part.costs.as_ref());
             let changed = changed.collect::<Option<Vec<_>>>()?;
             let costs = self.costs.as_mut()?;
             costs.edit(edits, changed.into_iter())?;
             (self.units, self.needed) = costs.total()?;
-            self.count = edits.end - (edits.changed.len() - edits.there().count());
+            (self.count, self.rows) = (read.edits.left(), edits.left());
         }
         read.added.iter().for_each(|part| self.add(part));
 
@@ -1011,16 +1431,17 @@ fn plan_update(
     edits: &HashMap<String, Edits>,
     graph: &VmGraph,
     tables: &mut [Elements],
-    left: usize,
+    statement: Statement<'_>,
     workers: &Workers,
 ) -> Option<Planned> {
+    let left = statement.left;
     let defs = def.vertex_tables.iter().chain(&def.edge_tables);
-    let plain: Vec<Plain<'_>> = defs
-        .map(|table| Plain::new(table, rows))
+    let read: Vec<TableRows<'_>> = defs
+        .map(|table| TableRows::new(table, rows, statement))
         .collect::<Option<_>>()?;
-    let edits = plain.iter().map(|table| edits.get(&table.name));
+    let edits = read.iter().map(|table| edits.get(&table.name));
     let edits: Vec<&Edits> = edits.collect::<Option<_>>()?;
-    if plain.len() != tables.len() {
+    if read.len() != tables.len() {
         return None;
     }
     for (elements, edits) in tables.iter_mut().zip(&edits) {
@@ -1031,7 +1452,7 @@ fn plan_update(
 
     let old: &GraphTopology = graph.topology();
     let old_id = |elem| old.id(elem);
-    let (node_defs, edge_defs) = plain.split_at(def.vertex_tables.len());
+    let (node_defs, edge_defs) = read.split_at(def.vertex_tables.len());
     let (node_edits, edge_edits) = edits.split_at(def.vertex_tables.len());
     let (vertices, edge_tables) = tables.split_at_mut(def.vertex_tables.len());
 
@@ -1042,11 +1463,12 @@ fn plan_update(
         let none = None::<&Vertices<'_, fn(usize, usize, &str) -> Option<GNodeId>>>;
         let part = |rows| table.part(rows, none, &spend);
         let id_before = |at| old_id(GElemRef::Node(node_at(next, u32::try_from(at).ok()?)?));
-        let read = Read::new(table, edits, elements.count, workers, part, id_before)?;
+        let before = elements.before(edits)?;
+        let of_table = (elements, *edits, &before);
+        let read = Read::new(table, of_table, workers, part, id_before)?;
         places.starts.push((next, start));
         next += elements.count;
-        let gone = edits.changed.len() - edits.there().count() + elements.count - edits.end;
-        start += elements.count - gone + read.more;
+        start += read.count();
         nodes.push(read);
     }
     let same_nodes = nodes.iter().all(Read::same_ids);
@@ -1067,7 +1489,7 @@ fn plan_update(
         let mut lost = Vec::new();
         if !same_nodes {
             topology.table(&table.def.labels);
-            lost = places.add_nodes(&mut topology, old, edits, read, (first, had))?;
+            lost = places.add_nodes(&mut topology, old, read, (first, had))?;
         }
         let id_of = |at| topology.node_id(node_at(start, at)?);
         elements.edit(edits, read, workers, id_of)?;
@@ -1080,7 +1502,7 @@ fn plan_update(
                 }
             }
         }
-        read.payloads(edits, had, first, &mut replaced, &mut gone, &mut added);
+        read.payloads(had, first, &mut replaced, &mut gone, &mut added)?;
     }
 
     let place = |node| places.of(node);
@@ -1094,7 +1516,11 @@ fn plan_update(
     for ((table, edits), elements) in edge_defs.iter().zip(edge_edits).zip(&*edge_tables) {
         let ends = table.ends.as_ref()?;
         let end_ids = table.end_ids(def)?;
-        let there: Vec<usize> = edits.there().collect();
+        let before_edits = elements.before(edits)?;
+        // For each changed row that is still there, its edge if it had one
+        let there = edits.changed.iter().zip(&before_edits.changed);
+        let there = there.filter(|((_, became), _)| *became == Became::Changed);
+        let there: Vec<Option<usize>> = there.map(|(_, (at, had))| had.then_some(*at)).collect();
         let edge_before = |at: usize| Some(GEdgeId::new(u32::try_from(next + at).ok()?));
         let id_before = |at| old_id(GElemRef::Edge(edge_before(at)?));
         // Whether a vertex was looked for in a table that has no ids at hand
@@ -1102,7 +1528,7 @@ fn plan_update(
         let read = |vertices: &[Elements]| {
             let find = |row: usize, end: usize, id: &str| {
                 // Most changed edges keep their ends
-                if let Some(at) = there.get(row) {
+                if let Some(Some(at)) = there.get(row) {
                     let before = old.ends(edge_before(*at)?)?;
                     let before = if end == 0 { before.from } else { before.to };
                     let node = place(before);
@@ -1110,7 +1536,7 @@ fn plan_update(
                         return Some(node);
                     }
                 }
-                let (_, of) = ends.get(end)?;
+                let of = ends.get(end)?;
                 let (_, start) = *places.starts.get(*of)?;
                 let Some(ids) = &vertices.get(*of)?.ids else {
                     no_ids.store(true, Ordering::Relaxed);
@@ -1123,7 +1549,8 @@ fn plan_update(
                 find,
             });
             let part = |rows| table.part(rows, find.as_ref(), &spend);
-            Read::new(table, edits, elements.count, workers, part, id_before)
+            let of_table = (elements, *edits, &before_edits);
+            Read::new(table, of_table, workers, part, id_before)
         };
         let before = spent.load(Ordering::Relaxed);
         let mut found = match table.rows.len() > there.len() {
@@ -1135,7 +1562,7 @@ fn plan_update(
                 return None;
             }
             spent.store(before, Ordering::Relaxed);
-            for (_, of) in ends {
+            for of in ends {
                 let elements = vertices.get_mut(*of)?;
                 if elements.ids.is_none() {
                     let (_, start) = *places.starts.get(*of)?;
@@ -1146,7 +1573,8 @@ fn plan_update(
             found = read(vertices);
         }
         let found = found?;
-        let ends_before = there.iter().map(|at| old.ends(edge_before(*at)?));
+        let ends_before = (found.edits.with_new_values()).map(|at| old.ends(edge_before(at)?));
+        // They are not the same edges if one is new, which `same_ids` says
         same_ends &= found.changed().map(|(_, ends)| ends).eq(ends_before);
         next += elements.count;
         edges.push(found);
@@ -1170,14 +1598,14 @@ fn plan_update(
         if !shared {
             topology.table(&table.def.labels);
             let mut changed = read.changed();
-            for step in edits.steps(had)? {
+            for step in read.edits.steps(had)? {
                 match step {
                     Step::Kept(rows) => {
                         // An edge that names a node that is gone is an error
                         let rows = first + rows.start..first + rows.end;
                         topology.edges_of(old, rows, place).ok()?;
                     }
-                    Step::Changed(_) => {
+                    Step::Changed(_) | Step::New => {
                         let (id, ends) = changed.next()?;
                         let EdgeEnds {
                             from,
@@ -1197,14 +1625,7 @@ fn plan_update(
             |at| topology.edge_id(GEdgeId::new(u32::try_from(start).ok()?.checked_add(at)?));
         elements.edit(edits, read, workers, id_of)?;
         let first_payload = old.node_count() + first;
-        read.payloads(
-            edits,
-            had,
-            first_payload,
-            &mut replaced,
-            &mut gone,
-            &mut added,
-        );
+        read.payloads(had, first_payload, &mut replaced, &mut gone, &mut added)?;
         first += had;
     }
 
@@ -1219,6 +1640,7 @@ fn plan_update(
         added,
         units,
         needed,
+        reads_today: read.iter().any(TableRows::reads_today),
     })
 }
 
@@ -1248,19 +1670,18 @@ impl Places {
     }
 
     /// Adds to `topology` the nodes of a table that had `count` in `old`, from `first` on, after
-    /// `edits` and with the rows of `read`. Tables come in order. Returns the nodes of `old` that are gone or have another
-    /// id, if [`Self::moved`] is wanted: their place is [`NOWHERE`] so far.
+    /// the changes of `read`. Tables come in order. Returns the nodes of `old` that are gone or
+    /// have another id, if [`Self::moved`] is wanted: their place is [`NOWHERE`] so far.
     fn add_nodes(
         &mut self,
         topology: &mut TopologyBuilder,
         old: &GraphTopology,
-        edits: &Edits,
         read: &Read,
         (first, count): (usize, usize),
     ) -> Option<Vec<usize>> {
         let mut lost = Vec::new();
         let mut changed = read.changed();
-        for step in edits.steps(count)? {
+        for step in read.edits.steps(count)? {
             let to = topology.node_count();
             match step {
                 Step::Kept(rows) => {
@@ -1285,6 +1706,9 @@ impl Places {
                         }
                     }
                 }
+                Step::New => {
+                    topology.node(changed.next()?.0).ok()?;
+                }
                 Step::Gone(rows) => {
                     if let Some(moved) = &mut self.moved {
                         lost.extend(first + rows.start..first + rows.end);
@@ -1308,24 +1732,27 @@ impl Read {
     /// table had `count`.
     fn payloads(
         &mut self,
-        edits: &Edits,
         count: usize,
         first: usize,
         replaced: &mut Vec<(usize, Option<PayloadValue>)>,
         gone: &mut Vec<usize>,
         added: &mut Vec<(usize, Vec<Option<PayloadValue>>)>,
-    ) {
-        let changed = self
-            .changed
-            .iter_mut()
-            .flat_map(|part| part.payloads.drain(..));
-        replaced.extend(edits.there().map(|at| first + at).zip(changed));
-        let changed = edits.changed.iter().filter(|(_, there)| !there);
-        gone.extend(changed.map(|(at, _)| first + at));
-        gone.extend(first + edits.end..first + count);
+    ) -> Option<()> {
+        let changed = self.changed.iter_mut();
+        let mut changed = changed.flat_map(|part| part.payloads.drain(..));
+        for (at, became) in &self.edits.changed {
+            let at = first + at;
+            match became {
+                Became::Changed => replaced.push((at, changed.next()?)),
+                Became::Gone => gone.push(at),
+                Became::New => added.push((at - gone.len(), vec![changed.next()?])),
+            }
+        }
+        gone.extend(first + self.edits.end..first + count);
         let end = first + count - gone.len();
         let new = self.added.iter_mut();
         added.extend(new.map(|part| (end, std::mem::take(&mut part.payloads))));
+        Some(())
     }
 }
 
@@ -1351,7 +1778,7 @@ impl Graph<'_> {
     /// the destination vertex table, and `find` gives the vertex of an id.
     fn add(
         &mut self,
-        table: &Plain<'_>,
+        table: &TableRows<'_>,
         ends: &[ElementId],
         find: &(impl Fn(&TopologyBuilder, &str) -> Option<GNodeId> + Sync),
     ) -> Option<()> {

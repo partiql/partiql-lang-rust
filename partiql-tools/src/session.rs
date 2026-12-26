@@ -12,6 +12,7 @@ mod exec;
 mod export;
 mod graph_edits;
 mod graph_errors;
+mod graph_queries;
 pub(crate) mod graph_rows;
 mod ion_output;
 mod json_text;
