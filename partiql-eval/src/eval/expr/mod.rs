@@ -67,7 +67,7 @@ pub trait EvalExpr: Debug {
         self.evaluate(bindings, ctx)
     }
 
-    /// The value of a literal, which is the same for every row.
+    /// The value of a literal, which is the same for every row. Internal, so semver doesn't cover it.
     #[doc(hidden)]
     fn literal(&self) -> Option<&Value> {
         None

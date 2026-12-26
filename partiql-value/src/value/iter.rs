@@ -30,6 +30,7 @@ impl<'a> Iterator for ValueIter<'a> {
         match self {
             ValueIter::List(list) => list.nth(n),
             ValueIter::Bag(bag) => bag.nth(n),
+            // `Value::iter` gives no such iterator
             ValueIter::Variant(_doc) => {
                 todo!("nth for ValueIter::Variant")
             }

@@ -3704,7 +3704,8 @@ fn operands(expr: &Expr) -> Option<(&Expr, &Expr)> {
     }
 }
 
-/// The index of the right side of `x IN [1, 2, 3]`, if it is a literal list or bag that is worth one.
+/// The index of the right side of `x IN [1, 2, 3]`, if it is a literal list or bag that is worth one. A list with
+/// any other element, such as a name or `1 + 1`, is made for each row, so it gets none.
 fn literal_index(list: &Expr) -> Option<Arc<ListIndex>> {
     match list {
         Expr::Literal(ValueOwned::List(elements) | ValueOwned::Bag(elements)) => {

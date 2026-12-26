@@ -145,7 +145,7 @@ fn bench_in(c: &mut Criterion) {
         ("1000 strings", format!("t.b IN ({})", strings(1_000))),
         (
             "100 values of the row",
-            format!("t.a IN ({}, -t.c)", integers(99)),
+            format!("t.a IN ({}, t.c + 100000)", integers(99)),
         ),
     ] {
         bench_query(

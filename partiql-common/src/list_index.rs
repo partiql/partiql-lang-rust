@@ -1,4 +1,4 @@
-//! A hash index of the elements of a list, for `x IN [1, 2, 3]`.
+//! A hash index of the elements of a list, for `x IN [1, 2, 3]`. Internal to the engines, so semver doesn't cover it.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
@@ -39,6 +39,10 @@ impl ListIndex {
     where
         I: Iterator<Item = Option<Option<u64>>>,
     {
+        // First, as the counter goes on and can wrap
+        if let Some(made) = self.hashes.get() {
+            return made.as_ref();
+        }
         if self.compared.load(Ordering::Relaxed) < self.len {
             return None;
         }
@@ -90,5 +94,66 @@ impl ListHashes {
             .iter()
             .take_while(move |entry| (*entry ^ first) >> 32 == 0)
             .map(|entry| *entry as u32 as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::iter::once;
+
+    fn made(hashes: Vec<Option<Option<u64>>>) -> ListIndex {
+        let index = ListIndex::new(hashes.len()).unwrap();
+        index.add_compared(hashes.len());
+        index.get(|| hashes.into_iter());
+        index
+    }
+
+    fn unused() -> impl Iterator<Item = Option<Option<u64>>> {
+        once(None).inspect(|_| unreachable!("made again"))
+    }
+
+    #[test]
+    fn a_short_list_has_no_index() {
+        assert!(ListIndex::new(3).is_none());
+        assert!(ListIndex::new(4).is_some());
+    }
+
+    #[test]
+    fn the_index_is_made_after_len_comparisons() {
+        let index = ListIndex::new(4).unwrap();
+        index.add_compared(3);
+        assert!(index.get(unused).is_none());
+        index.add_compared(1);
+        let hashes = || (0..4).map(|hash| Some(Some(hash)));
+        assert!(index.get(hashes).is_some());
+        // Also when the counter wraps
+        index.add_compared(usize::MAX - 3);
+        assert!(index.get(unused).is_some());
+    }
+
+    #[test]
+    fn a_list_with_an_element_without_a_hash_is_never_indexed() {
+        let index = made(vec![Some(Some(1)), None, Some(Some(2)), Some(None)]);
+        assert!(index.get(unused).is_none());
+    }
+
+    #[test]
+    fn candidates_share_the_low_half_of_the_hash() {
+        let hashes = [7, 1 << 32 | 7, 8, 7, 6].map(|hash| Some(Some(hash)));
+        let index = made(hashes.to_vec());
+        let hashes = index.get(unused).unwrap();
+        let candidates = |hash| hashes.candidates(hash).collect::<Vec<_>>();
+        assert_eq!(candidates(7), [0, 1, 3]);
+        assert_eq!(candidates(8), [2]);
+        assert_eq!(candidates(9), []);
+        assert!(!hashes.has_absent());
+        let index = made(vec![
+            Some(None),
+            Some(Some(1)),
+            Some(Some(2)),
+            Some(Some(3)),
+        ]);
+        assert!(index.get(unused).unwrap().has_absent());
     }
 }
