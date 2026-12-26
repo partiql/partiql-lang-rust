@@ -229,10 +229,11 @@ impl Error for StoreError {}
 ///
 /// # Names that ignore case
 ///
-/// A query that reads a property by an unquoted name is an error when two properties of the store
-/// match it. That holds for the names the match reads from its own variables. A subquery inside
-/// the match, or a query over the tuples that `(g MATCH ...)` returns, reads a tuple, where an
-/// unquoted name takes the first attribute that matches.
+/// A query that reads a property by an unquoted name reads the first property of the element that
+/// matches ignoring case, in the order of [`Self::for_each_prop`]. So a store lists the properties
+/// of an element in one fixed order, as the attributes of a struct have one. When the store has
+/// several properties that match, PartiQL lists the element's properties to find the first, and
+/// does not use [`Self::seed`]. A quoted name is exact.
 ///
 /// The trait asks for neither `Send` nor `Sync`. A store behind a [`GraphStoreHandle`] needs both.
 pub trait GraphStore: 'static {
@@ -346,8 +347,8 @@ pub trait GraphStore: 'static {
         prop: Self::Prop,
     ) -> Result<PropRead<'_, Self::Native>, StoreError>;
 
-    /// Calls `f` with the name and value of each property `elem` has, each once. An element
-    /// with none reads as `MISSING` where a query reads the whole element.
+    /// Calls `f` with the name and value of each property `elem` has, each once, and in the same
+    /// order each time. An element with none reads as `MISSING` where a query reads the whole element.
     fn for_each_prop<F>(&self, elem: StoreElem<Self>, f: F) -> Result<(), StoreError>
     where
         F: FnMut(&str, PropRead<'_, Self::Native>) -> ControlFlow<()>;

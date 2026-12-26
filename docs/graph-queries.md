@@ -298,9 +298,6 @@ graph, so call it in a test of your store.
 
 A query over a store differs from one over a graph value in these ways:
 
-- An unquoted property name that matches two properties of the store, such as `name` and `Name`,
-  is an error. A graph value gives the first one the element has. Inside a subquery of the match,
-  and over the tuples that `(g MATCH ...)` returns, a store gives the first one too.
 - Looking up an unquoted property name charges one unit of the
   [work budget](#the-work-budget) for each property name in the store, each time the match runs. A quoted
   name charges nothing.
@@ -1460,10 +1457,9 @@ runs.
 | `(g MATCH p = (a) -> (b))` | ``Not yet implemented: path variables in the (g MATCH ...) form, which does not define a path result; write `GRAPH_TABLE (g MATCH p = ... COLUMNS (PATH_LENGTH(p) AS len))` `` | Use `GRAPH_TABLE`. |
 | `('not a graph' MATCH (x))` | ``Illegal State: expected a graph, found `STRING` `` in `Strict` mode; `MISSING` in `Permissive` mode | Bind a graph value. |
 | `MATCH (p:Person) COLUMNS (p.age AS age)`, with Carol, who has no `age` | ``Illegal State: path step `.age` found no value in a value of type `STRUCT` `` in `Strict` mode, even under `IS MISSING`; `MISSING` in `Permissive` mode | Keep only the elements that have it, as in `MATCH (p:Person WHERE PROPERTY_EXISTS(p, age)) COLUMNS (p.age AS age)`, which returns Alice's and Bob's ages in both modes. `PROPERTY_EXISTS` tests for the property without reading it. Or run in `Permissive` mode. |
-| `COLUMNS (p.name AS n)`, over a store that has `name` and `Name` | ``property name `name` matches 2 properties of this graph that differ only in case; quote the name`` | Write `p."name"`. |
 | Any query over a store that fails | `the graph store failed while matching path pattern 1 of 1`, or `the graph store failed while reading a property` | Look at the store's own log. The error does not say what failed. |
 
-Three more things to check when a query returns fewer rows than you expect:
+Four more things to check when a query returns fewer rows than you expect:
 
 - Labels are case-sensitive, so `:person` does not match `Person`.
 - Unquoted variable names ignore case, so `(x) -> (X)` is one variable and matches only edges
@@ -1471,6 +1467,9 @@ Three more things to check when a query returns fewer rows than you expect:
 - With one name quoted and one not, the two are one variable, in either order: `("x") -> (X)` and
   `(X) -> ("x")` both match only edges from a node to itself. The rows use the first spelling.
   A name that equals two different variables, as in `("x") -> (X) -> ("X")`, is an error.
+- An unquoted property name ignores case too. When an element has both `name` and `Name`, `x.name`
+  reads the one it lists first, in a graph value and in a store, as a field of a row does. To read
+  one of them, quote it: `x."Name"`.
 
 ## Coming soon
 
