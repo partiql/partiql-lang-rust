@@ -60,14 +60,24 @@ fn random_edges(rng: &mut StdRng, nodes: usize) -> Vec<(usize, usize, &'static s
 }
 
 /// The rows in the order each engine gives them, which must be one order, and the work used.
-fn run(graph: &Value, query: &str, path: SearchPath, budget: usize) -> (Result<String, ()>, usize) {
+fn run(
+    graph: &Value,
+    query: &str,
+    strict: bool,
+    path: SearchPath,
+    budget: usize,
+) -> (Result<String, ()>, usize) {
     let _guard = set_search_path(path);
     let catalog = PartiqlCatalog::default().to_shared_catalog();
     let lowered = lower(&catalog, &parse(query).expect("parse")).expect("lower");
-    let plan = compile(EvaluationMode::Strict, &catalog, lowered).expect("compile");
+    let mode = match strict {
+        true => EvaluationMode::Strict,
+        false => EvaluationMode::Permissive,
+    };
+    let plan = compile(mode, &catalog, lowered).expect("compile");
     let ctx = CountingContext::new(tuple![("g", graph.clone())].into(), budget);
     let rows = plan.execute(&ctx).map(|r| r.result.to_string());
-    let vm = vm_runner::run_vm(graph, true, budget, query);
+    let vm = vm_runner::run_vm(graph, strict, budget, query);
     let rows = rows.map_err(drop);
     assert_eq!(
         rows,
@@ -185,27 +195,36 @@ fn query(pattern: &str) -> String {
 #[test]
 fn deferring_gives_the_rows_of_the_whole_match_in_order() {
     let mut rng = StdRng::seed_from_u64(0x0E47_0E2D);
-    let mut cheaper = [false; PATTERNS.len()];
+    // For each mode and form
+    let mut cheaper = [[false; PATTERNS.len()]; 4];
     for i in 0..1_350 {
         let nodes = rng.random_range(1..=9);
         let edges = random_edges(&mut rng, nodes);
         let g = graph(nodes, &edges);
-        let at = i % PATTERNS.len();
-        let query = query(PATTERNS[at].0);
-        let (hashed, most) = run(&g, &query, SearchPath::BeforeJoin, LARGE);
-        let (rows, used) = run(&g, &query, SearchPath::Auto, LARGE);
-        assert!(hashed.is_ok());
+        let (at, case) = (i % PATTERNS.len(), i / PATTERNS.len() % 4);
+        let (pattern, strict) = (PATTERNS[at].0, case % 2 == 0);
+        let query = match case < 2 {
+            true => query(pattern),
+            false => format!("SELECT VALUE r FROM (g MATCH {pattern}) AS r"),
+        };
+        let (hashed, most) = run(&g, &query, strict, SearchPath::BeforeJoin, LARGE);
+        let (rows, used) = run(&g, &query, strict, SearchPath::Auto, LARGE);
+        assert!(hashed.is_ok(), "strict {strict}: {query}");
         assert_eq!(rows, hashed, "{edges:?}: {query}");
         assert!(used <= most, "{used} > {most}, {edges:?}: {query}");
-        cheaper[at] |= used < most;
+        cheaper[case][at] |= used < most;
         // The query fits exactly the work it used.
-        assert_eq!(run(&g, &query, SearchPath::Auto, used).0, hashed);
+        assert_eq!(run(&g, &query, strict, SearchPath::Auto, used).0, hashed);
         if used > 0 {
-            assert!(run(&g, &query, SearchPath::Auto, used - 1).0.is_err());
+            assert!(run(&g, &query, strict, SearchPath::Auto, used - 1)
+                .0
+                .is_err());
         }
     }
-    for ((pattern, expected), cheaper) in PATTERNS.iter().zip(cheaper) {
-        assert_eq!(cheaper, *expected, "{pattern}");
+    for (case, cheaper) in cheaper.iter().enumerate() {
+        for ((pattern, expected), cheaper) in PATTERNS.iter().zip(cheaper) {
+            assert_eq!(cheaper, expected, "{case}: {pattern}");
+        }
     }
 }
 
@@ -255,8 +274,8 @@ fn a_node_with_many_paths_is_joined_in_order() {
     }
     let g = graph(21, &edges);
     let query = query("(a)-[k:X]->(b), (a)-[l:Y]->(b)");
-    let (hashed, most) = run(&g, &query, SearchPath::BeforeJoin, LARGE);
-    let (rows, used) = run(&g, &query, SearchPath::Auto, LARGE);
+    let (hashed, most) = run(&g, &query, true, SearchPath::BeforeJoin, LARGE);
+    let (rows, used) = run(&g, &query, true, SearchPath::Auto, LARGE);
     assert_eq!(rows, hashed);
     assert!(used < most, "{used} of {most}");
 }
@@ -271,8 +290,8 @@ fn a_selective_first_pattern_keeps_the_rest_local() {
     }
     let g = graph(6_000, &edges);
     let query = query("(a WHERE a.id = 'n30')-[k]->(b), (b)-[l]->(c)");
-    let (hashed, most) = run(&g, &query, SearchPath::BeforeJoin, LARGE);
-    let (rows, used) = run(&g, &query, SearchPath::Auto, LARGE);
+    let (hashed, most) = run(&g, &query, true, SearchPath::BeforeJoin, LARGE);
+    let (rows, used) = run(&g, &query, true, SearchPath::Auto, LARGE);
     assert_eq!(rows, hashed);
     // Only the first path pattern visits every node.
     assert!(used + 6_000 < most, "{used} of {most}");

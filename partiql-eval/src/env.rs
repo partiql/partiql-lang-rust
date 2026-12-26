@@ -28,7 +28,12 @@ pub mod basic {
     }
 
     impl<T> MapBindings<T> {
-        /// Binds `name`, which must differ from every name bound before, ignoring case, to `value`.
+        /// Binds `name` to `value`. To bind names that can be equal ignoring case, make the bindings from
+        /// a [`Tuple`].
+        ///
+        /// # Panics
+        ///
+        /// If a name bound before is equal to `name` ignoring case.
         pub fn insert(&mut self, name: &str, value: T) {
             if self
                 .insensitive
@@ -156,6 +161,20 @@ mod tests {
     use super::*;
     use crate::env::basic::MapBindings;
     use partiql_value::tuple;
+
+    #[test]
+    fn bindings_from_a_tuple_with_equal_names() {
+        let t = tuple![("t", 1), ("T", 2), ("t", 3)];
+        for bindings in [MapBindings::from(&t), MapBindings::from(t)] {
+            let get = |name: BindingsName<'_>| bindings.get(&name).map(|v| v.into_owned());
+            for (name, exact) in [("t", Some(1)), ("T", Some(2)), ("u", None)] {
+                let first = exact.map(|_| Value::from(1));
+                assert_eq!(get(BindingsName::CaseInsensitive(name.into())), first);
+                let exact = exact.map(Value::from);
+                assert_eq!(get(BindingsName::CaseSensitive(name.into())), exact);
+            }
+        }
+    }
 
     #[test]
     fn test_bindings_from_tuple() {

@@ -539,7 +539,8 @@ SELECT * FROM GRAPH_TABLE (g MATCH (a:Person) -[k:Knows WHERE k.since > a.age]->
 ```
 
 Under a [quantifier](#quantifiers-and-path-modes), a `WHERE` has to be true in each repetition.
-Here both edges of a longer path have to be newer than Alice's age, not Bob's:
+Here each edge of a longer path needs a `since` above Alice's `age`, the `age` of the first node, not
+Bob's:
 
 ```sql
 SELECT * FROM GRAPH_TABLE (g MATCH (a:Person WHERE a.name = 'Alice') -[k:Knows WHERE k.since > a.age]->{1,2} (b)

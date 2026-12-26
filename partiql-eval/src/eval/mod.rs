@@ -10,6 +10,7 @@ use petgraph::prelude::StableGraph;
 use petgraph::{Directed, Incoming, Outgoing};
 use std::fmt::Debug;
 
+use partiql_value::datum::RefFieldView;
 use partiql_value::{BindingsName, Value};
 
 use crate::env::basic::MapBindings;
@@ -509,6 +510,50 @@ impl Bindings<Value> for NestedContext<'_> {
 }
 
 impl EvalContext for NestedContext<'_> {
+    delegate! {
+        to self.parent {
+            fn session_binding<'a>(&'a self, name: &BindingsName<'_>) -> Option<Cow<'a, Value>>;
+            fn add_error(&self, error: EvaluationError);
+            fn has_errors(&self) -> bool;
+            fn errors(&self) -> Vec<EvaluationError>;
+            fn has_fatal_error(&self) -> bool;
+            fn max_graph_bindings(&self) -> usize;
+            fn graph_work(&self) -> Option<&GraphWork>;
+            fn max_json_steps(&self) -> u64;
+        }
+    }
+}
+
+/// The context of one run of a subquery. It borrows the variables around the subquery that the subquery
+/// reads, in their order, so that a name reads the first that it matches.
+#[derive(Debug)]
+pub(crate) struct SubqueryContext<'a, 'c> {
+    pub(crate) vars: Vec<RefFieldView<'a, Value>>,
+    pub(crate) parent: &'c dyn EvalContext,
+}
+
+impl SessionContext for SubqueryContext<'_, '_> {
+    delegate! {
+        to self.parent {
+            fn system_context(&self) -> &SystemContext;
+            fn user_context(&self, name: &str) -> Option<&dyn Any>;
+        }
+    }
+}
+
+impl Bindings<Value> for SubqueryContext<'_, '_> {
+    fn get<'a>(&'a self, name: &BindingsName<'_>) -> Option<Cow<'a, Value>> {
+        let name_matcher = name.matcher();
+        let var =
+            |field: &&RefFieldView<'_, Value>| name_matcher.matches(field.name.unwrap_or("_1"));
+        match self.vars.iter().find(var) {
+            Some(field) => Some(Cow::Borrowed(field.value.as_ref())),
+            None => self.parent.get(name),
+        }
+    }
+}
+
+impl EvalContext for SubqueryContext<'_, '_> {
     delegate! {
         to self.parent {
             fn session_binding<'a>(&'a self, name: &BindingsName<'_>) -> Option<Cow<'a, Value>>;

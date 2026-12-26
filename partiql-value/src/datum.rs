@@ -181,6 +181,7 @@ impl<'a> DatumCategory<'a> for Value {
     }
 }
 
+#[derive(Debug)]
 pub struct RefFieldView<'a, DV: DatumValue<DV>> {
     pub name: Option<&'a str>,
     pub value: Cow<'a, DV>,
@@ -196,6 +197,18 @@ pub trait TupleDatum {
 pub trait RefTupleView<'a, DV: DatumValue<DV>>: TupleDatum + Debug {
     fn get_val(&self, k: &BindingsName<'_>) -> Option<Cow<'a, DV>>;
     fn tuple_fields_iter(&'a self) -> Box<dyn Iterator<Item = RefFieldView<'a, DV>> + 'a>;
+
+    /// The fields of [`Self::tuple_fields_iter`] that one of `names` matches, in the same order. A
+    /// view whose values take work to make overrides it, to make only these. A field without a name
+    /// is `_1`.
+    fn tuple_fields_named(&'a self, names: &[BindingsName<'_>]) -> Vec<RefFieldView<'a, DV>> {
+        if names.is_empty() {
+            return vec![];
+        }
+        self.tuple_fields_iter()
+            .filter(|field| is_any_of(names, field.name.unwrap_or("_1")))
+            .collect()
+    }
 
     /// What the element variable `var` of a graph match is bound to, for the graph element
     /// functions (SQL/PGQ §6.6, §8.3, §8.5, §8.6, §8.8). Only the bindings of a match have
@@ -218,6 +231,11 @@ pub trait RefTupleView<'a, DV: DatumValue<DV>>: TupleDatum + Debug {
     fn graph_path(&self, _var: GraphVarIndex) -> Option<GPathBinding> {
         None
     }
+}
+
+/// Whether one of `names` matches `name`.
+fn is_any_of(names: &[BindingsName<'_>], name: &str) -> bool {
+    names.iter().any(|n| n.matcher().matches(name))
 }
 
 pub struct OwnedFieldView<D: Datum<D>> {
@@ -314,6 +332,15 @@ impl<'a> RefTupleView<'a, Value> for DatumTupleRef<'a> {
 
     fn tuple_fields_iter(&'a self) -> Box<dyn Iterator<Item = RefFieldView<'a, Value>> + 'a> {
         Box::new(IntoIterator::into_iter(self))
+    }
+
+    fn tuple_fields_named(&'a self, names: &[BindingsName<'_>]) -> Vec<RefFieldView<'a, Value>> {
+        match self {
+            DatumTupleRef::Dynamic(dynamic) => dynamic.tuple_fields_named(names),
+            _ => IntoIterator::into_iter(self)
+                .filter(|field| is_any_of(names, field.name.unwrap_or("_1")))
+                .collect(),
+        }
     }
 }
 
