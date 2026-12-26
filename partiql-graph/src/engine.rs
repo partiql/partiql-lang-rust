@@ -180,6 +180,14 @@ pub trait GraphExpand<GT: GraphTypes> {
         None
     }
 
+    /// The number of nodes that match `spec`, when `spec` has no WHERE and the graph can tell
+    /// without visiting a node. It charges nothing: a join asks before it chooses how to match a
+    /// path pattern, and the work of a query must not depend on a question. `None` when the graph
+    /// cannot tell.
+    fn known_node_count(&self, _spec: &NodeMatch<GT>) -> Option<usize> {
+        None
+    }
+
     /// The number of paths of `step` from every node, read from the counts the graph keeps of
     /// its edges by label, when only the label and the direction of the edge are tested: `head`
     /// and the right-hand node have no label, and nothing has a WHERE. It is the number of

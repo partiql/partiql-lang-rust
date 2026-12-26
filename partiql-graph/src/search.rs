@@ -31,7 +31,7 @@ type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 mod msbfs;
 
 /// Whether a selective path pattern, or a path pattern read only through its endpoints, may
-/// take the multi-source search: always, unless a test has set the switch of
+/// take the multi-source search, and a join may extend a path pattern from bound nodes: always, unless a test has set the switch of
 /// [`crate::testing`] to the general search.
 fn fast_path_allowed() -> bool {
     #[cfg(feature = "test-support")]
@@ -44,12 +44,28 @@ fn fast_path_allowed() -> bool {
     }
 }
 
+/// Whether a path pattern may be matched when the join reaches it: always, unless a test has set
+/// the switch of [`crate::testing`].
+pub(crate) fn deferring_allowed() -> bool {
+    #[cfg(feature = "test-support")]
+    {
+        !matches!(
+            crate::testing::search_path(),
+            crate::testing::SearchPath::General | crate::testing::SearchPath::BeforeJoin
+        )
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        true
+    }
+}
+
 /// Whether the multi-source search may start from the target too: always, unless a test has
 /// set the switch of [`crate::testing`].
 fn both_ends_allowed() -> bool {
     #[cfg(feature = "test-support")]
     {
-        crate::testing::search_path() == crate::testing::SearchPath::Auto
+        crate::testing::search_path() != crate::testing::SearchPath::FromSources
     }
     #[cfg(not(feature = "test-support"))]
     {
@@ -568,12 +584,20 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
         }
     }
 
-    /// Every path of the program, reduced and once each (§4.7.6, §9.6 GR 14).
-    pub(crate) fn run(mut self) -> Result<PathPatternBinding<GT>, Stop> {
+    /// Every path of the program, reduced and once each (§4.7.6, §9.6 GR 14), from the nodes
+    /// that match the first node pattern, which are `heads` when given.
+    pub(crate) fn run(
+        mut self,
+        heads: Option<Vec<GT::NodeId>>,
+    ) -> Result<PathPatternBinding<GT>, Stop> {
         let Some(Op::Node { node, .. }) = self.program.ops.get(HEAD).copied() else {
             return Err(self.graph.invalid_plan("a path pattern with no first node"));
         };
-        for head in self.graph.heads(&self.program.nodes[node])? {
+        let heads = match heads {
+            None => self.graph.heads(&self.program.nodes[node])?,
+            Some(heads) => heads,
+        };
+        for head in heads {
             self.reset();
             self.last_vertex.insert(head.clone(), 0);
             self.drive(head)?;
@@ -1399,27 +1423,31 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
     /// (SQL/PGQ §9.8 GR 13), so its pairs are those of every path. [`msbfs::applies`] admits
     /// WALK, and under TRAIL, ACYCLIC and SIMPLE only the chain rule, where a shortest walk
     /// keeps the mode. Any other mode, and `DIFFERENT EDGES`, is matched path by path.
-    pub(crate) fn run_reach(self, ends_only: bool) -> Result<PathPatternBinding<GT>, Stop> {
+    pub(crate) fn run_reach(
+        self,
+        ends_only: bool,
+        heads: Option<Vec<GT::NodeId>>,
+    ) -> Result<PathPatternBinding<GT>, Stop> {
         let any = SearchPrefix::new(SearchKind::Any, std::num::NonZeroU32::MIN);
         let fast = !self.different_edges
             && fast_path_allowed()
             && msbfs::applies(self.program, &any, false).is_some();
         if fast {
-            self.run_selective(any, None, ends_only)
+            self.run_selective(any, heads, ends_only)
         } else {
-            self.run()
+            self.run(heads)
         }
     }
 
     /// The paths of a selective path pattern, selected per partition by `prefix` (SQL/PGQ
     /// §9.8 GR 12 and 13), in order of source, then of length. The sources are the nodes that
-    /// match the first node pattern, or with `seeds`, those of `seeds` that match it.
+    /// match the first node pattern, which are `heads` when given.
     /// With `ends_only`, the query reads only the two ends of each path, and [`msbfs::run`] may
     /// leave out what is between them.
     pub(crate) fn run_selective(
         mut self,
         prefix: SearchPrefix,
-        seeds: Option<Vec<GT::NodeId>>,
+        heads: Option<Vec<GT::NodeId>>,
         ends_only: bool,
     ) -> Result<PathPatternBinding<GT>, Stop> {
         if self.program.waits_for_join() {
@@ -1431,18 +1459,9 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
         let Some(Op::Node { node, .. }) = self.program.ops.get(HEAD).copied() else {
             return Err(self.graph.invalid_plan("a path pattern with no first node"));
         };
-        let head_match = &self.program.nodes[node];
-        let heads = match seeds {
-            None => self.graph.heads(head_match)?,
-            Some(seeds) => {
-                let mut heads = Vec::with_capacity(seeds.len());
-                for seed in seeds {
-                    if self.graph.check_node(head_match, &seed)? {
-                        heads.push(seed);
-                    }
-                }
-                heads
-            }
+        let heads = match heads {
+            None => self.graph.heads(&self.program.nodes[node])?,
+            Some(heads) => heads,
         };
         let mut select = Selection::new(prefix);
         if let Some(last) = self.program.last_node {

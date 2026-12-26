@@ -571,6 +571,7 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>, M: LaneMask> Batch<'p, GT, G, M> {
         for (i, end) in self.ends[lane].iter().enumerate() {
             // The cost of a whole path of no edge: its one state is read, then its row is built
             self.graph.charge(row_cost(1, slots).saturating_add(1))?;
+            // The search ends first at the source itself, if a path of no edge matches
             let empty = i == 0 && self.empty[lane];
             let vertex = &self.states[*end as usize].vertex;
             let tail = match &self.last_edge[*end as usize] {

@@ -608,6 +608,26 @@ impl<S: GraphStore, H: GraphHost> GraphExpand<StoreTypes<S>> for StoreEngine<'_,
         Some(groups.total(read))
     }
 
+    fn known_node_count(&self, spec: &NodeMatch<StoreTypes<S>>) -> Option<usize> {
+        let NodeFilter { label, filter } = &spec.spec;
+        if !matches!(filter, ValueFilter::Always) {
+            return None;
+        }
+        if matches!(label, LabelFilter::Always) {
+            return Some(self.node_count());
+        }
+        let mut total = 0u64;
+        self.store
+            .count_nodes_by_labels(|labels, count| {
+                if label_filter_matches(label, !labels.is_empty(), &|l| labels.contains(l)) {
+                    total = total.saturating_add(count);
+                }
+                ControlFlow::Continue(())
+            })?
+            .ok()?;
+        usize::try_from(total).ok()
+    }
+
     fn count_edges(
         &self,
         head: &NodeMatch<StoreTypes<S>>,

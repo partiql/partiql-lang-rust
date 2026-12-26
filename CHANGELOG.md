@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - partiql-graph, partiql-eval, partiql-vm (EXPERIMENTAL): a path pattern with `ANY` or `ANY SHORTEST` that is read only through its two ends no longer builds each path. Results and their order are unchanged, and `used()` drops.
 - *BREAKING* partiql-graph (EXPERIMENTAL): a graph `WHERE` is charged for the variables it reads, not for all the pattern declares, so `used()` can drop. `ValueFilter` holds a `Where`, and `GraphHost::declared_variables` is removed.
 - *BREAKING* partiql-logical, partiql-graph (EXPERIMENTAL): `PathGroup` has the field `outside`, the variables that its `WHERE` reads from outside it.
+- partiql-graph, partiql-eval, partiql-vm (EXPERIMENTAL): with several path patterns, one that starts at a variable already bound is matched from those nodes only, unless it has a `WHERE` past its first node. Rows and their order are unchanged, and `used()` can drop.
 - partiql-graph, partiql-vm (EXPERIMENTAL): `EXISTS`, `NOT EXISTS` and `IN` over a graph match run the match once. An `EXISTS` that reads only one of its elements reads each element once. Results are unchanged, and the work charged can drop ([#1038](https://github.com/partiql/partiql-lang-rust/pull/1038)).
 - partiql-graph (EXPERIMENTAL): a query that reads only the two ends of its paths, such as `COUNT(DISTINCT b.id)`, no longer rebuilds each path. `used()` drops ([#1039](https://github.com/partiql/partiql-lang-rust/pull/1039)).
 - *BREAKING* partiql-vm (EXPERIMENTAL): a NULL and a MISSING are one value for `DISTINCT`, `GROUP BY` and set operations, and inside a list or bag for `=`, `<=` and the like: `[NULL] = [MISSING]` is true ([#1031](https://github.com/partiql/partiql-lang-rust/pull/1031)).
@@ -187,6 +188,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - pqlite (EXPERIMENTAL): the REPL and a script on stdin say once when a property graph is too large for the graph cache, with a `--graph-cache-bytes` that keeps it ([#1041](https://github.com/partiql/partiql-lang-rust/pull/1041)).
 - partiql-value, partiql-vm (EXPERIMENTAL): `TopologyBuilder::nodes_of`, `edges_of` and `edge_count`, and `VmGraph::into_payloads` with `GraphPayloads`, make a graph from another one ([#1041](https://github.com/partiql/partiql-lang-rust/pull/1041)).
+- partiql-graph (EXPERIMENTAL): `GraphExpand::known_node_count`, with a default, gives the number of nodes that match a node pattern when the graph knows it without a scan.
 - partiql-graph (EXPERIMENTAL): `lower::distinct_graph_match`, so that an engine gives one row per element for an `EXISTS` over a graph match ([#1038](https://github.com/partiql/partiql-lang-rust/pull/1038)).
 - partiql-graph (EXPERIMENTAL): `GraphEvaluator::with_ends_only` is for a caller that reads no whole path, so fewer paths are built ([#1039](https://github.com/partiql/partiql-lang-rust/pull/1039)).
 - partiql-value, partiql-vm (EXPERIMENTAL): `GraphPayloads::try_replace` and `try_remove` change the payloads of a graph, and `ElementIds::iter` gives the ids ([#1043](https://github.com/partiql/partiql-lang-rust/pull/1043)).
