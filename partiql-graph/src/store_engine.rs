@@ -14,14 +14,12 @@ use crate::stats::{product_exceeds, MatchStats, StopReason};
 use crate::store_types::StoreTypes;
 use crate::string_graph::StringGraphTypes;
 use crate::work::GraphWork;
-use indexmap::IndexSet;
 use lasso::Rodeo;
 use partiql_graph_store::{
     Adjacent, EdgeDirection, EdgeShape, Elem, ElemKey, ElemKind, GraphStore, StoreElem, StoreError,
     StoreKey,
 };
 use partiql_value::BindingsName;
-use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::fmt::{Debug, Formatter};
@@ -886,8 +884,6 @@ impl<'e, 'o, S: GraphStore, H: GraphHost> GroupCount<'e, 'o, S, H> {
     }
 }
 
-type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
-
 impl<S: GraphStore, H: GraphHost> GraphFilter<StoreTypes<S>> for StoreEngine<'_, S, H> {
     #[inline]
     fn property(
@@ -909,8 +905,8 @@ impl<S: GraphStore, H: GraphHost> GraphFilter<StoreTypes<S>> for StoreEngine<'_,
         &self,
         binders: &[BindSpec<StoreTypes<S>>],
         spec: &ValueFilter,
-        mut bindings: FxIndexSet<PathPatternNodes<StoreTypes<S>>>,
-    ) -> FxIndexSet<PathPatternNodes<StoreTypes<S>>> {
+        mut bindings: Vec<PathPatternNodes<StoreTypes<S>>>,
+    ) -> Vec<PathPatternNodes<StoreTypes<S>>> {
         match spec.condition() {
             None => (),
             Some(filter) => {

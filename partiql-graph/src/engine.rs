@@ -3,9 +3,7 @@ use crate::plan::{BindSpec, GraphPlanConvert, NodeMatch, TripleStepMatch, ValueF
 use crate::result::{GraphElement, PathPatternNodes};
 use crate::string_graph::StringGraphTypes;
 use crate::types::GraphTypes;
-use indexmap::IndexSet;
 use partiql_value::BindingsName;
-use rustc_hash::FxBuildHasher;
 
 /// A graph 'engine'; exposes expansion and plan conversion to a target graph.
 pub trait GraphEngine<GT: GraphTypes>:
@@ -273,8 +271,6 @@ pub trait GraphExpand<GT: GraphTypes> {
     }
 }
 
-type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
-
 pub trait GraphFilter<GT: GraphTypes> {
     /// Property `key` of `element`, as [`GraphHost::property`](crate::GraphHost::property)
     /// gives it. The default knows nothing, so each WHERE of a path is evaluated.
@@ -297,8 +293,8 @@ pub trait GraphFilter<GT: GraphTypes> {
         &self,
         binders: &[BindSpec<GT>],
         spec: &ValueFilter,
-        bindings: FxIndexSet<PathPatternNodes<GT>>,
-    ) -> FxIndexSet<PathPatternNodes<GT>>;
+        bindings: Vec<PathPatternNodes<GT>>,
+    ) -> Vec<PathPatternNodes<GT>>;
 
     /// Whether `spec` is true when each binder of `singles` binds its element and each binder
     /// of `groups` binds its list of elements.

@@ -1,9 +1,5 @@
 use crate::plan::{BindSpec, ValueFilter};
 use crate::types::GraphTypes;
-use indexmap::IndexSet;
-use rustc_hash::FxBuildHasher;
-
-type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 
 /// The index of a variable in a searched path pattern's table of binders.
 pub type Slot = u16;
@@ -123,7 +119,8 @@ pub struct PathPatternBinding<GT: GraphTypes> {
     /// The binder at each position of a path; for a searched path pattern, the binder of each
     /// slot.
     pub binders: Vec<BindSpec<GT>>,
-    pub bindings: FxIndexSet<PathPatternNodes<GT>>,
+    /// Its paths, each once.
+    pub bindings: Vec<PathPatternNodes<GT>>,
     /// For a searched path pattern, its slots; `None` when binders are fixed by position.
     pub slots: Option<PathSlots>,
     /// The tests of its paths that wait for the join, if any.

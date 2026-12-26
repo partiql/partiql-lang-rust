@@ -194,7 +194,7 @@ fn bound_at<'p, GT: GraphTypes>(
     (pattern, position): (usize, usize),
 ) -> Option<GraphElement<'p, GT>> {
     let paths = slots[pattern].as_ref()?;
-    let path = paths.bindings.get_index(row[pattern] as usize)?;
+    let path = paths.bindings.get(row[pattern] as usize)?;
     paths.first_element(path, position)
 }
 
@@ -332,9 +332,9 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         let paths = &added.bindings;
         let mut ranges = vec![0..0; nodes.len()];
         let mut at = 0;
-        while let Some(path) = paths.get_index(at) {
+        while let Some(path) = paths.get(at) {
             let from = at;
-            while paths.get_index(at).is_some_and(|p| p.head == path.head) {
+            while paths.get(at).is_some_and(|p| p.head == path.head) {
                 at += 1;
             }
             if let Some(node) = nodes.get_index_of(&path.head) {

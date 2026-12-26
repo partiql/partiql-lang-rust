@@ -328,7 +328,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 for (p, (path, row)) in matches.paths.iter().zip(match_row).enumerate() {
                     lengths[p] = None;
                     whole[p] = None;
-                    let Some(nodes) = path.bindings.get_index(*row as usize) else {
+                    let Some(nodes) = path.bindings.get(*row as usize) else {
                         continue;
                     };
                     lengths[p] = Some(nodes.tail.len());
@@ -388,7 +388,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
                 elements.clear();
                 lengths[p] = None;
                 whole[p] = None;
-                if let Some(nodes) = path.bindings.get_index(*row as usize) {
+                if let Some(nodes) = path.bindings.get(*row as usize) {
                     debug_assert_eq!(keys[p].len(), nodes.len());
                     elements.extend(nodes.iter());
                     lengths[p] = Some(nodes.tail.len());
@@ -482,7 +482,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
             .collect::<Result<_, ()>>()
             .map_err(|_| self.graph.invalid_plan(NOT_MATCHED))?;
 
-        let path_of = |row: &MatchRow, p: usize| paths[p].bindings.get_index(row[p] as usize);
+        let path_of = |row: &MatchRow, p: usize| paths[p].bindings.get(row[p] as usize);
         if match_mode == MatchMode::DifferentEdges {
             // §10.4 GR 4 and 8: no edge is bound at two positions, among every edge of the
             // match: named, anonymous and the elements of group variables. Each edge read costs
@@ -581,7 +581,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         let holds = |row: &MatchRow, test: &RepetitionTest<GT>| {
             let own = |slot: &Slot| &own.binders[usize::from(*slot)];
             let outside = foreign[test.group].iter().filter_map(|(binder, q, at)| {
-                let path = paths[*q].bindings.get_index(row[*q] as usize)?;
+                let path = paths[*q].bindings.get(row[*q] as usize)?;
                 Some((*binder, paths[*q].first_element(path, *at)?))
             });
             let singles: Vec<_> = (test.singles.iter())
@@ -884,7 +884,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         filters: &[ValueFilter],
         grouped: Option<usize>,
         mut count: Option<&mut Count<'_, GT>>,
-    ) -> Result<FxIndexSet<PathPatternNodes<GT>>, Stop> {
+    ) -> Result<Vec<PathPatternNodes<GT>>, Stop> {
         let (steps, last_step) = (series.steps, series.steps.len() - 1);
         let last_where = steps.iter().rposition(|step| !step.has_no_where());
         let start = last_where.map_or(0, |k| k + 1).min(last_step);
@@ -1024,26 +1024,19 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> GraphEvaluator<GT, G> {
         if let ([only], true) = (wheres.as_slice(), test.is_some()) {
             self.graph.charge_where(only, tested)?;
         }
-        // `expand` returns each step once, so a series yields distinct paths, which is what lets
-        // `count` count them without a set. This checks it only for the paths kept. Tests
-        // compare counted and built rows over self-loops, parallel edges and edges with two
-        // labels.
-        let distinct = |paths: Vec<PathPatternNodes<GT>>| {
-            let found = paths.len();
-            let set: FxIndexSet<_> = paths.into_iter().collect();
-            debug_assert_eq!(set.len(), found, "a series yielded a path twice");
-            set
-        };
-        let mut waiting = distinct(waiting);
+        // `expand` returns each step once, so a series yields distinct paths, and neither the count
+        // nor the binding needs a set. Tests compare counted and built rows over self-loops,
+        // parallel edges and edges with two labels.
+        debug_assert!(
+            kept.iter().chain(&waiting).collect::<FxHashSet<_>>().len()
+                == kept.len() + waiting.len(),
+            "a series yielded a path twice"
+        );
         for filter in wheres {
             waiting = self.graph.filter_path_nodes(binders, filter, waiting);
         }
         let Some(count) = count else {
-            if kept.is_empty() {
-                return Ok(waiting);
-            }
-            let mut kept = distinct(kept);
-            kept.extend(waiting);
+            kept.append(&mut waiting);
             return Ok(kept);
         };
         for path in &waiting {

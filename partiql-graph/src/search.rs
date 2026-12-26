@@ -10,7 +10,7 @@
 //! A selective path pattern (§9.8) runs the same search through [`Search::run_selective`],
 //! one source at a time, with a growing depth limit and a [`Selection`] per source.
 
-use crate::engine::{GraphEngine, Stop};
+use crate::engine::{GraphEngine, Steps, Stop};
 use crate::plan::{
     BindSpec, EdgeStep, LabelFilter, NodeFilter, NodeMatch, PathElement, PathGroup, PathMode,
     SearchKind, SearchPrefix, TripleFilter, TripleStepFilter, TripleStepMatch, ValueFilter,
@@ -126,6 +126,8 @@ struct GroupInfo<GT: GraphTypes> {
     outside: Vec<(Slot, bool)>,
     foreign: Vec<BindSpec<GT>>,
     tested: Tested,
+    /// Whether the WHERE of a repetition inside it is [`Tested::AtEndOf`] it.
+    awaited: bool,
 }
 
 /// When the WHERE of a repetition is tested: once every variable it reads is bound.
@@ -161,6 +163,8 @@ pub(crate) struct PathProgram<GT: GraphTypes> {
     /// The node pattern of the path's last node, which a selective search reads its targets
     /// from.
     last_node: Option<usize>,
+    /// Whether two ways through the program may give one path (see [`Self::one_way`]).
+    repeats: bool,
 }
 
 impl<GT: GraphTypes> PathProgram<GT> {
@@ -189,6 +193,7 @@ impl<GT: GraphTypes> PathProgram<GT> {
             slots: FxHashMap::default(),
             joined: vec![],
             last_node: None,
+            repeats: false,
         };
         let mut subtree = vec![];
         let mut outside = vec![];
@@ -276,13 +281,41 @@ impl<GT: GraphTypes> PathProgram<GT> {
             .collect();
         for (g, binders) in outside.into_iter().enumerate() {
             program.read_outside(g, binders)?;
+            if let Tested::AtEndOf(around) = program.groups[g].tested {
+                program.groups[around].awaited = true;
+            }
         }
         // The root's last part is its last node pattern, just before the root's `Exit`.
         program.last_node = match program.ops.iter().rev().nth(2) {
             Some(Op::Node { node, .. }) => Some(*node),
             _ => None,
         };
+        program.repeats = !program.one_way();
         Ok(program)
+    }
+
+    /// Whether every path is found in one way: its length gives the number of repetitions of each
+    /// group. It does when at most one group repeats a variable number of times, that group is
+    /// entered once, and each of its repetitions takes an edge.
+    fn one_way(&self) -> bool {
+        let mut varying = self.groups.iter().filter(|g| g.upper != Some(g.lower));
+        let Some(group) = varying.next() else {
+            return true;
+        };
+        let mut at = group.parent;
+        while let Some(parent) = at.map(|p| &self.groups[p]) {
+            if (parent.lower, parent.upper) != (1, Some(1)) {
+                return false;
+            }
+            at = parent.parent;
+        }
+        let takes_edge = |g: &GroupInfo<GT>| {
+            let ops = &self.ops[g.enter..g.exit];
+            ops.iter().any(|op| matches!(op, Op::Edge { .. }))
+        };
+        // A group inside it that runs zero times takes none
+        let runs = self.groups.iter().all(|g| g.upper != Some(0));
+        varying.next().is_none() && takes_edge(group) && runs
     }
 
     fn group<G: GraphEngine<GT>>(
@@ -321,6 +354,7 @@ impl<GT: GraphTypes> PathProgram<GT> {
             outside: vec![],
             foreign: vec![],
             tested: Tested::AtItsEnd,
+            awaited: false,
         });
         self.ops.push(Op::Enter(index));
         subtree.push(vec![]);
@@ -497,10 +531,10 @@ struct Reads<'s, GT: GraphTypes> {
     groups: Vec<(Slot, Vec<&'s Item<GT>>)>,
 }
 
-/// A change to undo when the search backtracks.
+/// A change to undo when the search backtracks. The path log and the number of edges have no
+/// entry: a [`Frame`] keeps their lengths.
 #[derive(Debug)]
 enum Undo<GT: GraphTypes> {
-    Log,
     Bound(Slot, Option<Item<GT>>),
     CountPush,
     CountPop(u32),
@@ -511,16 +545,16 @@ enum Undo<GT: GraphTypes> {
     Noted,
     LastEdge(GT::EdgeId, Option<u32>),
     LastVertex(GT::NodeId, Option<u32>),
-    Edges(u32),
 }
 
 /// A choice not yet tried.
 #[derive(Debug)]
 enum Resume<GT: GraphTypes> {
-    /// The rest of the edges found at `pc`, from `next`.
+    /// The rest of the edges found at `pc`: those of [`Search::steps`] from `next` to its end,
+    /// once the frames after this one are gone. It had `start` steps before them.
     Edge {
         pc: usize,
-        steps: Vec<(GT::EdgeId, GT::NodeId)>,
+        start: usize,
         next: usize,
     },
     /// One more repetition of `group`, at `vertex`.
@@ -529,8 +563,11 @@ enum Resume<GT: GraphTypes> {
 
 #[derive(Debug)]
 struct Frame<GT: GraphTypes> {
-    /// The length of the undo log when the choice was made.
+    /// The lengths of the undo log and the path log, and the number of edges, when the choice was
+    /// made.
     mark: usize,
+    log: usize,
+    edges: u32,
     resume: Resume<GT>,
 }
 
@@ -541,17 +578,27 @@ pub(crate) struct Search<'p, GT: GraphTypes, G: GraphEngine<GT>> {
     /// Under `MATCH DIFFERENT EDGES`, no edge may repeat anywhere in the path.
     different_edges: bool,
     log: Vec<(Slot, Item<GT>)>,
+    /// The element of each slot that the program binds more than once.
     bound: Vec<Option<Item<GT>>>,
     counts: Vec<u32>,
+    /// The open repetitions, of the groups whose mode or WHERE looks back at one. A selective
+    /// search keeps every one.
     instances: Vec<Instance>,
     noted: Vec<Noted>,
-    /// The latest position of each edge and each vertex on the path.
+    /// The latest position of each edge and each vertex on the path, kept when a path mode looks
+    /// at them.
     last_edge: FxHashMap<GT::EdgeId, u32>,
     last_vertex: FxHashMap<GT::NodeId, u32>,
+    tracks_edges: bool,
+    tracks_vertices: bool,
     edges: u32,
     undo: Vec<Undo<GT>>,
     frames: Vec<Frame<GT>>,
-    rows: FxIndexSet<PathPatternNodes<GT>>,
+    /// The steps of every [`Resume::Edge`], the last one's at the end.
+    steps: Steps<GT>,
+    rows: Vec<PathPatternNodes<GT>>,
+    /// The paths found, instead of `rows`, when the program may give one twice.
+    distinct: FxIndexSet<PathPatternNodes<GT>>,
     /// For each row, its tests that wait for the join ([`WaitingTests::ways`]). Empty when the
     /// program has none.
     ways: Vec<Vec<Vec<RepetitionTest<GT>>>>,
@@ -563,7 +610,10 @@ pub(crate) struct Search<'p, GT: GraphTypes, G: GraphEngine<GT>> {
 
 impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
     pub(crate) fn new(program: &'p PathProgram<GT>, graph: &'p G, different_edges: bool) -> Self {
+        let has = |modes: &[PathMode]| program.groups.iter().any(|g| modes.contains(&g.mode));
         Search {
+            tracks_edges: different_edges || has(&[PathMode::Trail]),
+            tracks_vertices: has(&[PathMode::Acyclic, PathMode::Simple]),
             program,
             graph,
             different_edges,
@@ -577,7 +627,9 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
             edges: 0,
             undo: vec![],
             frames: vec![],
-            rows: FxIndexSet::default(),
+            steps: vec![],
+            rows: vec![],
+            distinct: FxIndexSet::default(),
             ways: vec![],
             hashes: vec![],
             select: None,
@@ -599,10 +651,26 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
         };
         for head in heads {
             self.reset();
-            self.last_vertex.insert(head.clone(), 0);
+            self.start(&head);
             self.drive(head)?;
         }
         Ok(self.binding())
+    }
+
+    /// Adds a path found, and returns its place and whether it is new.
+    fn add(&mut self, row: PathPatternNodes<GT>) -> (usize, bool) {
+        if self.program.repeats {
+            return self.distinct.insert_full(row);
+        }
+        self.rows.push(row);
+        (self.rows.len() - 1, true)
+    }
+
+    /// Starts a path at `head`.
+    fn start(&mut self, head: &GT::NodeId) {
+        if self.tracks_vertices {
+            self.last_vertex.insert(head.clone(), 0);
+        }
     }
 
     fn reset(&mut self) {
@@ -616,17 +684,17 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
         self.edges = 0;
         self.undo.clear();
         self.frames.clear();
+        self.steps.clear();
         self.hashes.clear();
     }
 
-    /// Appends `item`, bound to `slot`, to the path log, to undo when the search backtracks.
+    /// Appends `item`, bound to `slot`, to the path log.
     fn push_log(&mut self, slot: Slot, item: Item<GT>) {
         if self.select.is_some() {
             let hash = self.reduced_hash(slot, &item);
             self.hashes.push(hash);
         }
         self.log.push((slot, item));
-        self.undo.push(Undo::Log);
     }
 
     /// The hash of the reduced path (§9.6 GR 13c) once `item`, bound to `slot`, is appended
@@ -668,10 +736,6 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
     fn undo_to(&mut self, mark: usize) {
         while self.undo.len() > mark {
             match self.undo.pop() {
-                Some(Undo::Log) => {
-                    self.log.pop();
-                    self.hashes.pop();
-                }
                 Some(Undo::Bound(slot, previous)) => self.bound[usize::from(slot)] = previous,
                 Some(Undo::CountPush) => {
                     self.counts.pop();
@@ -706,7 +770,6 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
                         self.last_vertex.remove(&node);
                     }
                 },
-                Some(Undo::Edges(edges)) => self.edges = edges,
                 None => {}
             }
         }
@@ -715,6 +778,8 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
     fn push_frame(&mut self, resume: Resume<GT>) {
         self.frames.push(Frame {
             mark: self.undo.len(),
+            log: self.log.len(),
+            edges: self.edges,
             resume,
         });
         self.graph.note_depth(self.frames.len());
@@ -728,28 +793,38 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
             let (pc, vertex) = match current.take() {
                 Some(c) => c,
                 None => {
-                    let Some(frame) = self.frames.pop() else {
+                    let Some(frame) = self.frames.last_mut() else {
                         return Ok(());
                     };
-                    self.undo_to(frame.mark);
-                    match frame.resume {
-                        Resume::Edge { pc, steps, next } => {
-                            let (edge, node) = steps[next].clone();
-                            if next + 1 < steps.len() {
-                                self.frames.push(Frame {
-                                    mark: frame.mark,
-                                    resume: Resume::Edge {
-                                        pc,
-                                        steps,
-                                        next: next + 1,
-                                    },
-                                });
+                    let (mark, log, edges) = (frame.mark, frame.log, frame.edges);
+                    let resume = match &mut frame.resume {
+                        Resume::Edge { pc, start, next } => {
+                            let (edge, node) = self.steps[*next].clone();
+                            let pc = *pc;
+                            *next += 1;
+                            if *next == self.steps.len() {
+                                self.steps.truncate(*start);
+                                self.frames.pop();
                             }
+                            Ok((pc, edge, node))
+                        }
+                        Resume::Repeat { group, vertex } => {
+                            let repeat = (*group, vertex.clone());
+                            self.frames.pop();
+                            Err(repeat)
+                        }
+                    };
+                    self.undo_to(mark);
+                    self.log.truncate(log);
+                    self.hashes.truncate(log);
+                    self.edges = edges;
+                    match resume {
+                        Ok((pc, edge, node)) => {
                             if self.take_edge(pc, edge, node.clone())? {
                                 current = Some((pc + 1, node));
                             }
                         }
-                        Resume::Repeat { group, vertex } => {
+                        Err((group, vertex)) => {
                             self.start_repetition(group)?;
                             current = Some((self.program.groups[group].enter + 1, vertex));
                         }
@@ -769,8 +844,10 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
                     if !self.end_repetition(group)? {
                         continue;
                     }
-                    if let Some(instance) = self.instances.pop() {
-                        self.undo.push(Undo::InstancePop(instance));
+                    if self.scoped(group) {
+                        if let Some(instance) = self.instances.pop() {
+                            self.undo.push(Undo::InstancePop(instance));
+                        }
                     }
                     if let Some(count) = self.counts.last_mut() {
                         self.undo.push(Undo::CountSet(*count));
@@ -793,9 +870,15 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
                     if self.select.is_some() && !self.selective_step(pc, &vertex)? {
                         continue;
                     }
-                    let steps = self.graph.expand(&vertex, &self.program.steps[step])?;
-                    if !steps.is_empty() {
-                        self.push_frame(Resume::Edge { pc, steps, next: 0 });
+                    let start = self.steps.len();
+                    let step = &self.program.steps[step];
+                    self.graph.expand_into(&vertex, step, &mut self.steps)?;
+                    if self.steps.len() > start {
+                        self.push_frame(Resume::Edge {
+                            pc,
+                            start,
+                            next: start,
+                        });
                     }
                 }
                 Op::End if self.select.is_some() => {
@@ -837,18 +920,27 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
         Ok(None)
     }
 
+    /// Whether an open repetition of `group` is kept in [`Self::instances`].
+    fn scoped(&self, group: usize) -> bool {
+        let info = &self.program.groups[group];
+        let looks_back = info.mode != PathMode::Walk || !matches!(info.filter, ValueFilter::Always);
+        looks_back || info.awaited || self.select.is_some()
+    }
+
     /// Opens one more repetition of `group`: its own mode scope, and its variables unbound.
     fn start_repetition(&mut self, group: usize) -> Result<(), Stop> {
         let info = &self.program.groups[group];
         self.graph
             .charge(1usize.saturating_add(info.resets.len()))?;
-        self.instances.push(Instance {
-            group,
-            log_start: self.log.len(),
-            edge_start: self.edges,
-            closed: false,
-        });
-        self.undo.push(Undo::InstancePush);
+        if self.scoped(group) {
+            self.instances.push(Instance {
+                group,
+                log_start: self.log.len(),
+                edge_start: self.edges,
+                closed: false,
+            });
+            self.undo.push(Undo::InstancePush);
+        }
         for slot in &info.resets {
             let s = usize::from(*slot);
             if let Some(previous) = self.bound[s].take() {
@@ -861,10 +953,10 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
     /// Binds `slot` to `item`, or checks that a variable bound before in this repetition binds
     /// the same element: a variable declared twice is a join (§4.7.4).
     fn bind(&mut self, slot: Slot, item: Item<GT>) -> bool {
-        let s = usize::from(slot);
-        if !self.program.named[s] {
+        if !self.program.joined.contains(&slot) {
             return true;
         }
+        let s = usize::from(slot);
         match &self.bound[s] {
             Some(previous) => *previous == item,
             None => {
@@ -884,8 +976,10 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
                 .graph
                 .invalid_plan("an edge choice at a step that is not an edge"));
         };
-        let previous_edge = self.last_edge.get(&edge).copied();
-        let previous_vertex = self.last_vertex.get(&node).copied();
+        let edge_at = self.tracks_edges.then(|| self.last_edge.get(&edge));
+        let previous_edge = edge_at.flatten().copied();
+        let vertex_at = self.tracks_vertices.then(|| self.last_vertex.get(&node));
+        let previous_vertex = vertex_at.flatten().copied();
         if self.different_edges && previous_edge.is_some() {
             return Ok(false);
         }
@@ -926,13 +1020,16 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
             return Ok(false);
         }
         self.push_log(slot, Item::Edge(edge.clone()));
-        self.undo.push(Undo::LastEdge(edge.clone(), previous_edge));
-        self.last_edge.insert(edge, self.edges);
-        self.undo.push(Undo::Edges(self.edges));
+        if self.tracks_edges {
+            self.undo.push(Undo::LastEdge(edge.clone(), previous_edge));
+            self.last_edge.insert(edge, self.edges);
+        }
         self.edges = self.edges.saturating_add(1);
-        self.undo
-            .push(Undo::LastVertex(node.clone(), previous_vertex));
-        self.last_vertex.insert(node, self.edges);
+        if self.tracks_vertices {
+            self.undo
+                .push(Undo::LastVertex(node.clone(), previous_vertex));
+            self.last_vertex.insert(node, self.edges);
+        }
         for i in closes {
             self.instances[i].closed = true;
             self.undo.push(Undo::Closed(i));
@@ -945,7 +1042,11 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
     fn end_repetition(&mut self, group: usize) -> Result<bool, Stop> {
         let info = &self.program.groups[group];
         let start = self.instances.last().map_or(0, |i| i.log_start);
-        for i in (0..self.noted.len()).rev() {
+        let noted = match info.awaited {
+            true => self.noted.len(),
+            false => 0,
+        };
+        for i in (0..noted).rev() {
             let noted = self.noted[i];
             if noted.start < start {
                 break;
@@ -1088,11 +1189,11 @@ impl<'p, GT: GraphTypes, G: GraphEngine<GT>> Search<'p, GT, G> {
             return Ok(());
         };
         if !self.program.waits_for_join() {
-            self.rows.insert(row);
+            self.add(row);
             return Ok(());
         }
         let tests = self.waiting_tests()?;
-        let (index, _) = self.rows.insert_full(row);
+        let (index, _) = self.add(row);
         match self.ways.get_mut(index) {
             None => self.ways.push(vec![tests]),
             Some(ways) => {
@@ -1486,7 +1587,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
                 &heads,
                 select.targets.as_ref(),
             )? {
-                self.rows.insert(row);
+                self.add(row);
             }
             return Ok(self.binding());
         }
@@ -1500,7 +1601,7 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
                 if let Some(select) = &mut self.select {
                     select.reached = false;
                 }
-                self.last_vertex.insert(head.clone(), 0);
+                self.start(&head);
                 self.drive(head.clone())?;
                 let Some(select) = &mut self.select else {
                     break;
@@ -1537,9 +1638,17 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
         let group = (0..self.program.binders.len())
             .map(|s| self.program.named[s] && self.program.slot_scope[s] != 0)
             .collect();
+        debug_assert_eq!(
+            self.rows.iter().collect::<FxHashSet<_>>().len(),
+            self.rows.len(),
+            "a path pattern yielded a path twice"
+        );
         PathPatternBinding {
             binders: self.program.binders.clone(),
-            bindings: self.rows,
+            bindings: match self.program.repeats {
+                true => self.distinct.into_iter().collect(),
+                false => self.rows,
+            },
             slots: Some(PathSlots { group }),
             waiting: self.program.waits_for_join().then(|| WaitingTests {
                 wheres: (self.program.groups.iter())
@@ -1740,9 +1849,12 @@ impl<GT: GraphTypes, G: GraphEngine<GT>> Search<'_, GT, G> {
             return Ok(false);
         }
         // A path counts once: §9.8 GR 10 and 11 select among distinct reduced bindings.
-        if !self.rows.insert(row) {
+        if !self.add(row).1 {
             return Ok(false);
         }
+        let Some(select) = &mut self.select else {
+            return Ok(false);
+        };
         let mut kept = kept;
         kept.paths += 1;
         if kept.groups == 0 || kept.last_len != length {
