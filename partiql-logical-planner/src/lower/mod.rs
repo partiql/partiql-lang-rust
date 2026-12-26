@@ -36,7 +36,7 @@ use partiql_logical::{
     SortSpecOrder, ValueExpr, VarRefType,
 };
 use partiql_value::BindingsName;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
@@ -749,11 +749,33 @@ impl<'a> Lowerer<'a> {
             let name = key.as_alias.clone().or_else(|| infer_alias(&key.expr));
             let generated = name.is_none();
             let name = name.unwrap_or_else(|| self.fresh_name(BindingKind::GroupKey));
-            scope.bind(name.clone(), generated, BindingKind::GroupKey);
+            // `a` is one value after `GROUP BY t.a, t.a`
+            let column = columns.last().and_then(|(column, _)| column.as_ref().ok());
+            let is_repeated = columns
+                .iter()
+                .zip(&names)
+                .any(|((earlier, _), earlier_name)| {
+                    *earlier_name == name.value && earlier.as_ref().ok() == column
+                });
+            if !is_repeated {
+                scope.bind(name.clone(), generated, BindingKind::GroupKey);
+            }
             names.push(name.value);
         }
         if let Some(group_as) = &group_by.group_as_alias {
             scope.bind(group_as.clone(), false, BindingKind::GroupAs);
+        }
+        // Each key is a value of its own (SQL:2023, 7.13), so the `u.a` of `GROUP BY t.a, u.a` has
+        // another name in the row
+        let group_as = group_by
+            .group_as_alias
+            .iter()
+            .map(|name| name.value.clone());
+        let mut used: FxHashSet<String> = group_as.collect();
+        for name in &mut names {
+            if !used.insert(name.clone()) {
+                *name = self.fresh_name(BindingKind::FromAs).value;
+            }
         }
 
         // The scope after GROUP BY if no key is an alias

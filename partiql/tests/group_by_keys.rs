@@ -149,3 +149,116 @@ fn a_path_that_is_a_group_key_reads_the_key() {
         assert_values(&BOTH, &[(&query, expected)]);
     }
 }
+
+/// Each key is a value of its own, whatever the name of its column (SQL:2023, 7.13). PartiQL Kotlin finds no key by a name that
+/// two of them have, and gives MISSING. SQL has the values.
+#[test]
+fn keys_with_one_name() {
+    let from =
+        "FROM [{'a': 1, 'A': 5, 'b': {'a': 7}}] AS t, [{'a': 2, 'c': 3}] AS u, [{'a': 4}] AS v";
+    let cases = [
+        ("SELECT VALUE [t.a, u.a]", "t.a, u.a", "<<[1, 2]>>"),
+        ("SELECT VALUE [u.a, t.a]", "t.a, u.a", "<<[2, 1]>>"),
+        ("SELECT VALUE [t.a, u.a, v.a]", "t.a, u.a, v.a", "<<[1, 2, 4]>>"),
+        ("SELECT VALUE [t.a, t.b.a]", "t.a, t.b.a", "<<[1, 7]>>"),
+        ("SELECT VALUE [t.\"a\", t.\"A\"]", "t.\"a\", t.\"A\"", "<<[1, 5]>>"),
+        ("SELECT VALUE [t.a, u.a]", "t.a AS k, u.a AS k", "<<[1, 2]>>"),
+        ("SELECT VALUE [t.a, u.c]", "t.a, u.c AS a", "<<[1, 3]>>"),
+        ("SELECT VALUE [t.a, u.c]", "u.c AS a, t.a", "<<[1, 3]>>"),
+        ("SELECT VALUE [t.a, t.b.a]", "t.a AS t, t.b.a AS t", "<<[1, 7]>>"),
+        ("SELECT VALUE t.a + u.a", "t.a, u.a", "<<3>>"),
+        ("SELECT VALUE [t.a, SUM(t.a), u.a]", "t.a, u.a", "<<[1, 1, 2]>>"),
+        ("SELECT t.a, u.a, SUM(u.c) AS a", "t.a, u.a", "<<{ 'a': 1, 'a': 2, 'a': 3 }>>"),
+        ("SELECT VALUE [t.a, u.a]", "t.a, u.a HAVING t.a = 1 AND u.a = 2", "<<[1, 2]>>"),
+        ("SELECT VALUE [t.a, u.a]", "t.a, u.a HAVING t.a = 2", "<<>>"),
+        ("SELECT VALUE [t.a, _1, u.a]", "t.a, u.a, t.a + 1", "<<[1, 2, 2]>>"),
+        (
+            "SELECT VALUE (SELECT VALUE [t.a, u.a, x] FROM [9] AS x)",
+            "t.a, u.a",
+            "<<<<[1, 2, 9]>>>>",
+        ),
+        (
+            "SELECT VALUE (SELECT VALUE (SELECT VALUE [t.a, u.a, x, a] FROM [8] AS a) FROM [9] AS x)",
+            "t.a, u.a",
+            "<<<<<<[1, 2, 9, 8]>>>>>>",
+        ),
+        ("SELECT VALUE [t.a, u.a]", "t.a, u.a GROUP AS a", "<<[1, 2]>>"),
+        ("SELECT VALUE COUNT(*)", "t.a, t.a", "<<1>>"),
+        ("SELECT VALUE a", "t.a, t.a", "<<1>>"),
+    ];
+    for (select, keys, expected) in cases {
+        assert_values(
+            &BOTH,
+            &[(&format!("{select} {from} GROUP BY {keys}"), expected)],
+        );
+    }
+    let from =
+        "FROM [{'a': 1}, {'a': 2}] AS t, [{'a': 3}, {'a': 4}, {'a': 4}] AS u GROUP BY t.a, u.a";
+    let cases = [
+        (
+            "ORDER BY t.a DESC, u.a",
+            "[[2, 3, 1], [2, 4, 2], [1, 3, 1], [1, 4, 2]]",
+        ),
+        (
+            "ORDER BY u.a, t.a",
+            "[[1, 3, 1], [2, 3, 1], [1, 4, 2], [2, 4, 2]]",
+        ),
+        ("HAVING COUNT(*) > t.a ORDER BY t.a", "[[1, 4, 2]]"),
+    ];
+    for (clauses, expected) in cases {
+        let query = format!("SELECT VALUE [t.a, u.a, COUNT(*)] {from} {clauses}");
+        assert_values(&BOTH, &[(&query, expected)]);
+    }
+}
+
+/// `a` is none of the keys that have the name `a`, as in PartiQL Kotlin. SQL refuses it. partiql-vm refuses a name that nothing
+/// has in both modes.
+#[test]
+fn a_name_of_several_keys() {
+    let from = "FROM [{'a': 1, 'b': {'c': 3}}] AS t, [{'a': 2}] AS u";
+    let cases = [
+        ("SELECT VALUE a", "t.a, u.a", "<<MISSING>>"),
+        ("SELECT VALUE @a", "t.a, u.a", "<<MISSING>>"),
+        ("SELECT VALUE a", "t.a, u.a GROUP AS a", "<<MISSING>>"),
+        ("SELECT VALUE k", "t.a AS k, u.a AS K", "<<MISSING>>"),
+        ("SELECT VALUE COUNT(*)", "t.a, u.a HAVING a = 2", "<<>>"),
+        ("SELECT VALUE a.c", "t.b AS a, u.a", "<<MISSING>>"),
+        (
+            "SELECT VALUE (SELECT VALUE x FROM a AS x)",
+            "t.a, u.a",
+            "<<<<MISSING>>>>",
+        ),
+    ];
+    for (select, keys, expected) in cases {
+        let query = format!("{select} {from} GROUP BY {keys}");
+        assert_eq!(run(&query, false), [expected, "error"], "{query}");
+    }
+    // A name in quotes has one key, and so has `a` where it is a column that is a key
+    let cases = [
+        (
+            "SELECT VALUE [\"k\", \"K\"]",
+            "t.a AS k, u.a AS K",
+            "<<[1, 2]>>",
+        ),
+        ("SELECT VALUE a", "t.a AS k, u.a", "<<2>>"),
+    ];
+    for (select, keys, expected) in cases {
+        assert_values(
+            &BOTH,
+            &[(&format!("{select} {from} GROUP BY {keys}"), expected)],
+        );
+    }
+    let query = "SELECT VALUE a FROM [{'a': 1, 'b': 2}] AS t GROUP BY t.a, t.b AS a";
+    assert_values(&BOTH, &[(query, "<<1>>")]);
+}
+
+/// A column that is no key is not in the group, also if a key has its name. SQL refuses it.
+#[test]
+fn a_key_is_not_a_column_with_its_name() {
+    let from = "FROM [{'a': 1, 'b': 5}] AS t, [{'b': 7}] AS u";
+    for keys in ["t.a, u.b", "t.a AS b"] {
+        let query = format!("SELECT VALUE t.b {from} GROUP BY {keys}");
+        assert_eq!(run(&query, false), ["<<MISSING>>", "error"], "{query}");
+        assert_eq!(run(&query, true), ["error", "error"], "{query}");
+    }
+}

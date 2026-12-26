@@ -56,6 +56,13 @@ pub(super) enum BindingKind {
     GraphElement,
 }
 
+impl BindingKind {
+    /// Whether it is a column of the grouped rows.
+    fn is_grouped(self) -> bool {
+        matches!(self, BindingKind::GroupKey | BindingKind::GroupAs)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Binding {
     pub name: SymbolPrimitive,
@@ -164,6 +171,18 @@ impl<'p> Scope<'p> {
     /// The number of query levels up to this one. A graph pattern is part of its query's level.
     pub(super) fn level(&self) -> usize {
         self.levels().filter(|scope| !scope.graph).count()
+    }
+
+    /// Whether `name` is the name of several GROUP BY keys, or of a key and the `GROUP AS`, of the
+    /// innermost query that has it. It is none of them then, as in partiql-lang-kotlin's
+    /// `Scope.matchRoot`, so `a` after `GROUP BY t.a, u.a` can only be a column.
+    fn names_several_keys(&self, name: &SymbolPrimitive) -> bool {
+        let scope = self.levels().find(|scope| scope.has(name));
+        scope.is_some_and(|scope| {
+            let mut keys = scope.bindings.iter().filter(|b| b.kind.is_grouped());
+            let is_named = |b: &Binding| names_match(name, &b.name.value);
+            scope.keys.is_some() && keys.by_ref().any(is_named) && keys.any(is_named)
+        })
     }
 
     /// The innermost visible binding named `name`.
@@ -492,8 +511,13 @@ impl Lowerer<'_> {
         if table_first && is_table || is_unknown_table {
             return Ok(Source::Table(name.clone()));
         }
-        if let Some(binding) = cx.scope.binding(name) {
-            return Ok(binding);
+        let is_column = cx.scope.names_several_keys(name);
+        match cx.scope.binding(name) {
+            // After `GROUP BY a.b, a.c`, the `a` of `a.b` is the FROM variable
+            Some(Source::Binding { kind, .. })
+                if is_column && (!cx.path_root || kind.is_grouped()) => {}
+            Some(binding) => return Ok(binding),
+            None => {}
         }
         if is_table {
             return Ok(Source::Table(name.clone()));
@@ -577,6 +601,7 @@ impl Lowerer<'_> {
                     "{name} is a property graph: query it with GRAPH_TABLE ({name} MATCH ...)"
                 )))
             }
+            Source::Unknown if cx.scope.names_several_keys(name) => Err(cx.scope.ambiguous(name)),
             Source::Unknown if self.position == Position::Query => global(name),
             Source::Unknown => Err(AstTransformError::InvalidPropertyGraph(format!(
                 "it reads {}, which is not a table",
@@ -603,8 +628,14 @@ impl Lowerer<'_> {
                 ))
             }
         };
+        let is_column = cx.scope.names_several_keys(name);
         let add_global = |lookups: &mut Vec<ValueExpr>| -> Result<()> {
-            push_unique(lookups, global(name)?);
+            // The evaluator would find one of the keys
+            let global = match is_column {
+                true => self.catalog_object(binding.clone()),
+                false => global(name)?,
+            };
+            push_unique(lookups, global);
             Ok(())
         };
         if !locals_first {
@@ -616,11 +647,12 @@ impl Lowerer<'_> {
             add_global(&mut lookups)?;
         }
 
-        let bindings = cx.scope.query_level_bindings();
+        let mut bindings = cx.scope.query_level_bindings();
+        bindings.retain(|b| !is_column || !names_match(name, &b.name.value));
         if bindings.iter().any(|b| !b.generated && b.name == *name) {
             lookups.push(local(name)?);
         } else {
-            if cx.select_aliases.is_some() {
+            if cx.select_aliases.is_some() && !is_column {
                 // In ORDER BY, a variable comes before an attribute of another variable. Above, `name` is a variable
                 // of this query level, which is the only lookup, and lowers as it does in a GROUP BY key.
                 lookups.push(ValueExpr::DynamicLookup(Box::new(vec![local(name)?])));
@@ -641,7 +673,10 @@ impl Lowerer<'_> {
                 } else {
                     names_match(name, &b.name.value)
                 };
-                let expr = if same {
+                let expr = if same && !b.generated {
+                    // `"K"` is not the key `k`
+                    local(name)?
+                } else if same {
                     var(&b.name)?
                 } else if !b.generated && self.catalog.resolve_binding_type(&binding).is_some() {
                     global(name)?
