@@ -61,7 +61,13 @@ fn empty_coerces_to_null() {
         (format!("1 + {none}"), "NULL"),
         (format!("{none} < 1"), "NULL"),
         (format!("CAST({none} AS INT)"), "NULL"),
+        (format!("{none} IN [1, 2]"), "NULL"),
+        (format!("{none} IN []"), "FALSE"),
         (format!("SELECT t.x {row} WHERE t.x = {none}"), "<<>>"),
+        (
+            format!("SELECT t.x {row} WHERE (t.x = {none}) IS NOT MISSING"),
+            "<<{'x': 1}>>",
+        ),
         // the row's own values reach the subquery
         (
             "SELECT t.x, (SELECT v.n FROM [{'n': 1}] AS v WHERE v.n = t.x) AS s
@@ -94,13 +100,18 @@ fn empty_stays_a_collection_where_nothing_coerces() {
     }
 }
 
-/// More than one row coerces to `MISSING` (permissive; never fails).
+/// More than one row, or a row of two attributes, coerces to `MISSING` in permissive mode. Strict mode
+/// has no error for it yet, as SQL has.
 #[test]
-fn multi_row_coerces_to_missing() {
-    assert_matches!(
-        eval("1 + (SELECT v.n FROM [{'n': 1}, {'n': 2}] AS v)"),
-        Value::Missing
-    );
+fn other_than_one_value_coerces_to_missing() {
+    for query in [
+        "1 + (SELECT v.n FROM [{'n': 1}, {'n': 2}] AS v)",
+        "1 + (SELECT v.n, v.m FROM [{'n': 1, 'm': 2}] AS v)",
+    ] {
+        assert_eq!(eval(query), Value::Missing, "{query}");
+        let vm = run_vm(&Value::Missing, false, usize::MAX, query).result;
+        assert_eq!(vm.expect("runs"), Value::Missing, "{query}");
+    }
 }
 
 /// `SELECT VALUE` explicitly constructs a collection and is NOT coerced, even in a
