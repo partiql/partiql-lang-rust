@@ -404,6 +404,7 @@ impl<'c> EvaluatorPlanner<'c> {
                 exprs,
                 aggregate_exprs,
                 group_as_alias,
+                group_as_names,
             }) => {
                 let weight = self.weight_next.take();
                 // A row with no number of matches counts as one, which is no error in either mode
@@ -463,6 +464,7 @@ impl<'c> EvaluatorPlanner<'c> {
                     aggs,
                     distinct_aggs,
                     group_as_alias,
+                    group_as_names.clone(),
                 );
                 Box::new(group_by.with_weight(weight))
             }
@@ -718,7 +720,7 @@ impl<'c> EvaluatorPlanner<'c> {
             ValueExpr::CastExpr(cast) => self.plan_cast::<{ STRICT }>(cast),
             ValueExpr::NullIfExpr(nullif) => self.plan_null_if::<{ STRICT }>(nullif),
             ValueExpr::CoalesceExpr(coalesce) => self.plan_coalesce::<{ STRICT }>(coalesce),
-            ValueExpr::DynamicLookup(candidates) => self.plan_lookup(candidates),
+            ValueExpr::DynamicLookup(candidates) => self.plan_lookup::<{ STRICT }>(candidates),
             ValueExpr::Call(call) => {
                 let args = self.plan_call_args::<{ STRICT }>(call);
                 self.plan_call::<{ STRICT }>(&call.name, args)
@@ -775,7 +777,11 @@ impl<'c> EvaluatorPlanner<'c> {
         base: &ValueExpr,
         components: &[PathComponent],
     ) -> Box<dyn EvalExpr> {
-        let expr = self.plan_value::<{ STRICT }>(base);
+        let expr = match base {
+            // The step is the STRICT error if the name has no value
+            ValueExpr::DynamicLookup(_) => self.plan_value::<false>(base),
+            _ => self.plan_value::<{ STRICT }>(base),
+        };
         let mut planned_components = Vec::with_capacity(components.len());
         for c in components {
             planned_components.push(match c {
@@ -1059,13 +1065,12 @@ impl<'c> EvaluatorPlanner<'c> {
         }
     }
 
-    fn plan_lookup(&mut self, candidates: &[ValueExpr]) -> Box<dyn EvalExpr> {
+    fn plan_lookup<const STRICT: bool>(&mut self, candidates: &[ValueExpr]) -> Box<dyn EvalExpr> {
         // Each candidate is a probe: one that finds no value is skipped for the next,
         // so its path steps must not raise STRICT errors. The candidates are variable
         // references, paths of one key on them, and the table that a subquery's FROM reads
-        // first, which the planner builds. When none has a value the lookup is MISSING,
-        // with no error: it cannot tell a name that nothing binds from a variable bound to
-        // MISSING, as `v` in `SELECT VALUE v FROM << MISSING >> AS v`.
+        // first, which the planner builds. A name that none of them has is a STRICT error.
+        let required = STRICT.then(|| required_name(candidates)).flatten();
         let lookups = candidates
             .iter()
             .map(|candidate| LookupCandidate {
@@ -1079,7 +1084,7 @@ impl<'c> EvaluatorPlanner<'c> {
                 },
             })
             .collect();
-        Box::new(EvalDynamicLookup { lookups })
+        Box::new(EvalDynamicLookup { lookups, required })
     }
 
     /// The table that a `FROM` in a subquery reads before a variable of an enclosing query. This
@@ -1376,6 +1381,31 @@ impl<const STRICT: bool> WhereLowering for EvalWheres<'_, '_, STRICT> {
                     LowerError::IllegalState(what)
                 }
             })
+    }
+}
+
+/// The name that the `candidates` of a lookup are for, if it is an error that none of them has it. A
+/// variable can be MISSING, which is no error. It is a candidate only in a `FROM`: as a local, or, for
+/// one of an enclosing query, as a global after the table. A name of several GROUP BY keys has only
+/// attributes as candidates.
+fn required_name(candidates: &[ValueExpr]) -> Option<BindingsName<'static>> {
+    let (mut table, mut global, mut attribute) = (None, None, None);
+    for candidate in candidates {
+        match candidate {
+            ValueExpr::VarRef(_, VarRefType::Local) => return None,
+            ValueExpr::VarRef(name, VarRefType::Global) => global = Some(name),
+            ValueExpr::DBRef(db_ref) => table = db_ref.path.last(),
+            ValueExpr::Path(_, steps) => {
+                if let [PathComponent::Key(name)] = &steps[..] {
+                    attribute = Some(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    match (table, global) {
+        (Some(_), Some(_)) => None,
+        (table, global) => table.or(global).or(attribute).cloned(),
     }
 }
 

@@ -38,7 +38,7 @@ use partiql_graph::reach as graph_reach;
 use partiql_graph::store_read::StoreReads;
 use partiql_graph::string_graph::StringGraphTypes;
 use partiql_logical::{
-    BagOp, BagOperator, BinaryOp, BindingsOp, CallName, DBRef, ExprQuery, GroupBy,
+    BagOp, BagOperator, BinaryOp, BindingsOp, CallName, DBRef, ExprQuery, GroupAsName, GroupBy,
     Join as LogicalJoin, JoinKind, LogicalPlan, OpId, OrderBy, PathComponent, Pattern,
     Project as LogicalProject, Scan, SetQuantifier, SortSpecNullOrder, SortSpecOrder, SubQueryExpr,
     ValueExpr, VarRefType, ROW_POSITION,
@@ -2542,7 +2542,7 @@ impl<'a> Lowerer<'a> {
             record_exprs.push(self.lower_expr(&agg.expr, resolver)?);
         }
         if group_by.group_as_alias.is_some() {
-            record_exprs.push(group_as_row(resolver)?);
+            record_exprs.push(group_as_row(resolver, &group_by.group_as_names)?);
         }
         let sorter = count_u16(self.sorters.len(), "GROUP BY clauses")?;
         self.sorters.push(SorterMetadata {
@@ -2816,6 +2816,11 @@ impl<'a> Lowerer<'a> {
                 };
                 self.resolve_catalog_table(&db_ref)
             }
+            // A table if there is one, else what the planner puts after it
+            ValueExpr::DynamicLookup(lookups) => match lookups.first().and_then(global_ref) {
+                Some(db_ref) => self.resolve_catalog_table(&db_ref),
+                None => Err(EngineError::InvalidPlan("a scan of a variable".to_string())),
+            },
             _ => Err(EngineError::InvalidPlan(
                 "unsupported scan expression type".to_string(),
             )),
@@ -2942,7 +2947,14 @@ fn unbound_object_id() -> ObjectId {
 }
 
 /// GROUP AS's tuple of an input row: each FROM variable's value, named by the variable.
-fn group_as_row(resolver: &ResolverKind) -> Result<Expr> {
+///
+/// `names` has the variables whose name in the input is another one.
+fn group_as_row(resolver: &ResolverKind, names: &[GroupAsName]) -> Result<Expr> {
+    let name = |row_name: &String| {
+        let renamed = names.iter().find(|renamed| renamed.row_name == *row_name);
+        let name = renamed.map_or(row_name, |renamed| &renamed.name);
+        Expr::Literal(ValueOwned::String(name.clone()))
+    };
     let bindings = match resolver {
         ResolverKind::Pipeline(binding) => std::slice::from_ref(binding),
         ResolverKind::Multi(bindings) => bindings.as_slice(),
@@ -2957,16 +2969,14 @@ fn group_as_row(resolver: &ResolverKind) -> Result<Expr> {
                 binding.scan_alias
             ))
         })?;
-        attrs.push(Expr::Literal(ValueOwned::String(
-            binding.scan_alias.clone(),
-        )));
+        attrs.push(name(&binding.scan_alias));
         values.push(Expr::SlotRef(row));
         // ... and its `AT` variable
         if let Some(at) = &binding.at_alias {
             let slot = binding.at_slot.ok_or_else(|| {
                 EngineError::InvalidPlan(format!("the AT variable {at} without a register"))
             })?;
-            attrs.push(Expr::Literal(ValueOwned::String(at.clone())));
+            attrs.push(name(at));
             values.push(Expr::SlotRef(slot));
         }
     }

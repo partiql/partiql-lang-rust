@@ -251,10 +251,9 @@ pub(crate) fn fail_eval(statement: &str, mode: EvaluationMode, env: &Option<Test
         // A planner that resolves names statically rejects an ambiguous name while lowering
         // rather than at evaluation; that is an error in the query, so it satisfies an expected
         // failure. Other lowering errors (e.g. an unsupported feature) do not.
-        // TODO: `partiql-eval` gives MISSING for such a name in strict mode, where it should be an error.
         Err(TestError::Lower(err))
             if !err.errors.is_empty()
-                && err.errors.iter().all(|e| matches!(e, AstTransformError::AmbiguousReference { .. } | AstTransformError::AmbiguousGroupKey { .. })) => {}
+                && err.errors.iter().all(|e| matches!(e, AstTransformError::AmbiguousReference { .. } | AstTransformError::AmbiguousVariable { .. } | AstTransformError::AmbiguousGroupKey { .. })) => {}
         Err(TestError::Lower(err)) => panic!("When evaluating (mode = {mode:#?}) `{statement}`, unexpected lowering error `{err:?}`"),
         Err(TestError::Plan(_)) | Err(TestError::Eval(_)) => {}
     }

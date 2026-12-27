@@ -7,6 +7,7 @@ use crate::eval::expr::{
 use crate::eval::{EvalContext, EvalPlan, SubqueryContext};
 use itertools::Itertools;
 use partiql_json::{feature, JsonError};
+use partiql_logical::GroupAsName;
 use partiql_value::Value::{Boolean, Missing, Null};
 use partiql_value::{
     bag, list, tuple, Bag, BindingsName, List, NullSortedValue, Tuple, Value, ValueIntoIterator,
@@ -1002,6 +1003,9 @@ pub(crate) struct EvalGroupBy {
     pub(crate) aggs: Vec<AggregateExpression>,
     pub(crate) distinct_aggs: Vec<AggregateExpression>,
     pub(crate) group_as_alias: Option<String>,
+    /// The names in a row of the input of the variables that a row of `GROUP AS` has another name for,
+    /// each with that name.
+    pub(crate) group_as_names: FxHashMap<String, String>,
     /// How many input rows a row stands for, when a graph match gives one row for many. Each of
     /// `aggs` takes its input that many times.
     pub(crate) weight: Option<Box<dyn EvalExpr>>,
@@ -1031,6 +1035,7 @@ impl EvalGroupBy {
         aggs: Vec<AggregateExpression>,
         distinct_aggs: Vec<AggregateExpression>,
         group_as_alias: Option<String>,
+        group_as_names: Vec<GroupAsName>,
     ) -> Self {
         Self {
             strategy,
@@ -1039,6 +1044,10 @@ impl EvalGroupBy {
             aggs,
             distinct_aggs,
             group_as_alias,
+            group_as_names: group_as_names
+                .into_iter()
+                .map(|renamed| (renamed.row_name, renamed.name))
+                .collect(),
             weight: None,
         }
     }
@@ -1047,6 +1056,11 @@ impl EvalGroupBy {
     pub(crate) fn with_weight(mut self, weight: Option<Box<dyn EvalExpr>>) -> Self {
         self.weight = weight;
         self
+    }
+
+    /// The name in a row of `GROUP AS` of the variable that is `name` in a row of the input.
+    fn group_as_name(&self, name: String) -> String {
+        self.group_as_names.get(&name).cloned().unwrap_or(name)
     }
 
     #[inline]
@@ -1149,7 +1163,14 @@ impl Evaluable for EvalGroupBy {
 
                     // Add tuple to `GROUP AS` if applicable
                     if let Some(ref mut tuples) = group_as {
-                        tuples.push(Value::from(v.coerce_into_tuple()));
+                        let row = v.coerce_into_tuple();
+                        tuples.push(Value::from(match self.group_as_names.is_empty() {
+                            true => row,
+                            false => row
+                                .into_pairs()
+                                .map(|(k, v)| (self.group_as_name(k), v))
+                                .collect(),
+                        }));
                     }
                 }
 

@@ -39,7 +39,7 @@ use partiql_logical::{
 use partiql_value::BindingsName;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::hash_map::Entry;
 use std::mem::replace;
 use std::rc::Rc;
@@ -48,7 +48,7 @@ use crate::builtins::{FnSymTab, FN_SYM_TAB};
 use group_alias::NamedItem;
 use group_keys::{key_ref, GroupKeys, Read};
 use names::NumberedNames;
-use scope::{BindingKind, Clause, Cx, Scope};
+use scope::{BindingKind, Clause, Cx, Scope, Source};
 
 pub(crate) use property_graph::lower_property_graph;
 
@@ -95,6 +95,8 @@ pub(crate) struct Lowerer<'a> {
     plan: LogicalPlan<BindingsOp>,
     /// Counters for generated binding names (`_1`, ...) and aggregate names (`$__agg_1`, ...).
     fresh_ids: u32,
+    /// The names of the variables of the FROM that is lowered now.
+    from_names: Vec<String>,
     agg_ids: u32,
     /// The names of the statement that look like generated binding names.
     numbered_names: NumberedNames,
@@ -136,6 +138,7 @@ impl<'a> Lowerer<'a> {
             resolution,
             plan: LogicalPlan::default(),
             fresh_ids: 0,
+            from_names: vec![],
             agg_ids: 0,
             numbered_names: NumberedNames::default(),
             aggs: vec![],
@@ -428,7 +431,9 @@ impl<'a> Lowerer<'a> {
         // FROM binds its items' names into `scope`.
         let mut project_all_mode = ProjectAllMode::default();
         if let Some(from) = &select.from {
+            let outer = std::mem::take(&mut self.from_names);
             let (op, mode) = self.lower_from_source(&from.node.source, &mut scope)?;
+            self.from_names = outer;
             clauses.ops.push(op);
             project_all_mode = mode;
         }
@@ -550,6 +555,7 @@ impl<'a> Lowerer<'a> {
                 exprs: FxHashMap::default(),
                 aggregate_exprs,
                 group_as_alias: None,
+                group_as_names: vec![],
             })),
             None => None,
         };
@@ -638,10 +644,13 @@ impl<'a> Lowerer<'a> {
             },
             _ => None,
         };
+        let as_row_name = self.row_name(&as_key);
+        let at = from_let.at_alias.as_ref();
+        let at_row_name = at.and_then(|at| self.row_name(at));
         let scan = |expr| logical::Scan {
             expr,
-            as_key: as_key.value.clone(),
-            at_key: from_let.at_alias.as_ref().map(|at| at.value.clone()),
+            as_key: as_row_name.as_ref().unwrap_or(&as_key.value).clone(),
+            at_key: at.map(|at| at_row_name.as_ref().unwrap_or(&at.value).clone()),
         };
         // `UNPIVOT` of a value lowering knows has type JSON is a compile error, as in PLK 1.9.0
         // (`PlanTyper.kt:689-695`): the RFC doesn't specify it.
@@ -675,11 +684,22 @@ impl<'a> Lowerer<'a> {
         };
         let id = self.plan.add_operator(op);
 
-        scope.bind_from(as_key, generated, attributes);
-        if let Some(at) = &from_let.at_alias {
-            scope.bind(at.clone(), false, BindingKind::FromAt);
+        let kind = BindingKind::FromAs;
+        scope.bind_from(as_key, generated, kind, as_row_name, attributes);
+        if let Some(at) = at {
+            scope.bind_from(at.clone(), false, BindingKind::FromAt, at_row_name, None);
         }
         Ok((id, mode))
+    }
+
+    /// The name in a row for the FROM variable `name`, if a variable before it in the FROM has the name.
+    /// Each one is a value of its own, though the name then finds neither ([`Scope::variable`]).
+    fn row_name(&mut self, name: &SymbolPrimitive) -> Option<String> {
+        if self.from_names.contains(&name.value) {
+            return Some(self.fresh_name(BindingKind::FromAs).value);
+        }
+        self.from_names.push(name.value.clone());
+        None
     }
 
     fn lower_join(&mut self, join: &Join, scope: &mut Scope<'_>) -> Result<(OpId, ProjectAllMode)> {
@@ -748,6 +768,8 @@ impl<'a> Lowerer<'a> {
         let mut columns = vec![];
         let mut names = vec![];
         let mut named: Vec<Option<NamedItem<'_>>> = vec![];
+        // What each key is as a whole, which only a key with the name of another one needs
+        let mut sources: Vec<OnceCell<Option<Source>>> = vec![];
         let mut exprs = vec![];
         // The binding of each key, by its index in `scope`
         let mut bound: Vec<usize> = vec![];
@@ -765,17 +787,24 @@ impl<'a> Lowerer<'a> {
             let name = name.unwrap_or_else(|| self.fresh_name(BindingKind::GroupKey));
             // `a` is one value after `GROUP BY t.a, t.a` and `GROUP BY t.a, t.A`
             let this = names.len();
+            exprs.push(expr);
+            sources.push(OnceCell::new());
             let earlier = (0..this).find(|&i| {
                 let is_same = || match (&columns[i], &columns[this], &named[i], &named[this]) {
                     ((Ok(a), _), (Ok(b), _), ..) => {
-                        a == b || self.is_same_column(exprs[i], expr, &key_cx)
+                        let source = |i: usize| {
+                            let column = || self.column(exprs[i], &key_cx).ok().flatten();
+                            sources[i].get_or_init(column).as_ref()
+                        };
+                        a == b
+                            || source(i)
+                                .is_some_and(|a| source(this).is_some_and(|b| a.is_written_as(b)))
                     }
                     (_, _, Some(a), Some(b)) => a.index == b.index,
                     _ => false,
                 };
                 unicase::eq(&names[i], &name.value) && is_same()
             });
-            exprs.push(expr);
             bound.push(match earlier {
                 Some(i) => {
                     scope.add_spelling(bound[i], name.clone());
@@ -879,6 +908,7 @@ impl<'a> Lowerer<'a> {
             keys: Rc::default(),
             items,
             group_as_alias: group_by.group_as_alias.as_ref().map(|a| a.value.clone()),
+            group_as_names: scope.renamed_variables(),
         })
     }
 
@@ -1074,6 +1104,7 @@ struct GroupBy {
     /// The SELECT items that a key names, by index, each with the name of that key.
     items: Vec<(usize, String)>,
     group_as_alias: Option<String>,
+    group_as_names: Vec<logical::GroupAsName>,
 }
 
 impl GroupBy {
@@ -1083,6 +1114,7 @@ impl GroupBy {
             exprs: Rc::unwrap_or_clone(self.keys).into_exprs().collect(),
             aggregate_exprs,
             group_as_alias: self.group_as_alias,
+            group_as_names: self.group_as_names,
         })
     }
 }

@@ -9,7 +9,8 @@
 use partiql_ast::ast::{CaseSensitivity, Expr, ScopeQualifier, SymbolPrimitive, VarRef};
 use partiql_ast_passes::error::AstTransformError;
 use partiql_ast_passes::graph::find_graph_name;
-use partiql_logical::{Lit, PathComponent, ValueExpr, VarRefType};
+use partiql_common::pretty::ToPretty;
+use partiql_logical::{GroupAsName, Lit, ValueExpr, VarRefType};
 use partiql_value::BindingsName;
 use std::rc::Rc;
 
@@ -70,6 +71,8 @@ pub(super) struct Binding {
     /// The name was generated (`_1`, ...) because the query gave none.
     pub generated: bool,
     pub kind: BindingKind,
+    /// The name of a FROM variable's value in a row, if a variable before it in the FROM has its name.
+    row_name: Option<String>,
     /// For a variable of a graph pattern, the other ways the pattern spells the name. For a GROUP BY
     /// key, the names of the same key in other case: `A` in `GROUP BY t.a, t.A`.
     other_spellings: Vec<SymbolPrimitive>,
@@ -81,6 +84,11 @@ pub(super) struct Binding {
 }
 
 impl Binding {
+    /// The name of its value in a row.
+    fn row_name(&self) -> &str {
+        self.row_name.as_ref().unwrap_or(&self.name.value)
+    }
+
     /// Whether `name` finds it.
     fn is_named(&self, name: &SymbolPrimitive) -> bool {
         names_match(name, &self.name.value)
@@ -203,23 +211,28 @@ impl<'p> Scope<'p> {
             name,
             generated,
             kind,
+            row_name: None,
             other_spellings: vec![],
             written: None,
             attributes: None,
         }));
     }
 
-    /// Binds a FROM item, whose rows have only `attributes` when lowering knows them.
+    /// Binds a variable of a FROM. `row_name` is its name in a row, if not `name`. The rows of an item
+    /// have only `attributes` when lowering knows them.
     pub fn bind_from(
         &mut self,
         name: SymbolPrimitive,
         generated: bool,
+        kind: BindingKind,
+        row_name: Option<String>,
         attributes: Option<Vec<String>>,
     ) {
         self.bindings.push(Rc::new(Binding {
             name,
             generated,
-            kind: BindingKind::FromAs,
+            kind,
+            row_name,
             other_spellings: vec![],
             written: None,
             attributes,
@@ -237,6 +250,7 @@ impl<'p> Scope<'p> {
             name: name.clone(),
             generated: false,
             kind,
+            row_name: None,
             other_spellings: other_spellings.to_vec(),
             written: None,
             attributes: None,
@@ -246,6 +260,17 @@ impl<'p> Scope<'p> {
     /// Adds the bindings of `other` from index `from` on.
     pub fn bind_all(&mut self, other: &Scope<'_>, from: usize) {
         self.bindings.extend_from_slice(&other.bindings[from..]);
+    }
+
+    /// The variables whose name in a row is not their own.
+    pub fn renamed_variables(&self) -> Vec<GroupAsName> {
+        let renamed = |b: &Rc<Binding>| {
+            Some(GroupAsName {
+                row_name: b.row_name.clone()?,
+                name: b.name.value.clone(),
+            })
+        };
+        self.bindings.iter().filter_map(renamed).collect()
     }
 
     pub fn len(&self) -> usize {
@@ -286,11 +311,12 @@ impl<'p> Scope<'p> {
         source.level() > binds.map(Scope::level)
     }
 
-    /// Adds `name` to the names of the binding `at`.
+    /// Adds `name`, which is the name of the binding `at` or that name in other case, to its names.
     pub fn add_spelling(&mut self, at: usize, name: SymbolPrimitive) {
-        Rc::make_mut(&mut self.bindings[at])
-            .other_spellings
-            .push(name);
+        if self.bindings[at].name.value != name.value {
+            let binding = Rc::make_mut(&mut self.bindings[at]);
+            binding.other_spellings.push(name);
+        }
     }
 
     /// If the name of the key or `GROUP AS` at `at` is not its own, records how the query writes it.
@@ -299,7 +325,8 @@ impl<'p> Scope<'p> {
         let mut grouped = self.bindings.iter().filter(|b| b.kind.is_grouped());
         let is_shared = |b: &Rc<Binding>| unicase::eq(name, &b.name.value);
         if grouped.by_ref().any(is_shared) && grouped.any(is_shared) {
-            Rc::make_mut(&mut self.bindings[at]).written = Some(written());
+            let binding = Rc::make_mut(&mut self.bindings[at]);
+            binding.written.get_or_insert_with(written);
         }
     }
 
@@ -313,11 +340,10 @@ impl<'p> Scope<'p> {
     }
 
     /// Whether `name` is the name of several GROUP BY keys, or of a key and the `GROUP AS`, of the
-    /// innermost query that has it. It is none of them then, as in partiql-lang-kotlin's
-    /// `Scope.matchRoot`, so `a` after `GROUP BY t.a, u.a` can only be a column.
+    /// innermost query that has it.
     fn names_several_keys(&self, name: &SymbolPrimitive) -> bool {
-        let is_grouped = self.levels().any(|scope| scope.keys.is_some());
-        is_grouped && self.keys_named(name).nth(1).is_some()
+        let scope = self.levels().find(|scope| scope.has(name));
+        scope.is_some_and(|scope| scope.count_named(name)[1].0 > 1)
     }
 
     /// The error for a name of several keys.
@@ -331,16 +357,86 @@ impl<'p> Scope<'p> {
         }
     }
 
-    /// The innermost visible binding named `name`; an error if `name` finds several variables of a
-    /// graph pattern, or one that may not be read here.
-    fn binding(&self, name: &SymbolPrimitive) -> Result<Option<Source>> {
+    /// The error for a name of several FROM variables.
+    fn ambiguous_variable(&self, name: &SymbolPrimitive) -> AstTransformError {
+        let scope = self.levels().find(|scope| scope.has(name));
+        let bindings = scope.map_or(&[][..], |scope| &scope.bindings);
+        let is_named = |b: &Binding| b.is_named(name);
+        let written = |b: &Rc<Binding>| {
+            let keyword = match b.kind {
+                BindingKind::FromAs => "AS",
+                BindingKind::FromAt => "AT",
+                _ => return None,
+            };
+            let name = b.name.to_pretty_string(80).unwrap_or_default();
+            is_named(b).then(|| format!("{keyword} {name}"))
+        };
+        AstTransformError::AmbiguousVariable {
+            name: name.value.clone(),
+            candidates: bindings.iter().filter_map(written).collect(),
+        }
+    }
+
+    /// Whether `name` is the name of several variables of the innermost query that has it, and so of
+    /// none of them ([`Self::variable`]).
+    fn names_several(&self, name: &SymbolPrimitive) -> bool {
+        let scope = self.levels().find(|scope| scope.has(name));
+        scope.is_some_and(|scope| !scope.graph && scope.only_variable(name, false).is_none())
+    }
+
+    /// A name for the variable `name`: in quotes if the name is also of another variable.
+    fn reference(&self, name: &SymbolPrimitive) -> Result<BindingsName<'static>> {
+        match self.names_several(name) {
+            true => Ok(BindingsName::CaseSensitive(name.value.clone().into())),
+            false => symprim_to_binding(name),
+        }
+    }
+
+    /// How many FROM variables and how many columns of the grouped rows this scope has named `name`,
+    /// each with the index of the first.
+    fn count_named(&self, name: &SymbolPrimitive) -> [(usize, Option<usize>); 2] {
+        let mut counts = [(0, None); 2];
+        for (at, binding) in self.bindings.iter().enumerate() {
+            if binding.is_named(name) {
+                let grouped = self.keys.is_some() && binding.kind.is_grouped();
+                let (count, first) = &mut counts[usize::from(grouped)];
+                *count += 1;
+                first.get_or_insert(at);
+            }
+        }
+        counts
+    }
+
+    /// The one binding of this scope that `name` is, by its index: a FROM variable, or after GROUP BY
+    /// a key. The first name of a path is a FROM variable before a key: after `GROUP BY a.b, a.c`,
+    /// `a.b` is a key.
+    fn only_variable(&self, name: &SymbolPrimitive, path_root: bool) -> Option<usize> {
+        match self.count_named(name) {
+            [(1, from), (keys, _)] if path_root || keys < 2 => from,
+            [_, (1, key)] => key,
+            _ => None,
+        }
+    }
+
+    /// The variable `name` of the innermost query that has the name. If several variables there have it,
+    /// as `e` after `AS "E", ... AS e`, `x` after `AS x AT x` and `a` after `GROUP BY t.a, u.a`, it is
+    /// none of them, and no variable of an enclosing query. A name of several FROM variables can still
+    /// be a table or an attribute ([`Lowerer::source`]).
+    ///
+    /// That is what partiql-lang-kotlin does (`Scope.matchRoot`). In the PartiQL specification the
+    /// later FROM variable hides the other, so `x` after `AS x AT x` would be the position. SQL refuses
+    /// two range variables of one name (SQL:2023 part 2, 7.5). A value would hide what SQL takes for a
+    /// mistake, and MISSING, or an error in strict mode, does not.
+    ///
+    /// An error if `name` finds several variables of a graph pattern, or one that may not be read here.
+    fn variable(&self, name: &SymbolPrimitive, path_root: bool) -> Result<Option<Source>> {
         for scope in self.levels() {
             let at = match scope.graph {
                 true => {
                     let all = scope.bindings.iter();
                     find_graph_name(name, all.map(|b| (&b.name, &b.other_spellings[..])))?
                 }
-                false => scope.bindings.iter().position(|b| b.is_named(name)),
+                false => scope.only_variable(name, path_root),
             };
             if let Some(at) = at {
                 if let Some((_, error)) = scope.refused.iter().find(|(v, _)| *v == at) {
@@ -353,8 +449,22 @@ impl<'p> Scope<'p> {
                     name: binding.name.clone(),
                 }));
             }
+            if scope.has(name) {
+                return Ok(None);
+            }
         }
         Ok(None)
+    }
+
+    /// Whether `source` is in the rows of its query level here: after GROUP BY, only what it binds is.
+    fn is_readable(&self, source: &Source) -> bool {
+        let level = source.level();
+        let is_level = |scope: &&Scope<'p>| Some(scope.level()) == level && scope.keys.is_some();
+        self.levels().find(is_level).is_none_or(|grouped| {
+            matches!(source, Source::Binding { name, .. } if grouped.bindings.iter().any(|b| {
+                matches!(b.kind, BindingKind::GroupKey | BindingKind::GroupAs) && b.is_named(name)
+            }))
+        })
     }
 
     /// The FROM variables that can own the attribute `name` ([`attribute_owners`]), and their query
@@ -372,7 +482,7 @@ impl<'p> Scope<'p> {
     pub(super) fn implicit_attr(&self, name: &SymbolPrimitive) -> Option<Source> {
         let (level, owners) = self.owners_of(name)?;
         let from = match owners[..] {
-            [from] => Some(from.name.value.clone()),
+            [from] => Some(from.row_name().to_string()),
             _ => None,
         };
         Some(Source::Attribute {
@@ -587,12 +697,6 @@ pub(super) fn names_match(name: &SymbolPrimitive, binding: &str) -> bool {
     }
 }
 
-fn push_unique(lookups: &mut Vec<ValueExpr>, expr: ValueExpr) {
-    if !lookups.contains(&expr) {
-        lookups.push(expr);
-    }
-}
-
 fn local(name: &SymbolPrimitive) -> Result<ValueExpr> {
     Ok(ValueExpr::VarRef(
         symprim_to_binding(name)?,
@@ -661,8 +765,9 @@ impl Lowerer<'_> {
     ///
     /// Order (spec section 10; partiql-lang-kotlin's `TypeEnv`): an unqualified name in a FROM
     /// source is a table first, then a visible binding; anywhere else (or with `@`) a visible
-    /// binding comes first. Failing both, outside FROM it is an attribute of the FROM variables of
-    /// the innermost query that has any.
+    /// binding comes first. Failing both, it is an attribute of the FROM variables of the innermost
+    /// query that has any. A FROM may read a table that the catalog does not have, so a name there
+    /// that is no table and no variable is [`Source::Unknown`]; [`Self::if_no_table`] is the rest.
     pub(super) fn source(&self, var: &VarRef, cx: &Cx<'_>) -> Result<Source> {
         let name = &var.name;
         let table_first = match var.qualifier {
@@ -683,19 +788,13 @@ impl Lowerer<'_> {
         if table_first && is_table || is_unknown_table {
             return Ok(Source::Table(name.clone()));
         }
-        let is_column = cx.scope.names_several_keys(name);
-        match cx.scope.binding(name)? {
-            // After `GROUP BY a.b, a.c`, the `a` of `a.b` is the FROM variable
-            Some(Source::Binding { kind, .. })
-                if is_column && (!cx.path_root || kind.is_grouped()) => {}
-            Some(binding) => return Ok(binding),
-            None => {}
+        if let Some(binding) = cx.scope.variable(name, cx.path_root)? {
+            return Ok(binding);
         }
         // A name of several keys is no table either: the query means one of the keys
-        if is_table && !is_column {
+        if is_table && !cx.scope.names_several_keys(name) {
             return Ok(Source::Table(name.clone()));
         }
-        // `FROM t1, t2` joins two tables; it never means `t1.t2`.
         if cx.clause != Clause::From {
             if let Some(attribute) = cx.scope.implicit_attr(name) {
                 return Ok(attribute);
@@ -711,6 +810,33 @@ impl Lowerer<'_> {
             self.unknown_tables.borrow_mut().push(binding);
         }
         Ok(Source::Unknown)
+    }
+
+    /// What `name`, a name in a FROM that the catalog does not have, is if there is no such table: a
+    /// variable, or an attribute, as the `k` of `FROM t AS m, k`. A row that is grouped has neither.
+    fn if_no_table(
+        &self,
+        name: &SymbolPrimitive,
+        source: &Source,
+        cx: &Cx<'_>,
+    ) -> Result<Option<Source>> {
+        let unknown = match source {
+            Source::Unknown => true,
+            Source::Table(_) => {
+                let binding = symprim_to_binding(name)?;
+                self.unknown_tables.borrow().contains(&binding)
+            }
+            _ => false,
+        };
+        // An element table reads only tables
+        if !unknown || cx.clause != Clause::From || self.position != Position::Query {
+            return Ok(None);
+        }
+        let other = match cx.scope.variable(name, cx.path_root)? {
+            Some(binding) => Some(binding),
+            None => cx.scope.implicit_attr(name),
+        };
+        Ok(other.filter(|other| cx.scope.is_readable(other)))
     }
 
     /// The table named `name`: a global if the catalog does not have it.
@@ -751,8 +877,32 @@ impl Lowerer<'_> {
     }
 
     /// [`VarRefResolution::Static`]: `name`, which is `source`, as a single local `VarRef`, `Path` or
-    /// `DBRef`, or as a global if nothing has the name.
+    /// `DBRef`, or as a global if nothing has the name. In a FROM, a table that the catalog does not
+    /// have may not be there, so a [`ValueExpr::DynamicLookup`] has the table and what comes after it.
     fn resolve_static(
+        &self,
+        name: &SymbolPrimitive,
+        source: &Source,
+        cx: &Cx<'_>,
+    ) -> Result<ValueExpr> {
+        let is_new_table = cx.clause == Clause::From && matches!(source, Source::Unknown);
+        let is_shared = || cx.scope.names_several(name) && !cx.scope.names_several_keys(name);
+        let lowered = match is_new_table && is_shared() {
+            // As a global, it would find one of the variables that share the name
+            true => self.catalog_object(symprim_to_binding(name)?),
+            false => self.resolve_static_source(name, source, cx)?,
+        };
+        Ok(match self.if_no_table(name, source, cx)? {
+            // Which variable has the attribute is not known, so only the table is left
+            None | Some(Source::Attribute { from: None, .. }) => lowered,
+            Some(other) => {
+                let other = self.resolve_static_source(name, &other, cx)?;
+                ValueExpr::DynamicLookup(Box::new(vec![lowered, other]))
+            }
+        })
+    }
+
+    fn resolve_static_source(
         &self,
         name: &SymbolPrimitive,
         source: &Source,
@@ -769,8 +919,17 @@ impl Lowerer<'_> {
             Source::Attribute {
                 from: Some(from), ..
             } => {
-                let from = BindingsName::CaseInsensitive(from.clone().into());
+                let from = SymbolPrimitive {
+                    value: from.clone(),
+                    case: CaseSensitivity::CaseInsensitive,
+                };
+                let from = cx.scope.reference(&from)?;
                 attribute(ValueExpr::VarRef(from, VarRefType::Local), name)
+            }
+            Source::Attribute { from: None, .. }
+                if cx.scope.names_several(name) && !cx.scope.is_inside(source, name) =>
+            {
+                Err(cx.scope.ambiguous_variable(name))
             }
             Source::Attribute { from: None, .. } => Err(cx.scope.ambiguous(name)),
             Source::PropertyGraph => {
@@ -787,90 +946,91 @@ impl Lowerer<'_> {
         }
     }
 
-    /// [`VarRefResolution::Dynamic`]: a [`ValueExpr::DynamicLookup`] of every candidate, in
-    /// order; the evaluator uses the first that is not `MISSING`. The evaluator binds enclosing
-    /// queries' variables as globals, so the candidates are of the current query level, or, when
-    /// nothing there can have the name, attributes of an enclosing query's row.
+    /// [`VarRefResolution::Dynamic`]: a variable is a reference to it. Anything else is a
+    /// [`ValueExpr::DynamicLookup`] of what `source` may be in a row; the evaluator uses the first that
+    /// is not `MISSING`. The evaluator binds enclosing queries' variables as globals.
     /// A [`partiql_logical::DBRef`] candidate is only the catalog's object.
     fn resolve_dynamic(&self, var: &VarRef, source: &Source, cx: &Cx<'_>) -> Result<ValueExpr> {
         let name = &var.name;
-        let binding = symprim_to_binding(name)?;
-        let mut lookups: Vec<ValueExpr> = vec![];
-
-        let locals_first = match var.qualifier {
-            ScopeQualifier::Unqualified => cx.clause != Clause::From,
-            ScopeQualifier::Qualified => true,
-            _ => {
-                return Err(AstTransformError::NotYetImplemented(
-                    "scope qualifier".into(),
-                ))
+        let other = self.if_no_table(name, source, cx)?;
+        let own_level = cx.scope.level();
+        let variable = match other.as_ref().unwrap_or(source) {
+            source @ Source::Binding { level, .. } => {
+                let name = source.graph_variable().map_or(name, |(name, _)| name);
+                Some(match *level == own_level {
+                    true => local(name)?,
+                    false => global(name)?,
+                })
+            }
+            _ => None,
+        };
+        let table_first = cx.clause == Clause::From && var.qualifier == ScopeQualifier::Unqualified;
+        let variable = match variable {
+            Some(variable) if !table_first => return Ok(variable),
+            variable => variable,
+        };
+        // An enclosing query's `t` is a global too, which `t` as a table does not read
+        let table = match cx.scope.enclosing_query_binds(name) {
+            true => self.catalog_object(symprim_to_binding(name)?),
+            false => global(name)?,
+        };
+        let mut lookups = match variable {
+            Some(variable) => vec![variable],
+            // The catalog has the table
+            None if matches!(source, Source::Table(_)) && self.has_type(name)? => vec![],
+            None => {
+                let source = other.as_ref().unwrap_or(source);
+                let enclosing =
+                    matches!(source, Source::Attribute { level, .. } if *level != own_level);
+                self.attributes(name, enclosing, cx)?
             }
         };
-        let is_column = cx.scope.names_several_keys(name);
-        let level = cx.scope.level();
-        let (own, enclosing) = match source.graph_variable() {
-            Some((variable, l)) if l == level => (Some(variable), None),
-            // `name` can be another of its spellings
-            Some((variable, _)) => (None, Some(variable)),
-            None => (None, None),
-        };
-        let add_global = |lookups: &mut Vec<ValueExpr>| -> Result<()> {
-            if let Some(variable) = enclosing.filter(|v| !names_match(name, &v.value)) {
-                push_unique(lookups, global(variable)?);
-            }
-            push_unique(lookups, global(name)?);
-            Ok(())
-        };
-        if !locals_first {
-            // The evaluator binds an enclosing query's `t` as a global too, but `FROM t` reads
-            // the table `t` before it
-            if cx.scope.enclosing_query_binds(name) {
-                lookups.push(self.catalog_object(binding.clone()));
-            }
-            // As a global, a name of several keys would find one of them
-            if !is_column {
-                add_global(&mut lookups)?;
-            }
-        }
-
-        let mut bindings = cx.scope.query_level_bindings();
-        bindings.retain(|b| !is_column || !names_match(name, &b.name.value));
-        if let Some(variable) = own {
-            lookups.push(local(variable)?);
-        } else if bindings.iter().any(|b| b.is_named(name)) {
-            lookups.push(local(name)?);
-        } else {
-            let mut owners = attribute_owners(name, bindings);
-            let mut kind = VarRefType::Local;
-            if owners.is_empty() && matches!(source, Source::Attribute { .. }) {
-                // The level of `source` is an enclosing query's, since nothing here can have it
-                owners = cx
-                    .scope
-                    .owners_of(name)
-                    .map_or(vec![], |(_, owners)| owners);
-                kind = VarRefType::Global;
-            }
-            for b in owners {
-                let expr = if !b.generated && self.catalog.resolve_binding_type(&binding).is_some()
-                {
-                    global(name)?
-                } else {
-                    let var = match b.generated {
-                        true => BindingsName::CaseInsensitive(b.name.value.clone().into()),
-                        false => symprim_to_binding(&b.name)?,
-                    };
-                    ValueExpr::Path(
-                        Box::new(ValueExpr::VarRef(var, kind.clone())),
-                        vec![PathComponent::Key(binding.clone())],
-                    )
-                };
-                push_unique(&mut lookups, expr);
-            }
-        }
-
-        if locals_first && !is_column {
-            add_global(&mut lookups)?;
+        if table_first {
+            lookups.insert(0, table);
+        } else if !cx.scope.names_several_keys(name) {
+            lookups.push(table);
         }
         Ok(ValueExpr::DynamicLookup(Box::new(lookups)))
+    }
+
+    /// Whether the catalog has a type for `name`.
+    fn has_type(&self, name: &SymbolPrimitive) -> Result<bool> {
+        let binding = symprim_to_binding(name)?;
+        Ok(self.catalog.resolve_binding_type(&binding).is_some())
+    }
+
+    /// `name` as an attribute of each variable that may have it: those of the innermost enclosing
+    /// query that has any if `enclosing`, else those of this one.
+    fn attributes(
+        &self,
+        name: &SymbolPrimitive,
+        enclosing: bool,
+        cx: &Cx<'_>,
+    ) -> Result<Vec<ValueExpr>> {
+        let (kind, owners) = match enclosing {
+            true => {
+                let owners = cx.scope.owners_of(name);
+                (VarRefType::Global, owners.map_or(vec![], |(_, all)| all))
+            }
+            false => {
+                let mut bindings = cx.scope.query_level_bindings();
+                if cx.scope.names_several_keys(name) {
+                    // As a variable, each of these keys would be found by the name of all of them
+                    bindings.retain(|b| !b.kind.is_grouped() || !b.is_named(name));
+                }
+                (VarRefType::Local, attribute_owners(name, bindings))
+            }
+        };
+        let path = |owner: &Binding| {
+            let variable = match &owner.row_name {
+                Some(row_name) => BindingsName::CaseInsensitive(row_name.clone().into()),
+                None if owner.generated => {
+                    BindingsName::CaseInsensitive(owner.name.value.clone().into())
+                }
+                None => cx.scope.reference(&owner.name)?,
+            };
+            attribute(ValueExpr::VarRef(variable, kind.clone()), name)
+        };
+        owners.into_iter().map(path).collect()
     }
 }

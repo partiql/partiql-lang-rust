@@ -137,6 +137,7 @@ where
     ///     exprs: Default::default(),
     ///     aggregate_exprs: vec![],
     ///     group_as_alias: None,
+    ///     group_as_names: vec![],
     /// }));
     ///
     /// p.add_flow(a, b);
@@ -436,6 +437,19 @@ pub struct GroupBy {
     pub exprs: FxHashMap<String, ValueExpr>,
     pub aggregate_exprs: Vec<AggregateExpression>,
     pub group_as_alias: Option<String>,
+    /// The variables whose name in a row of `GROUP AS` is not their name in a row of the input. The
+    /// others keep their name.
+    pub group_as_names: Vec<GroupAsName>,
+}
+
+/// The two names of a variable that shares its name with one before it in the `FROM`.
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct GroupAsName {
+    /// The generated name that its value has in a row of the input.
+    pub row_name: String,
+    /// The name that the query gives it, which its value has in a row of `GROUP AS`.
+    pub name: String,
 }
 
 /// Grouping qualifier: ALL or PARTIAL
@@ -1517,6 +1531,7 @@ mod tests {
             exprs: Default::default(),
             aggregate_exprs: vec![],
             group_as_alias: None,
+            group_as_names: vec![],
         }));
         p.add_flow(a, b);
         p.add_flow(a, c);

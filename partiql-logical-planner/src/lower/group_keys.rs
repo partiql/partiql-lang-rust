@@ -203,14 +203,6 @@ impl Lowerer<'_> {
         Ok(expr)
     }
 
-    /// Whether `a` and `b` are one column or variable, as `t.a` and `t.A` are.
-    pub(super) fn is_same_column(&self, a: &Expr, b: &Expr, cx: &Cx<'_>) -> bool {
-        match (self.column(a, cx), self.column(b, cx)) {
-            (Ok(Some(a)), Ok(Some(b))) => a.is_written_as(&b),
-            _ => false,
-        }
-    }
-
     /// The column or variable that `expr` is as a whole.
     pub(super) fn column(&self, expr: &Expr, cx: &Cx<'_>) -> Result<Option<Source>> {
         Ok(match expr {

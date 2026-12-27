@@ -191,7 +191,7 @@
     SELECT x.k
     FROM a AS x, b AS X
   ''',
-  expect: { error: "unresolved" }
+  expect: { error: "Ambiguous reference `x`" }
 }
 
 // RIGHT and FULL: matched rows, then the unmatched right rows with the left side NULL

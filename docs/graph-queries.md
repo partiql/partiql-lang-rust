@@ -349,7 +349,7 @@ the same rows and spends the same graph work, except in an `EXISTS`, `IN` or joi
 as a hash join (see [the budget](#the-work-budget)). Register the graph as a catalog object that is
 a single value, and set the budget with `ExecutionContext::with_max_graph_bindings`. pqlite
 runs graph queries this way. One gap of the VM that is not about graphs remains: a name that neither
-the pattern nor the catalog declares is an error in the VM, and MISSING in partiql-eval.
+the pattern nor the catalog declares is an error in the VM, and in partiql-eval MISSING, or an error in `Strict` mode.
 
 A first query lists the people:
 

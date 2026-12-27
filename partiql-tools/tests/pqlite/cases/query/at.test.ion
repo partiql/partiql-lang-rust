@@ -112,12 +112,18 @@
   expect: $bag::[ { a: 1 } ]
 }
 
-// An AT variable of the alias's name is the position
+// A name of the alias and of the AT variable is neither, as in PartiQL Kotlin. It can be an attribute.
 {
   sql: '''
     SELECT VALUE x FROM [5, 6] AS x AT x
   ''',
-  expect: $bag::[0, 1]
+  expect: $bag::[$missing::null, $missing::null]
+}
+{
+  sql: '''
+    SELECT VALUE [x, k] FROM [{'x': 7, 'k': 8}] AS x AT x
+  ''',
+  expect: $bag::[[7, 8]]
 }
 
 // In GROUP BY
