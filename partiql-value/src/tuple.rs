@@ -243,17 +243,19 @@ impl<const NULLS_EQUAL: bool, const NAN_EQUAL: bool> NullableEq
         if self.0.vals.len() != other.0.vals.len() {
             return Value::Boolean(false);
         }
-        let leaf = forest::eqg_leaf::<NAN_EQUAL>;
-        // Not the order of ORDER BY, which keeps equal datetimes of two kinds apart
-        let canon = Value::cmp;
-        let eq = forest::tuple_cmp(self.0, other.0, &leaf, &canon) == Ordering::Equal;
-        Value::Boolean(eq)
+        Value::Boolean(self.0 == other.0)
     }
 
     #[inline(always)]
     fn eqg(&self, rhs: &Self) -> Value {
-        let wrap = EqualityValue::<'_, true, { NAN_EQUAL }, _>;
-        NullableEq::eq(&wrap(self.0), &wrap(rhs.0))
+        if self.0.vals.len() != rhs.0.vals.len() {
+            return Value::Boolean(false);
+        }
+        let leaf = forest::eqg_leaf::<NAN_EQUAL>;
+        // Not the order of ORDER BY, which keeps equal datetimes of two kinds apart
+        let canon = Value::cmp;
+        let eq = forest::tuple_cmp(self.0, rhs.0, &leaf, &canon) == Ordering::Equal;
+        Value::Boolean(eq)
     }
 }
 

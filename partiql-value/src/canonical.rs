@@ -29,11 +29,9 @@
 //! `GROUP BY` over bare `1` and `1e0` still keep two values. TODO: spec section 7.1.1 applies
 //! `eqg` at every depth, so a top-level number should follow this order too.
 //!
-//! This is not the only definition of nested `eqg` in the crate. `NullableEq` (the `=`
-//! operator, in `comparison.rs`) still compares an integer with a float through
-//! `coerce_int_to_real` and treats a nested `NULL` as equal to a nested `MISSING`. So
-//! `[9007199254740993] = [9007199254740992e0]` is `true`, while `DISTINCT` keeps both lists.
-//! TODO: make `=` use this order.
+//! `NullableEq` for lists, bags and tuples (the `=` operator on collections, in
+//! `list.rs`, `bag.rs` and `tuple.rs`) uses this order via `PartialEq`. Scalar `=`
+//! in `comparison.rs` still coerces an integer to a float for bare operands.
 //!
 //! `Ord` on these types is a different order, the one `<` uses: it puts `NULL` with `MISSING`
 //! and compares an integer with a float as floats. So `cmp` can return `Equal` for two values

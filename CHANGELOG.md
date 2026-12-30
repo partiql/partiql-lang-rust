@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- *BREAKING* partiql-value: `=` on a list, bag or tuple compares nested elements with the same `eqg` order as `DISTINCT` and `PartialEq`, not through scalar coercion and with `NULL` distinct from `MISSING` ([#866](https://github.com/partiql/partiql-lang-rust/issues/866)).
 - *BREAKING* partiql-logical-planner, partiql-eval, partiql-vm (EXPERIMENTAL): a bare name of two variables of one FROM, as in `FROM t AS e, s AS e`, is a table or attribute with that name, else MISSING, or an error in strict mode, as in PartiQL Kotlin. Over two FROM items, partiql-vm refuses it with `AstTransformError::AmbiguousVariable` ([#1049](https://github.com/partiql/partiql-lang-rust/pull/1049)).
 - *BREAKING* partiql-logical (EXPERIMENTAL): `GroupBy` has the field `group_as_names`, the variables that have another name in a `GROUP AS` row ([#1049](https://github.com/partiql/partiql-lang-rust/pull/1049)).
 - *BREAKING* partiql-eval: in strict mode, a bare name that is no variable, table or attribute is an error, as `t.a` is and as in partiql-vm and PartiQL Kotlin. It was MISSING ([#1049](https://github.com/partiql/partiql-lang-rust/pull/1049)).

@@ -942,13 +942,13 @@ mod tests {
                     "eqg nan {a:?} {b:?}"
                 );
                 // `=` propagates a top-level NULL or MISSING; two collections of one kind
-                // compare their contents with `eqg`.
+                // compare their contents with canonical `eqg`, as `PartialEq` does.
                 if is_collection(a) && kind(a) == kind(b) {
                     let eq = NullableEq::eq(
                         &EqualityValue::<'_, false, false, Value>(a),
                         &EqualityValue(b),
                     );
-                    assert_eq!(eq, Value::Boolean(ref_eqg::<false>(a, b)), "= {a:?} {b:?}");
+                    assert_eq!(eq, Value::Boolean(a == b), "= {a:?} {b:?}");
                 }
             }
         }
