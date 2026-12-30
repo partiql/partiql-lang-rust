@@ -192,20 +192,27 @@ fn in_compares_as_the_equality_operator_does() {
     assert_eq!(of_row(&format!("(1, `nan`) IN {nans}")), Value::from(false));
 }
 
-/// Pairs that partiql-eval's `=` has as equal and partiql-vm's does not. `IN` follows the `=` of partiql-eval.
+/// Nested collection pairs where canonical `eqg` keeps operands apart (issue #866). `IN` follows `=`.
 #[test]
 fn in_follows_the_equality_of_partiql_eval() {
     for (a, b) in [
         ("[NULL]", "[MISSING]"),
         ("<<[NULL]>>", "<<[MISSING]>>"),
         ("{'a': [NULL]}", "{'a': [MISSING]}"),
-        ("9007199254740993", "`9007199254740992e0`"),
     ] {
         for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
             let q = format!("[{a} = {b}, {a} IN <<{b}>>, {b} IN <<{a}>>]");
             let found = eval_query(&q, mode).expect("evaluate").result;
-            assert_eq!(found, list![true, true, true].into(), "{q}");
+            assert_eq!(found, list![false, false, false].into(), "{q}");
         }
+    }
+    // Bare scalars still coerce across numeric types (issue #866 leaves top-level `=` unchanged).
+    for mode in [EvaluationMode::Permissive, EvaluationMode::Strict] {
+        let q = "[9007199254740993 = `9007199254740992e0`, \
+                 9007199254740993 IN <<`9007199254740992e0`>>, \
+                 `9007199254740992e0` IN <<9007199254740993>>]";
+        let found = eval_query(q, mode).expect("evaluate").result;
+        assert_eq!(found, list![true, true, true].into(), "{q}");
     }
 }
 
