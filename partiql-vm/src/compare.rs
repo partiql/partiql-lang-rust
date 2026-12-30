@@ -199,10 +199,10 @@ fn holds_json(value: &ValueRef<'_>) -> bool {
 
 /// PartiQL's `=` (spec section 7.1.1): NULL if either side is NULL or MISSING, and never MISSING;
 /// numbers are equal by value whatever their type (exactly: `0.1e0` is not `0.1`), and NaN
-/// equals nothing; lists, bags and tuples are equal when their contents are `eqg` (so a NULL in
-/// one equals a NULL in the other, NaN equals NaN, and the result is never NULL); values of
-/// different types are not equal. Ion variants are compared as the values they hold, keys made
-/// in `scratch`.
+/// equals nothing; lists, bags and tuples are equal when their nested values match
+/// `partiql_value`'s canonical `eqg` (`NULL` and `MISSING` apart past the top level, NaN
+/// equals NaN inside a collection, and the result is never NULL); a MISSING attribute is
+/// absent. Ion variants are compared as the values they hold, in `scratch`.
 pub(crate) fn eq<'a>(a: ValueRef<'a>, b: ValueRef<'a>, scratch: &'a Arena) -> Result<ValueRef<'a>> {
     EqOperand::new(a, scratch)?.eq(b, scratch)
 }
@@ -345,12 +345,16 @@ impl<'a> EqOperand<'a> {
             {
                 ValueRef::Bool(false)
             }
-            (ValueRef::List(_), ValueRef::List(_))
-            | (ValueRef::Bag(_), ValueRef::Bag(_))
-            | (ValueRef::Tuple(_), ValueRef::Tuple(_))
-            | (ValueRef::Variant(..), ValueRef::Variant(..)) => {
-                let key = self.key.expect("a collection's key");
-                ValueRef::Bool(eqg_cmp(&key, &eqg_key(other, scratch)?).is_eq())
+            (ValueRef::List(_), ValueRef::List(_)) | (ValueRef::Bag(_), ValueRef::Bag(_)) => {
+                ValueRef::Bool(collection_eq_cmp(&self.value, &other).is_eq())
+            }
+            (ValueRef::Tuple(_), ValueRef::Tuple(_)) => {
+                let key = self.key.expect("a tuple's key");
+                ValueRef::Bool(collection_eq_cmp(&key, &eqg_key(other, scratch)?).is_eq())
+            }
+            (ValueRef::Variant(..), ValueRef::Variant(..)) => {
+                let key = self.key.expect("a variant's key");
+                ValueRef::Bool(collection_eq_cmp(&key, &eqg_key(other, scratch)?).is_eq())
             }
             (a, b) => match number_cmp(&a, &b) {
                 Some(order) => ValueRef::Bool(order == Some(Ordering::Equal)),
@@ -476,6 +480,58 @@ pub(crate) fn number_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Option<Option<Or
 /// partiql-eval agrees (`duplicates.rs`). PartiQL Kotlin turns a MISSING that is itself an element of
 /// an operand of INTERSECT, EXCEPT or an ALL form into NULL; here it stays MISSING.
 ///
+/// Nested `eqg` for `=` on lists and bags, and inside tuple keys: canonical order in
+/// `partiql_value` (`NULL` and `MISSING` apart, numbers compared exactly, NaN equals NaN).
+fn collection_eq_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Ordering {
+    match (a, b) {
+        (ValueRef::Null, ValueRef::Null) | (ValueRef::Missing, ValueRef::Missing) => {
+            Ordering::Equal
+        }
+        (ValueRef::Null, ValueRef::Missing) | (ValueRef::Missing, ValueRef::Null) => Ordering::Less,
+        (ValueRef::List(a), ValueRef::List(b)) => cmp_seq(a, b, &collection_eq_cmp),
+        (ValueRef::Bag(a), ValueRef::Bag(b)) => cmp_seq(
+            &sorted_bag(a, &collection_eq_cmp),
+            &sorted_bag(b, &collection_eq_cmp),
+            &collection_eq_cmp,
+        ),
+        (ValueRef::Tuple(a), ValueRef::Tuple(b)) => {
+            let canon = &collection_eq_cmp;
+            let (a, b) = (sorted_fields(a, canon), sorted_fields(b, canon));
+            a.iter()
+                .zip(&b)
+                .map(|((xn, xv), (yn, yv))| xn.cmp(yn).then_with(|| canon(xv, yv)))
+                .find(|ord| ord.is_ne())
+                .unwrap_or_else(|| a.len().cmp(&b.len()))
+        }
+        (ValueRef::Bool(a), ValueRef::Bool(b)) => a.cmp(b),
+        (ValueRef::Str(a), ValueRef::Str(b)) => a.cmp(b),
+        (ValueRef::Bytes(a), ValueRef::Bytes(b)) => a.cmp(b),
+        (ValueRef::Date(a), ValueRef::Date(b)) => a.cmp(b),
+        (ValueRef::Time(a), ValueRef::Time(b)) => a.key().cmp(&b.key()),
+        (ValueRef::Timestamp(a), ValueRef::Timestamp(b)) => a.key().cmp(&b.key()),
+        (ValueRef::Interval(a), ValueRef::Interval(b)) => a.cmp(b),
+        (ValueRef::Graph(a), ValueRef::Graph(b)) => a.cmp(*b),
+        (ValueRef::Json(a), ValueRef::Json(b)) => json_cmp(a, b),
+        (ValueRef::Variant(a, a_type), ValueRef::Variant(b, b_type)) => {
+            (a_type, a).cmp(&(b_type, b))
+        }
+        _ => match (Number::of(a), Number::of(b)) {
+            (Some(a), Some(b)) => a.cmp(b),
+            _ => collection_type_rank(a)
+                .cmp(&collection_type_rank(b))
+                .then_with(|| DatetimeKey::of(a).cmp(&DatetimeKey::of(b))),
+        },
+    }
+}
+
+fn collection_type_rank(v: &ValueRef<'_>) -> u8 {
+    match v {
+        ValueRef::Null => 0,
+        ValueRef::Missing => 1,
+        other => type_rank(other),
+    }
+}
+
 /// See `null_and_missing_in_a_collection_are_one_value` in `partiql-vm/tests/vm_tests.rs`.
 pub(crate) fn eqg_cmp(a: &ValueRef<'_>, b: &ValueRef<'_>) -> Ordering {
     match (a, b) {
@@ -1428,10 +1484,10 @@ mod tests {
         apart(ion("2000-01-01T00:00Z"), ion("2000-01-01T00:01Z"));
     }
 
-    /// `=` of collections and tuples agrees with `eqg` of them, over every pair of values; at
-    /// the top NULL and MISSING give NULL, and NaN equals nothing.
+    /// `=` on collections uses canonical nested `eqg`; at the top NULL and MISSING give NULL,
+    /// and bare NaN equals nothing.
     #[test]
-    fn eq_of_collections_is_eqg() {
+    fn eq_on_collections_uses_canonical_nested_eqg() {
         let arena = Arena::default();
         let v = values(&arena);
         for a in &v {
@@ -1446,6 +1502,18 @@ mod tests {
                     {
                         ValueRef::Bool(false)
                     }
+                    (ValueRef::List(_), ValueRef::List(_))
+                    | (ValueRef::Bag(_), ValueRef::Bag(_)) => {
+                        ValueRef::Bool(super::collection_eq_cmp(a, b).is_eq())
+                    }
+                    (ValueRef::Tuple(_), ValueRef::Tuple(_))
+                    | (ValueRef::Variant(..), ValueRef::Variant(..)) => ValueRef::Bool(
+                        super::collection_eq_cmp(
+                            &eqg_key(*a, &arena).unwrap(),
+                            &eqg_key(*b, &arena).unwrap(),
+                        )
+                        .is_eq(),
+                    ),
                     _ => ValueRef::Bool(
                         super::eqg_cmp(
                             &eqg_key(*a, &arena).unwrap(),

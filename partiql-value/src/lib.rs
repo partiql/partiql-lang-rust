@@ -773,6 +773,63 @@ mod tests {
         );
     }
 
+    /// Regression for [partiql/partiql-lang-rust#866](https://github.com/partiql/partiql-lang-rust/issues/866):
+    /// `=` on collections must use the same `eqg` order as `PartialEq` / `DISTINCT`.
+    #[test]
+    fn issue_866_collection_eq_matches_canonical() {
+        let nullable_eq = |lhs: Value, rhs: Value| {
+            let wrap = EqualityValue::<false, false, Value>;
+            NullableEq::eq(&wrap(&lhs), &wrap(&rhs))
+        };
+
+        let large_int = Value::from(9007199254740993_i64);
+        let nearby_float = Value::from(9007199254740992_f64);
+        let lists_int_float = Value::from(list![large_int.clone()]);
+        let lists_float = Value::from(list![nearby_float.clone()]);
+
+        assert_ne!(lists_int_float, lists_float, "DISTINCT keeps both lists");
+        assert_eq!(
+            Value::from(false),
+            nullable_eq(lists_int_float.clone(), lists_float.clone()),
+            "=[large int] = [nearby float] must match DISTINCT"
+        );
+
+        let list_null = Value::from(list![Value::Null]);
+        let list_missing = Value::from(list![Value::Missing]);
+        assert_ne!(
+            list_null, list_missing,
+            "DISTINCT keeps NULL and MISSING apart"
+        );
+        assert_eq!(
+            Value::from(false),
+            nullable_eq(list_null, list_missing),
+            "=[NULL] = [MISSING] must match DISTINCT"
+        );
+
+        assert_ne!(
+            Value::from(bag![large_int.clone()]),
+            Value::from(bag![nearby_float.clone()]),
+            "DISTINCT keeps both bag elements"
+        );
+        assert_eq!(
+            Value::from(false),
+            nullable_eq(
+                Value::from(bag![large_int.clone()]),
+                Value::from(bag![nearby_float])
+            )
+        );
+
+        let tuple_null = Value::from(tuple![("a", Value::Null)]);
+        let tuple_missing = Value::from(tuple![("a", Value::Missing)]);
+        assert_ne!(tuple_null, tuple_missing);
+        assert_eq!(Value::from(false), nullable_eq(tuple_null, tuple_missing));
+
+        // Nested NaN still compares equal under `=`, as under canonical `eqg`.
+        let list_nan = Value::from(list![Value::from(f64::NAN)]);
+        assert_eq!(list_nan, list_nan.clone());
+        assert_eq!(Value::from(true), nullable_eq(list_nan.clone(), list_nan));
+    }
+
     #[test]
     fn partiql_value_comparison() {
         // LT

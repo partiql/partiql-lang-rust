@@ -18,14 +18,14 @@
   expect: { rows: [true, true, true, false, false] }
 }
 
-// Inside a collection NULL and MISSING equal themselves and each other, so the result is never NULL;
-// at the top they propagate; values of different types are not equal
+// Nested NULL and MISSING compare with canonical `eqg` (each equals itself, not the other), so the
+// result is never NULL; at the top they propagate; a MISSING attribute is absent
 {
   sql: '''
     [[NULL] = [NULL], [MISSING] = [MISSING], [NULL] = [MISSING], [1] = <<1>>, NULL = [1],
      {} = {'a': MISSING}, 1 = 'a', [`a::1`] = [1]]
   ''',
-  expect: { rows: [true, true, true, false, null, true, false, true] }
+  expect: { rows: [true, true, false, false, null, true, false, false] }
 }
 
 {
@@ -68,7 +68,7 @@
     [[NULL] = [MISSING], [NULL] <= [MISSING], [1] >= [1], <<1>> < <<2>>, {'a': 1} > {'a': 1},
      [1] BETWEEN [1] AND [1]]
   ''',
-  expect: { rows: [true, $missing::null, $missing::null, $missing::null, $missing::null, null] }
+  expect: { rows: [false, $missing::null, $missing::null, $missing::null, $missing::null, null] }
 }
 
 // Values of types that don't compare give MISSING (an error in strict mode); BETWEEN is the AND
