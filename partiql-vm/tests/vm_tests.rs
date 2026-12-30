@@ -1252,19 +1252,19 @@ fn strict_comparison_of_incomparable_types() {
     }
 }
 
-/// NULL and MISSING are one value in a collection, as in PartiQL Kotlin. GROUP BY, DISTINCT and UNION keep
-/// the first, and INTERSECT the right side's.
+/// Nested `NULL` and `MISSING` are distinct under `=` (canonical `eqg`, issue #866). GROUP BY,
+/// DISTINCT and set operators still treat them as one value after normalization.
 #[test]
 fn null_and_missing_in_a_collection_are_one_value() {
     let t = "<<{'k': [MISSING]}, {'k': [NULL]}, {'k': [MISSING]}>> AS t";
     let u = "<<{'k': <<1, NULL>>}, {'k': <<MISSING, 1>>}>> AS u";
     for (query, expected) in [
-        ("[NULL] = [MISSING]".to_string(), "true"),
-        ("[NULL] <> [MISSING]".to_string(), "false"),
-        ("[NULL] IN <<[MISSING]>>".to_string(), "true"),
-        ("<<NULL, 1>> = <<1, MISSING>>".to_string(), "true"),
-        ("{'a': [NULL]} = {'a': [MISSING]}".to_string(), "true"),
-        ("NULLIF([NULL], [MISSING])".to_string(), "NULL"),
+        ("[NULL] = [MISSING]".to_string(), "false"),
+        ("[NULL] <> [MISSING]".to_string(), "true"),
+        ("[NULL] IN <<[MISSING]>>".to_string(), "false"),
+        ("<<NULL, 1>> = <<1, MISSING>>".to_string(), "false"),
+        ("{'a': [NULL]} = {'a': [MISSING]}".to_string(), "false"),
+        ("NULLIF([NULL], [MISSING])".to_string(), "[NULL]"),
         // They are still elements, and an attribute that is MISSING is not there
         ("[NULL] = [NULL, MISSING]".to_string(), "false"),
         ("[MISSING] = []".to_string(), "false"),
